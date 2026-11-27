@@ -37,8 +37,8 @@ impl Tracker {
         let dims = [u.width() as f64, u.height() as f64, u.depth() as f64];
         let dim = u.dim() as usize;
         let mut np = self.pos;
-        for a in 0..dim {
-            np[a] = u.centroid_window(a as u32, self.pos[0] as f32, self.pos[1] as f32, self.pos[2] as f32, self.win as f32, 2);
+        for (a, slot) in np.iter_mut().enumerate().take(dim) {
+            *slot = u.centroid_window(a as u32, self.pos[0] as f32, self.pos[1] as f32, self.pos[2] as f32, self.win as f32, 2);
         }
         for a in 0..dim {
             let dd = min_image(np[a] - self.pos[a], dims[a]);
@@ -143,14 +143,23 @@ pub fn amplitudes_at(ys: &[f64], omegas: &[f64]) -> Vec<f64> {
         let piv = (col..m).max_by(|&i, &j| ata[i][col].abs().partial_cmp(&ata[j][col].abs()).unwrap()).unwrap();
         ata.swap(col, piv);
         aty.swap(col, piv);
-        for r in 0..m {
-            if r != col {
-                let f = ata[r][col] / ata[col][col];
-                for k in col..m {
-                    ata[r][k] -= f * ata[col][k];
-                }
-                aty[r] -= f * aty[col];
+        let (before_a, rest_a) = ata.split_at_mut(col);
+        let (piv_a, after_a) = rest_a.split_at_mut(1);
+        let piv_row = &piv_a[0];
+        let piv_diag = piv_row[col];
+        let (before_y, rest_y) = aty.split_at_mut(col);
+        let (piv_y_slice, after_y) = rest_y.split_at_mut(1);
+        let piv_y = piv_y_slice[0];
+        for (row, r_y) in before_a
+            .iter_mut()
+            .zip(before_y.iter_mut())
+            .chain(after_a.iter_mut().zip(after_y.iter_mut()))
+        {
+            let f = row[col] / piv_diag;
+            for (dst, &src) in row[col..m].iter_mut().zip(&piv_row[col..m]) {
+                *dst -= f * src;
             }
+            *r_y -= f * piv_y;
         }
     }
     let p: Vec<f64> = (0..m).map(|i| aty[i] / ata[i][i]).collect();

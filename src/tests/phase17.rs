@@ -9,9 +9,8 @@ use crate::QuantumSpacetimeUniverse;
 #[test]
 fn t183_study1_two_species_lorentz_phases() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.study1_two_species_lorentz_phases(24, 16);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.study1_two_species_lorentz_phases(24, 16);
+    let out = u.open_quantum_out_slice().to_vec();
     let v_harm = out[1];
     let names = ["Control (g=0)", "1A Dens-Dens (g_z=0.6)", "1B Heisenberg (g=1.4)", "1C Mezcla (g_xy=0.75)"];
     println!("t183 Study 1 (v_harm_pred = {:.4}):", v_harm);
@@ -48,9 +47,8 @@ fn t183_study1_two_species_lorentz_phases() {
 #[test]
 fn t184_study2_3d_qca_triple_classification() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.study2_3d_qca_triple_classification(18);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.study2_3d_qca_triple_classification(18);
+    let out = u.open_quantum_out_slice().to_vec();
     let names = [
         "0: SC-Weyl-Fijo (2c)",
         "1: SC-Weyl-Pal (2c)",
@@ -91,9 +89,8 @@ fn t184_study2_3d_qca_triple_classification() {
 #[test]
 fn t185_study3_causal_set_matter_backreaction() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.study3_causal_set_matter_backreaction(16, 300, 4);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.study3_causal_set_matter_backreaction(16, 300, 4);
+    let out = u.open_quantum_out_slice().to_vec();
     println!(
         "t185 Study 3 Johnston G_R: rms_err={:.4} vs ½J₀(mτ); σ_G(cono)={:.4}, σ_G(bulk)={:.4}",
         out[0], out[1], out[2]

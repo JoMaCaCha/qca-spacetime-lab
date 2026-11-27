@@ -240,9 +240,9 @@ fn colour_force_run(n: u32, col: u32, q: f32) -> (f64, f64) {
     s.ym.alg.charge(&v, &mut w);
     let ng = s.ym.ng;
     let mut f = 0.0;
-    for c in 0..ng {
+    for (c, &wc) in w.iter().enumerate().take(ng) {
         let e = 0.5 * (s.colour_link_e(x - 1, 64, 0, 0, c as u32) + s.colour_link_e(x, 64, 0, 0, c as u32));
-        f += w[c] * e;
+        f += wc * e;
     }
     let (mut ts, mut xs) = (vec![0.0], vec![tr.unwrapped[0]]);
     for t in 1..=600 {
@@ -410,7 +410,7 @@ fn bath_average(n: u32, charges: bool) -> Vec<f64> {
     for t in 0..1000 {
         u.step();
         if t >= 200 {
-            for i in 0..u.n {
+            for (i, slot) in acc.iter_mut().enumerate() {
                 let (x, y, _) = u.coords(i);
                 let mut s = 0.0;
                 for a in 0..2u32 {
@@ -418,7 +418,7 @@ fn bath_average(n: u32, charges: bool) -> Vec<f64> {
                         s += u.colour_link_e(x as i32, y as i32, 0, a, c).powi(2);
                     }
                 }
-                acc[i] += s;
+                *slot += s;
             }
             cnt += 1.0;
         }
@@ -452,11 +452,11 @@ fn coulomb_bare(n: u32) -> Vec<f64> {
 
 fn shell_mean(f: &[f64], r0: f64, r1: f64) -> f64 {
     let (mut s, mut c) = (0.0, 0.0);
-    for i in 0..f.len() {
+    for (i, &fi) in f.iter().enumerate() {
         let (x, y) = ((i % 96) as f64, (i / 96) as f64);
         let r = min_image(x - 24.0, 96.0).hypot(y - 48.0);
         if r >= r0 && r < r1 {
-            s += f[i];
+            s += fi;
             c += 1.0;
         }
     }
@@ -538,8 +538,8 @@ fn t73_nonabelian_ab() {
         let mut acc = vec![0.0f64; 256];
         for _ in 0..400 {
             u.step();
-            for y in 0..256 {
-                acc[y] += u.density_at(200, y as i32, 0) as f64;
+            for (y, slot) in acc.iter_mut().enumerate() {
+                *slot += u.density_at(200, y as i32, 0) as f64;
             }
         }
         let mean = |a: usize, b: usize| acc[a..b].iter().sum::<f64>() / (b - a) as f64;

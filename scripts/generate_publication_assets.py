@@ -15,9 +15,11 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import pathlib
 import re
 import sys
+import tempfile
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -64,6 +66,20 @@ def escape_latex(text: str) -> str:
     return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], text)
 
 
+def require_finite(val: float | str, label: str = "value") -> float:
+    """Parse a float and fail fast on NaN/Inf before plotting or emitting LaTeX."""
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite numeric value for {label}: {val!r}")
+    return num
+
+
+def parse_int(val: float | str, label: str = "int") -> int:
+    """Parse an integer consistently from CSV/JSON fields (e.g. '16' or '16.0')."""
+    num = require_finite(val, label)
+    return int(round(num))
+
+
 def load_csv(name: str) -> list[dict[str, str]]:
     p = DATA / name
     if not p.exists():
@@ -101,10 +117,33 @@ def set_pub_style() -> None:
     })
 
 
+def atomic_write_text(path: pathlib.Path, content: str) -> None:
+    """Atomically write UTF-8 text via a sibling temporary file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_fig(fig: plt.Figure, stem: str) -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     for ext in ("pdf", "svg", "png"):
-        fig.savefig(OUT / f"{stem}.{ext}")
+        target = OUT / f"{stem}.{ext}"
+        fd, tmp_name = tempfile.mkstemp(dir=OUT, prefix=f".{target.name}.", suffix=f".{ext}")
+        os.close(fd)
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            fig.savefig(tmp_path)
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def make_fig_via_a() -> dict:
@@ -241,17 +280,18 @@ def make_fig_via_b() -> dict:
 
         # Panel (c): Mass m sweep (Nf=1) & Large-Nf sweep (m=0.80) at beta=0
         ax = axes[2]
-        nf_sub = sorted([r for r in sw_rows if abs(float(r["m_scalar"]) - 0.80) < 1e-6], key=lambda r: int(r["Nf"]))
+        nf_sub = sorted([r for r in sw_rows if abs(require_finite(r["m_scalar"], "m_scalar") - 0.80) < 1e-6], key=lambda r: parse_int(r["Nf"], "Nf"))
         if not nf_sub:
             raise ValueError("Missing m_scalar=0.80 sweep rows in via_b_matter_mass_nf.csv")
-        nfs = [int(r["Nf"]) for r in nf_sub]
-        d_nf = [float(r["dmm_mean"]) for r in nf_sub]
-        e_nf = [float(r["dmm_err"]) for r in nf_sub]
+        n_sweep = parse_int(nf_sub[0]["N"], "N")
+        nfs = [parse_int(r["Nf"], "Nf") for r in nf_sub]
+        d_nf = [require_finite(r["dmm_mean"], "dmm_mean") for r in nf_sub]
+        e_nf = [require_finite(r["dmm_err"], "dmm_err") for r in nf_sub]
         ax.errorbar(nfs, d_nf, yerr=e_nf, fmt="o-", color="#2f855a", capsize=3.5, lw=1.8, ms=6,
-                    label=r"Barrido $N_f$ ($m=0{,}80$, $N=36$)")
+                    label=rf"Barrido $N_f$ ($m=0{{,}}80$, $N={n_sweep}$)")
         # Exclude (Nf=1, m=0.80) from scatter overlay so it is not plotted twice
-        m_all = [r for r in sw_rows if int(r["Nf"]) == 1]
-        m_extra = [r for r in m_all if abs(float(r["m_scalar"]) - 0.80) >= 1e-6]
+        m_all = [r for r in sw_rows if parse_int(r["Nf"], "Nf") == 1]
+        m_extra = [r for r in m_all if abs(require_finite(r["m_scalar"], "m_scalar") - 0.80) >= 1e-6]
         if m_extra:
             m_all_vals = [float(r["m_scalar"]) for r in m_all]
             d_m = [float(r["dmm_mean"]) for r in m_extra]
@@ -288,9 +328,11 @@ def make_fig_via_c() -> dict:
         ax.plot(inv_nr, v_ir, "o-", color="#2b6cb0", ms=6.5, lw=1.8, label=r"Lanczos exacto $v_A^{\mathrm{IR}} = v_B^{\mathrm{IR}}$")
         xs = np.linspace(0.0, 0.18, 50)
         slope, intercept = np.polyfit(inv_nr, v_ir, 1)
-        assert abs(intercept - float(sc_res["v_inf_lin"])) < 1e-5, (
-            f"OLS intercept {intercept:.6f} disagrees with via_c_scaling_resumen.json v_inf_lin={sc_res['v_inf_lin']:.6f}"
-        )
+        v_inf_ref = require_finite(sc_res["v_inf_lin"], "v_inf_lin")
+        if abs(intercept - v_inf_ref) >= 1e-5:
+            raise AssertionError(
+                f"OLS intercept {intercept:.6f} disagrees with via_c_scaling_resumen.json v_inf_lin={v_inf_ref:.6f}"
+            )
         ax.plot(xs, intercept + slope * xs, "--", color="#2b6cb0", lw=1.2, alpha=0.8,
                 label=f"Extrapolacion OLS $v_\\infty = {intercept:.4f}$")
         ax.axhline(v_geom, color="#2f855a", ls=":", lw=1.6, label=rf"Media geometrica $\sqrt{{v_A v_B}} = {v_geom:.4f}$")
@@ -302,24 +344,30 @@ def make_fig_via_c() -> dict:
         ax.set_ylim(0.50, 0.70)
         ax.legend(loc="lower left", framealpha=0.92, fontsize=7.8)
 
-        # Panel (b): Calabrese-Cardy multi-size scaling up to L=64 (with explicit finite-chi marker at L=64)
+        # Panel (b): Calabrese-Cardy multi-size scaling up to L=64 (with explicit finite-chi marker at L>=64)
         ax = axes[1]
-        lns = np.array([math.log(float(r["L_sites"])) for r in cft_rows], dtype=np.float64)
-        s0 = np.array([float(r["S_J0_exact"]) for r in cft_rows], dtype=np.float64)
-        s25_sym = np.array([float(r["S_J25_sym_c1"]) for r in cft_rows], dtype=np.float64)
-        s1_asym = np.array([float(r["S_J1_asym"]) for r in cft_rows], dtype=np.float64)
-        s25_neel = np.array([float(r["S_J25_asym_neel"]) for r in cft_rows], dtype=np.float64)
+        cft_sorted = sorted(cft_rows, key=lambda r: parse_int(r["L_sites"], "L_sites"))
+        l_vals = np.array([parse_int(r["L_sites"], "L_sites") for r in cft_sorted], dtype=np.int64)
+        lns = np.log(l_vals.astype(np.float64))
+        s0 = np.array([require_finite(r["S_J0_exact"], "S_J0_exact") for r in cft_sorted], dtype=np.float64)
+        s25_sym = np.array([require_finite(r["S_J25_sym_c1"], "S_J25_sym_c1") for r in cft_sorted], dtype=np.float64)
+        s1_asym = np.array([require_finite(r["S_J1_asym"], "S_J1_asym") for r in cft_sorted], dtype=np.float64)
+        s25_neel = np.array([require_finite(r["S_J25_asym_neel"], "S_J25_asym_neel") for r in cft_sorted], dtype=np.float64)
         ax.plot(lns, s0, "o-", color="#2b6cb0", ms=5.5, lw=1.8, label=r"$J=0$ exacto ($c \to 2$)")
         ax.plot(lns, s1_asym, "s-", color="#2f855a", ms=5.5, lw=1.7, label=r"$J=1{,}0,\ v_B/v_A=0{,}45$ ($c \to 1$)")
-        ax.plot(lns[:4], s25_sym[:4], "^--", color="#dd6b20", ms=5.5, lw=1.6,
-                label=r"$J=2{,}5,\ \Delta_{\mathrm{ef}}=1$ ($L \leq 48$, $c \to 1$)")
-        if len(lns) > 4:
-            ax.plot([lns[4]], [s25_sym[4]], marker="^", mfc="none", mec="#dd6b20", mew=1.6, ms=7.2, ls="none",
+        mask_conv = l_vals < 64
+        mask_sat = l_vals >= 64
+        if np.any(mask_conv):
+            ax.plot(lns[mask_conv], s25_sym[mask_conv], "^--", color="#dd6b20", ms=5.5, lw=1.6,
+                    label=r"$J=2{,}5,\ \Delta_{\mathrm{ef}}=1$ ($L \leq 48$, $c \to 1$)")
+        if np.any(mask_sat):
+            ax.plot(lns[mask_sat], s25_sym[mask_sat], marker="^", mfc="none", mec="#dd6b20", mew=1.6, ms=7.2, ls="none",
                     label=r"$L=64$ ($\Delta_{\mathrm{ef}}=1$, saturacion $\chi$)")
+            sat_idx = int(np.flatnonzero(mask_sat)[0])
             ax.annotate(
-                r"$L=64$ ($\chi$ finita)",
-                xy=(lns[4], s25_sym[4]),
-                xytext=(lns[4] - 0.58, s25_sym[4] - 0.14),
+                rf"$L={int(l_vals[sat_idx])}$ ($\chi$ finita)",
+                xy=(lns[sat_idx], s25_sym[sat_idx]),
+                xytext=(lns[sat_idx] - 0.58, s25_sym[sat_idx] - 0.14),
                 fontsize=7.0,
                 color="#9c4221",
                 arrowprops=dict(arrowstyle="->", color="#dd6b20", lw=0.9),
@@ -375,9 +423,9 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
     ]
     for r in da["qca"]:
         nm = escape_latex(r["modelo"])
-        p4 = "Si" if int(float(r["pass_n4"])) == 1 else "No"
+        p4 = "Si" if parse_int(r["pass_n4"], "pass_n4") == 1 else "No"
         lines.append(
-            f"{nm} & ${float(r['cpt_asym']):.2e}$ & ${float(r['a2_spread']):.2e}$ & ${float(r['a2_mean']):+.2e}$ & ${float(r['corner_gap']):.3f}$ & {p4} \\\\"
+            f"{nm} & ${require_finite(r['cpt_asym'], 'cpt_asym'):.2e}$ & ${require_finite(r['a2_spread'], 'a2_spread'):.2e}$ & ${require_finite(r['a2_mean'], 'a2_mean'):+.2e}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {p4} \\\\"
         )
     lines.extend([
         "\\midrule",
@@ -386,12 +434,12 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
     tier_labels = {0: "No", 1: "Iso", 2: "Si ($n=4$)"}
     for r in da["chiral"]:
         nm = escape_latex(r["modelo"])
-        tier_code = int(float(r["tier"]))
+        tier_code = parse_int(r["tier"], "tier")
         if tier_code not in tier_labels:
             raise ValueError(f"Unknown chiral tier code {tier_code!r} for model {r['modelo']!r}")
         tier = tier_labels[tier_code]
         lines.append(
-            f"{nm} & ${abs(float(r['net_chiral'])):.2e}$ & ${float(r['a2_spread']):.2e}$ & ${float(r['a2_mean']):+.2e}$ & ${float(r['corner_gap']):.3f}$ & {tier} \\\\"
+            f"{nm} & ${abs(require_finite(r['net_chiral'], 'net_chiral')):.2e}$ & ${require_finite(r['a2_spread'], 'a2_spread'):.2e}$ & ${require_finite(r['a2_mean'], 'a2_mean'):+.2e}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {tier} \\\\"
         )
     lines.extend([
         "\\bottomrule",
@@ -409,9 +457,11 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         "\\midrule",
     ])
     for r in db["wl"]:
-        lbl = "Puro ($N_f=0$)" if int(r["Nf"]) == 0 else f"SJ ($N_f={int(r['Nf'])}$)"
+        nf_val = parse_int(r["Nf"], "Nf")
+        n_val = parse_int(r["N"], "N")
+        lbl = "Puro ($N_f=0$)" if nf_val == 0 else f"SJ ($N_f={nf_val}$)"
         lines.append(
-            f"{lbl} & {int(r['N'])} & ${float(r['beta_c_wl']):.3f}$ & ${float(r['chi_peak_wl']):.1f}$ & ${float(r['latent_heat']):.2f}$ & ${float(r['barrier_df']):.2f}$ & ${float(r['dmm_b0']):.3f}$ \\\\"
+            f"{lbl} & {n_val} & ${require_finite(r['beta_c_wl'], 'beta_c_wl'):.3f}$ & ${require_finite(r['chi_peak_wl'], 'chi_peak_wl'):.1f}$ & ${require_finite(r['latent_heat'], 'latent_heat'):.2f}$ & ${require_finite(r['barrier_df'], 'barrier_df'):.2f}$ & ${require_finite(r['dmm_b0'], 'dmm_b0'):.3f}$ \\\\"
         )
     lines.extend([
         "\\midrule",
@@ -420,7 +470,7 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
     for f in db["fss_fits"]["fits"]:
         nm = escape_latex(f["mode"])
         lines.append(
-            f"{nm} & $\\infty$ & ${f['beta_c_inf']:.4f}$ & $\\gamma={f['gamma_chi']:.2f}$ & -- & $B_{{4,\\min}}={f['binder_min_64']:+.2f}$ & ${f['dmm_inf']:.4f}$ \\\\"
+            f"{nm} & $\\infty$ & ${require_finite(f['beta_c_inf'], 'beta_c_inf'):.4f}$ & $\\gamma={require_finite(f['gamma_chi'], 'gamma_chi'):.2f}$ & -- & $B_{{4,\\min}}={require_finite(f['binder_min_64'], 'binder_min_64'):+.2f}$ & ${require_finite(f['dmm_inf'], 'dmm_inf'):.4f}$ \\\\"
         )
     lines.extend([
         "\\bottomrule",
@@ -439,19 +489,18 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
     ])
     for r in dc["bkt"]:
         lines.append(
-            f"${float(r['vB_over_vA']):.2f}$ & ${float(r['J']):.2f}$ & ${float(r['Delta_eff']):.3f}$ & ${float(r['S16']):.4f}$ & ${float(r['c_eff_16_24']):+.3f}$ & ${float(r['C_neel_d4']):+.4f}$ \\\\"
+            f"${require_finite(r['vB_over_vA'], 'vB_over_vA'):.2f}$ & ${require_finite(r['J'], 'J'):.2f}$ & ${require_finite(r['Delta_eff'], 'Delta_eff'):.3f}$ & ${require_finite(r['S16'], 'S16'):.4f}$ & ${require_finite(r['c_eff_16_24'], 'c_eff_16_24'):+.3f}$ & ${require_finite(r['C_neel_d4'], 'C_neel_d4'):+.4f}$ \\\\"
         )
     td = dc["tdvp"]
     lines.extend([
         "\\midrule",
-        f"\\multicolumn{{6}}{{l}}{{2-site $U(1)$-TDVP ($L={int(td['l_sites'])}$, $\\chi={int(td['chi_tdvp'])}$): $J=0\\ (v_A={td['vA_LC_J0']:.3f},\\ v_B={td['vB_LC_J0']:.3f},\\ \\mathrm{{mis}}={td['mismatch_LC_J0']:.3f}) \\to J=0.50\\ (v_A={td['vA_LC_J050']:.3f},\\ v_B={td['vB_LC_J050']:.3f},\\ \\mathrm{{mis}}={td['mismatch_LC_J050']:.3f})$, $\\delta E={td['max_energy_drift']:.2e}$.}} \\\\",
+        f"\\multicolumn{{6}}{{l}}{{2-site $U(1)$-TDVP ($L={parse_int(td['l_sites'], 'l_sites')}$, $\\chi={parse_int(td['chi_tdvp'], 'chi_tdvp')}$): $J=0\\ (v_A={require_finite(td['vA_LC_J0'], 'vA_LC_J0'):.3f},\\ v_B={require_finite(td['vB_LC_J0'], 'vB_LC_J0'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J0'], 'mismatch_LC_J0'):.3f}) \\to J=0.50\\ (v_A={require_finite(td['vA_LC_J050'], 'vA_LC_J050'):.3f},\\ v_B={require_finite(td['vB_LC_J050'], 'vB_LC_J050'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J050'], 'mismatch_LC_J050'):.3f})$, $\\delta E={require_finite(td['max_energy_drift'], 'max_energy_drift'):.2e}$.}} \\\\",
         "\\bottomrule",
         "\\end{tabular}",
         "\\end{table}",
         "",
     ])
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "tablas_latex.tex").write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(OUT / "tablas_latex.tex", "\n".join(lines))
 
 
 def main() -> int:

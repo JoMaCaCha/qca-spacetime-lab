@@ -14,9 +14,8 @@ use crate::QuantumSpacetimeUniverse;
 #[test]
 fn t186_via_a_realspace_n4_qca_and_photons() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_a_realspace_n4_qca(0.25);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_a_realspace_n4_qca(0.25);
+    let out = u.open_quantum_out_slice().to_vec();
     println!(
         "t186 Vía A espacio real 6³ (U(1) dinámico, S₄): norm_drift={:.2e}, gauss={:.2e}, gauge_dens={:.2e}, gauge_E={:.2e}",
         out[0], out[1], out[2], out[3]
@@ -59,9 +58,8 @@ fn t186_via_a_realspace_n4_qca_and_photons() {
 #[test]
 fn t187_via_b_causal_pt_scaling() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_b_causal_pt_scaling(16, 22, 320);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_b_causal_pt_scaling(16, 22, 320);
+    let out = u.open_quantum_out_slice().to_vec();
     let n_runs = out[0] as usize;
     let nb = out[1] as usize;
     let nf_rep = out[2] as usize;
@@ -95,9 +93,8 @@ fn t187_via_b_causal_pt_scaling() {
 #[test]
 fn t188_via_c_schwinger2f_lorentz_and_u1_dmrg() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_c_schwinger2f_lorentz(8, 32);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_c_schwinger2f_lorentz(8, 32);
+    let out = u.open_quantum_out_slice().to_vec();
     let v_geom = out[0];
     println!(
         "t188 Vía C (v_geom = √(v_A v_B) = {:.4}, N_r = {:.0}): XXZ U(1)-DMRG e={:.5} (Bethe -0.375), S_XXZ={:.3}; MPO6 err={:.2e}",

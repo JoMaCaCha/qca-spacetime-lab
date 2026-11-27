@@ -4,6 +4,7 @@ use crate::QuantumSpacetimeUniverse as U;
 
 fn coeffs(u: &mut U, w: u32) -> Vec<f64> {
     let p = u.lorentz_violation_coefficients(w);
+    // SAFETY: `lorentz_violation_coefficients` writes 10 initialized `f64` values into `u`'s output buffer and returns its valid pointer.
     unsafe { std::slice::from_raw_parts(p, 10) }.to_vec()
 }
 
@@ -50,6 +51,7 @@ fn t163_planck_kinematics() {
 fn t164_self_conjugate_photon_birefringence() {
     let mut u = U::new(8, 8, 1, 0.5, 0.0, 1.0);
     let p = u.photon_polarization_rotation(0.21, 0.13, 0.07, 4000);
+    // SAFETY: `photon_polarization_rotation` writes 4 initialized `f64` values into `u`'s output buffer and returns its valid pointer.
     let r = unsafe { std::slice::from_raw_parts(p, 4) }.to_vec();
     println!("fotón de Mlodinow y Brun como campo real: rotación {:+.5e} rad/paso, (ω(k) − ω(−k))/2 = {:+.5e}; helicidades {:+.4} y {:+.4}", r[0], r[1], r[2], r[3]);
     assert!((r[0] / r[1] - 1.0).abs() < 1e-3);

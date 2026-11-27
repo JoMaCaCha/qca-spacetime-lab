@@ -14,20 +14,22 @@
 //!    refracción / retraso de Shapiro emergente (modelo escalar, no relatividad general de espín 2).
 
 use crate::rng::SplitMix64;
-use crate::util::{clamp_finite, mm_dim_2d};
+use crate::util::{clamp_finite, min_image, mm_dim_2d};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
+use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
 
 /// Genera N puntos de un espolvoreado de Poisson uniforme en el diamante causal centrado en el origen
 /// (en coordenadas nulas u = (t + x)/√2, v = (t − x)/√2 ∈ [−S/2, +S/2], volumen V = S²).
-fn sprinkle_diamond(n: usize, s_side: f64, seed: u64) -> Vec<(f64, f64)> {
+fn sprinkle_diamond_into(n: usize, s_side: f64, seed: u64, pts: &mut Vec<(f64, f64)>) {
     let mut rng = SplitMix64::new(seed ^ 0xCA05_A15E);
     let inv_s2 = 1.0 / 2.0f64.sqrt();
     let half = 0.5 * s_side;
-    let mut pts = Vec::with_capacity(n);
+    pts.clear();
+    pts.reserve(n);
     for _ in 0..n {
         let u = rng.next_f64() * s_side - half;
         let v = rng.next_f64() * s_side - half;
@@ -36,7 +38,6 @@ fn sprinkle_diamond(n: usize, s_side: f64, seed: u64) -> Vec<(f64, f64)> {
         pts.push((t, x));
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts
 }
 
 /// Aplica un boost de Lorentz de rapidez `eta` a (t, x).
@@ -47,43 +48,57 @@ fn lorentz_boost(t: f64, x: f64, eta: f64) -> (f64, f64) {
     (ch * t - sh * x, -sh * t + ch * x)
 }
 
-/// Calcula el grafo causal de `pts` (ordenados en t): matriz booleana `prec[i * n + j]` (i ≺ j)
-/// y matriz de cardinalidad de intervalos `between[i * n + j]` = |{k : i ≺ k ≺ j}|.
-fn causal_structure(pts: &[(f64, f64)]) -> (Vec<bool>, Vec<u32>, usize, usize) {
+/// Calcula el grafo causal de `pts` (ordenados en t, N ≤ 448) usando bitsets `[u64; 7]`:
+/// `fut[i]` marca `j : i ≺ j`, `past[j]` marca `i : i ≺ j` y `between[i * n + j] = |{k : i ≺ k ≺ j}|`
+/// se calcula en O(7) operaciones `AND + count_ones` por par causal (~64× más rápido).
+fn causal_structure_into(
+    pts: &[(f64, f64)],
+    fut: &mut Vec<[u64; 7]>,
+    past: &mut Vec<[u64; 7]>,
+    between: &mut Vec<u32>,
+) -> (usize, usize) {
     let n = pts.len();
-    let mut prec = vec![false; n * n];
+    debug_assert!(n <= 448);
+    fut.clear();
+    fut.resize(n, [0u64; 7]);
+    past.clear();
+    past.resize(n, [0u64; 7]);
+    between.clear();
+    between.resize(n * n, 0u32);
+    let nw = n.div_ceil(64).min(7);
     let mut n_rel = 0usize;
     for i in 0..n {
         let (ti, xi) = pts[i];
-        for j in (i + 1)..n {
-            let dt = pts[j].0 - ti;
-            let dx = (pts[j].1 - xi).abs();
+        for (j, &(tj, xj)) in pts.iter().enumerate().skip(i + 1) {
+            let dt = tj - ti;
+            let dx = (xj - xi).abs();
             if dt > dx {
-                prec[i * n + j] = true;
+                fut[i][j >> 6] |= 1u64 << (j & 63);
+                past[j][i >> 6] |= 1u64 << (i & 63);
                 n_rel += 1;
             }
         }
     }
-    let mut between = vec![0u32; n * n];
     let mut n_links = 0usize;
     for i in 0..n {
-        for j in (i + 1)..n {
-            if !prec[i * n + j] {
-                continue;
-            }
-            let mut cnt = 0u32;
-            for k in (i + 1)..j {
-                if prec[i * n + k] && prec[k * n + j] {
-                    cnt += 1;
+        for w in 0..nw {
+            let mut mask = fut[i][w];
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let j = (w << 6) | bit;
+                let mut cnt = 0u32;
+                for ww in 0..nw {
+                    cnt += (fut[i][ww] & past[j][ww]).count_ones();
                 }
-            }
-            between[i * n + j] = cnt;
-            if cnt == 0 {
-                n_links += 1;
+                between[i * n + j] = cnt;
+                if cnt == 0 {
+                    n_links += 1;
+                }
             }
         }
     }
-    (prec, between, n_rel, n_links)
+    (n_rel, n_links)
 }
 
 /// Análisis completo de un conjunto causal 1+1D bajo boost de Lorentz `eta`:
@@ -98,6 +113,7 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
     let eta_boost = clamp_finite(eta_boost, -4.0, 4.0, 0.0);
     let n_trials = trials.clamp(1, 200);
     let s_side = (n as f64).sqrt(); // densidad ρ = N / V = 1 ⇒ ℓ = 1
+    let nw = n.div_ceil(64).min(7);
     let mut d_mm_sum = 0.0;
     let mut deg_sum = 0.0;
     let mut link_diff_max = 0usize;
@@ -106,78 +122,87 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
     let mut bd_cnt = 0usize;
     let mut pts_sample = Vec::new();
 
+    // Tabla precalculada de f₂(k, ε) para k ∈ 0..48 (Sorkin–Benincasa–Dowker B^(2)_ε, PRL 104, 181301)
+    let eps = 0.35f64;
+    let om_e = 1.0 - eps;
+    let inv_s2 = 1.0 / 2.0f64.sqrt();
+    let half = 0.5 * s_side;
+    let mut f2_tab = [0.0f64; 48];
+    let mut pow_om = 1.0f64;
+    for (k, slot) in f2_tab.iter_mut().enumerate() {
+        let kf = k as f64;
+        *slot = pow_om * (1.0 - 2.0 * eps * kf / om_e + 0.5 * eps * eps * kf * (kf - 1.0) / (om_e * om_e));
+        pow_om *= om_e;
+    }
+
+    // Búferes reutilizados entre realizaciones
+    let mut pts = Vec::with_capacity(n);
+    let mut fut = Vec::with_capacity(n);
+    let mut past = Vec::with_capacity(n);
+    let mut between = Vec::with_capacity(n * n);
+    let mut pts_b: Vec<(f64, f64, usize)> = Vec::with_capacity(n);
+    let mut pts_b_xy: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut fut_b = Vec::with_capacity(n);
+    let mut past_b = Vec::with_capacity(n);
+    let mut between_b = Vec::with_capacity(n * n);
+    let mut rest_to_boost = vec![0usize; n];
+    let mut rest_ids = Vec::with_capacity(n);
+    let mut boost_ids = Vec::with_capacity(n);
+
+    let eval_bd_at = |coords: &[(f64, f64)], past_bits: &[[u64; 7]], btw: &[u32], idx_list: &[usize]| -> (f64, usize) {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &x_idx in idx_list {
+            let (tx, xx) = coords[x_idx];
+            let mut acc = -0.25 * (tx * tx - xx * xx);
+            for (w, &mask_w) in past_bits[x_idx].iter().enumerate().take(nw) {
+                let mut mask = mask_w;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let y_idx = (w << 6) | bit;
+                    let k = btw[y_idx * n + x_idx] as usize;
+                    if k < 48 {
+                        let (ty, xy) = coords[y_idx];
+                        acc += eps * f2_tab[k] * 0.5 * (ty * ty - xy * xy);
+                    }
+                }
+            }
+            sum += -4.0 * eps * acc;
+            cnt += 1;
+        }
+        (sum, cnt)
+    };
+
     for tr in 0..n_trials {
-        let pts = sprinkle_diamond(n, s_side, seed.wrapping_add(tr as u64 * 9973));
+        sprinkle_diamond_into(n, s_side, seed.wrapping_add(tr as u64 * 9973), &mut pts);
         if tr == 0 {
             pts_sample = pts.clone();
         }
-        let (prec, between, n_rel, n_links) = causal_structure(&pts);
+        let (n_rel, n_links) = causal_structure_into(&pts, &mut fut, &mut past, &mut between);
         let r_frac = 2.0 * n_rel as f64 / (n * (n - 1)) as f64;
         d_mm_sum += mm_dim_2d(r_frac);
         deg_sum += 2.0 * n_links as f64 / n as f64;
 
         // Aplicamos el boost Λ(η) a las coordenadas y reconstruimos el orden causal
-        let mut pts_b: Vec<(f64, f64, usize)> = pts
-            .iter()
-            .enumerate()
-            .map(|(idx, &(t, x))| {
-                let (tb, xb) = lorentz_boost(t, x, eta_boost);
-                (tb, xb, idx)
-            })
-            .collect();
+        pts_b.clear();
+        for (idx, &(t, x)) in pts.iter().enumerate() {
+            let (tb, xb) = lorentz_boost(t, x, eta_boost);
+            pts_b.push((tb, xb, idx));
+        }
         pts_b.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let pts_b_xy: Vec<(f64, f64)> = pts_b.iter().map(|&(t, x, _)| (t, x)).collect();
-        let (prec_b, between_b, n_rel_b, n_links_b) = causal_structure(&pts_b_xy);
-        link_diff_max = link_diff_max.max(n_rel.abs_diff(n_rel_b)).max(n_links.abs_diff(n_links_b));
-
-        // D'Alembertiano discreto no local de Sorkin–Benincasa–Dowker B^(2)_ε en 1+1D (PRL 104, 181301, 2010):
-        //   B^(2)_ε φ(x) = −(4ε/ℓ²) [ −½ φ(x) + ε Σ_{y ≺ x} f₂(n(y, x), ε) φ(y) ]
-        //   f₂(n, ε) = (1 − ε)^n · [1 − 2εn/(1−ε) + ε²n(n−1)/(2(1−ε)²)]
-        // El suavizado covariante ε ∈ (0, 1) (escala no local ℓ_k = ℓ/√ε) suprime las fluctuaciones
-        // de Poisson conservando la invariancia de Lorentz exacta y dando ⟨B^(2)_ε φ⟩ = □φ = +2
-        // sobre el campo invariante de Lorentz φ(t, x) = ½(t² − x²) = u·v.
-        let eps = 0.35f64;
-        let om_e = 1.0 - eps;
-        let inv_s2 = 1.0 / 2.0f64.sqrt();
-        let half = 0.5 * s_side;
-        let f2_kernel = |k: u32| -> f64 {
-            let kf = k as f64;
-            let base = om_e.powi(k as i32);
-            base * (1.0 - 2.0 * eps * kf / om_e + 0.5 * eps * eps * kf * (kf - 1.0) / (om_e * om_e))
-        };
-        let eval_bd_at = |coords: &[(f64, f64)], pr: &[bool], btw: &[u32], idx_list: &[usize]| -> (f64, usize) {
-            let mut sum = 0.0;
-            let mut cnt = 0usize;
-            for &x_idx in idx_list {
-                let phi = |idx: usize| {
-                    let (t, x) = coords[idx];
-                    0.5 * (t * t - x * x)
-                };
-                let mut acc = -0.5 * phi(x_idx);
-                for y_idx in 0..x_idx {
-                    if !pr[y_idx * n + x_idx] {
-                        continue;
-                    }
-                    let k = btw[y_idx * n + x_idx];
-                    if k < 48 {
-                        acc += eps * f2_kernel(k) * phi(y_idx);
-                    }
-                }
-                sum += -4.0 * eps * acc;
-                cnt += 1;
-            }
-            (sum, cnt)
-        };
-        // Evaluamos en la región interior lejos de la frontera pasada (u, v ∈ [0, 0.35·S], con
-        // profundidad pasada ≥ 0.5·S ⇒ ε·V_pasado ≥ 0.35·(S/2)² ≫ 1) y donde |φ| = |u·v| es pequeño.
-        let mut rest_ids = Vec::new();
-        let mut rest_to_boost = vec![0usize; n];
-        for (b_idx, &(_, _, orig_idx)) in pts_b.iter().enumerate() {
+        pts_b_xy.clear();
+        for (b_idx, &(t, x, orig_idx)) in pts_b.iter().enumerate() {
+            pts_b_xy.push((t, x));
             rest_to_boost[orig_idx] = b_idx;
         }
-        let mut boost_ids = Vec::new();
-        for x_idx in 0..n {
-            let (tx, xx) = pts[x_idx];
+        let (n_rel_b, n_links_b) = causal_structure_into(&pts_b_xy, &mut fut_b, &mut past_b, &mut between_b);
+        link_diff_max = link_diff_max.max(n_rel.abs_diff(n_rel_b)).max(n_links.abs_diff(n_links_b));
+
+        // Evaluamos en la región interior lejos de la frontera pasada (u, v ∈ [0, 0.35·S])
+        rest_ids.clear();
+        boost_ids.clear();
+        for (x_idx, &(tx, xx)) in pts.iter().enumerate() {
             let u = (tx + xx) * inv_s2;
             let v = (tx - xx) * inv_s2;
             if u >= -0.05 * half && u <= 0.65 * half && v >= -0.05 * half && v <= 0.65 * half {
@@ -185,8 +210,8 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
                 boost_ids.push(rest_to_boost[x_idx]);
             }
         }
-        let (s_r, c_r) = eval_bd_at(&pts, &prec, &between, &rest_ids);
-        let (s_b, _) = eval_bd_at(&pts_b_xy, &prec_b, &between_b, &boost_ids);
+        let (s_r, c_r) = eval_bd_at(&pts, &past, &between, &rest_ids);
+        let (s_b, _) = eval_bd_at(&pts_b_xy, &past_b, &between_b, &boost_ids);
         bd_rest_sum += s_r;
         bd_boost_sum += s_b;
         bd_cnt += c_r;
@@ -219,40 +244,57 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
 #[allow(clippy::too_many_arguments)]
 pub fn run_dynamic_graph_walk(l: usize, theta0: f64, lam_geom: f64, gamma_geom: f64, mass_amp: f64, steps: usize) -> Vec<f64> {
     let n = l.clamp(32, 256);
-    let run_one = |lam: f64| -> (f64, f64, f64, Vec<f64>, Vec<f64>) {
+    let theta0 = clamp_finite(theta0, 0.0, 1.0, 0.25);
+    let lam_geom = clamp_finite(lam_geom, 0.0, 2.0, 0.5);
+    let gamma_geom = clamp_finite(gamma_geom, 0.01, 1.0, 0.25);
+    let mass_amp = clamp_finite(mass_amp, 0.0, 5.0, 1.0);
+    let steps = steps.clamp(1, 2000);
+    let nf = n as f64;
+    let circ_centroid = |psi: &[[C; 2]]| -> f64 {
+        let (mut cs, mut sn) = (0.0, 0.0);
+        for (x, p) in psi.iter().enumerate() {
+            let e = p[0].norm_sqr() + p[1].norm_sqr();
+            let (s, c) = (2.0 * PI * x as f64 / nf).sin_cos();
+            cs += e * c;
+            sn += e * s;
+        }
+        (sn.atan2(cs) * nf / (2.0 * PI)).rem_euclid(nf)
+    };
+    let run_one = |lam: f64| -> (f64, f64, f64, Vec<f64>) {
         // Dos campos independientes en el mismo grafo dinámico:
         // 1) masa fuente estacionaria (perfil ρ_src centrado en n/2)
         // 2) paquete de prueba relativista (componente + que viaja a la derecha desde x = n/6)
         let mut psi = vec![[C::new(0.0, 0.0); 2]; n];
         let mut tmp = vec![[C::new(0.0, 0.0); 2]; n];
-        let x0 = n as f64 / 6.0;
+        let x0 = nf / 6.0;
         let sig = 3.5;
         let mut nrm2 = 0.0;
-        for x in 0..n {
-            let dx = x as f64 - x0;
+        for (x, slot) in psi.iter_mut().enumerate() {
+            let dx = min_image(x as f64 - x0, nf);
             let amp = (-(dx * dx) / (2.0 * sig * sig)).exp();
             // Estado que viaja a la derecha (k = 0, componente 0)
-            psi[x][0] = C::new(amp, 0.0);
+            slot[0] = C::new(amp, 0.0);
             nrm2 += amp * amp;
         }
-        let inv = 1.0 / nrm2.sqrt();
+        let inv = 1.0 / nrm2.max(1e-300).sqrt();
         for p in psi.iter_mut() {
             p[0] *= inv;
         }
         let n0: f64 = psi.iter().map(|p| p[0].norm_sqr() + p[1].norm_sqr()).sum();
 
         // Densidad de fuente localizada en el centro n/2
-        let xc = n as f64 / 2.0;
+        let xc = nf / 2.0;
         let src: Vec<f64> = (0..n)
             .map(|x| {
-                let dx = x as f64 - xc;
+                let dx = min_image(x as f64 - xc, nf);
                 mass_amp * (-(dx * dx) / (2.0 * 4.5 * 4.5)).exp()
             })
             .collect();
         let mut theta = vec![theta0; n];
         let mut next_th = vec![0.0; n];
         let mut c_prof = vec![theta0.cos(); n];
-        let mut x_hist = Vec::with_capacity(steps);
+        let mut last_c = circ_centroid(&psi);
+        let mut unwrapped = last_c;
 
         for _ in 0..steps {
             // 1. Dinámica del grafo: θ(x) reacciona a ρ_src + |ψ|² con suavizado difusivo
@@ -273,34 +315,29 @@ pub fn run_dynamic_graph_walk(l: usize, theta0: f64, lam_geom: f64, gamma_geom: 
                 tmp[x][0] = a * cs - b * sn;
                 tmp[x][1] = a * sn + b * cs;
             }
-            for x in 0..n {
+            for (x, dst) in psi.iter_mut().enumerate().take(n) {
                 let xm = if x == 0 { n - 1 } else { x - 1 };
                 let xp = if x + 1 == n { 0 } else { x + 1 };
-                psi[x][0] = tmp[xm][0];
-                psi[x][1] = tmp[xp][1];
+                dst[0] = tmp[xm][0];
+                dst[1] = tmp[xp][1];
             }
-            // Posición media del paquete
-            let mut x_mean = 0.0;
-            let mut p_tot = 0.0;
-            for (x, p) in psi.iter().enumerate() {
-                let e = p[0].norm_sqr() + p[1].norm_sqr();
-                x_mean += x as f64 * e;
-                p_tot += e;
-            }
-            x_hist.push(x_mean / p_tot.max(1e-30));
+            // Centroide circular desenvuelto paso a paso (inmune al cruce de frontera periódica)
+            let c = circ_centroid(&psi);
+            unwrapped += min_image(c - last_c, nf);
+            last_c = c;
         }
         let n1: f64 = psi.iter().map(|p| p[0].norm_sqr() + p[1].norm_sqr()).sum();
-        for x in 0..n {
-            c_prof[x] = theta[x].cos();
+        for (dst, &th) in c_prof.iter_mut().zip(&theta) {
+            *dst = th.cos();
         }
-        (*x_hist.last().unwrap_or(&x0), (n1 - n0).abs(), c_prof[n / 2], c_prof, x_hist)
+        (unwrapped, (n1 - n0).abs(), c_prof[n / 2], c_prof)
     };
 
-    let (x_flat, norm_err_flat, c_flat, _, _) = run_one(0.0);
-    let (x_curved, norm_err_curved, c_center, c_prof, _) = run_one(lam_geom);
+    let (x_flat, norm_err_flat, c_flat, _) = run_one(0.0);
+    let (x_curved, norm_err_curved, c_center, c_prof) = run_one(lam_geom);
     let shapiro_delay = x_flat - x_curved;
     // [x_plano, x_curvo, retraso_shapiro, c_plano, c_centro_curvo, err_norma_max, L, ...c_prof(x)]
-    let mut out = vec![x_flat, x_curved, shapiro_delay, c_flat, c_center, norm_err_flat.max(norm_err_curved), n as f64];
+    let mut out = vec![x_flat, x_curved, shapiro_delay, c_flat, c_center, norm_err_flat.max(norm_err_curved), nf];
     out.extend_from_slice(&c_prof);
     out
 }

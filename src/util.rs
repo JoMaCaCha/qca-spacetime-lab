@@ -1,15 +1,52 @@
 //! Utilidades numéricas compartidas: seno/coseno rápidos renormalizados, color HSV,
+//! envolturas toroidales, saturación segura, paralelismo acotado y ajustes usados por el laboratorio y los tests.
 #![allow(dead_code)]
-//! envolturas toroidales y ajustes sencillos usados por el laboratorio y los tests.
 
 use std::f32::consts::{FRAC_2_PI, PI as PI32};
 use std::f64::consts::PI;
 
+/// Máximo de dos `f64` que propaga `NaN`/`±Inf` en lugar de ocultarlos (a diferencia de `0.0_f64.max(NaN) == 0.0`).
+#[inline(always)]
+pub fn max_propagating_nan(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        f64::NAN
+    } else if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+/// Saturación Kerr segura contra overflow `f32`: devuelve `e / (1 + e / e_max)` evitando `Inf / Inf = NaN`
+/// y el colapso a `0.0` cuando `e * (1 / e_max)` desborda `f32::MAX`.
+#[inline(always)]
+pub fn e_eff_sat(e: f32, e_max: f32) -> f32 {
+    if !e_max.is_finite() || e_max <= 0.0 || e.is_nan() || e <= 0.0 {
+        return 0.0;
+    }
+    if e.is_infinite() || e > 1.0e12 * e_max {
+        return e_max;
+    }
+    let ratio = e / e_max;
+    if !ratio.is_finite() {
+        e_max
+    } else {
+        e / (1.0 + ratio)
+    }
+}
+
 /// (cos x, sin x) con reducción de rango a [−π/4, π/4] y polinomios de Taylor de grado 8/9.
 /// El par se renormaliza para que |e^{ix}| = 1 a precisión de f32: así la fase no lineal
-/// conserva la norma exactamente (§4.2).
+/// conserva la norma exactamente (§4.2). Protegido ante entradas no finitas o `|x| > 1e6`.
 #[inline(always)]
 pub fn fast_cos_sin(x: f32) -> (f32, f32) {
+    if !x.is_finite() {
+        return (1.0, 0.0);
+    }
+    if x.abs() > 1.0e6 {
+        let (s, c) = (x as f64).sin_cos();
+        return (c as f32, s as f32);
+    }
     const PI_2_HI: f32 = 1.570_796_4;
     const PI_2_LO: f32 = -4.371_139e-8;
     let q = (x * FRAC_2_PI).round();
@@ -29,12 +66,25 @@ pub fn fast_cos_sin(x: f32) -> (f32, f32) {
     (c * inv, s * inv)
 }
 
-/// Versión SIMD 4-ancho (f32x4, sin ramas) de `fast_cos_sin` para wasm32 +simd128.
-/// Calcula 4 pares (cos x_i, sin x_i) renormalizados en paralelo.
+/// Versión SIMD 4-ancho (f32x4, sin ramas en la ruta rápida) de `fast_cos_sin` para wasm32 +simd128.
+/// Calcula 4 pares (cos x_i, sin x_i) renormalizados en paralelo, con respaldo escalar seguro ante
+/// valores no finitos o `|x| > 1e6`.
+///
+/// # Safety
+/// Requiere compilación con `target_arch = "wasm32"` y `target_feature = "simd128"`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(crate) unsafe fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
     use core::arch::wasm32::*;
+    // Comprobar si los 4 carriles son finitos y |x| <= 1e6 (NaN produce falso en f32x4_le).
+    let in_range = f32x4_le(f32x4_abs(x), f32x4_splat(1.0e6));
+    if !i32x4_all_true(in_range) {
+        let (c0, s0) = fast_cos_sin(f32x4_extract_lane::<0>(x));
+        let (c1, s1) = fast_cos_sin(f32x4_extract_lane::<1>(x));
+        let (c2, s2) = fast_cos_sin(f32x4_extract_lane::<2>(x));
+        let (c3, s3) = fast_cos_sin(f32x4_extract_lane::<3>(x));
+        return (f32x4(c0, c1, c2, c3), f32x4(s0, s1, s2, s3));
+    }
     let frac_2_pi = f32x4_splat(FRAC_2_PI);
     let pi_2_hi = f32x4_splat(1.570_796_4);
     let pi_2_lo = f32x4_splat(-4.371_139e-8);
@@ -72,6 +122,9 @@ pub(crate) unsafe fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch
 /// Envuelve un ángulo a (−π, π].
 #[inline]
 pub fn wrap_angle(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
+    }
     let mut x = a % (2.0 * PI);
     if x <= -PI {
         x += 2.0 * PI;
@@ -84,6 +137,9 @@ pub fn wrap_angle(a: f64) -> f64 {
 /// Envuelve un ángulo en f32 a (−π, π].
 #[inline]
 pub fn wrap_angle32(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
     let mut x = a % (2.0 * PI32);
     if x <= -PI32 {
         x += 2.0 * PI32;
@@ -96,6 +152,9 @@ pub fn wrap_angle32(a: f32) -> f32 {
 /// Desplazamiento de imagen mínima en un anillo de longitud `l`.
 #[inline]
 pub fn min_image(dx: f64, l: f64) -> f64 {
+    if !dx.is_finite() || !l.is_finite() || l <= 0.0 {
+        return 0.0;
+    }
     let mut d = dx % l;
     if d > 0.5 * l {
         d -= l;
@@ -136,13 +195,20 @@ pub fn fibonacci_sphere(n: usize) -> Vec<[f64; 3]> {
         let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
         let r = (1.0 - z * z).max(0.0).sqrt();
         let phi = golden * i as f64;
-        out.push([r * phi.cos(), r * phi.sin(), z]);
+        let (s, c) = phi.sin_cos();
+        out.push([r * c, r * s, z]);
     }
     out
 }
 
-/// Aproximación de Lanczos para `ln Γ(x)` (x > 0).
+/// Aproximación de Lanczos para `ln Γ(x)` (`x > 0`), con fórmula de reflexión de Euler en `(0, 0.5)`.
 pub fn lgamma_approx(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return f64::NAN;
+    }
+    if x < 0.5 {
+        return PI.ln() - (PI * x).sin().abs().ln() - lgamma_approx(1.0 - x);
+    }
     const COEFFS: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.520_368_121_885_1,
@@ -220,11 +286,18 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 }
 
 /// Ajuste por mínimos cuadrados de y = a + b·x + c·x² (centrado en x̄ para mejor condicionamiento);
-/// devuelve (a, b, c).
+/// devuelve (a, b, c). Para `len < 3` degrada limpiamente a ajuste lineal/constante.
 pub fn fit_quadratic(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let len = xs.len().min(ys.len());
     if len == 0 {
         return (0.0, 0.0, 0.0);
+    }
+    if len == 1 {
+        return (if ys[0].is_finite() { ys[0] } else { 0.0 }, 0.0, 0.0);
+    }
+    if len == 2 {
+        let (a, b) = fit_linear(&xs[..2], &ys[..2]);
+        return (a, b, 0.0);
     }
     let n = len as f64;
     let mx = xs[..len].iter().sum::<f64>() / n;
@@ -243,7 +316,6 @@ pub fn fit_quadratic(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let m = [[n, sx, sx2], [sx, sx2, sx3], [sx2, sx3, sx4]];
     let r = [sy, sxy, sx2y];
     let sol = solve_n::<3>(m, r);
-    // y = s0 + s1·(x − mx) + s2·(x − mx)² = (s0 − s1·mx + s2·mx²) + (s1 − 2·s2·mx)·x + s2·x²
     let a = sol[0] - sol[1] * mx + sol[2] * mx * mx;
     let b = sol[1] - 2.0 * sol[2] * mx;
     let c = sol[2];
@@ -276,6 +348,9 @@ pub fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> [f64; 3] {
 
 /// Minimización por sección dorada en `[a, b]` evaluando la función una sola vez por iteración.
 fn golden_minimize(mut a: f64, mut b: f64, iters: usize, f: impl Fn(f64) -> f64) -> f64 {
+    if b <= a {
+        return a;
+    }
     let gr = 0.618_033_988_749_895;
     let mut c = b - gr * (b - a);
     let mut d = a + gr * (b - a);
@@ -300,28 +375,45 @@ fn golden_minimize(mut a: f64, mut b: f64, iters: usize, f: impl Fn(f64) -> f64)
 }
 
 /// Ajuste de una sinusoide y ≈ c + a·cos(Ωt) + b·sin(Ωt): barrido de Ω en [w_lo, w_hi]
-/// y refinamiento por sección dorada del residuo. Devuelve (Ω, amplitud).
+/// y refinamiento por sección dorada del residuo (acotado en [w_lo, w_hi]). Devuelve (Ω, amplitud).
 pub fn fit_sinusoid(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64) {
+    let len = ts.len().min(ys.len());
+    if len < 3 || !w_lo.is_finite() || !w_hi.is_finite() || w_hi <= w_lo {
+        return (w_lo, 0.0);
+    }
+    let sy2: f64 = ys[..len].iter().map(|&y| y * y).sum();
     let resid = |w: f64| -> (f64, f64) {
-        // mínimos cuadrados lineales en (c, a, b)
         let mut m = [[0.0; 3]; 3];
         let mut r = [0.0; 3];
-        for (&t, &y) in ts.iter().zip(ys) {
-            let f = [1.0, (w * t).cos(), (w * t).sin()];
+        for (&t, &y) in ts[..len].iter().zip(&ys[..len]) {
+            let (sn, cs) = (w * t).sin_cos();
+            let f = [1.0, cs, sn];
             for i in 0..3 {
-                for j in 0..3 {
+                for j in i..3 {
                     m[i][j] += f[i] * f[j];
                 }
                 r[i] += f[i] * y;
             }
         }
-        let p = solve3(m, r);
-        let mut s = 0.0;
-        for (&t, &y) in ts.iter().zip(ys) {
-            let e = y - (p[0] + p[1] * (w * t).cos() + p[2] * (w * t).sin());
-            s += e * e;
+        for i in 1..3 {
+            for j in 0..i {
+                m[i][j] = m[j][i];
+            }
         }
-        (s, (p[1] * p[1] + p[2] * p[2]).sqrt())
+        let p = solve3(m, r);
+        // Residuo algebraico sin re-evaluar sin/cos: ||y - X p||^2 = y^T y - 2 p^T r + p^T M p
+        let mut mp = 0.0;
+        let mut pr = 0.0;
+        for i in 0..3 {
+            pr += p[i] * r[i];
+            let mut row = 0.0;
+            for j in 0..3 {
+                row += m[i][j] * p[j];
+            }
+            mp += p[i] * row;
+        }
+        let s = (sy2 - 2.0 * pr + mp).max(0.0);
+        (s, p[1].hypot(p[2]))
     };
     let n_scan = 400;
     let mut best = (f64::INFINITY, w_lo);
@@ -333,47 +425,52 @@ pub fn fit_sinusoid(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64) 
         }
     }
     let dw = (w_hi - w_lo) / n_scan as f64;
-    let w = golden_minimize((best.1 - dw).max(w_lo * 0.5), best.1 + dw, 60, |x| resid(x).0);
+    let lo = (best.1 - dw).max(w_lo);
+    let hi = (best.1 + dw).min(w_hi);
+    let w = golden_minimize(lo, hi, 60, |x| resid(x).0);
     (w, resid(w).1)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn fast_trig_matches_std() {
-        let mut x = -12.0f32;
-        while x < 12.0 {
-            let (c, s) = fast_cos_sin(x);
-            assert!((c as f64 - (x as f64).cos()).abs() < 5e-7, "cos {x}");
-            assert!((s as f64 - (x as f64).sin()).abs() < 5e-7, "sin {x}");
-            assert!(((c as f64 * c as f64 + s as f64 * s as f64) - 1.0).abs() < 3e-7);
-            x += 0.0137;
-        }
-    }
-}
-
-/// Ajuste y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoide con deriva lineal).
+/// Ajuste y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoide con deriva lineal, centrado en t̄).
 /// Devuelve (Ω, amplitud, deriva d).
 pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64, f64) {
+    let len = ts.len().min(ys.len());
+    if len < 4 || !w_lo.is_finite() || !w_hi.is_finite() || w_hi <= w_lo {
+        return (w_lo, 0.0, 0.0);
+    }
+    let mt = ts[..len].iter().sum::<f64>() / len as f64;
+    let sy2: f64 = ys[..len].iter().map(|&y| y * y).sum();
     let fit = |w: f64| -> (f64, [f64; 4]) {
         let mut m = [[0.0f64; 4]; 4];
         let mut r = [0.0f64; 4];
-        for (&t, &y) in ts.iter().zip(ys) {
-            let f = [1.0, t, (w * t).cos(), (w * t).sin()];
+        for (&t, &y) in ts[..len].iter().zip(&ys[..len]) {
+            let tc = t - mt;
+            let (sn, cs) = (w * tc).sin_cos();
+            let f = [1.0, tc, cs, sn];
             for i in 0..4 {
-                for j in 0..4 {
+                for j in i..4 {
                     m[i][j] += f[i] * f[j];
                 }
                 r[i] += f[i] * y;
             }
         }
-        let p = solve_n::<4>(m, r);
-        let mut s = 0.0;
-        for (&t, &y) in ts.iter().zip(ys) {
-            let e = y - (p[0] + p[1] * t + p[2] * (w * t).cos() + p[3] * (w * t).sin());
-            s += e * e;
+        for i in 1..4 {
+            for j in 0..i {
+                m[i][j] = m[j][i];
+            }
         }
+        let p = solve_n::<4>(m, r);
+        let mut mp = 0.0;
+        let mut pr = 0.0;
+        for i in 0..4 {
+            pr += p[i] * r[i];
+            let mut row = 0.0;
+            for j in 0..4 {
+                row += m[i][j] * p[j];
+            }
+            mp += p[i] * row;
+        }
+        let s = (sy2 - 2.0 * pr + mp).max(0.0);
         (s, p)
     };
     let n_scan = 400;
@@ -386,24 +483,42 @@ pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64,
         }
     }
     let dw = (w_hi - w_lo) / n_scan as f64;
-    let w = golden_minimize(best.1 - dw, best.1 + dw, 60, |x| fit(x).0);
+    let lo = (best.1 - dw).max(w_lo);
+    let hi = (best.1 + dw).min(w_hi);
+    let w = golden_minimize(lo, hi, 60, |x| fit(x).0);
     let p = fit(w).1;
-    (w, (p[2] * p[2] + p[3] * p[3]).sqrt(), p[1])
+    (w, p[2].hypot(p[3]), p[1])
 }
 
-/// Eliminación de Gauss con pivoteo parcial para un sistema N×N.
+/// Eliminación de Gauss con pivoteo parcial para un sistema N×N con comprobación de finitud y pivote relativo.
 pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N] {
+    let mut scale = 0.0f64;
+    for row in &m {
+        for &v in row {
+            if !v.is_finite() {
+                return [0.0; N];
+            }
+            scale = scale.max(v.abs());
+        }
+    }
+    if !r.iter().all(|v| v.is_finite()) || scale <= 0.0 {
+        return [0.0; N];
+    }
+    let piv_tol = (scale * 1e-13).max(1e-300);
     for col in 0..N {
         let mut piv = col;
-        for row in col + 1..N {
-            if m[row][col].abs() > m[piv][col].abs() {
+        let mut piv_abs = m[col][col].abs();
+        for (row, r_slice) in m.iter().enumerate().skip(col + 1) {
+            let v = r_slice[col].abs();
+            if v > piv_abs {
+                piv_abs = v;
                 piv = row;
             }
         }
         m.swap(col, piv);
         r.swap(col, piv);
         let d = m[col][col];
-        if d.abs() < 1e-300 {
+        if !d.is_finite() || d.abs() <= piv_tol {
             continue;
         }
         for row in col + 1..N {
@@ -420,7 +535,89 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
         for k in i + 1..N {
             s -= m[i][k] * x[k];
         }
-        x[i] = if m[i][i].abs() > 1e-300 { s / m[i][i] } else { 0.0 };
+        x[i] = if m[i][i].is_finite() && m[i][i].abs() > piv_tol { s / m[i][i] } else { 0.0 };
     }
     x
+}
+
+/// Ejecuta `work` sobre `items` en un pool de hilos acotado por `available_parallelism()` en destino
+/// nativo (y secuencialmente en `wasm32`), preservando el orden de salida sin `.unwrap()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(total)
+        .max(1);
+    if n_threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    let work_ref = &work;
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let val = work_ref(&items[idx]);
+                if let Ok(mut guard) = slots[idx].lock() {
+                    *guard = Some(val);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|m| m.into_inner().ok().flatten())
+        .collect()
+}
+
+/// Versión secuencial para `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
+    items.iter().map(work).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_trig_matches_std() {
+        let mut x = -12.0f32;
+        while x < 12.0 {
+            let (c, s) = fast_cos_sin(x);
+            assert!((c as f64 - (x as f64).cos()).abs() < 5e-7, "cos {x}");
+            assert!((s as f64 - (x as f64).sin()).abs() < 5e-7, "sin {x}");
+            assert!(((c as f64 * c as f64 + s as f64 * s as f64) - 1.0).abs() < 3e-7);
+            x += 0.0137;
+        }
+        // Protecciones ante valores extremos y NaN/Inf
+        for &bad in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e12, -1.0e12] {
+            let (c, s) = fast_cos_sin(bad);
+            assert!(c.is_finite() && s.is_finite());
+            assert!(((c * c + s * s) - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn helpers_edge_cases() {
+        assert!(max_propagating_nan(0.0, f64::NAN).is_nan());
+        assert!(max_propagating_nan(f64::NAN, 1.0).is_nan());
+        assert_eq!(e_eff_sat(f32::INFINITY, 1.0), 1.0);
+        assert_eq!(e_eff_sat(1.0e33, 1.0e-6), 1.0e-6);
+        assert!((lgamma_approx(0.25).exp() - 3.625_609_908_221_908).abs() < 1e-11);
+        assert!(lgamma_approx(0.0).is_nan());
+        let (a, b, c) = fit_quadratic(&[1.0, 2.0], &[3.0, 5.0]);
+        assert!((a - 1.0).abs() < 1e-12 && (b - 2.0).abs() < 1e-12 && c == 0.0);
+    }
 }

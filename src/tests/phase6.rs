@@ -586,8 +586,6 @@ fn t70_field_along_wall() {
     assert!(late < 0.3, "con qEt ≈ 3: {late}");
 }
 
-/// Picos locales del espectro de autocorrelación por encima de una fracción del máximo.
-
 /// Test 71: borde Hall (m = ±0,3, 32 cuantos de flujo).
 #[test]
 fn t71_hall_edge() {
@@ -723,8 +721,8 @@ fn t110_monopole_pairs() {
     let (a0, _) = monopole_pair(0.0, 140);
     let (a5, _) = monopole_pair(0.5, 160);
     println!("t110: aniquilación en el paso {a0:?} (λ = 0) y {a5:?} (λ = 0,5)");
-    assert!(a0.map_or(false, |t| t < 90), "λ = 0: {a0:?}");
-    assert!(a5.map_or(false, |t| t > 90 && t < 140), "λ = 0,5: {a5:?}");
+    assert!(a0.is_some_and(|t| t < 90), "λ = 0: {a0:?}");
+    assert!(a5.is_some_and(|t| t > 90 && t < 140), "λ = 0,5: {a5:?}");
 }
 
 /// Test 124: la radiación de la aniquilación (λ = 0, 220 pasos).
@@ -1080,15 +1078,18 @@ fn t77_adjoint_forces() {
     }
     println!("t77: error relativo máximo de las fuerzas {worst:e}");
     assert!(worst < 1e-5, "fuerzas: {worst:e}");
-    // ley de Gauss con π y Ẽ aleatorios
+    // ley de Gauss con π y Ẽ aleatorios (s = 4 para estabilidad CFL del leapfrog adjunto)
     let mut u = build();
+    u.set_field_substeps(4);
     let mut rng = crate::rng::SplitMix64::new(78);
     for v in u.higgs.pi.iter_mut() {
         *v = 0.2 * rng.gauss();
     }
     u.higgs_store_gauss_ref();
     u.step_n(100);
+    let e = u.higgs_energy();
+    assert!(e.is_finite() && e > 0.0, "energía Higgs adjunto no finita: {e}");
     let r = u.higgs_gauss_residuals()[0];
-    println!("t77: deriva de Gauss del Higgs adjunto {r:e}");
-    assert!(r < 1e-10, "Gauss adjunto: {r:e}");
+    println!("t77: deriva de Gauss del Higgs adjunto {r:e} (E = {e:.4})");
+    assert!(r.is_finite() && r < 1e-10, "Gauss adjunto: {r:e}");
 }

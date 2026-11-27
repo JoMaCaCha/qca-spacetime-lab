@@ -6,12 +6,11 @@
 //! exige Nielsen–Ninomiya está en la otra pared. Es una partícula clásica, no una simulación 4D, y
 //! la anomalía (Callan y Harvey) es cuántica.
 
-use crate::linalg::eig;
+use crate::linalg::{eig, orthonormalize_columns};
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, dirac_matrix, m4_apply, m4_identity, m4_mul, M4};
 use crate::sun::C;
 use crate::QuantumSpacetimeUniverse;
-use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
@@ -27,22 +26,42 @@ pub struct Kaplan {
     pub tk: [M4; 2],
     /// Base propia de α₄ (columnas: autovalor +1, +1, −1, −1).
     pub v4: M4,
+    /// Adjunta precalculada de `v4` (v4†).
+    pub v4_dag: M4,
+    /// Fases de masa precalculadas: `(exp(-i·m0), exp(+i·m0))`.
+    pub mass_phase: (C, C),
     pub autocorr: Vec<C>,
     pub psi0: Vec<C>,
 }
 
 impl Kaplan {
     pub fn new() -> Self {
-        Kaplan { ls: 64, m0: 0.3, k: [0.1, 0.0, 0.0], fixed: true, psi: Vec::new(), tmp: Vec::new(), t: 0, tk: [m4_identity(), m4_identity()], v4: m4_identity(), autocorr: Vec::new(), psi0: Vec::new() }
+        let (sm, cm) = 0.3_f64.sin_cos();
+        Kaplan {
+            ls: 64,
+            m0: 0.3,
+            k: [0.1, 0.0, 0.0],
+            fixed: true,
+            psi: Vec::new(),
+            tmp: Vec::new(),
+            t: 0,
+            tk: [m4_identity(), m4_identity()],
+            v4: m4_identity(),
+            v4_dag: m4_identity(),
+            mass_phase: (cx(cm, -sm), cx(cm, sm)),
+            autocorr: Vec::new(),
+            psi0: Vec::new(),
+        }
     }
 
     fn rebuild(&mut self) {
         let t = |a: usize, k: f64| -> M4 {
             let al = dirac_matrix(0, a);
+            let (sk, ck) = k.sin_cos();
             let mut m = m4_identity();
-            for i in 0..4 {
-                for j in 0..4 {
-                    m[i][j] = m[i][j] * k.cos() - cx(0.0, k.sin()) * al[i][j];
+            for (mi, ali) in m.iter_mut().zip(al.iter()) {
+                for (mij, &alij) in mi.iter_mut().zip(ali.iter()) {
+                    *mij = *mij * ck - cx(0.0, sk) * alij;
                 }
             }
             m
@@ -55,11 +74,14 @@ impl Kaplan {
         let ty = [[cx(s, 0.0), cx(s, 0.0)], [cx(0.0, s), cx(0.0, -s)]];
         let mut v = [[cx(0.0, 0.0); 4]; 4];
         for (col, (tsign, sg)) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
-            for tt in 0..2 {
-                v[2 * tt + sg][col] = ty[tt][tsign];
+            for (tt, ty_row) in ty.iter().enumerate() {
+                v[2 * tt + sg][col] = ty_row[tsign];
             }
         }
         self.v4 = v;
+        self.v4_dag = Self::dag(&v);
+        let (sm, cm) = self.m0.sin_cos();
+        self.mass_phase = (cx(cm, -sm), cx(cm, sm));
         let n = 4 * self.ls;
         if self.psi.len() != n {
             self.psi = vec![cx(0.0, 0.0); n];
@@ -77,9 +99,9 @@ impl Kaplan {
 
     fn dag(m: &M4) -> M4 {
         let mut r = [[cx(0.0, 0.0); 4]; 4];
-        for i in 0..4 {
-            for j in 0..4 {
-                r[i][j] = m[j][i].conj();
+        for (i, ri) in r.iter_mut().enumerate() {
+            for (j, rij) in ri.iter_mut().enumerate() {
+                *rij = m[j][i].conj();
             }
         }
         r
@@ -88,22 +110,18 @@ impl Kaplan {
     /// Desplazamiento en s en la base propia de α₄ (las dos componentes +1 avanzan, las −1 retroceden).
     fn shift4(&mut self) {
         let ls = self.ls;
-        let vd = Self::dag(&self.v4);
+        let vd = self.v4_dag;
         for s in 0..ls {
             let v = [self.psi[4 * s], self.psi[4 * s + 1], self.psi[4 * s + 2], self.psi[4 * s + 3]];
             let r = m4_apply(&vd, &v);
-            for c in 0..4 {
-                self.tmp[4 * s + c] = r[c];
-            }
+            self.tmp[4 * s..4 * s + 4].copy_from_slice(&r);
         }
         for s in 0..ls {
             let sm = (s + ls - 1) % ls;
             let sp = (s + 1) % ls;
             let v = [self.tmp[4 * sm], self.tmp[4 * sm + 1], self.tmp[4 * sp + 2], self.tmp[4 * sp + 3]];
             let r = m4_apply(&self.v4, &v);
-            for c in 0..4 {
-                self.psi[4 * s + c] = r[c];
-            }
+            self.psi[4 * s..4 * s + 4].copy_from_slice(&r);
         }
     }
 
@@ -111,16 +129,15 @@ impl Kaplan {
         for s in 0..self.ls {
             let v = [self.psi[4 * s], self.psi[4 * s + 1], self.psi[4 * s + 2], self.psi[4 * s + 3]];
             let r = m4_apply(m, &v);
-            for c in 0..4 {
-                self.psi[4 * s + c] = r[c];
-            }
+            self.psi[4 * s..4 * s + 4].copy_from_slice(&r);
         }
     }
 
     fn apply_mass(&mut self) {
+        let (e_neg, e_pos) = self.mass_phase;
+        let (lo, hi) = (self.ls / 4, 3 * self.ls / 4);
         for s in 0..self.ls {
-            let m = self.mass_at(s);
-            let (e1, e2) = (Complex::from_polar(1.0, -m), Complex::from_polar(1.0, m));
+            let (e1, e2) = if s >= lo && s < hi { (e_neg, e_pos) } else { (e_pos, e_neg) };
             self.psi[4 * s] *= e1;
             self.psi[4 * s + 1] *= e1;
             self.psi[4 * s + 2] *= e2;
@@ -179,11 +196,11 @@ fn mode_stats(v: &[C], ls: usize, k: [f64; 3]) -> (f64, f64, f64, f64) {
     let g5 = dirac_matrix(0, 3);
     let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt().max(1e-12);
     let mut hel = [[cx(0.0, 0.0); 4]; 4];
-    for a in 0..3 {
+    for (a, &ka) in k.iter().enumerate() {
         let sa = dirac_matrix(3, a);
-        for i in 0..4 {
-            for j in 0..4 {
-                hel[i][j] += sa[i][j] * (k[a] / kn);
+        for (hi, sai) in hel.iter_mut().zip(sa.iter()) {
+            for (hij, &saij) in hi.iter_mut().zip(sai.iter()) {
+                *hij += saij * (ka / kn);
             }
         }
     }
@@ -206,7 +223,8 @@ fn mode_stats(v: &[C], ls: usize, k: [f64; 3]) -> (f64, f64, f64, f64) {
             fb += n;
         }
     }
-    (g / tot, h / tot, fa / tot, fb / tot)
+    let inv = 1.0 / tot.max(1e-300);
+    (g * inv, h * inv, fa * inv, fb * inv)
 }
 
 impl QuantumSpacetimeUniverse {
@@ -229,22 +247,14 @@ impl QuantumSpacetimeUniverse {
             while j < idx.len() && (-e.values[idx[j]].arg() - e0).abs() < 1e-7 {
                 j += 1;
             }
-            // subespacio degenerado idx[i..j]: ortonormaliza y diagonaliza P_A
-            let mut basis: Vec<Vec<C>> = Vec::new();
-            for &q in &idx[i..j] {
-                let mut v = e.vectors[q].clone();
-                for b in &basis {
-                    let ov: C = b.iter().zip(v.iter()).map(|(x, y)| x.conj() * y).sum();
-                    for (vv, bb) in v.iter_mut().zip(b.iter()) {
-                        *vv -= ov * bb;
-                    }
-                }
-                let nn: f64 = v.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-                if nn > 1e-8 {
-                    basis.push(v.iter().map(|c| c / nn).collect());
-                }
-            }
+            // subespacio degenerado idx[i..j]: ortonormaliza con DGKS y diagonaliza P_A
+            let raw: Vec<Vec<C>> = idx[i..j].iter().map(|&q| e.vectors[q].clone()).collect();
+            let basis = orthonormalize_columns(&raw, 1e-8);
             let d = basis.len();
+            if d == 0 {
+                i = j;
+                continue;
+            }
             let mut pa = vec![cx(0.0, 0.0); d * d];
             let wa = ls / 4;
             for a in 0..d {
@@ -262,11 +272,13 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             let sub = eig(pa, d);
-            for vec in sub.vectors.iter() {
+            // Ortonormalizar autovectores del subespacio (incluidos modos degenerados en la misma pared)
+            let sub_vecs = orthonormalize_columns(&sub.vectors, 1e-8);
+            for vec in &sub_vecs {
                 let mut v = vec![cx(0.0, 0.0); n];
-                for a in 0..d {
+                for (a, &va) in vec.iter().enumerate().take(d) {
                     for (vv, bb) in v.iter_mut().zip(basis[a].iter()) {
-                        *vv += vec[a] * bb;
+                        *vv += va * bb;
                     }
                 }
                 let (g, h, fa, fb) = mode_stats(&v, ls, k);
@@ -305,13 +317,16 @@ impl QuantumSpacetimeUniverse {
     /// energía positiva en el continuo: γ⁵ = ∓1 y helicidad ∓1 (levógiro en la pared 0, dextrógiro
     /// en la 1).
     pub fn inject_kaplan_packet(&mut self, wall: u32, sigma: f32) {
-        if self.scenario != 5 {
+        if self.scenario != 5 || !sigma.is_finite() {
             return;
         }
         let ls = self.kap.ls;
+        if ls == 0 || self.kap.psi.len() != 4 * ls {
+            return;
+        }
         let wall = wall.min(1) as f64;
         let center = if wall == 0.0 { ls / 4 } else { 3 * ls / 4 };
-        let sg = (sigma as f64).max(0.5);
+        let sg = crate::util::clamp_finite(sigma as f64, 0.5, (ls as f64) * 4.0, 2.0);
         // el espinor de la pared: autovector de iα₄β (−γ⁵) con el signo de esa pared, proyectado
         // sobre la helicidad positiva o negativa según la quiralidad (Weyl ±σ·k)
         let g5 = dirac_matrix(0, 3);
@@ -321,23 +336,23 @@ impl QuantumSpacetimeUniverse {
         let mut chi = [cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)];
         // (1 + sign·γ⁵)/2 y (1 + h·Σ·k̂)/2 con h = sign (energía positiva)
         let mut p = m4_identity();
-        for i in 0..4 {
-            for j in 0..4 {
-                p[i][j] = (p[i][j] + g5[i][j] * sign) * 0.5;
+        for (pi, g5i) in p.iter_mut().zip(g5.iter()) {
+            for (pij, &g5ij) in pi.iter_mut().zip(g5i.iter()) {
+                *pij = (*pij + g5ij * sign) * 0.5;
             }
         }
         let mut hel = m4_identity();
-        for a in 0..3 {
+        for (a, &ka) in k.iter().enumerate() {
             let sa = dirac_matrix(3, a);
-            for i in 0..4 {
-                for j in 0..4 {
-                    hel[i][j] += sa[i][j] * (sign * k[a] / kn);
+            for (hi, sai) in hel.iter_mut().zip(sa.iter()) {
+                for (hij, &saij) in hi.iter_mut().zip(sai.iter()) {
+                    *hij += saij * (sign * ka / kn);
                 }
             }
         }
-        for i in 0..4 {
-            for j in 0..4 {
-                hel[i][j] *= 0.5;
+        for row in &mut hel {
+            for cell in row.iter_mut() {
+                *cell *= 0.5;
             }
         }
         let pp = m4_mul(&hel, &p);
@@ -348,12 +363,12 @@ impl QuantumSpacetimeUniverse {
                 break;
             }
         }
-        let nn: f64 = chi.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+        let nn: f64 = chi.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
         for s in 0..ls {
             let d = crate::util::min_image(s as f64 - center as f64, ls as f64);
             let e = (-d * d / (2.0 * sg * sg)).exp();
-            for c in 0..4 {
-                self.kap.psi[4 * s + c] += chi[c] * (e / nn);
+            for (c, &chic) in chi.iter().enumerate() {
+                self.kap.psi[4 * s + c] += chic * (e / nn);
             }
         }
         let tot: f64 = self.kap.psi.iter().map(|c| c.norm_sqr()).sum();
@@ -394,7 +409,7 @@ impl QuantumSpacetimeUniverse {
     /// Autoestados de la tira con |ε| < emax (§3.18): n × 5 valores [ε, pared, ⟨γ⁵⟩, helicidad,
     /// fracción a menos de 6 celdas de su pared].
     pub fn kaplan_spectrum(&mut self, emax: f32) -> Vec<f64> {
-        if self.scenario != 5 {
+        if self.scenario != 5 || !emax.is_finite() || emax <= 0.0 {
             return Vec::new();
         }
         self.kaplan_modes(emax as f64).into_iter().flatten().collect()
@@ -429,9 +444,9 @@ impl QuantumSpacetimeUniverse {
         }
         let l = 4 * nt;
         let mut buf = vec![cx(0.0, 0.0); l];
-        for t in 0..nt {
+        for (t, dst) in buf.iter_mut().enumerate().take(nt) {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
-            buf[t] = self.kap.autocorr[t] * wv;
+            *dst = self.kap.autocorr[t] * wv;
         }
         let mut planner = rustfft::FftPlanner::<f64>::new();
         planner.plan_fft_inverse(l).process(&mut buf);

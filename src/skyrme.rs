@@ -8,10 +8,12 @@
 //!   del borde.
 //! - El perfil radial del erizo (problema de contorno con la cola C/r² de piones sin masa) da la masa y
 //!   el momento de inercia de la cuantización de Adkins, Nappi y Witten (1983).
+//!
 //! Es una teoría efectiva de piones, no QCD; el campo de piones se pone a mano.
 
 use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
@@ -29,11 +31,28 @@ pub struct Skyrme {
     pub lbfgs: Option<Lbfgs>,
     pub energy: f64,
     pub quant: Vec<f64>,
+    phi_buf: Vec<[f64; 4]>,
+    gphi_buf: Vec<[f64; 4]>,
 }
 
 impl Skyrme {
     pub fn new() -> Self {
-        Skyrme { active: false, n: 0, h: 0.15, half: 5.0, psi: Vec::new(), free: Vec::new(), baryons: 1, dens: Vec::new(), centered: false, lbfgs: None, energy: 0.0, quant: Vec::new() }
+        Skyrme {
+            active: false,
+            n: 0,
+            h: 0.15,
+            half: 5.0,
+            psi: Vec::new(),
+            free: Vec::new(),
+            baryons: 1,
+            dens: Vec::new(),
+            centered: false,
+            lbfgs: None,
+            energy: 0.0,
+            quant: Vec::new(),
+            phi_buf: Vec::new(),
+            gphi_buf: Vec::new(),
+        }
     }
 
     #[inline(always)]
@@ -66,9 +85,9 @@ fn skyrme_density(d: &[[f64; 4]; 3], grad: Option<&mut [[f64; 4]; 3]>) -> f64 {
     }
     let s = a[0][0] + a[1][1] + a[2][2];
     let mut t = 0.0;
-    for i in 0..3 {
-        for j in 0..3 {
-            t += a[i][j] * a[i][j];
+    for row in &a {
+        for &val in row {
+            t += val * val;
         }
     }
     if let Some(g) = grad {
@@ -86,23 +105,32 @@ fn skyrme_density(d: &[[f64; 4]; 3], grad: Option<&mut [[f64; 4]; 3]>) -> f64 {
 }
 
 impl Skyrme {
-    /// Energía (media de diferencias hacia delante y hacia atrás, o centrada) y gradiente respecto de ψ.
-    pub fn energy_grad(&self, psi: &[f64], grad: Option<&mut [f64]>) -> f64 {
+    /// Energía (media de diferencias hacia delante y hacia atrás, o centrada) y gradiente
+    /// respecto de ψ usando búferes `phi` y `gphi` reutilizables (sin asignaciones por paso).
+    fn energy_grad_scratch(
+        &self,
+        psi: &[f64],
+        grad: Option<&mut [f64]>,
+        phi: &mut Vec<[f64; 4]>,
+        gphi: &mut Vec<[f64; 4]>,
+    ) -> f64 {
         let n = self.n;
         let h = self.h;
         let np = n * n * n;
         if n < 5 || psi.len() < 4 * np {
             return 0.0;
         }
-        let phi: Vec<[f64; 4]> = (0..np)
-            .map(|i| {
-                let p = &psi[4 * i..4 * i + 4];
-                let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt().max(1e-300);
-                [p[0] / r, p[1] / r, p[2] / r, p[3] / r]
-            })
-            .collect();
+        phi.resize(np, [0.0; 4]);
+        for (i, slot) in phi.iter_mut().enumerate() {
+            let p = &psi[4 * i..4 * i + 4];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt().max(1e-300);
+            *slot = [p[0] / r, p[1] / r, p[2] / r, p[3] / r];
+        }
         let want = grad.is_some();
-        let mut gphi = if want { vec![[0.0f64; 4]; np] } else { Vec::new() };
+        if want {
+            gphi.resize(np, [0.0; 4]);
+            gphi.fill([0.0; 4]);
+        }
         let mut e = 0.0;
         // las dos capas del borde son vacío fijo: basta recorrer el interior 1..n−1, donde existen los
         // seis vecinos (en la capa 0 todas las diferencias se anulan)
@@ -199,7 +227,8 @@ impl Skyrme {
         }
         let h = self.h;
         let np = n * n * n;
-        let mut dens = vec![0.0f32; np];
+        self.dens.resize(np, 0.0f32);
+        self.dens.fill(0.0f32);
         for z in 1..n - 1 {
             for y in 1..n - 1 {
                 for x in 1..n - 1 {
@@ -218,11 +247,10 @@ impl Skyrme {
                         }
                         acc += 0.5 * skyrme_density(&d, None);
                     }
-                    dens[i] = acc as f32;
+                    self.dens[i] = acc as f32;
                 }
             }
         }
-        self.dens = dens;
     }
 }
 
@@ -244,24 +272,29 @@ fn det4(m: &[[f64; 4]; 4]) -> f64 {
             det = -det;
         }
         det *= a[c][c];
-        for r in c + 1..4 {
-            let f = a[r][c] / a[c][c];
-            for k in c..4 {
-                a[r][k] -= f * a[c][k];
+        let row_c = a[c];
+        for row_r in &mut a[c + 1..4] {
+            let f = row_r[c] / row_c[c];
+            for (ark, &ack) in row_r[c..4].iter_mut().zip(&row_c[c..4]) {
+                *ark -= f * ack;
             }
         }
     }
     det
 }
 
-/// L-BFGS con memoria m y búsqueda lineal con retroceso (condición de Armijo).
+/// L-BFGS con memoria m en `VecDeque`, búferes reutilizables sin duplicar `x` y retroceso Armijo.
 pub struct Lbfgs {
     pub m: usize,
-    pub s: Vec<Vec<f64>>,
-    pub y: Vec<Vec<f64>>,
-    pub x: Vec<f64>,
+    pub s: VecDeque<Vec<f64>>,
+    pub y: VecDeque<Vec<f64>>,
     pub g: Vec<f64>,
     pub f: f64,
+    q: Vec<f64>,
+    xn: Vec<f64>,
+    gn: Vec<f64>,
+    alpha: Vec<f64>,
+    rho: Vec<f64>,
 }
 
 fn vdot(a: &[f64], b: &[f64]) -> f64 {
@@ -269,61 +302,130 @@ fn vdot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 impl Lbfgs {
-    pub fn new(x: Vec<f64>, f: f64, g: Vec<f64>) -> Self {
-        Lbfgs { m: 10, s: Vec::new(), y: Vec::new(), x, g, f }
+    pub fn new(f: f64, g: Vec<f64>, m: usize) -> Self {
+        let len = g.len();
+        Lbfgs {
+            m,
+            s: VecDeque::with_capacity(m),
+            y: VecDeque::with_capacity(m),
+            g,
+            f,
+            q: vec![0.0; len],
+            xn: vec![0.0; len],
+            gn: vec![0.0; len],
+            alpha: Vec::with_capacity(m),
+            rho: Vec::with_capacity(m),
+        }
     }
 
     /// Una iteración: dirección por la doble recursión y retroceso desde el paso 1.
-    pub fn iterate(&mut self, fun: &dyn Fn(&[f64], &mut [f64]) -> f64) -> bool {
+    /// Si `project_s3`, cada cuaternión de 4 componentes de `x` se proyecta sobre la esfera unidad S³.
+    pub fn iterate(&mut self, x: &mut Vec<f64>, fun: &mut impl FnMut(&[f64], &mut [f64]) -> f64, project_s3: bool) -> bool {
+        let len = x.len();
+        if len == 0 || self.g.len() != len {
+            return false;
+        }
         let k = self.s.len();
-        let mut q = self.g.clone();
-        let mut alpha = vec![0.0; k];
+        self.q.resize(len, 0.0);
+        self.q.copy_from_slice(&self.g);
+        self.alpha.resize(k, 0.0);
+        self.rho.resize(k, 0.0);
         for i in (0..k).rev() {
-            let rho = 1.0 / vdot(&self.y[i], &self.s[i]);
-            alpha[i] = rho * vdot(&self.s[i], &q);
-            for (qq, yy) in q.iter_mut().zip(&self.y[i]) {
-                *qq -= alpha[i] * yy;
+            let sy = vdot(&self.y[i], &self.s[i]);
+            if !sy.is_finite() || sy <= 1e-300 {
+                self.s.clear();
+                self.y.clear();
+                return false;
+            }
+            let r = 1.0 / sy;
+            self.rho[i] = r;
+            let a = r * vdot(&self.s[i], &self.q);
+            self.alpha[i] = a;
+            for (qq, yy) in self.q.iter_mut().zip(&self.y[i]) {
+                *qq -= a * yy;
             }
         }
-        let gamma = if k > 0 { vdot(&self.s[k - 1], &self.y[k - 1]) / vdot(&self.y[k - 1], &self.y[k - 1]) } else { 1e-3 / vdot(&self.g, &self.g).sqrt().max(1e-300) };
-        for v in q.iter_mut() {
+        let gamma = if k > 0 {
+            let sy_last = vdot(&self.s[k - 1], &self.y[k - 1]);
+            let yy_last = vdot(&self.y[k - 1], &self.y[k - 1]);
+            if !sy_last.is_finite() || !yy_last.is_finite() || sy_last <= 1e-300 || yy_last <= 1e-300 {
+                self.s.clear();
+                self.y.clear();
+                return false;
+            }
+            sy_last / yy_last
+        } else {
+            let gg = vdot(&self.g, &self.g);
+            if !gg.is_finite() || gg <= 1e-300 {
+                return false;
+            }
+            1e-3 / gg.sqrt()
+        };
+        for v in self.q.iter_mut() {
             *v *= gamma;
         }
         for i in 0..k {
-            let rho = 1.0 / vdot(&self.y[i], &self.s[i]);
-            let beta = rho * vdot(&self.y[i], &q);
-            for (qq, ss) in q.iter_mut().zip(&self.s[i]) {
-                *qq += (alpha[i] - beta) * ss;
+            let beta = self.rho[i] * vdot(&self.y[i], &self.q);
+            let coef = self.alpha[i] - beta;
+            for (qq, ss) in self.q.iter_mut().zip(&self.s[i]) {
+                *qq += coef * ss;
             }
         }
         // dirección de descenso d = −q
-        let gd = -vdot(&self.g, &q);
-        if gd >= 0.0 {
+        let gd = -vdot(&self.g, &self.q);
+        if !gd.is_finite() || gd >= 0.0 {
             self.s.clear();
             self.y.clear();
             return false;
         }
         let mut t = 1.0;
-        let mut xn = vec![0.0; self.x.len()];
-        let mut gn = vec![0.0; self.x.len()];
+        self.xn.resize(len, 0.0);
+        self.gn.resize(len, 0.0);
         for _ in 0..30 {
-            for i in 0..xn.len() {
-                xn[i] = self.x[i] - t * q[i];
+            for ((dst, &xi), &qi) in self.xn.iter_mut().zip(x.iter()).zip(&self.q) {
+                *dst = xi - t * qi;
             }
-            let fnew = fun(&xn, &mut gn);
-            if fnew <= self.f + 1e-4 * t * gd {
-                let s: Vec<f64> = xn.iter().zip(&self.x).map(|(a, b)| a - b).collect();
-                let y: Vec<f64> = gn.iter().zip(&self.g).map(|(a, b)| a - b).collect();
-                if vdot(&s, &y) > 1e-300 {
-                    self.s.push(s);
-                    self.y.push(y);
-                    if self.s.len() > self.m {
-                        self.s.remove(0);
-                        self.y.remove(0);
+            if project_s3 {
+                let mut ok = true;
+                for chunk in self.xn.as_chunks_mut::<4>().0 {
+                    let r2 = chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2] + chunk[3] * chunk[3];
+                    if !r2.is_finite() || r2 <= 1e-24 {
+                        ok = false;
+                        break;
+                    }
+                    let inv = 1.0 / r2.sqrt();
+                    for c in chunk.iter_mut() {
+                        *c *= inv;
                     }
                 }
-                self.x = xn;
-                self.g = gn;
+                if !ok {
+                    t *= 0.5;
+                    continue;
+                }
+            }
+            let fnew = fun(&self.xn, &mut self.gn);
+            if fnew.is_finite() && fnew <= self.f + 1e-4 * t * gd {
+                let (mut sy, mut yy) = (0.0f64, 0.0f64);
+                for (((&xni, &xi), &gni), &gi) in self.xn.iter().zip(x.iter()).zip(&self.gn).zip(&self.g).take(len) {
+                    let si = xni - xi;
+                    let yi = gni - gi;
+                    sy += si * yi;
+                    yy += yi * yi;
+                }
+                if sy.is_finite() && yy.is_finite() && sy > 1e-300 && yy > 1e-300 && self.m > 0 {
+                    let mut sv = if self.s.len() >= self.m { self.s.pop_front().unwrap_or_default() } else { Vec::new() };
+                    let mut yv = if self.y.len() >= self.m { self.y.pop_front().unwrap_or_default() } else { Vec::new() };
+                    sv.resize(len, 0.0);
+                    yv.resize(len, 0.0);
+                    for i in 0..len {
+                        sv[i] = self.xn[i] - x[i];
+                        yv[i] = self.gn[i] - self.g[i];
+                    }
+                    self.s.push_back(sv);
+                    self.y.push_back(yv);
+                }
+                std::mem::swap(x, &mut self.xn);
+                std::mem::swap(&mut self.g, &mut self.gn);
                 self.f = fnew;
                 return true;
             }
@@ -338,10 +440,13 @@ impl Lbfgs {
 /// Perfil radial del erizo: minimiza E = 4π∫[r²f′² + 2sen²f(1 + f′²) + sen⁴f/r²]dr en [0, R] con
 /// f(0) = π y la cola C/r² fuera (energía 8π·f(R)²·R, que impone f′(R) = −2f(R)/R). Devuelve (f, dr).
 pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
+    if !r_max.is_finite() || r_max <= 0.0 || npts < 2 {
+        return (Vec::new(), 0.0);
+    }
     let dr = r_max / (npts - 1) as f64;
     let mut f: Vec<f64> = (0..npts).map(|i| PI * (-(i as f64 * dr) / 1.2).exp().max(1e-12)).collect();
     // energía discreta (puntos medios) y su gradiente
-    let fun = |f: &[f64], g: &mut [f64]| -> f64 {
+    let mut fun = |f: &[f64], g: &mut [f64]| -> f64 {
         let n = f.len();
         for v in g.iter_mut() {
             *v = 0.0;
@@ -369,20 +474,16 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
     };
     let mut g = vec![0.0; npts];
     let e0 = fun(&f, &mut g);
-    let mut opt = Lbfgs::new(f.clone(), e0, g);
-    opt.m = 20;
+    let mut opt = Lbfgs::new(e0, g, 20);
     for _ in 0..20000 {
         let fx = opt.f;
-        if !opt.iterate(&fun) {
-            if !opt.iterate(&fun) {
-                break;
-            }
+        if !opt.iterate(&mut f, &mut fun, false) && !opt.iterate(&mut f, &mut fun, false) {
+            break;
         }
         if (fx - opt.f).abs() < 1e-15 * fx.abs() {
             break;
         }
     }
-    f = opt.x;
     // Newton sobre las ecuaciones discretas (jacobiano tridiagonal por diferencias en tres colores),
     // hasta que el gradiente se anule: la energía converge mucho antes que la cola del perfil
     let n = f.len();
@@ -390,7 +491,7 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
     for _ in 0..60 {
         fun(&f, &mut g);
         let gmax = g[1..].iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        if gmax < 1e-13 {
+        if !gmax.is_finite() || gmax < 1e-13 {
             break;
         }
         let eps = 1e-7;
@@ -415,14 +516,25 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
         // Thomas en los índices 1..n (f₀ = π fijo)
         let mut cp = vec![0.0; n];
         let mut dp = vec![0.0; n];
+        let mut singular = false;
         for i in 1..n {
             let m = di[i] - if i > 1 { lo[i] * cp[i - 1] } else { 0.0 };
+            if !m.is_finite() || m.abs() <= 1e-30 {
+                singular = true;
+                break;
+            }
             cp[i] = up[i] / m;
             dp[i] = (-g[i] - if i > 1 { lo[i] * dp[i - 1] } else { 0.0 }) / m;
+        }
+        if singular {
+            break;
         }
         let mut dx = vec![0.0; n];
         for i in (1..n).rev() {
             dx[i] = dp[i] - if i + 1 < n { cp[i] * dx[i + 1] } else { 0.0 };
+        }
+        if dx[1..].iter().any(|v| !v.is_finite()) {
+            break;
         }
         for i in 1..n {
             f[i] += dx[i];
@@ -436,6 +548,9 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
 pub fn anw_quantization(r_max: f64, npts: usize) -> Vec<f64> {
     let (f, dr) = hedgehog_profile(r_max, npts);
     let n = f.len();
+    if n < 2 || !dr.is_finite() || dr <= 0.0 {
+        return vec![f64::NAN; 7];
+    }
     let (mut e, mut lam, mut r2) = (0.0, 0.0, 0.0);
     for i in 0..n - 1 {
         let r = (i as f64 + 0.5) * dr;
@@ -456,21 +571,18 @@ pub fn anw_quantization(r_max: f64, npts: usize) -> Vec<f64> {
     let e_norm = e / (12.0 * PI * PI);
     // M = E·F_π/(4e) = m̃·F_π/e
     let mtil = e / 4.0;
+    if !mtil.is_finite() || mtil <= 0.0 || !lam.is_finite() || lam <= 0.0 {
+        return vec![f64::NAN; 7];
+    }
     let (mn, md) = (938.9, 1232.0);
     let lambda_mev = 3.0 / (2.0 * (md - mn));
     let mass = mn - 3.0 / (8.0 * lambda_mev);
     let fpi_over_e = mass / mtil;
     let e3fpi = (2.0 * PI / 3.0) * lam / lambda_mev;
-    let ee = (e3fpi / fpi_over_e).powf(0.25);
+    let ee = (e3fpi / fpi_over_e).max(0.0).powf(0.25);
     let fpi = fpi_over_e * ee;
-    let radius = (4.0 * r2).sqrt() / (ee * fpi) * 197.327;
+    let radius = if ee * fpi > 0.0 { (4.0 * r2).max(0.0).sqrt() / (ee * fpi) * 197.327 } else { f64::NAN };
     vec![e_norm, lam, ee, fpi, mass, radius, c_tail]
-}
-
-impl QuantumSpacetimeUniverse {
-    pub(crate) fn skyrme_fun(&self) -> impl Fn(&[f64], &mut [f64]) -> f64 + '_ {
-        move |x: &[f64], g: &mut [f64]| self.sky.energy_grad(x, Some(g))
-    }
 }
 
 #[wasm_bindgen]
@@ -482,7 +594,7 @@ impl QuantumSpacetimeUniverse {
         let mut h = clamp_finite(h as f64, 0.05, 5.0, 0.15);
         let half = clamp_finite(half_box as f64, 1.0, 20.0, 5.0);
         let n_raw = (2.0 * half / h).round() as usize + 1;
-        let n = n_raw.clamp(5, 81);
+        let n = n_raw.clamp(5, 61);
         if n != n_raw {
             h = 2.0 * half / (n - 1) as f64;
         }
@@ -536,9 +648,14 @@ impl QuantumSpacetimeUniverse {
         sky.active = true;
         self.sky = sky;
         let mut g = vec![0.0; 4 * np];
-        let f = self.sky.energy_grad(&self.sky.psi, Some(&mut g));
+        let mut phi_buf = Vec::with_capacity(np);
+        let mut gphi_buf = Vec::with_capacity(np);
+        let f = self.sky.energy_grad_scratch(&self.sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+        self.sky.phi_buf = phi_buf;
+        self.sky.gphi_buf = gphi_buf;
         self.sky.energy = f;
-        self.sky.lbfgs = Some(Lbfgs::new(self.sky.psi.clone(), f, g));
+        let m_hist = if n > 45 { 5 } else { 10 };
+        self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
         self.sky.refresh_density();
     }
 
@@ -549,23 +666,30 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let iterations = iterations.min(2000);
+        let m_hist = if self.sky.n > 45 { 5 } else { 10 };
+        let mut psi = std::mem::take(&mut self.sky.psi);
+        let mut phi_buf = std::mem::take(&mut self.sky.phi_buf);
+        let mut gphi_buf = std::mem::take(&mut self.sky.gphi_buf);
         let mut opt = match self.sky.lbfgs.take() {
             Some(o) => o,
             None => {
-                let mut g = vec![0.0; self.sky.psi.len()];
-                let f = self.sky.energy_grad(&self.sky.psi, Some(&mut g));
-                Lbfgs::new(self.sky.psi.clone(), f, g)
+                let mut g = vec![0.0; psi.len()];
+                let f = self.sky.energy_grad_scratch(&psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+                Lbfgs::new(f, g, m_hist)
             }
         };
         {
-            let fun = self.skyrme_fun();
+            let sky_ref = &self.sky;
+            let mut fun = |x: &[f64], g: &mut [f64]| sky_ref.energy_grad_scratch(x, Some(g), &mut phi_buf, &mut gphi_buf);
             for _ in 0..iterations {
-                if !opt.iterate(&fun) && !opt.iterate(&fun) {
+                if !opt.iterate(&mut psi, &mut fun, true) && !opt.iterate(&mut psi, &mut fun, true) {
                     break;
                 }
             }
         }
-        self.sky.psi = opt.x.clone();
+        self.sky.psi = psi;
+        self.sky.phi_buf = phi_buf;
+        self.sky.gphi_buf = gphi_buf;
         self.sky.energy = opt.f;
         self.sky.lbfgs = Some(opt);
         self.sky.refresh_density();
@@ -579,10 +703,15 @@ impl QuantumSpacetimeUniverse {
         if !self.sky.active || self.sky.n < 5 {
             return;
         }
+        let mut phi_buf = std::mem::take(&mut self.sky.phi_buf);
+        let mut gphi_buf = std::mem::take(&mut self.sky.gphi_buf);
         let mut g = vec![0.0; self.sky.psi.len()];
-        let f = self.sky.energy_grad(&self.sky.psi, Some(&mut g));
+        let f = self.sky.energy_grad_scratch(&self.sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+        self.sky.phi_buf = phi_buf;
+        self.sky.gphi_buf = gphi_buf;
         self.sky.energy = f;
-        self.sky.lbfgs = Some(Lbfgs::new(self.sky.psi.clone(), f, g));
+        let m_hist = if self.sky.n > 45 { 5 } else { 10 };
+        self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
     }
 
     /// B = (1/2π²)∫det[φ, ∂₁φ, ∂₂φ, ∂₃φ] (derivadas centradas).

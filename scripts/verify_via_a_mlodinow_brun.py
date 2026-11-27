@@ -28,6 +28,12 @@ from scipy.spatial.transform import Rotation
 
 E_PLANCK_GEV = 1.22089e19
 
+
+def check(cond: bool, msg: str) -> None:
+    """Runtime verification check that cannot be stripped by `python -O`."""
+    if not cond:
+        raise AssertionError(msg)
+
 # Kislat & Krawczynski (PRD 95, 083013, 2017), Table IV, j = 3 entries: (m, is_real, limit_95pct_GeV_inv)
 KK_J3_TABLE_IV = [
     (0, True,  2.1e-26),
@@ -212,12 +218,12 @@ def main() -> int:
         k = kmag * n_hat
         U6, om_p, om_m = mlodinow_brun_matrix_and_omega(k)
         # Check exact unitarity U^dag U = I
-        assert np.max(np.abs(U6.T @ U6 - np.eye(6))) < 1e-14
+        check(bool(np.max(np.abs(U6.T @ U6 - np.eye(6))) < 1e-14), f"Unitarity error at |k|={kmag}")
         # Check exact closed-form trace formula for upper block R_x R_y R_z (- sin kx sin ky sin kz)
         tr_p = (math.cos(k[0]) * math.cos(k[1]) + math.cos(k[0]) * math.cos(k[2])
                 + math.cos(k[1]) * math.cos(k[2]) - math.sin(k[0]) * math.sin(k[1]) * math.sin(k[2]))
         om_p_closed = math.acos(max(-1.0, min(1.0, 0.5 * (tr_p - 1.0))))
-        assert abs(om_p - om_p_closed) < 1e-13
+        check(abs(om_p - om_p_closed) < 1e-13, f"Closed-form dispersion mismatch: {om_p} vs {om_p_closed}")
         # Check asymptotic coefficient (om_p - om_m) / k^2 -> + n_x n_y n_z (exact!)
         coeff_num = (om_p - om_m) / (kmag ** 2)
         print(f"  |k|={kmag:.4f}: om_+={om_p:.8f}, om_-={om_m:.8f}, (om_+ - om_-)/|k|^2 = {coeff_num:+.6f} (exact +n_x n_y n_z = {+nxyz:+.6f})")
@@ -225,12 +231,12 @@ def main() -> int:
     # Direct real-field (E, B) matrix-power polarization rotation check at k_ref and k_obl
     k_ref = np.array([0.21, 0.13, 0.07])
     theta_ref, pred_ref, err_ref = verify_real_field_rotation(k_ref, steps=10)
-    assert err_ref < 1e-12, f"Real-field rotation mismatch at k_ref: {err_ref}"
+    check(err_ref < 1e-12, f"Real-field rotation mismatch at k_ref: {err_ref}")
     print(f"  Real-field R_p^10/R_m^10 rotation at k=(0.21,0.13,0.07), T=10: measured={theta_ref:+.8f} rad vs pred={pred_ref:+.8f} rad (err={err_ref:.2e})")
 
     k_obl = (2.0 * math.pi / 16.0) * np.array([2.0, 1.0, 1.0])
     theta_obl, pred_obl, err_obl = verify_real_field_rotation(k_obl, steps=10)
-    assert err_obl < 1e-12, f"Real-field rotation mismatch at k_obl: {err_obl}"
+    check(err_obl < 1e-12, f"Real-field rotation mismatch at k_obl: {err_obl}")
     rot_T10 = abs(theta_obl)
     print(f"  Real-field R_p^10/R_m^10 rotation at k=(2pi/16)(2,1,1), T=10: measured={theta_obl:+.8f} rad vs pred={pred_obl:+.8f} rad (err={err_obl:.2e})\n")
 
@@ -242,10 +248,10 @@ def main() -> int:
     dx_5s_worst = chi2_res["dx_5s_worst"]
     dx_95_med = chi2_res["dx_95_med"]
     print(f"  <(n_x n_y n_z)^2> numerical = {nxyz_sq_avg:.8f} vs exact 1/105 = {1.0/105.0:.8f} (err = {abs(nxyz_sq_avg - 1/105):.2e})")
-    assert abs(nxyz_sq_avg - 1.0 / 105.0) < 1e-4
+    check(abs(nxyz_sq_avg - 1.0 / 105.0) < 1e-4, f"<(n_x n_y n_z)^2> mismatch: {nxyz_sq_avg}")
     print(f"  Worst SO(3) orientation: 95% CL Delta_x < {dx_95_worst:.3e} l_P, 5-sigma Delta_x < {dx_5s_worst:.3e} l_P")
     print(f"  Median SO(3) orientation: 95% CL Delta_x < {dx_95_med:.3e} l_P\n")
-    assert dx_95_worst < 3.0e-6 and dx_5s_worst < 8.0e-6
+    check(dx_95_worst < 3.0e-6 and dx_5s_worst < 8.0e-6, f"Unexpected SO(3) bounds: {dx_95_worst}, {dx_5s_worst}")
 
     # 3. Verify Yee-4 S_4 exact 3x3 dynamical matrix: O(k^6) dispersion, zero doublers, O(k^7) birefringence
     print("[3] Exact 3x3 dynamical matrix of local, gauge-invariant Yee-4 S4 photon:")
@@ -256,7 +262,7 @@ def main() -> int:
     ks_test = [0.05, 0.10, 0.20, 0.40]
     for km in ks_test:
         _, ev = yee4_dynamical_matrix(km * n_hat)
-        assert abs(ev[0]) < 1e-14, f"Gauge zero mode broken: {ev[0]}"
+        check(abs(ev[0]) < 1e-14, f"Gauge zero mode broken: {ev[0]}")
         om1 = math.sqrt(max(0.0, float(ev[1])))
         om2 = math.sqrt(max(0.0, float(ev[2])))
         errs_disp.append(abs(0.5 * (om1 + om2) - km) / km)
@@ -267,8 +273,8 @@ def main() -> int:
     order_disp = math.log(errs_disp[1] / errs_disp[0]) / math.log(2.0)
     order_split = math.log(errs_split[1] / errs_split[0]) / math.log(2.0)
     print(f"  Measured scaling exponents: dispersion error ~ k^{order_disp:.2f} (exact 4.00 => n=4), birefringence ~ k^{order_split:.2f} (exact 7.00!)")
-    assert 3.85 < order_disp < 4.15, f"Expected k^4 dispersion scaling, got {order_disp}"
-    assert 6.75 < order_split < 7.25, f"Expected k^7 birefringence scaling, got {order_split}"
+    check(3.85 < order_disp < 4.15, f"Expected k^4 dispersion scaling, got {order_disp}")
+    check(6.75 < order_split < 7.25, f"Expected k^7 birefringence scaling, got {order_split}")
 
     # Check coarse oblique mode k = (2pi/16)(2,1,1)
     _, ev_obl = yee4_dynamical_matrix(k_obl)
@@ -282,7 +288,7 @@ def main() -> int:
     corners = [np.array([a, b, c]) * math.pi for a in (0, 1) for b in (0, 1) for c in (0, 1) if (a, b, c) != (0, 0, 0)]
     min_corner_om = min(math.sqrt(max(0.0, float(yee4_dynamical_matrix(kc)[1][1]))) for kc in corners)
     print(f"  Minimum Yee-4 frequency across all 7 BZ corners (doubler check): {min_corner_om:.6f} (exact 7/3 = {7/3:.6f})")
-    assert abs(min_corner_om - 7.0 / 3.0) < 1e-12
+    check(abs(min_corner_om - 7.0 / 3.0) < 1e-12, f"BZ corner gap mismatch: {min_corner_om}")
 
     print("\nALL PATHWAY A INDEPENDENT VERIFICATIONS PASSED!")
     return 0

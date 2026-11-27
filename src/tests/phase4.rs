@@ -95,8 +95,8 @@ fn t36_aharonov_bohm() {
         let mut acc = vec![0.0f64; 256];
         for _ in 0..900 {
             u.step();
-            for y in 0..256 {
-                acc[y] += u.density_at(200, y as i32, 0) as f64;
+            for (y, slot) in acc.iter_mut().enumerate() {
+                *slot += u.density_at(200, y as i32, 0) as f64;
             }
         }
         let mean = |a: usize, b: usize| acc[a..b].iter().sum::<f64>() / (b - a) as f64;
@@ -368,9 +368,9 @@ fn t43_scalar_landau() {
     let mut peaks: Vec<f64> = spectrum_peaks(&mut u, 0.02).into_iter().filter(|p| *p > 0.5).collect();
     peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert!(peaks.len() >= 3, "picos {peaks:?}");
-    for n in 0..3 {
+    for (n, &peak) in peaks.iter().enumerate().take(3) {
         let e = 0.5 + (n as f64 + 0.5) * qb / ms;
-        assert!((peaks[n] / e - 1.0).abs() < 0.01, "n = {n}: {} frente a {e}", peaks[n]);
+        assert!((peak / e - 1.0).abs() < 0.01, "n = {n}: {peak} frente a {e}");
     }
     let r = (peaks[0] - 0.5) / (peaks[1] - peaks[0]);
     assert!((r - 0.5).abs() < 0.1, "(E₀ − m)/(E₁ − E₀) = {r}");
@@ -582,10 +582,10 @@ fn t107_biot_savart() {
     buf[(y0 as usize) * w + x1 as usize].re = 1e-3;
     buf[(y0 as usize) * w + x2 as usize].re = -1e-3;
     fft.forward(&mut buf);
-    for i in 0..n2 {
+    for (i, slot) in buf.iter_mut().enumerate() {
         let (x, y) = (i % w, i / w);
         let lam = 4.0 - 2.0 * (2.0 * PI * x as f64 / w as f64).cos() - 2.0 * (2.0 * PI * y as f64 / h as f64).cos();
-        buf[i] = if lam > 1e-12 { buf[i] / lam } else { rustfft::num_complex::Complex::new(0.0, 0.0) };
+        *slot = if lam > 1e-12 { *slot / lam } else { rustfft::num_complex::Complex::new(0.0, 0.0) };
     }
     fft.inverse(&mut buf);
     let az = |x: usize, y: usize| buf[(y % h) * w + (x % w)].re;

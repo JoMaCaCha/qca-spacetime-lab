@@ -21,6 +21,9 @@ pub fn tortoise_r(xs: f64, m: f64) -> f64 {
         return 0.0;
     }
     let cc = xs / (2.0 * m) - 1.0;
+    if !cc.is_finite() {
+        return if xs > 0.0 { xs } else { 2.0 * m };
+    }
     if cc < -700.0 {
         return 2.0 * m;
     }
@@ -137,15 +140,19 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         let steps = steps.min(200_000);
-        let om = |x: f64| schwarzschild_omega(x, m);
-        let o0 = om(x_star0 as f64);
+        let o0 = schwarzschild_omega(x_star0 as f64, m);
         if !o0.is_finite() || o0 <= 1e-15 {
             return vec![x_star0 as f64; steps as usize + 1];
         }
+        let inv_o0_2 = 1.0 / (o0 * o0);
+        // Analítica exacta: d(Ω²)/dx* = (2M/r²)(dr/dx*) = (2M/r²)(1 − 2M/r) ⇒ v̇ = −(M/r²)(1 − 2M/r)/Ω₀²
         let acc = |x: f64| {
-            let h = 1e-3;
-            let (a, b) = (om(x + h), om(x - h));
-            -0.5 * (a * a - b * b) / (2.0 * h) / (o0 * o0)
+            let r = tortoise_r(x, m);
+            if !r.is_finite() || r <= 2.0 * m {
+                0.0
+            } else {
+                -(m / (r * r)) * (1.0 - 2.0 * m / r) * inv_o0_2
+            }
         };
         let (mut x, mut v) = (x_star0 as f64, 0.0f64);
         let mut out = Vec::with_capacity(steps as usize + 1);
@@ -185,19 +192,19 @@ impl QuantumSpacetimeUniverse {
         }
         let mut norm = 0.0;
         let mut vals = vec![c(0.0, 0.0); n];
-        for i in 0..n {
+        for (i, val) in vals.iter_mut().enumerate() {
             let dx = min_image((i % self.w) as f64 - x0, self.w as f64);
             let e = (-dx * dx / (2.0 * s * s)).exp();
-            vals[i] = crate::dirac2d::C64::from_polar(e, ky * (i / self.w) as f64);
+            *val = crate::dirac2d::C64::from_polar(e, ky * (i / self.w) as f64);
             norm += e * e;
         }
-        if norm <= 0.0 {
+        if !norm.is_finite() || norm <= 0.0 {
             return;
         }
         let a = 1.0 / norm.sqrt();
-        for i in 0..n {
-            for comp in 0..2 {
-                let v = vals[i] * sp[comp] * a;
+        for (i, &val) in vals.iter().enumerate() {
+            for (comp, &sp_c) in sp.iter().enumerate() {
+                let v = val * sp_c * a;
                 let o = i * stride + 2 * (comp * nco);
                 self.buffer_read[o] += v.re as f32;
                 self.buffer_read[o + 1] += v.im as f32;

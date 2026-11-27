@@ -123,8 +123,8 @@ fn t87_band_projector() {
         let s2 = m4_mul(&s, &s);
         let tr: f64 = (0..4).map(|i| s2[i][i].re).sum::<f64>() / 4.0;
         let mut id = [[crate::spinor::cx(0.0, 0.0); 4]; 4];
-        for i in 0..4 {
-            id[i][i] = crate::spinor::cx(tr, 0.0);
+        for (i, row) in id.iter_mut().enumerate() {
+            row[i] = crate::spinor::cx(tr, 0.0);
         }
         e1 = e1.max(m4_err(&s2, &id));
         if tr < 1e-12 {
@@ -237,8 +237,8 @@ fn t90_quarks3d_gauss_gauge() {
             let mut u = dirac3d(16, 16, 16, 0.2);
             u.set_dirac_colour(nc);
             let ks = [[0.4f32, 0.0, 0.0], [-0.3, 0.3, 0.0], [0.0, -0.2, 0.4]];
-            for c in 0..nc as usize {
-                u.inject_dirac_packet_3d(5.0 + 3.0 * c as f32, 8.0, 8.0 + c as f32, 2.5, ks[c][0], ks[c][1], ks[c][2], 1, c as u32);
+            for (c, k) in ks.iter().enumerate().take(nc as usize) {
+                u.inject_dirac_packet_3d(5.0 + 3.0 * c as f32, 8.0, 8.0 + c as f32, 2.5, k[0], k[1], k[2], 1, c as u32);
             }
             u.set_field_substeps(2);
             u.set_em(2, 0.7, 1.0);
@@ -304,9 +304,9 @@ fn poisson_ex_over(u: &mut U, src: &[f64], rho: &[f64]) -> f64 {
     let n = u.n;
     let tot: f64 = rho.iter().sum();
     let mut acc = 0.0;
-    for i in 0..n {
+    for (i, &r) in rho.iter().enumerate().take(n) {
         let im = u.nb(i, 0, -1);
-        acc += rho[i] * 0.5 * (u.em.e[i] + u.em.e[im]);
+        acc += r * 0.5 * (u.em.e[i] + u.em.e[im]);
     }
     acc / tot
 }
@@ -334,13 +334,13 @@ fn t89_coulomb_3d() {
             let c = aux.wrap_cell(xq as i32, yc as i32, yc as i32);
             let (cx_, cy_, cz_) = aux.coords(c);
             let mut tot = 0.0;
-            for i in 0..aux.n {
+            for (i, slot) in src.iter_mut().enumerate() {
                 let (x, y, z) = aux.coords(i);
                 let dx = crate::util::min_image(x as f64 - cx_ as f64, 80.0);
                 let dy = crate::util::min_image(y as f64 - cy_ as f64, 80.0);
                 let dz = crate::util::min_image(z as f64 - cz_ as f64, 80.0);
-                src[i] = (-(dx * dx + dy * dy + dz * dz) / 8.0).exp();
-                tot += src[i];
+                *slot = (-(dx * dx + dy * dy + dz * dz) / 8.0).exp();
+                tot += *slot;
             }
             for v in src.iter_mut() {
                 *v *= 5.0 / tot;
@@ -746,8 +746,8 @@ fn t99_complex_mass() {
         }
         let mm = m4_mul(&m, &m4_dag(&m));
         let mut id = [[cx(0.0, 0.0); 4]; 4];
-        for i in 0..4 {
-            id[i][i] = cx(1.0, 0.0);
+        for (i, row) in id.iter_mut().enumerate() {
+            row[i] = cx(1.0, 0.0);
         }
         unit = unit.max(m4_err(&mm, &id));
     }

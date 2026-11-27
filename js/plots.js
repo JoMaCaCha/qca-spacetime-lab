@@ -1,0 +1,269 @@
+// Canvas plotting utilities with zero-size, empty-array, and non-finite guards.
+
+import { fmt } from './utils.js';
+import { tr } from './i18n.js';
+
+export function drawAxes(ctx, x0, y0, w, h, title) {
+  const dpr = window.devicePixelRatio || 1;
+  ctx.strokeStyle = '#2a3240';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0, y0, w, h);
+  ctx.fillStyle = '#8b95a7';
+  ctx.fillText(title, x0 + 6 * dpr, y0 + 14 * dpr);
+}
+
+export function drawPlot(c, plot) {
+  if (!c || !plot) return;
+  const r = c.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(100, Math.round(r.width * dpr));
+  const ch = Math.max(1, Math.round(r.height * dpr));
+  if (c.width !== cw || c.height !== ch) {
+    c.width = cw;
+    c.height = ch;
+  }
+  const ctx = c.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.font = `${10 * dpr}px system-ui`;
+
+  if (plot.heatmap) {
+    const hm = plot.heatmap;
+    const N = hm.n;
+    if (!Number.isInteger(N) || N <= 0 || !hm.data || hm.data.length < N * N) return;
+    const pad = 26 * dpr;
+    const S = Math.min(c.width - pad - 54 * dpr, c.height - pad - 12 * dpr);
+    if (!(S > 0)) return;
+    const ox = pad;
+    const oy = 8 * dpr;
+    let vmax = 0;
+    for (let i = 0; i < N * N; i++) {
+      const val = Math.abs(hm.data[i]);
+      if (Number.isFinite(val) && val > vmax) vmax = val;
+    }
+    if (!(vmax > 0)) vmax = 1;
+    const cellW = S / N;
+    const cellH = S / N;
+    for (let iy = 0; iy < N; iy++) {
+      for (let ix = 0; ix < N; ix++) {
+        const raw = hm.data[iy * N + ix];
+        const v = Number.isFinite(raw) ? raw / vmax : 0;
+        let R;
+        let G;
+        let B;
+        if (v < 0) {
+          const t = Math.min(1, -v);
+          R = Math.round(18 * (1 - t) + 45 * t);
+          G = Math.round(22 * (1 - t) + 140 * t);
+          B = Math.round(30 * (1 - t) + 255 * t);
+        } else {
+          const t = Math.min(1, v);
+          R = Math.round(18 * (1 - t) + 245 * t);
+          G = Math.round(22 * (1 - t) + 125 * t);
+          B = Math.round(30 * (1 - t) + 55 * t);
+        }
+        ctx.fillStyle = `rgb(${R},${G},${B})`;
+        ctx.fillRect(ox + ix * cellW, oy + (N - 1 - iy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
+      }
+    }
+    ctx.strokeStyle = '#2a3240';
+    ctx.strokeRect(ox, oy, S, S);
+    ctx.fillStyle = '#8b95a7';
+    ctx.fillText(plot.xlabel || 'q', ox + S - 24 * dpr, oy + S + 14 * dpr);
+    ctx.fillText(plot.ylabel || 'p', ox + 4, oy + 12 * dpr);
+    if (hm.lim) {
+      ctx.fillText(fmt(hm.lim, 1), 2, oy + 10 * dpr);
+      ctx.fillText(fmt(-hm.lim, 1), 2, oy + S);
+    }
+    const bx = ox + S + 10 * dpr;
+    ctx.fillStyle = '#f57d37';
+    ctx.fillText(`+W (${fmt(vmax, 3)})`, bx, oy + 14 * dpr);
+    ctx.fillStyle = '#2d8cff';
+    ctx.fillText(`−W (mín ${fmt(hm.wmin ?? -vmax, 3)})`, bx, oy + 30 * dpr);
+    if (hm.caption) {
+      ctx.fillStyle = '#8b95a7';
+      ctx.fillText(hm.caption, bx, oy + 48 * dpr);
+    }
+    return;
+  }
+
+  const series = Array.isArray(plot.series) ? plot.series : [];
+  const pad = 26 * dpr;
+  const W = Math.max(1, c.width - pad - 8);
+  const H = Math.max(1, c.height - pad - 8);
+  let xmin = Infinity;
+  let xmax = -Infinity;
+  let ymin = Infinity;
+  let ymax = -Infinity;
+  for (const s of series) {
+    if (!s || !s.x || !s.y) continue;
+    const len = Math.min(s.x.length, s.y.length);
+    for (let i = 0; i < len; i++) {
+      if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) continue;
+      if (s.x[i] < xmin) xmin = s.x[i];
+      if (s.x[i] > xmax) xmax = s.x[i];
+      if (s.y[i] < ymin) ymin = s.y[i];
+      if (s.y[i] > ymax) ymax = s.y[i];
+    }
+  }
+  ctx.strokeStyle = '#2a3240';
+  ctx.strokeRect(pad, 8, W, H);
+  if (!Number.isFinite(xmin) || !Number.isFinite(ymin)) {
+    ctx.fillStyle = '#8b95a7';
+    ctx.fillText(plot.xlabel || '', pad + W - 120 * dpr, c.height - 4);
+    ctx.fillText(plot.ylabel || '', pad + 4, 20 * dpr);
+    return;
+  }
+  if (!(xmax > xmin)) xmax = xmin + 1;
+  if (!(ymax > ymin)) ymax = ymin + 1;
+  const yr = ymax - ymin;
+  ymin -= 0.05 * yr;
+  ymax += 0.05 * yr;
+  const X = (x) => pad + (x - xmin) / (xmax - xmin) * W;
+  const Y = (y) => 8 + H - (y - ymin) / (ymax - ymin) * H;
+
+  for (const s of series) {
+    if (!s || !s.x || !s.y) continue;
+    const len = Math.min(s.x.length, s.y.length);
+    ctx.strokeStyle = s.color || '#6cb6ff';
+    ctx.fillStyle = s.color || '#6cb6ff';
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.setLineDash(s.dash ? [4 * dpr, 3 * dpr] : []);
+    if (s.points) {
+      for (let i = 0; i < len; i++) {
+        if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) continue;
+        ctx.fillRect(X(s.x[i]) - 2, Y(s.y[i]) - 2, 4, 4);
+      }
+    } else {
+      ctx.beginPath();
+      let st = false;
+      for (let i = 0; i < len; i++) {
+        if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) continue;
+        if (st) ctx.lineTo(X(s.x[i]), Y(s.y[i]));
+        else {
+          ctx.moveTo(X(s.x[i]), Y(s.y[i]));
+          st = true;
+        }
+      }
+      ctx.stroke();
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#8b95a7';
+  ctx.fillText(plot.xlabel || '', pad + W - 120 * dpr, c.height - 4);
+  ctx.fillText(plot.ylabel || '', pad + 4, 20 * dpr);
+  ctx.fillText(fmt(ymax, 3), 2, 14 * dpr);
+  ctx.fillText(fmt(ymin, 3), 2, 8 + H);
+  series.forEach((s, i) => {
+    if (!s || !s.label) return;
+    ctx.fillStyle = s.color || '#6cb6ff';
+    ctx.fillText(s.label, pad + 8, 30 * dpr + i * 12 * dpr);
+  });
+}
+
+export function drawHistogram(c, sol) {
+  if (!c) return;
+  const r = c.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cw = Math.max(100, Math.round(r.width * dpr));
+  const ch = Math.max(1, Math.round(r.height * dpr));
+  if (c.width !== cw || c.height !== ch) {
+    c.width = cw;
+    c.height = ch;
+  }
+  const ctx = c.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.font = `${10 * dpr}px system-ui`;
+  ctx.fillStyle = '#8b95a7';
+  ctx.fillText(tr('hist_title'), 6, 12 * dpr);
+  if (!sol || !sol.length) return;
+  const Ns = sol.map((s) => s.N).filter((n) => Number.isFinite(n) && n >= 0);
+  if (!Ns.length) return;
+  const rawMax = Math.max(...Ns);
+  if (!(rawMax > 0)) return;
+  const nmax = rawMax * 1.05;
+  const B = 24;
+  const bins = new Array(B).fill(0);
+  for (const N of Ns) {
+    bins[Math.min(B - 1, Math.max(0, Math.floor(N / nmax * B)))]++;
+  }
+  const bmax = Math.max(...bins);
+  if (!(bmax > 0)) return;
+  const bw = (c.width - 12) / B;
+  const hh = Math.max(1, c.height - 30 * dpr);
+  ctx.fillStyle = '#6cb6ff';
+  bins.forEach((b, i) => {
+    const h = b / bmax * hh;
+    ctx.fillRect(6 + i * bw, c.height - 14 * dpr - h, Math.max(1, bw - 2), h);
+  });
+  ctx.fillStyle = '#8b95a7';
+  ctx.fillText('0', 6, c.height - 2);
+  ctx.fillText(nmax.toFixed(0), c.width - 40 * dpr, c.height - 2);
+}
+
+/** Right diagnostic panel: autocorrelation spectrum S(ω) for Dirac/Weyl. */
+export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
+  const dpr = window.devicePixelRatio || 1;
+  drawAxes(dctx, x1, y0, w, h, tr('diag_autospec_title'));
+  if (!sp || sp.length < 2) return;
+  let lmin = Infinity;
+  let lmax = -Infinity;
+  const pts = [];
+  for (let i = 0; i + 1 < sp.length; i += 2) {
+    const om = sp[i];
+    const s = sp[i + 1];
+    if (!Number.isFinite(om) || Math.abs(om) > 1 || !(s > 0)) continue;
+    const l = Math.log10(s);
+    if (!Number.isFinite(l)) continue;
+    pts.push([om, l]);
+    if (l < lmin) lmin = l;
+    if (l > lmax) lmax = l;
+  }
+  if (!pts.length || !Number.isFinite(lmin) || !Number.isFinite(lmax)) return;
+  lmin = Math.max(lmin, lmax - 8);
+  const span = lmax > lmin ? (lmax - lmin) : 1;
+  dctx.strokeStyle = '#d2a8ff';
+  dctx.lineWidth = 1 * dpr;
+  dctx.beginPath();
+  let st = false;
+  for (const [om, l] of pts) {
+    const x = x1 + (om + 1) / 2 * w;
+    const y = y0 + h - (Math.max(l, lmin) - lmin) / span * Math.max(1, h - 20 * dpr);
+    if (st) dctx.lineTo(x, y);
+    else {
+      dctx.moveTo(x, y);
+      st = true;
+    }
+  }
+  dctx.stroke();
+  dctx.strokeStyle = '#555';
+  dctx.beginPath();
+  dctx.moveTo(x1 + w / 2, y0 + 18 * dpr);
+  dctx.lineTo(x1 + w / 2, y0 + h);
+  dctx.stroke();
+  dctx.fillStyle = '#8b95a7';
+  dctx.fillText(tr('diag_autospec_foot'), x1 + 6, y0 + h - 4 * dpr);
+}
+
+/** n vs ω/T with Fermi–Dirac curve at T = 1/(2π). */
+export function unruhPlot(cv, sets) {
+  const xs = [];
+  for (let x = -8; x <= 8; x += 0.1) xs.push(x);
+  const series = [
+    { x: xs, y: xs.map((x) => 1 / (Math.exp(x) + 1)), label: 'Fermi–Dirac, T = 1/2π', color: '#8b95a7', dash: true },
+  ];
+  const cols = ['#6cb6ff', '#f0883e', '#c3e88d'];
+  sets.forEach((s, j) => {
+    series.push({
+      x: s.pts.map((p) => p.x),
+      y: s.pts.map((p) => p.n),
+      points: true,
+      label: s.label,
+      color: cols[j % 3],
+    });
+  });
+  drawPlot(cv, { xlabel: 'ω/T del generador', ylabel: 'ocupación n', series });
+}

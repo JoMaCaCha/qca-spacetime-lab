@@ -15,8 +15,8 @@ Security fixes are applied to the latest release on the `main` branch:
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` (latest) | Yes |
-| `< 1.0.0` | No |
+| `1.1.x` (latest) | Yes |
+| `< 1.1.0` | No |
 
 ## Reporting a Vulnerability
 

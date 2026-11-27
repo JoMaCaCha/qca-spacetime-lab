@@ -194,9 +194,18 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
                     break;
                 }
                 let kk = col + 2 - rr;
-                amat[rr][kk] = amat[rr][kk] - m * amat[r][2 + c];
+                let a_rc = amat[r][2 + c];
+                amat[rr][kk] -= m * a_rc;
             }
         }
+    }
+    let mut inv_piv = vec![C::new(0.0, 0.0); dim];
+    for (r, slot) in inv_piv.iter_mut().enumerate() {
+        let piv = amat[r][2];
+        if !piv.re.is_finite() || !piv.im.is_finite() || piv.norm_sqr() < 1e-30 {
+            return 0.0;
+        }
+        *slot = C::new(1.0, 0.0) / piv;
     }
     let mut psi: Vec<C> = (0..dim)
         .map(|i| {
@@ -209,7 +218,7 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
     let mut acc = 0.0f64;
     let mut last_ratio = C::new(1.0, 0.0);
     for s in 1..=steps {
-        for r in 0..dim {
+        for (r, dst) in rhs.iter_mut().enumerate() {
             let mut v = C::new(0.0, 0.0);
             for k in 0..5 {
                 let col = r as isize + k as isize - 2;
@@ -217,7 +226,7 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
                     v += bmat[r][k] * psi[col as usize];
                 }
             }
-            rhs[r] = v;
+            *dst = v;
         }
         // sustitución hacia delante y hacia atrás
         for r in 0..dim {
@@ -236,11 +245,7 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
                     v -= amat[r][2 + c] * rhs[r + c];
                 }
             }
-            let piv = amat[r][2];
-            if piv.norm_sqr() < 1e-30 {
-                return 0.0;
-            }
-            rhs[r] = v / piv;
+            rhs[r] = v * inv_piv[r];
         }
         if s == steps {
             let num: C = psi.iter().zip(&rhs).map(|(a, b)| a.conj() * b).sum();
@@ -250,7 +255,7 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
             }
         }
         std::mem::swap(&mut psi, &mut rhs);
-        if s % 10 == 0 {
+        if s.is_multiple_of(10) {
             let nn: f64 = psi.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
             if !nn.is_finite() || nn <= 1e-30 {
                 return 0.0;
@@ -323,7 +328,7 @@ fn table_at(h: f64, tab: &[f64], r: f64) -> f64 {
     }
     let i = x.floor() as usize;
     if i + 1 >= tab.len() {
-        return *tab.last().unwrap();
+        return tab.last().copied().unwrap_or(1.0);
     }
     let t = x - i as f64;
     tab[i] * (1.0 - t) + tab[i + 1] * t
@@ -343,30 +348,41 @@ impl QuantumSpacetimeUniverse {
     /// Multiplica la fase del campo por el perfil F_|q|(r/ξ) del vórtice libre y e^{iqθ} (θ con las
     /// imágenes periódicas): la versión del escenario 10 de `imprint_vortex`, para |q| ≤ 4.
     pub(crate) fn imprint_vortex_radial(&mut self, x: f64, y: f64, q: i32) {
+        if q == 0 {
+            return;
+        }
         let xi = self.analog_xi();
         let (h, tab) = free_vortex_profile(q.unsigned_abs(), self.e_max as f64);
         let (w, hh) = (self.w as f64, self.h as f64);
         let stride = self.stride();
-        let nc = self.nc;
-        for i in 0..self.n {
-            let (cx, cy, _) = self.coords(i);
-            let (px, py) = (cx as f64, cy as f64);
-            let mut th = 0.0f64;
-            for jy in -4..=4 {
-                for ix in -4..=4 {
-                    th += (py - y - jy as f64 * hh).atan2(px - x - ix as f64 * w);
-                }
-            }
-            let dx = min_image(px - x, w);
+        let namp = self.namp();
+        // Calcula el plano 2D de fase periódica (81 imágenes) y perfil radial una sola vez y reutiliza en z.
+        for cy in 0..self.h {
+            let py = cy as f64;
             let dy = min_image(py - y, hh);
-            let r = (dx * dx + dy * dy).sqrt();
-            let prof = table_at(h, &tab, r / xi);
-            let (c, s) = ((q as f64 * th).cos() * prof, (q as f64 * th).sin() * prof);
-            for k in 0..nc {
-                let re = self.buffer_read[i * stride + 2 * k] as f64;
-                let im = self.buffer_read[i * stride + 2 * k + 1] as f64;
-                self.buffer_read[i * stride + 2 * k] = (re * c - im * s) as f32;
-                self.buffer_read[i * stride + 2 * k + 1] = (re * s + im * c) as f32;
+            for cx in 0..self.w {
+                let px = cx as f64;
+                let mut th = 0.0f64;
+                for jy in -4..=4 {
+                    let yj = py - y - jy as f64 * hh;
+                    for ix in -4..=4 {
+                        th += yj.atan2(px - x - ix as f64 * w);
+                    }
+                }
+                let dx = min_image(px - x, w);
+                let r = (dx * dx + dy * dy).sqrt();
+                let prof = table_at(h, &tab, r / xi);
+                let (sn, cs) = (q as f64 * th).sin_cos();
+                let (c, s) = (cs * prof, sn * prof);
+                for cz in 0..self.d {
+                    let i = self.idx(cx, cy, cz);
+                    for k in 0..namp {
+                        let re = self.buffer_read[i * stride + 2 * k] as f64;
+                        let im = self.buffer_read[i * stride + 2 * k + 1] as f64;
+                        self.buffer_read[i * stride + 2 * k] = (re * c - im * s) as f32;
+                        self.buffer_read[i * stride + 2 * k + 1] = (re * s + im * c) as f32;
+                    }
+                }
             }
         }
     }
@@ -440,12 +456,14 @@ impl QuantumSpacetimeUniverse {
         let xi = self.analog_xi().max(1e-3);
         let (h, tab) = wall_profile((rad / xi).clamp(1.0, 200.0), self.e_max as f64);
         let stride = self.stride();
+        let mut wrote_wall = false;
         for i in 0..self.n {
             let (x, y, _) = self.coords(i);
             let (dx, dy) = (x as f64 - cx, y as f64 - cy);
             let r = (dx * dx + dy * dy).sqrt();
             if r >= rad {
                 self.wall[i] = 1;
+                wrote_wall = true;
                 for k in 0..stride {
                     self.buffer_read[i * stride + k] = 0.0;
                 }
@@ -456,7 +474,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.has_walls = true;
+        if wrote_wall {
+            self.has_walls = true;
+        }
         self.an.disk = Some((cx, cy, rad));
     }
 
@@ -525,15 +545,17 @@ impl QuantumSpacetimeUniverse {
     /// circulaciones opuestas, las dos costuras casi se cancelan. Con la imagen mínima la costura de un
     /// anillo (un salto de ~1,6 rad) quedaría junto al otro y nuclearía lazos espurios.
     pub fn imprint_vortex_ring(&mut self, x: f32, y: f32, z: f32, radius: f32, sign: i32) {
-        if self.dim != 3 || !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || radius <= 0.0 {
-            self.set_message("Los anillos de vórtice necesitan una malla 3D.");
+        if self.dim != 3 || sign == 0 || !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || radius <= 0.0 {
+            if self.dim != 3 {
+                self.set_message("Los anillos de vórtice necesitan una malla 3D.");
+            }
             return;
         }
         let xi = self.analog_xi();
         let sg = if sign < 0 { -1.0 } else { 1.0 };
         let rr = radius as f64;
         let stride = self.stride();
-        let nc = self.nc;
+        let namp = self.namp();
         for i in 0..self.n {
             let (cx, cy, cz) = self.coords(i);
             let dx = cx as f64 - x as f64;
@@ -543,8 +565,9 @@ impl QuantumSpacetimeUniverse {
             let ph = sg * (dz.atan2(rho - rr) - dz.atan2(rho + rr));
             let dd = ((rho - rr).powi(2) + dz * dz).sqrt();
             let amp = dd / (dd * dd + xi * xi).sqrt();
-            let (c, s) = (ph.cos() * amp, ph.sin() * amp);
-            for k in 0..nc {
+            let (sn, cs) = ph.sin_cos();
+            let (c, s) = (cs * amp, sn * amp);
+            for k in 0..namp {
                 let re = self.buffer_read[i * stride + 2 * k] as f64;
                 let im = self.buffer_read[i * stride + 2 * k + 1] as f64;
                 self.buffer_read[i * stride + 2 * k] = (re * c - im * s) as f32;
@@ -653,10 +676,14 @@ impl QuantumSpacetimeUniverse {
         }
         let mut comps: Vec<(u32, usize)> = sizes.into_iter().collect();
         comps.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let rank = |r: u32| comps.iter().position(|c| c.0 == r).unwrap_or(usize::MAX);
+        let rank_map: std::collections::HashMap<u32, usize> = comps
+            .iter()
+            .enumerate()
+            .map(|(idx, &(r, _))| (r, idx))
+            .collect();
         self.an.line_pts.clear();
         for (i, p) in pts.iter().enumerate() {
-            let k = rank(roots[i]);
+            let k = rank_map.get(&roots[i]).copied().unwrap_or(usize::MAX);
             self.an.line_pts.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32, k.min(255) as f32]);
         }
         let outside: usize = comps.iter().skip(2).map(|c| c.1).sum();
@@ -664,15 +691,84 @@ impl QuantumSpacetimeUniverse {
             0.0
         } else {
             let (ra, rb) = (comps[0].0, comps[1].0);
-            let a: Vec<&[f64; 3]> = pts.iter().zip(&roots).filter(|(_, &r)| r == ra).map(|(p, _)| p).collect();
-            let b: Vec<&[f64; 3]> = pts.iter().zip(&roots).filter(|(_, &r)| r == rb).map(|(p, _)| p).collect();
+            let (wf, hf, df) = (w as f64, h as f64, d as f64);
+            let bs = 4usize;
+            struct Bucket {
+                center: [f64; 3],
+                half: [f64; 3],
+                pts: Vec<[f64; 3]>,
+            }
+            let build_buckets = |target: u32| -> Vec<Bucket> {
+                let mut map: std::collections::HashMap<(usize, usize, usize), Vec<[f64; 3]>> = std::collections::HashMap::new();
+                for (&p, &r) in pts.iter().zip(&roots) {
+                    if r != target {
+                        continue;
+                    }
+                    let px = p[0].rem_euclid(wf);
+                    let py = p[1].rem_euclid(hf);
+                    let pz = p[2].rem_euclid(df);
+                    let key = ((px as usize) / bs, (py as usize) / bs, (pz as usize) / bs);
+                    map.entry(key).or_default().push([px, py, pz]);
+                }
+                map.into_values()
+                    .map(|bpts| {
+                        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                        for &p in &bpts {
+                            for c in 0..3 {
+                                lo[c] = lo[c].min(p[c]);
+                                hi[c] = hi[c].max(p[c]);
+                            }
+                        }
+                        let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+                        let half = [0.5 * (hi[0] - lo[0]), 0.5 * (hi[1] - lo[1]), 0.5 * (hi[2] - lo[2])];
+                        Bucket { center, half, pts: bpts }
+                    })
+                    .collect()
+            };
+            let ba = build_buckets(ra);
+            let bb = build_buckets(rb);
             let mut best = f64::INFINITY;
-            for p in &a {
-                for q in &b {
-                    let dx = min_image(p[0] - q[0], w as f64);
-                    let dy = min_image(p[1] - q[1], h as f64);
-                    let dz = min_image(p[2] - q[2], d as f64);
-                    best = best.min(dx * dx + dy * dy + dz * dz);
+            if !ba.is_empty() && !bb.is_empty() {
+                let (mut b0, mut c0) = (0usize, 0usize);
+                let mut best_c = f64::INFINITY;
+                for (ia, a_b) in ba.iter().enumerate() {
+                    for (ib, b_b) in bb.iter().enumerate() {
+                        let dx = min_image(a_b.center[0] - b_b.center[0], wf);
+                        let dy = min_image(a_b.center[1] - b_b.center[1], hf);
+                        let dz = min_image(a_b.center[2] - b_b.center[2], df);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < best_c {
+                            best_c = d2;
+                            b0 = ia;
+                            c0 = ib;
+                        }
+                    }
+                }
+                for p in &ba[b0].pts {
+                    for q in &bb[c0].pts {
+                        let dx = min_image(p[0] - q[0], wf);
+                        let dy = min_image(p[1] - q[1], hf);
+                        let dz = min_image(p[2] - q[2], df);
+                        best = best.min(dx * dx + dy * dy + dz * dz);
+                    }
+                }
+                for a_b in &ba {
+                    for b_b in &bb {
+                        let lx = (min_image(a_b.center[0] - b_b.center[0], wf).abs() - (a_b.half[0] + b_b.half[0])).max(0.0);
+                        let ly = (min_image(a_b.center[1] - b_b.center[1], hf).abs() - (a_b.half[1] + b_b.half[1])).max(0.0);
+                        let lz = (min_image(a_b.center[2] - b_b.center[2], df).abs() - (a_b.half[2] + b_b.half[2])).max(0.0);
+                        if lx * lx + ly * ly + lz * lz >= best {
+                            continue;
+                        }
+                        for p in &a_b.pts {
+                            for q in &b_b.pts {
+                                let dx = min_image(p[0] - q[0], wf);
+                                let dy = min_image(p[1] - q[1], hf);
+                                let dz = min_image(p[2] - q[2], df);
+                                best = best.min(dx * dx + dy * dy + dz * dz);
+                            }
+                        }
+                    }
                 }
             }
             best.sqrt()

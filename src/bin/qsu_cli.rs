@@ -3,14 +3,20 @@
 //! abiertos de frontera (§8), sin las limitaciones de memoria y tiempo de un navegador.
 //!
 //! Uso:
-//!   cargo run --release --bin qsu_cli -- [--help|all|phase15|phase16|phase17|phase18|phase19|phase20|pub-checks|via-a|via-b|via-c|via-a-chiral|via-b-fss|via-c-scaling|via-a-yee4|via-b-wl|via-b-multiseed|via-c-tdvp|via-c-chi-conv|schwinger|collins|causal-set|scan-3d|floquet-map|fermion-lv|dmrg|causal-mc|su2-4d|spin2|noncubic|kaplan-sen|study1|study2|study3]
+//!   cargo run --release --bin qsu_cli -- [--help | [tarea] [--resume]]
 
-use qca_spacetime_lab::research_io::write_research_file;
+use qca_spacetime_lab::research_io::{escape_json_str, format_json_exp, format_json_f64, write_research_file};
+use qca_spacetime_lab::via_a_qca4::{
+    run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_realspace_n4_qca,
+};
 use qca_spacetime_lab::via_b_causal_pt::{
-    run_parallel_tempering_2d, run_via_b_fss_suite, run_via_b_large_nf_point, run_via_b_matter_mass_nf_sweep,
+    run_parallel_tempering_2d, run_via_b_fss_suite_ex, run_via_b_large_nf_point, run_via_b_matter_mass_nf_sweep,
     run_via_b_wang_landau_2d, VIA_B_BETAS,
 };
-use qca_spacetime_lab::via_c_schwinger2f::run_via_c_chi_convergence;
+use qca_spacetime_lab::via_c_schwinger2f::{
+    run_via_c_chi_convergence, run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz,
+    run_via_c_tdvp_and_bkt_diagram,
+};
 use qca_spacetime_lab::QuantumSpacetimeUniverse;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -54,7 +60,11 @@ const VALID_TASKS: &[&str] = &[
 ];
 
 fn print_usage() {
-    println!("Uso: qsu_cli [tarea]");
+    println!("Uso: qsu_cli [tarea] [--resume]");
+    println!("Opciones:");
+    println!("  --help, -h   Muestra esta ayuda.");
+    println!("  --resume     Reanuda checkpoints previos en tareas FSS (all, phase19, via-b-fss).");
+    println!("               Por defecto las corridas son frescas y deterministas (resume=false).");
     println!("Tareas disponibles:");
     println!("  {}", VALID_TASKS.join(" | "));
 }
@@ -66,57 +76,113 @@ fn save_research_or_fail(rel_path: &str, content: &str, had_io_err: &mut bool) {
     }
 }
 
+fn get_univ(slot: &mut Option<QuantumSpacetimeUniverse>) -> &mut QuantumSpacetimeUniverse {
+    slot.get_or_insert_with(|| QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0))
+}
+
 /// Ejecuta `f` sobre todos los elementos de `items` usando como máximo `available_parallelism()` hilos
-/// del sistema operativo, preservando el orden original de salida.
-fn run_bounded_parallel<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
+/// del sistema operativo, preservando el orden original de salida sin `.unwrap()`.
+fn run_bounded_parallel<T, R, F>(items: &[T], f: F) -> Vec<R>
 where
-    T: Send + Sync,
+    T: Sync,
     R: Send,
-    F: Fn(usize, &T) -> R + Send + Sync,
+    F: Fn(usize, &T) -> R + Sync,
 {
     let n = items.len();
     if n == 0 {
         return Vec::new();
     }
     let n_threads = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4)
-        .min(n);
+        .map_or(4, |p| p.get())
+        .min(n)
+        .max(1);
     let next = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
         for _ in 0..n_threads {
-            let items_ref = &items;
             let f_ref = &f;
             let next_ref = &next;
             let res_ref = &results;
             sc.spawn(move || loop {
                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= items_ref.len() {
+                if idx >= items.len() {
                     break;
                 }
-                let val = f_ref(idx, &items_ref[idx]);
-                *res_ref[idx].lock().unwrap() = Some(val);
+                let val = f_ref(idx, &items[idx]);
+                if let Ok(mut guard) = res_ref[idx].lock() {
+                    *guard = Some(val);
+                }
             });
         }
     });
-    results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    results
+        .into_iter()
+        .filter_map(|m| m.into_inner().ok().flatten())
+        .collect()
 }
 
 fn main() {
-    let task = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
-    if task == "--help" || task == "-h" || task == "help" {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut task_arg: Option<String> = None;
+    let mut resume = false;
+    let mut show_help = false;
+
+    for arg in &raw_args {
+        match arg.as_str() {
+            "--help" | "-h" | "help" => {
+                show_help = true;
+            }
+            "--resume" => {
+                if resume {
+                    eprintln!("Error: opción '--resume' repetida.");
+                    eprintln!("Uso: qsu_cli [tarea] [--resume]");
+                    std::process::exit(2);
+                }
+                resume = true;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("Error: opción desconocida {:?}.", s);
+                eprintln!("Uso: qsu_cli [tarea] [--resume]");
+                eprintln!("Usa --help para listar las tareas válidas.");
+                std::process::exit(2);
+            }
+            s => {
+                if task_arg.is_some() {
+                    eprintln!("Error: argumento extra inesperado {:?} (solo se acepta una tarea).", s);
+                    eprintln!("Uso: qsu_cli [tarea] [--resume]");
+                    std::process::exit(2);
+                }
+                task_arg = Some(s.to_string());
+            }
+        }
+    }
+
+    if show_help {
+        if raw_args.len() > 1 {
+            eprintln!("Error: argumentos extra inesperados junto a --help.");
+            eprintln!("Uso: qsu_cli [--help | [tarea] [--resume]]");
+            std::process::exit(2);
+        }
         print_usage();
         return;
     }
+
+    let task = task_arg.unwrap_or_else(|| "all".to_string());
     if !VALID_TASKS.contains(&task.as_str()) {
         eprintln!("Error: tarea desconocida {:?}.", task);
         eprintln!("Usa --help para listar las tareas válidas ({}).", VALID_TASKS.join(", "));
         std::process::exit(2);
     }
+    if resume && !matches!(task.as_str(), "all" | "phase19" | "via-b-fss") {
+        eprintln!(
+            "Error: la bandera '--resume' solo aplica a tareas con checkpoints (all, phase19, via-b-fss), no a {:?}.",
+            task
+        );
+        std::process::exit(2);
+    }
 
     let mut had_io_err = false;
-    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let mut univ_slot: Option<QuantumSpacetimeUniverse> = None;
     let run_all = task == "all";
     let run_p15 = run_all || task == "phase15";
     let run_p16 = run_all || task == "phase16";
@@ -128,14 +194,14 @@ fn main() {
     if run_p15 || task == "schwinger" {
         let t0 = Instant::now();
         println!("=== 1. QFT 1+1D muchos cuerpos (MPS + MPO flujo eléctrico exacto): Modelo de Schwinger ===");
+        let u = get_univ(&mut univ_slot);
         let conf = u.mps_schwinger_confinement(12, 0.5, 0.6, 0.5, 16);
         println!(
             "  Confinamiento (L=12, m=0,6, J=0,5): E0={:.4}, V(2)={:.4}, V(4)={:.4}, V(6)={:.4}, S_vN(0)={:.4}, S_vN(4)={:.4}, E_centro(4)={:.4}",
             conf[0], conf[1], conf[2], conf[3], conf[4], conf[5], conf[6]
         );
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
-        let sb = u2.open_quantum_out_slice();
+        let _ = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
+        let sb = u.open_quantum_out_slice();
         println!(
             "  Rotura cuántica de cuerda (L=12, d=6, m=0,15, J=0,9): E_c {:.3} → mín {:.3} → fin {:.3}; S_vN máx={:.4} ({:.2} s)",
             sb[0], sb[1], sb[2], sb[3], t0.elapsed().as_secs_f64()
@@ -145,6 +211,7 @@ fn main() {
     if run_p15 || task == "collins" {
         let t0 = Instant::now();
         println!("=== 2. Violación de Lorentz radiativa a un lazo (Collins et al., 2004) + MPS interactuante ===");
+        let u = get_univ(&mut univ_slot);
         let lv = u.collins_one_loop_lv(0.25, 1.2, 0.5, 1.0);
         println!(
             "  Un lazo Yukawa 1+1D: δc²_cont(Λ=120)={:.3e}, δc²_red(r=1)={:.4e}, δc²_red(r=0)={:.4e}, Δc_especies={:.4e}",
@@ -161,15 +228,15 @@ fn main() {
     if run_p15 || task == "causal-set" {
         let t0 = Instant::now();
         println!("=== 3. Espacio-tiempo discreto covariante (Conjuntos Causales + Grafo Dinámico) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.causal_set_lorentz_test(200, 0.8, 24, 7);
-        let cs = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.causal_set_lorentz_test(200, 0.8, 24, 7);
+        let cs = u.open_quantum_out_slice();
         println!(
             "  Conjunto causal (N=200, boost η=0,8): d_MM={:.4} (exacto 2), Δenlaces={:.0}, grado_medio={:.2}, □_BD reposo={:.3} / boost={:.3} (exacto 2,0), distorsión cúbica={:.2}×",
             cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]
         );
-        let _ = u2.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
-        let dg = u2.open_quantum_out_slice();
+        let _ = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
+        let dg = u.open_quantum_out_slice();
         println!(
             "  Grafo dinámico: x_plano={:.2}, x_curvo={:.2}, retraso_Shapiro={:.2} celdas, c_centro={:.3} vs c_plano={:.3}, err_norma={:.2e} ({:.2} s)",
             dg[0], dg[1], dg[2], dg[4], dg[3], dg[5], t0.elapsed().as_secs_f64()
@@ -179,7 +246,7 @@ fn main() {
     if run_p15 || task == "scan-3d" {
         let t0 = Instant::now();
         println!("=== 4. Búsqueda multihilo de caminatas 3D de tipo luz sin dobladores (§8.6) ===");
-        let sr = u.search_3d_lightlike_doublers(24);
+        let sr = get_univ(&mut univ_slot).search_3d_lightlike_doublers(24);
         println!(
             "  Weyl θ=0 hueco={:.4}; Gupta–Short simétrico (0,4) hueco={:.4}; mejor barrido 3D hueco={:.4} en θ=({:.2},{:.2},{:.2}), c={:.3} ({:.2} s)",
             sr[5], sr[6], sr[0], sr[1], sr[2], sr[3], sr[4], t0.elapsed().as_secs_f64()
@@ -189,7 +256,7 @@ fn main() {
     if run_p15 || task == "floquet-map" {
         let t0 = Instant::now();
         println!("=== 5. Aprendizaje del mapa discreto multicomponente de Floquet (§8.10) ===");
-        let fm = u.discover_discrete_floquet_map(0.5, -0.05, 0.5, 1);
+        let fm = get_univ(&mut univ_slot).discover_discrete_floquet_map(0.5, -0.05, 0.5, 1);
         println!(
             "  Mapa aprendido: tasa={:.4e} (exacta {:.4e}, razón {:.4}) en q={:.3} (exacto {:.3}); err_moneda={:.2e}; EDP continua={:.1} ({:.2} s)",
             fm[0], fm[1], fm[0] / fm[1].max(1e-30), fm[2], fm[3], fm[4], fm[6], t0.elapsed().as_secs_f64()
@@ -198,7 +265,7 @@ fn main() {
 
     if run_p15 || task == "fermion-lv" {
         println!("=== 6. Fermiones CPT-impares y umbral de Cohen–Glashow (§8.11) ===");
-        let flv = u.fermion_cpt_lorentz_bounds();
+        let flv = get_univ(&mut univ_slot).fermion_cpt_lorentz_bounds();
         println!(
             "  A1_rms={:.4}; E_th(Δx=ℓ_P)={:.3e} GeV; Δx/ℓ_P < {:.3e} (IceCube 6 PeV), < {:.3e} (KM3NeT 220 PeV); asimetría palindrómica={:.2e}",
             flv[0], flv[1], flv[2], flv[3], flv[4]
@@ -208,15 +275,15 @@ fn main() {
     if run_p16 || task == "dmrg" {
         let t0 = Instant::now();
         println!("=== 7. [Fase 16] DMRG variacional (Bethe + CFT c=1) y flujo RG de Lorentz (Chadha–Nielsen) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.dmrg_xxz_cft_scaling(32, 4);
-        let r = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.dmrg_xxz_cft_scaling(32, 4);
+        let r = u.open_quantum_out_slice();
         println!(
             "  DMRG XXZ Δ=1/2 (L=16..48): e_∞={:.6} (Bethe {:.6}, err={:.2e}), c_CFT={:.4} (exacto 1,0)",
             r[0], r[1], r[2], r[3]
         );
-        let _ = u2.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
-        let rg = u2.open_quantum_out_slice();
+        let _ = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
+        let rg = u.open_quantum_out_slice();
         println!(
             "  Dos especies DMRG + RG: ΔE_lig={:.4}, ⟨S^z_A S^z_B⟩={:.4}→{:.4}; QED M_P→m_e ratio={:.4} (falla); fuerte γ_*=0,90 δc_IR={:.2e} (γ_min={:.3}) ({:.2} s)",
             rg[0], rg[1], rg[2], rg[5], rg[7], rg[8], t0.elapsed().as_secs_f64()
@@ -226,9 +293,9 @@ fn main() {
     if run_p16 || task == "causal-mc" {
         let t0 = Instant::now();
         println!("=== 8. [Fase 16] Monte Carlo dinámico de conjuntos causales 2D (acción Benincasa–Dowker, Surya 2012) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.causal_set_bd_mc(32, 1800, 16);
-        let r = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.causal_set_bd_mc(32, 1800, 16);
+        let r = u.open_quantum_out_slice();
         println!(
             "  β=0 (variedad 2D): S/N={:.3}, d_MM={:.3}, R={:.3} | β=2,0 (fase ordenada): S/N={:.3}, R={:.3} | β=-0,25 (bipartito): S/N={:.2}, N1/N={:.2} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[5], r[6], r[7], t0.elapsed().as_secs_f64()
@@ -238,9 +305,9 @@ fn main() {
     if run_p16 || task == "su2-4d" {
         let t0 = Instant::now();
         println!("=== 9. [Fase 16] Yang–Mills cuántico SU(2) 3+1D euclídeo (Creutz 1980, baño térmico) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.lattice_su2_4d_mc(6, 30, 50, 16);
-        let r = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.lattice_su2_4d_mc(6, 30, 50, 16);
+        let r = u.open_quantum_out_slice();
         println!(
             "  Malla 6⁴: β=1,0 ⟨P⟩={:.4} (fuerte {:.4}); β=3,0 ⟨P⟩={:.4} (débil {:.4}); confinamiento χ(2,2) β=1,5: {:.3}, β=2,0: {:.3} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[4], r[5], t0.elapsed().as_secs_f64()
@@ -249,7 +316,7 @@ fn main() {
 
     if run_p16 || task == "spin2" {
         println!("=== 10. [Fase 16] Espín 2 frente a modelos escalares y teorema de Weinberg–Witten ===");
-        let r = u.spin2_emergent_gravity_check();
+        let r = get_univ(&mut univ_slot).spin2_emergent_gravity_check();
         println!(
             "  Polarizaciones TT err={:.1e}, rot45° espín-2 err={:.1e}, deflexión luz (Einstein/Nordström/Refract)=({:.1}, {:.1}, {:.1}), proy_WW(|h|=2)={:.1e}",
             r[0], r[1], r[2], r[3], r[4], r[6]
@@ -259,14 +326,14 @@ fn main() {
     if run_p16 || task == "noncubic" {
         let t0 = Instant::now();
         println!("=== 11. [Fase 16] Redes 3D no cúbicas (SC/BCC/FCC/isotrópica) y verosimilitud sobre catálogos reales ===");
+        let u = get_univ(&mut univ_slot);
         let m = u.noncubic_lattice_lv_map();
         println!(
             "  Anisotropía A₂: SC={:.4}, BCC={:.4}, FCC={:.4}, SC+FCC isotrópica={:.2e} (O(k⁴)={:.4}); asim CPT BCC fija={:.3e}",
             m[1], m[2], m[3], m[4], m[10], m[5]
         );
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.real_catalog_lv_likelihood(1500);
-        let r = u2.open_quantum_out_slice();
+        let _ = u.real_catalog_lv_likelihood(1500);
+        let r = u.open_quantum_out_slice();
         println!(
             "  Perfil χ² catálogos (1500 orient.): 95%CL < {:.3e}·ℓ_P, 5σ < {:.3e}·ℓ_P; KM3NeT conservador(110 PeV) < {:.3e}·ℓ_P ({:.2} s)",
             r[0], r[1], r[3], t0.elapsed().as_secs_f64()
@@ -276,9 +343,9 @@ fn main() {
     if run_p16 || task == "kaplan-sen" {
         let t0 = Instant::now();
         println!("=== 12. [Fase 16] Fermiones quirales en frontera finita (Kaplan–Sen 2024 / Golterman–Shamir 2025) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.chiral_4comp_kaplan_sen_test(14, 0.45);
-        let r = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.chiral_4comp_kaplan_sen_test(14, 0.45);
+        let r = u.open_quantum_out_slice();
         println!(
             "  Losa L=14: ω_borde={:.5} (sin k_x={:.5}), ⟨γ⁵⟩_L={:.4}, ⟨γ⁵⟩_R={:.4} (suma={:.2e}), hueco doblador={:.3}, QCA4(r=1)={:.2} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[4], r[7], r[9], t0.elapsed().as_secs_f64()
@@ -288,9 +355,9 @@ fn main() {
     if run_p17 || task == "study1" {
         let t0 = Instant::now();
         println!("=== 13. [Fase 17 — Estudio 1] Restauración de Lorentz vs hueco de masa en dos especies acopladas (Lanczos exacto + S(q,ω) + DMRG) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.study1_two_species_lorentz_phases(24, 16);
-        let out = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.study1_two_species_lorentz_phases(24, 16);
+        let out = u.open_quantum_out_slice();
         let names = ["Control (g=0)", "1A Dens-Dens (g_z=0.6)", "1B Heisenberg (g=1.4)", "1C Mezcla (g_xy=0.75)"];
         println!("  Media armónica analítica 1C: v_harm = {:.4}", out[1]);
         for (i, name) in names.iter().enumerate() {
@@ -306,9 +373,9 @@ fn main() {
     if run_p17 || task == "study2" {
         let t0 = Instant::now();
         println!("=== 14. [Fase 17 — Estudio 2] Clasificación triple de 8 familias QCA 3+1D + QCA isotrópico n = 4 ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.study2_3d_qca_triple_classification(22);
-        let out = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.study2_3d_qca_triple_classification(22);
+        let out = u.open_quantum_out_slice();
         let names = [
             "0: SC-Weyl-Fijo (2c)",
             "1: SC-Weyl-Pal (2c)",
@@ -332,9 +399,9 @@ fn main() {
     if run_p17 || task == "study3" {
         let t0 = Instant::now();
         println!("=== 15. [Fase 17 — Estudio 3] Conjuntos causales dinámicos + materia cuántica (Johnston + Sorkin–Johnston) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.study3_causal_set_matter_backreaction(20, 600, 6);
-        let out = u2.open_quantum_out_slice();
+        let u = get_univ(&mut univ_slot);
+        let _ = u.study3_causal_set_matter_backreaction(20, 600, 6);
+        let out = u.open_quantum_out_slice();
         println!(
             "  Propagador Johnston vs ½J₀(mτ): err_rms={:.4}; σ_G(cono)={:.4}, σ_G(bulk)={:.4}",
             out[0], out[1], out[2]
@@ -360,9 +427,7 @@ fn main() {
     if run_p18 || task == "via-a" {
         let t0 = Instant::now();
         println!("=== 16. [Fase 18 — Vía A] QCA 3+1D isotrópico n = 4 en espacio real (U(1) exacto, S₂ vs S₄) + auditoría fotones ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_a_realspace_n4_qca(0.25);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_a_realspace_n4_qca(0.25);
         println!(
             "  Espacio real 6³ (U(1) + Maxwell): norm_drift={:.2e}, gauss={:.2e}, gauge_dens={:.2e}, gauge_E={:.2e}",
             out[0], out[1], out[2], out[3]
@@ -399,8 +464,20 @@ fn main() {
             ));
         }
         let json = format!(
-            "{{\n  \"via\": \"A\",\n  \"dt\": 0.25,\n  \"r_wilson\": 1.1547005383792517,\n  \"grid_realspace\": \"6x6x6\",\n  \"norm_drift\": {:.6e},\n  \"gauss_residual\": {:.6e},\n  \"gauge_density_err\": {:.6e},\n  \"gauge_e_err\": {:.6e},\n  \"s2_a2_spread\": {:.6e},\n  \"s2_a2_mean\": {:.6e},\n  \"s4_a2_spread\": {:.6e},\n  \"s4_a2_mean\": {:.6e},\n  \"s4_corner_gap\": {:.6}\n}}\n",
-            out[0], out[1], out[2], out[3], out[4], out[5], out[7], out[8], out[10]
+            "{{\n  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {}\n}}\n",
+            escape_json_str("A"),
+            format_json_f64(0.25, 2),
+            format_json_f64(2.0 / 3.0f64.sqrt(), 16),
+            escape_json_str("6x6x6"),
+            format_json_exp(out[0], 6),
+            format_json_exp(out[1], 6),
+            format_json_exp(out[2], 6),
+            format_json_exp(out[3], 6),
+            format_json_exp(out[4], 6),
+            format_json_exp(out[5], 6),
+            format_json_exp(out[7], 6),
+            format_json_exp(out[8], 6),
+            format_json_f64(out[10], 6),
         );
         save_research_or_fail("via_a_qca_n4.csv", &csv, &mut had_io_err);
         save_research_or_fail("via_a_resumen.json", &json, &mut had_io_err);
@@ -419,12 +496,15 @@ fn main() {
                 tasks.push((n, m, sw));
             }
         }
-        let runs = run_bounded_parallel(tasks, |idx, &(n, m, sw)| {
+        let runs = run_bounded_parallel(&tasks, |idx, &(n, m, sw)| {
             run_parallel_tempering_2d(n, &VIA_B_BETAS, sw, m, 0x18B0_9001 ^ (idx as u64 * 104729))
         });
         let mut csv = String::from("N,matter_mode,swap_acc,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
         let mut summary = String::from("N,matter_mode,swap_acc,beta_c_est,chi_peak,dmm_b0,dmm_b0_err,s_bhi,s_bhi_err,s_bneg,s_bneg_err\n");
         for run in &runs {
+            if run.replicas.len() < 12 {
+                continue;
+            }
             let mode_lbl = match run.matter_mode {
                 0 => "Puro(Nf=0)",
                 1 => "SJ(Nf=1)",
@@ -460,9 +540,7 @@ fn main() {
     if run_p18 || task == "via-c" {
         let t0 = Instant::now();
         println!("=== 18. [Fase 18 — Vía C] Schwinger 2 sabores (N_r = 10 ⇒ 63 504 estados exactos + DMRG por bloques U(1) χ = 48) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_c_schwinger2f_lorentz(10, 48);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_c_schwinger2f_lorentz(10, 48);
         println!(
             "  Media geométrica analítica √(v_A v_B) = {:.4} | U(1)-DMRG XXZ L=24: e={:.5}, S={:.3} | MPO6 exact err={:.2e}",
             out[0], out[2], out[3], out[6]
@@ -482,8 +560,14 @@ fn main() {
             csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
         }
         let json = format!(
-            "{{\n  \"via\": \"C\",\n  \"n_rungs_exact\": {:.0},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {:.6},\n  \"u1_dmrg_xxz_e\": {:.6},\n  \"mpo6_exact_err\": {:.6e},\n  \"c_eff_j0\": {:.4},\n  \"c_eff_j10\": {:.4}\n}}\n",
-            out[1], out[0], out[2], out[6], out[9], out[12]
+            "{{\n  \"via\": {},\n  \"n_rungs_exact\": {},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {},\n  \"u1_dmrg_xxz_e\": {},\n  \"mpo6_exact_err\": {},\n  \"c_eff_j0\": {},\n  \"c_eff_j10\": {}\n}}\n",
+            escape_json_str("C"),
+            format_json_f64(out[1], 0),
+            format_json_f64(out[0], 6),
+            format_json_f64(out[2], 6),
+            format_json_exp(out[6], 6),
+            format_json_f64(out[9], 4),
+            format_json_f64(out[12], 4),
         );
         save_research_or_fail("via_c_schwinger2f.csv", &csv, &mut had_io_err);
         save_research_or_fail("via_c_resumen.json", &json, &mut had_io_err);
@@ -493,9 +577,7 @@ fn main() {
     if run_p19 || task == "via-a-chiral" {
         let t0 = Instant::now();
         println!("=== 19. [Fase 19 — Vía A quiral 4+1D] Kaplan–Sen en losa abierta (SC vs Iso-SC+FCC vs Symanzik-4 n = 4) ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_a_chiral_kaplan_sen_n4(14, 0.55);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_a_chiral_kaplan_sen_n4(14, 0.55);
         let names = ["SC-Kaplan-Sen", "Iso-SC+FCC-Kaplan-Sen", "Symanzik4-Kaplan-Sen"];
         let mut csv = String::from("modelo,chi_left,chi_right,net_chiral,a2_spread,a2_mean,corner_gap,tier\n");
         for (i, nm) in names.iter().enumerate() {
@@ -515,10 +597,13 @@ fn main() {
 
     if run_p19 || task == "via-b-fss" {
         let t0 = Instant::now();
-        println!("=== 20. [Fase 19 — Vía B FSS] Parallel Tempering adaptativo 20 réplicas + checkpoints (N = 20, 28, 36, 48, 64) ===");
+        println!(
+            "=== 20. [Fase 19 — Vía B FSS] Parallel Tempering adaptativo 20 réplicas + checkpoints (N = 20, 28, 36, 48, 64, resume={}) ===",
+            resume
+        );
         let sizes = [20usize, 28, 36, 48, 64];
         let sweeps = [1600usize, 1400, 1200, 950, 650];
-        let (runs, fits) = run_via_b_fss_suite(&sizes, &sweeps, true);
+        let (runs, fits) = run_via_b_fss_suite_ex(&sizes, &sweeps, true, resume);
         let mode_name = |m: i32| match m {
             0 => "Puro(Nf=0)",
             1 => "SJ(Nf=1)",
@@ -528,9 +613,12 @@ fn main() {
         let mut csv_full = String::from("N,matter_mode,swap_acc,min_pair_swap,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
         let mut csv_sum = String::from("N,matter_mode,swap_acc,min_pair_swap,beta_c_main,chi_peak_main,binder_min_main,dmm_b0,dmm_b0_err,tau_b0,s_bhi,s_bneg\n");
         for run in &runs {
+            if run.replicas.is_empty() {
+                continue;
+            }
             let lbl = mode_name(run.matter_mode);
-            let r0 = &run.replicas[run.beta_zero_idx];
-            let rhi = run.replicas.last().unwrap();
+            let r0 = &run.replicas[run.beta_zero_idx.min(run.replicas.len() - 1)];
+            let rhi = &run.replicas[run.replicas.len() - 1];
             let rneg = &run.replicas[0];
             println!(
                 "  N={:2} {:<13}: swap={:.2} (min={:.2}), β_c={:.3} (χ={:6.1}, B4_min={:+.2}) | β=0: dMM={:.3}±{:.3} (τ={:.1})",
@@ -550,7 +638,11 @@ fn main() {
                 ));
             }
         }
-        let mut json = String::from("{\n  \"via\": \"B-FSS\",\n  \"replicas\": 20,\n  \"sizes\": [20, 28, 36, 48, 64],\n  \"fits\": [\n");
+        let mut json = format!(
+            "{{\n  \"via\": {},\n  \"replicas\": 20,\n  \"resume\": {},\n  \"sizes\": [20, 28, 36, 48, 64],\n  \"fits\": [\n",
+            escape_json_str("B-FSS"),
+            resume
+        );
         println!("  --- Ajustes FSS (N = 20..64) ---");
         for (idx, f) in fits.iter().enumerate() {
             let lbl = mode_name(f.matter_mode);
@@ -559,8 +651,15 @@ fn main() {
                 lbl, f.gamma_chi, f.r2_chi, f.dmm_inf, f.dmm_slope, f.beta_c_inf, f.min_swap_all_n, f.binder_min_largest
             );
             json.push_str(&format!(
-                "    {{\"mode\": \"{}\", \"gamma_chi\": {:.4}, \"r2_chi\": {:.4}, \"dmm_inf\": {:.4}, \"dmm_slope\": {:.4}, \"beta_c_inf\": {:.4}, \"min_swap\": {:.4}, \"binder_min_64\": {:.4}}}{}\n",
-                lbl, f.gamma_chi, f.r2_chi, f.dmm_inf, f.dmm_slope, f.beta_c_inf, f.min_swap_all_n, f.binder_min_largest,
+                "    {{\"mode\": {}, \"gamma_chi\": {}, \"r2_chi\": {}, \"dmm_inf\": {}, \"dmm_slope\": {}, \"beta_c_inf\": {}, \"min_swap\": {}, \"binder_min_64\": {}}}{}\n",
+                escape_json_str(lbl),
+                format_json_f64(f.gamma_chi, 4),
+                format_json_f64(f.r2_chi, 4),
+                format_json_f64(f.dmm_inf, 4),
+                format_json_f64(f.dmm_slope, 4),
+                format_json_f64(f.beta_c_inf, 4),
+                format_json_f64(f.min_swap_all_n, 4),
+                format_json_f64(f.binder_min_largest, 4),
                 if idx + 1 < fits.len() { "," } else { "" }
             ));
         }
@@ -574,9 +673,7 @@ fn main() {
     if run_p19 || task == "via-c-scaling" {
         let t0 = Instant::now();
         println!("=== 21. [Fase 19 — Vía C escalado] Continuo v_IR → √(v_A v_B) + Calabrese–Cardy N_r = 8..32 (L = 64, χ = 56) + 3+1D Coulomb ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_c_continuum_and_scaling(true, 56);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_c_continuum_and_scaling(true, 56);
         let n_sz = out[13] as usize;
         println!(
             "  Continuo (M_S·L = const, κ = 8,0): √(v_A v_B)={:.4} | v_inf_lin={:.4}, v_inf_quad={:.4} (R²={:.4})",
@@ -607,8 +704,22 @@ fn main() {
             out[10], out[11], out[12], out[14 + 10 + 4]
         );
         let json = format!(
-            "{{\n  \"via\": \"C-scaling\",\n  \"v_geom\": {:.6},\n  \"v_inf_lin\": {:.6},\n  \"v_inf_quad\": {:.6},\n  \"r2_cont\": {:.6},\n  \"c_fit_j0\": {:.4},\n  \"r2_j0\": {:.5},\n  \"c_hi_j0\": {:.4},\n  \"c_fit_j25_sym\": {:.4},\n  \"r2_j25_sym\": {:.5},\n  \"c_hi_j25_sym\": {:.4},\n  \"mis_uv\": {:.4},\n  \"mis_3d_coulomb_ir\": {:.4},\n  \"rg_factor_3d_phot\": {:.4},\n  \"mis_1d_schwinger_ir\": {:.6}\n}}\n",
-            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11], out[12], out[14 + 10 + 4]
+            "{{\n  \"via\": {},\n  \"v_geom\": {},\n  \"v_inf_lin\": {},\n  \"v_inf_quad\": {},\n  \"r2_cont\": {},\n  \"c_fit_j0\": {},\n  \"r2_j0\": {},\n  \"c_hi_j0\": {},\n  \"c_fit_j25_sym\": {},\n  \"r2_j25_sym\": {},\n  \"c_hi_j25_sym\": {},\n  \"mis_uv\": {},\n  \"mis_3d_coulomb_ir\": {},\n  \"rg_factor_3d_phot\": {},\n  \"mis_1d_schwinger_ir\": {}\n}}\n",
+            escape_json_str("C-scaling"),
+            format_json_f64(out[0], 6),
+            format_json_f64(out[1], 6),
+            format_json_f64(out[2], 6),
+            format_json_f64(out[3], 6),
+            format_json_f64(out[4], 4),
+            format_json_f64(out[5], 5),
+            format_json_f64(out[6], 4),
+            format_json_f64(out[7], 4),
+            format_json_f64(out[8], 5),
+            format_json_f64(out[9], 4),
+            format_json_f64(out[10], 4),
+            format_json_f64(out[11], 4),
+            format_json_f64(out[12], 4),
+            format_json_f64(out[14 + 10 + 4], 6),
         );
         save_research_or_fail("via_c_continuum_traj.csv", &csv_cont, &mut had_io_err);
         save_research_or_fail("via_c_cft_scaling.csv", &csv_cft, &mut had_io_err);
@@ -619,9 +730,7 @@ fn main() {
     if run_p20 || task == "via-a-yee4" {
         let t0 = Instant::now();
         println!("=== 22. [Fase 20 — Vía A Yee-4 S₄] Acoplamiento real 6³ (Iso-SC+FCC S₄ + Yee-4 S₄) + propagación polarizada 16³ ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_a_coupled_yee4_3d(0.25);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_a_coupled_yee4_3d(0.25);
         println!(
             "  Malla 6³ acoplada: norm_drift={:.2e}, gauss={:.2e}, gauge_ρ={:.2e}, gauge_E={:.2e}",
             out[0], out[1], out[2], out[3]
@@ -630,14 +739,28 @@ fn main() {
             "  Malla 16³ real: Yee-2 c_ax={:.6}, c_dg={:.6} (Δ={:.2e}) | Yee-4 S₄ c_ax={:.6}, c_dg={:.6}, c_obl={:.6} (Δ={:.2e}, mejora {:.1}×)",
             out[4], out[5], (out[5] - out[4]).abs(), out[6], out[7], out[8], (out[7] - out[6]).abs(), out[12]
         );
+        let biref_ratio = out[10] / out[9].max(1e-16);
         println!(
             "  Birrefringencia 45° k=(2π/16)(2,1,1), T=10: Yee-4 fuga={:.2e} vs Mlodinow–Brun Δθ={:.4} rad ({:.0}× menor), drift_E={:.2e}",
-            out[9], out[10], out[10] / out[9].max(1e-16), out[11]
+            out[9], out[10], biref_ratio, out[11]
         );
         let json = format!(
-            "{{\n  \"via\": \"A-Yee4\",\n  \"norm_drift\": {:.6e},\n  \"gauss_residual\": {:.6e},\n  \"gauge_dens_err\": {:.6e},\n  \"gauge_e_err\": {:.6e},\n  \"c_ax_yee2\": {:.8},\n  \"c_dg_yee2\": {:.8},\n  \"c_ax_yee4\": {:.8},\n  \"c_dg_yee4\": {:.8},\n  \"c_obl_yee4\": {:.8},\n  \"pol_leak_yee4_45deg\": {:.6e},\n  \"pol_rot_mlodinow_brun\": {:.6},\n  \"biref_suppression_ratio\": {:.2},\n  \"max_energy_drift_yee4\": {:.6e},\n  \"aniso_improvement_yee2_over_yee4\": {:.2}\n}}\n",
-            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8],
-            out[9], out[10], out[10] / out[9].max(1e-16), out[11], out[12]
+            "{{\n  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
+            escape_json_str("A-Yee4"),
+            format_json_exp(out[0], 6),
+            format_json_exp(out[1], 6),
+            format_json_exp(out[2], 6),
+            format_json_exp(out[3], 6),
+            format_json_f64(out[4], 8),
+            format_json_f64(out[5], 8),
+            format_json_f64(out[6], 8),
+            format_json_f64(out[7], 8),
+            format_json_f64(out[8], 8),
+            format_json_exp(out[9], 6),
+            format_json_f64(out[10], 6),
+            format_json_f64(biref_ratio, 2),
+            format_json_exp(out[11], 6),
+            format_json_f64(out[12], 2),
         );
         save_research_or_fail("via_a_coupled_yee4.json", &json, &mut had_io_err);
         println!("  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)", t0.elapsed().as_secs_f64());
@@ -646,7 +769,7 @@ fn main() {
     if run_p20 || task == "via-b-wl" {
         let t0 = Instant::now();
         println!("=== 23. [Fase 20 — Vía B Wang–Landau + m/N_f] Reponderación continua sobre barrera 1.er orden + barrido masa/N_f ===");
-        let wl_tasks: Vec<(usize, usize, usize)> = vec![
+        let wl_tasks: [(usize, usize, usize); 7] = [
             (20, 0, 5000),
             (28, 0, 5000),
             (36, 0, 4500),
@@ -655,7 +778,7 @@ fn main() {
             (28, 1, 4000),
             (36, 1, 3500),
         ];
-        let wl_runs = run_bounded_parallel(wl_tasks, |i, &(n, nf, st)| {
+        let wl_runs = run_bounded_parallel(&wl_tasks, |i, &(n, nf, st)| {
             run_via_b_wang_landau_2d(n, nf, 0.80, st, 0x20B0_7777 ^ (i as u64 * 104729))
         });
         let mut csv_wl = String::from("N,Nf,m_scalar,beta_c_wl,chi_peak_wl,binder_min_wl,latent_heat,barrier_df,dmm_b0,visited_frac\n");
@@ -687,9 +810,7 @@ fn main() {
     if run_p20 || task == "via-c-tdvp" {
         let t0 = Instant::now();
         println!("=== 24. [Fase 20 — Vía C TDVP + BKT] 2-site U(1)-TDVP en tiempo real (L = 32 sitios, 2³² estados) + diagrama BKT ===");
-        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-        let _ = u2.via_c_tdvp_and_bkt_diagram(16, 36);
-        let out = u2.open_quantum_out_slice();
+        let out = run_via_c_tdvp_and_bkt_diagram(16, 36);
         println!(
             "  2-site U(1)-TDVP (N_r = {:.0}, L = {:.0}, χ = 36): J=0 vA={:.4}, vB={:.4} (mis={:.3}) | J=0,50 vA={:.4}, vB={:.4} (mis={:.3}) | drift_E={:.2e}",
             out[0], 2.0 * out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
@@ -706,8 +827,17 @@ fn main() {
             csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
         }
         let json = format!(
-            "{{\n  \"via\": \"C-TDVP-BKT\",\n  \"nr_tdvp\": {:.0},\n  \"l_sites\": {:.0},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {:.6},\n  \"vB_LC_J0\": {:.6},\n  \"mismatch_LC_J0\": {:.6},\n  \"vA_LC_J050\": {:.6},\n  \"vB_LC_J050\": {:.6},\n  \"mismatch_LC_J050\": {:.6},\n  \"max_energy_drift\": {:.6e}\n}}\n",
-            out[0], 2.0 * out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
+            "{{\n  \"via\": {},\n  \"nr_tdvp\": {},\n  \"l_sites\": {},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {},\n  \"vB_LC_J0\": {},\n  \"mismatch_LC_J0\": {},\n  \"vA_LC_J050\": {},\n  \"vB_LC_J050\": {},\n  \"mismatch_LC_J050\": {},\n  \"max_energy_drift\": {}\n}}\n",
+            escape_json_str("C-TDVP-BKT"),
+            format_json_f64(out[0], 0),
+            format_json_f64(2.0 * out[0], 0),
+            format_json_f64(out[1], 6),
+            format_json_f64(out[2], 6),
+            format_json_f64(out[3], 6),
+            format_json_f64(out[4], 6),
+            format_json_f64(out[5], 6),
+            format_json_f64(out[6], 6),
+            format_json_exp(out[7], 6),
         );
         save_research_or_fail("via_c_tdvp_bkt.csv", &csv_bkt, &mut had_io_err);
         save_research_or_fail("via_c_tdvp_resumen.json", &json, &mut had_io_err);
@@ -745,15 +875,20 @@ fn main() {
         let mut wl_jobs = Vec::new();
         for (gi, &(n, nf, st)) in wl_specs.iter().enumerate() {
             for s in 0..n_seeds {
-                let seed = 0x20B5_0001u64 ^ ((gi as u64 + 1) * 104729) ^ ((s as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+                let seed = 0x20B5_0001u64
+                    ^ ((gi as u64 + 1).wrapping_mul(104729))
+                    ^ ((s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 wl_jobs.push((gi, n, nf, st, seed));
             }
         }
-        let wl_all = run_bounded_parallel(wl_jobs, |_, &(gi, n, nf, st, sd)| {
+        let wl_all = run_bounded_parallel(&wl_jobs, |_, &(gi, n, nf, st, sd)| {
             (gi, run_via_b_wang_landau_2d(n, nf, 0.80, st, sd))
         });
         let mut csv_ms = String::from("N,Nf,n_seeds,beta_c_mean,beta_c_sem,chi_mean,chi_sem,ds_mean,ds_sem,df_mean,df_sem,dmm0_mean,dmm0_sem,vis_mean\n");
         let mean_sem = |xs: &[f64]| -> (f64, f64) {
+            if xs.is_empty() {
+                return (0.0, 0.0);
+            }
             let k = xs.len() as f64;
             let m = xs.iter().sum::<f64>() / k;
             let var = if xs.len() > 1 {
@@ -789,7 +924,7 @@ fn main() {
                 nf_jobs.push((n, nf, sw));
             }
         }
-        let nf_rows = run_bounded_parallel(nf_jobs, |i, &(n, nf, sw)| {
+        let nf_rows = run_bounded_parallel(&nf_jobs, |i, &(n, nf, sw)| {
             run_via_b_large_nf_point(n, nf, 0.80, sw, 0x20B6_1111 ^ (i as u64 * 7919))
         });
         let mut csv_nf = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");

@@ -4,11 +4,12 @@
 //! - Paso del campo: Ẽ_a ← Ẽ_a − q²·J_a (una vez); s veces: Ẽ^c_a ← Ẽ^c_a + (2κ/s)·Σ_b Im Tr(T^c·[P_ab + Q_ab]),
 //!   U_a ← U_a·exp(−iẼ_a·T/s).
 //! - Ley de Gauss: G(r) = Σ_a [Ẽ_a(r) − Ad(U_a(r−â))·Ẽ_a(r−â)] − q²·ρ(r), conservada exactamente.
+//!
 //! Es Yang–Mills clásico real: los gluones tienen color, interactúan entre sí y la dinámica es
 //! caótica, pero **no confina** (el confinamiento es cuántico).
 
 use crate::fftn::FftN;
-use crate::sun::{basis_colour, Algebra, Mat, C};
+use crate::sun::{basis_colour, quat_conj, quat_exp_minus_i, quat_load, quat_mul, quat_reunitarize, quat_store, Algebra, Mat, C};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -34,6 +35,21 @@ pub struct YmField {
 
 impl YmField {
     pub fn new(n: usize, dim: usize, cells: usize) -> Self {
+        let mut ym = Self::new_minimal(n, dim, cells);
+        let ng = ym.ng;
+        ym.j = vec![0.0; dim * cells * ng];
+        ym.rho_ext = vec![0.0; cells * ng];
+        ym.g_ref = vec![0.0; cells * ng];
+        ym.energy_density = vec![0.0; cells];
+        ym.elec_density = vec![0.0; cells];
+        ym.mag_density = vec![0.0; cells];
+        ym
+    }
+
+    /// Reserva mínima de Yang–Mills (solo `u`, `e` y `force`): evita duplicar `j`, `rho_ext`,
+    /// `g_ref` y búferes de densidad cuando el consumidor (p. ej. Modelo Estándar o Higgs)
+    /// gestiona sus propias corrientes y referencias de Gauss.
+    pub fn new_minimal(n: usize, dim: usize, cells: usize) -> Self {
         let alg = Algebra::new(n);
         let ng = alg.ng;
         let m2 = 2 * n * n;
@@ -49,13 +65,13 @@ impl YmField {
             alg,
             u,
             e: vec![0.0; dim * cells * ng],
-            j: vec![0.0; dim * cells * ng],
+            j: Vec::new(),
             force: vec![0.0; dim * cells * ng],
-            rho_ext: vec![0.0; cells * ng],
-            g_ref: vec![0.0; cells * ng],
-            energy_density: vec![0.0; cells],
-            elec_density: vec![0.0; cells],
-            mag_density: vec![0.0; cells],
+            rho_ext: Vec::new(),
+            g_ref: Vec::new(),
+            energy_density: Vec::new(),
+            elec_density: Vec::new(),
+            mag_density: Vec::new(),
             sol_colour: Vec::new(),
             reunit_counter: 0,
         }
@@ -79,87 +95,6 @@ fn cz() -> C {
     Complex::new(0.0, 0.0)
 }
 
-/// SU(2) como cuaternión: U = u₀·1 + i·(u₁σ₁ + u₂σ₂ + u₃σ₃). Las sumas de matrices de SU(2) siguen
-/// teniendo esa forma, el producto cuesta 16 multiplicaciones reales y Im Tr(T^c·M) = m_c.
-type Quat = [f64; 4];
-
-/// Lee el cuaternión de una matriz 2×2 guardada como [re, im] por entradas (fila mayor):
-/// m₀₀ = u₀ + i·u₃ y m₀₁ = u₂ + i·u₁.
-#[inline(always)]
-fn quat_load(m: &[f64]) -> Quat {
-    [m[0], m[3], m[2], m[1]]
-}
-
-#[inline(always)]
-fn quat_store(q: &Quat, m: &mut [f64]) {
-    // [[u₀ + iu₃, u₂ + iu₁], [−u₂ + iu₁, u₀ − iu₃]]
-    m[0] = q[0];
-    m[1] = q[3];
-    m[2] = q[2];
-    m[3] = q[1];
-    m[4] = -q[2];
-    m[5] = q[1];
-    m[6] = q[0];
-    m[7] = -q[3];
-}
-
-/// a·b: (a₀b₀ − a·b, a₀b + b₀a − a×b).
-#[inline(always)]
-fn quat_mul(a: &Quat, b: &Quat) -> Quat {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let b01 = v128_load(b.as_ptr() as *const v128); // [b0, b1]
-        let b23 = v128_load(b.as_ptr().add(2) as *const v128); // [b2, b3]
-        let b10 = i64x2_shuffle::<1, 0>(b01, b01); // [b1, b0]
-        let b32 = i64x2_shuffle::<1, 0>(b23, b23); // [b3, b2]
-        let sign_lo = u64x2(0x8000_0000_0000_0000, 0);
-        let sign_hi = u64x2(0, 0x8000_0000_0000_0000);
-        let a0 = f64x2_splat(a[0]);
-        let a1 = f64x2_splat(a[1]);
-        let a2 = f64x2_splat(a[2]);
-        let a3 = f64x2_splat(a[3]);
-        // lo = a0*[b0,b1] + a1*[-b1,b0] + a2*[-b2,-b3] + a3*[-b3,b2]
-        let lo = f64x2_add(
-            f64x2_add(f64x2_mul(a0, b01), f64x2_mul(a1, v128_xor(b10, sign_lo))),
-            f64x2_sub(f64x2_mul(a3, v128_xor(b32, sign_lo)), f64x2_mul(a2, b23)),
-        );
-        // hi = a0*[b2,b3] + a1*[b3,-b2] + a2*[b0,b1] + a3*[-b1,b0]
-        let hi = f64x2_add(
-            f64x2_add(f64x2_mul(a0, b23), f64x2_mul(a1, v128_xor(b32, sign_hi))),
-            f64x2_add(f64x2_mul(a2, b01), f64x2_mul(a3, v128_xor(b10, sign_lo))),
-        );
-        let mut out = [0.0f64; 4];
-        v128_store(out.as_mut_ptr() as *mut v128, lo);
-        v128_store(out.as_mut_ptr().add(2) as *mut v128, hi);
-        return out;
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + b[0] * a[1] - (a[2] * b[3] - a[3] * b[2]),
-        a[0] * b[2] + b[0] * a[2] - (a[3] * b[1] - a[1] * b[3]),
-        a[0] * b[3] + b[0] * a[3] - (a[1] * b[2] - a[2] * b[1]),
-    ]
-}
-
-#[inline(always)]
-fn quat_dag(a: &Quat) -> Quat {
-    [a[0], -a[1], -a[2], -a[3]]
-}
-
-/// exp(−i·θ·σ/2) = cos(|θ|/2) − i·sin(|θ|/2)·n·σ.
-#[inline(always)]
-fn quat_exp_minus_i(th: &[f64]) -> Quat {
-    let nrm = (th[0] * th[0] + th[1] * th[1] + th[2] * th[2]).sqrt();
-    if nrm < 1e-300 {
-        return [1.0, 0.0, 0.0, 0.0];
-    }
-    let (sn, cs) = (0.5 * nrm).sin_cos();
-    let f = -sn / nrm;
-    [cs, f * th[0], f * th[1], f * th[2]]
-}
-
 impl QuantumSpacetimeUniverse {
     /// Vector de color del canal k en la celda i.
     #[inline(always)]
@@ -170,8 +105,8 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let b = i * 2 * self.nc * nco + 2 * k * nco;
         let mut v = [cz(); 3];
-        for a in 0..nco {
-            v[a] = Complex::new(self.buffer_read[b + 2 * a] as f64, self.buffer_read[b + 2 * a + 1] as f64);
+        for (a, slot) in v.iter_mut().enumerate().take(nco) {
+            *slot = Complex::new(self.buffer_read[b + 2 * a] as f64, self.buffer_read[b + 2 * a + 1] as f64);
         }
         v
     }
@@ -208,8 +143,8 @@ impl QuantumSpacetimeUniverse {
         ub.dag_mul(&ua_b.dag_mul(&ub_a.mul(&ua)))
     }
 
-    /// Fuerza de Wilson F^c_a(r) = 2κ·Σ_b Im Tr(T^c·[P_ab + Q_ab]) en `force`. P_ab y Q_ab acaban
-    /// en U_a(r): se suman primero sus grapas y se multiplica una sola vez por U_a(r).
+    /// Fuerza de Wilson F^c_a(r) = 2κ·Σ_b Im Tr(T^c·[P_ab + Q_ab]) en `force`.
+    /// Recorre cada plaqueta única `(a < b)` una sola vez por celda y acumula sus cuatro aportes.
     pub(crate) fn ym_compute_force(&mut self) {
         if self.ym.n == 2 {
             self.ym_compute_force_su2();
@@ -220,72 +155,96 @@ impl QuantumSpacetimeUniverse {
         let ng = self.ym.ng;
         let kap2 = 2.0 * self.em.kappa;
         let mut force = std::mem::take(&mut self.ym.force);
+        force.resize(dim * n * ng, 0.0);
+        force.fill(0.0);
         let mut tmp = [0.0f64; 8];
         for a in 0..dim {
-            for i in 0..n {
-                let ia = self.nb(i, a, 1);
-                let mut staple = Mat::zero(self.ym.n);
-                for b in 0..dim {
-                    if b == a {
-                        continue;
-                    }
-                    // P: U_b(r)†·U_a(r+b̂)†·U_b(r+â)
+            let a_off = a * n;
+            for b in (a + 1)..dim {
+                let b_off = b * n;
+                for i in 0..n {
+                    let ia = self.nb(i, a, 1);
                     let ib = self.nb(i, b, 1);
-                    let ub = self.ym.link(b * n + i);
-                    let ua_b = self.ym.link(a * n + ib);
-                    let ub_a = self.ym.link(b * n + ia);
-                    staple = staple.add(&ub.dag_mul(&ua_b.dag_mul(&ub_a)));
-                    // Q: U_b(r−b̂)·U_a(r−b̂)†·U_b(r−b̂+â)† = U_b(r−b̂)·[U_b(r−b̂+â)·U_a(r−b̂)]†
-                    let imb = self.nb(i, b, -1);
-                    let imb_a = self.nb(imb, a, 1);
-                    let ub_mb = self.ym.link(b * n + imb);
-                    let ua_mb = self.ym.link(a * n + imb);
-                    let ub_mba = self.ym.link(b * n + imb_a);
-                    staple = staple.add(&ub_mb.mul_dag(&ub_mba.mul(&ua_mb)));
-                }
-                let acc = staple.mul(&self.ym.link(a * n + i));
-                self.ym.alg.im_tr(&acc, &mut tmp);
-                let o = (a * n + i) * ng;
-                for c in 0..ng {
-                    force[o + c] = kap2 * tmp[c];
+                    let ua = self.ym.link(a_off + i);
+                    let ub = self.ym.link(b_off + i);
+                    let ua_b = self.ym.link(a_off + ib);
+                    let ub_a = self.ym.link(b_off + ia);
+                    let a_mat = ub_a.mul(&ua);
+                    let b_mat = ua_b.mul(&ub);
+                    // P_ab(r) = B†·A; P_ba(r) = P_ab(r)† ⇒ Im Tr(T^c·P_ba) = −Im Tr(T^c·P_ab)
+                    let p0 = b_mat.dag_mul(&a_mat);
+                    self.ym.alg.im_tr(&p0, &mut tmp);
+                    let oa = (a_off + i) * ng;
+                    let ob = (b_off + i) * ng;
+                    for (c, &tc) in tmp.iter().enumerate().take(ng) {
+                        let v = kap2 * tc;
+                        force[oa + c] += v;
+                        force[ob + c] -= v;
+                    }
+                    // Q_ba(r+â)·U_b(r+â) = U_a(r)·B†·U_b(r+â)
+                    let q_ba = ua.mul_dag(&b_mat).mul(&ub_a);
+                    self.ym.alg.im_tr(&q_ba, &mut tmp);
+                    let oba = (b_off + ia) * ng;
+                    for (c, &tc) in tmp.iter().enumerate().take(ng) {
+                        force[oba + c] += kap2 * tc;
+                    }
+                    // Q_ab(r+b̂)·U_a(r+b̂) = U_b(r)·A†·U_a(r+b̂)
+                    let q_ab = ub.mul_dag(&a_mat).mul(&ua_b);
+                    self.ym.alg.im_tr(&q_ab, &mut tmp);
+                    let oab = (a_off + ib) * ng;
+                    for (c, &tc) in tmp.iter().enumerate().take(ng) {
+                        force[oab + c] += kap2 * tc;
+                    }
                 }
             }
         }
         self.ym.force = force;
     }
 
-    /// La misma fuerza en SU(2), con cuaterniones.
+    /// La misma fuerza en SU(2), con cuaterniones de `crate::sun`, evaluando cada plaqueta `(a < b)` una vez.
     fn ym_compute_force_su2(&mut self) {
         let n = self.n;
         let dim = self.dim;
         let kap2 = 2.0 * self.em.kappa;
         let mut force = std::mem::take(&mut self.ym.force);
+        force.resize(dim * n * 3, 0.0);
+        force.fill(0.0);
         let u = &self.ym.u;
         let q = |l: usize| quat_load(&u[8 * l..8 * l + 8]);
         for a in 0..dim {
-            for i in 0..n {
-                let ia = self.nb(i, a, 1);
-                let mut st = [0.0f64; 4];
-                for b in 0..dim {
-                    if b == a {
-                        continue;
-                    }
+            let a_off = a * n;
+            for b in (a + 1)..dim {
+                let b_off = b * n;
+                for i in 0..n {
+                    let ia = self.nb(i, a, 1);
                     let ib = self.nb(i, b, 1);
-                    // P: U_b(r)†·U_a(r+b̂)†·U_b(r+â)
-                    let p = quat_mul(&quat_dag(&q(b * n + i)), &quat_mul(&quat_dag(&q(a * n + ib)), &q(b * n + ia)));
-                    // Q: U_b(r−b̂)·[U_b(r−b̂+â)·U_a(r−b̂)]†
-                    let imb = self.nb(i, b, -1);
-                    let imb_a = self.nb(imb, a, 1);
-                    let qq = quat_mul(&q(b * n + imb), &quat_dag(&quat_mul(&q(b * n + imb_a), &q(a * n + imb))));
-                    for k in 0..4 {
-                        st[k] += p[k] + qq[k];
+                    let ua = q(a_off + i);
+                    let ub = q(b_off + i);
+                    let ua_b = q(a_off + ib);
+                    let ub_a = q(b_off + ia);
+                    let a_q = quat_mul(&ub_a, &ua);
+                    let b_q = quat_mul(&ua_b, &ub);
+                    let b_dag = quat_conj(&b_q);
+                    let a_dag = quat_conj(&a_q);
+                    let p0 = quat_mul(&b_dag, &a_q);
+                    let oa = (a_off + i) * 3;
+                    let ob = (b_off + i) * 3;
+                    for c in 0..3 {
+                        let v = kap2 * p0[c + 1];
+                        force[oa + c] += v;
+                        force[ob + c] -= v;
+                    }
+                    let q_ba = quat_mul(&quat_mul(&ua, &b_dag), &ub_a);
+                    let oba = (b_off + ia) * 3;
+                    for c in 0..3 {
+                        force[oba + c] += kap2 * q_ba[c + 1];
+                    }
+                    let q_ab = quat_mul(&quat_mul(&ub, &a_dag), &ua_b);
+                    let oab = (a_off + ib) * 3;
+                    for c in 0..3 {
+                        force[oab + c] += kap2 * q_ab[c + 1];
                     }
                 }
-                let m = quat_mul(&st, &q(a * n + i));
-                let o = (a * n + i) * 3;
-                force[o] = kap2 * m[1];
-                force[o + 1] = kap2 * m[2];
-                force[o + 2] = kap2 * m[3];
             }
         }
         self.ym.force = force;
@@ -300,23 +259,21 @@ impl QuantumSpacetimeUniverse {
         let damp = 1.0 - self.em.eta;
         for _ in 0..s {
             self.ym_compute_force();
-            for l in 0..links * ng {
-                self.ym.e[l] = (self.ym.e[l] + inv_s * self.ym.force[l]) * damp;
+            for (ev, &fv) in self.ym.e.iter_mut().zip(&self.ym.force).take(links * ng) {
+                *ev = (*ev + inv_s * fv) * damp;
             }
-            let mut th = [0.0f64; 8];
             if self.ym.n == 2 {
                 for l in 0..links {
-                    for c in 0..3 {
-                        th[c] = self.ym.e[l * 3 + c] * inv_s;
-                    }
+                    let th = [self.ym.e[l * 3] * inv_s, self.ym.e[l * 3 + 1] * inv_s, self.ym.e[l * 3 + 2] * inv_s];
                     let m = &mut self.ym.u[8 * l..8 * l + 8];
-                    let un = quat_mul(&quat_load(m), &quat_exp_minus_i(&th[..3]));
+                    let un = quat_mul(&quat_load(m), &quat_exp_minus_i(&th));
                     quat_store(&un, m);
                 }
             } else {
+                let mut th = [0.0f64; 8];
                 for l in 0..links {
-                    for c in 0..ng {
-                        th[c] = self.ym.e[l * ng + c] * inv_s;
+                    for (c, thc) in th.iter_mut().enumerate().take(ng) {
+                        *thc = self.ym.e[l * ng + c] * inv_s;
                     }
                     let ex = self.ym.alg.exp_minus_i(&th[..ng]);
                     let u = self.ym.link(l).mul(&ex);
@@ -325,11 +282,20 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.ym.reunit_counter = self.ym.reunit_counter.wrapping_add(1);
-        if self.ym.reunit_counter % 100 == 0 {
-            for l in 0..links {
-                let mut u = self.ym.link(l);
-                u.reunitarize();
-                self.ym.set_link(l, &u);
+        if self.ym.reunit_counter.is_multiple_of(100) {
+            if self.ym.n == 2 {
+                for l in 0..links {
+                    let m = &mut self.ym.u[8 * l..8 * l + 8];
+                    let mut q = quat_load(m);
+                    quat_reunitarize(&mut q);
+                    quat_store(&q, m);
+                }
+            } else {
+                for l in 0..links {
+                    let mut u = self.ym.link(l);
+                    u.reunitarize();
+                    self.ym.set_link(l, &u);
+                }
             }
         }
     }
@@ -340,43 +306,59 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let q2 = self.em.q * self.em.q;
-        for l in 0..self.ym.e.len() {
-            self.ym.e[l] -= q2 * self.ym.j[l];
+        for (ev, &jv) in self.ym.e.iter_mut().zip(&self.ym.j) {
+            *ev -= q2 * jv;
         }
         self.ym_substeps();
     }
 
-    /// Paso de la caminata de Grover con color (§2.11): moneda por color, fase con E total,
-    /// corrientes de color y desplazamiento con los U. Sin tope.
+    /// Paso de la caminata de Grover con color (§2.11): moneda por color (o reflexión en muros),
+    /// fase con E total, corrientes de color y desplazamiento con los U (o identidad si `em.mode == 0`).
+    /// Sin tope.
     pub(crate) fn grover_colour_step<const NC: usize>(&mut self) {
         let nco = self.ncol;
         let namp = NC * nco;
         let stride = 2 * namp;
         let n = self.n;
         // E_eff
-        let inv = 1.0 / self.e_max;
-        for i in 0..n {
+        let e_max = self.e_max;
+        for (i, dst) in self.e_eff.iter_mut().enumerate().take(n) {
+            let b = i * stride;
             let mut e = 0.0f32;
-            for k in 0..stride {
-                let v = self.buffer_read[i * stride + k];
+            for &v in &self.buffer_read[b..b + stride] {
                 e += v * v;
             }
-            self.e_eff[i] = e / (1.0 + e * inv);
+            *dst = crate::util::e_eff_sat(e, e_max);
         }
-        // moneda + fase
+        // moneda + fase (o reflexión perfecta en las celdas de muro, idéntica a grover_step)
         let (cm, sm) = (self.cos_m, self.sin_m);
         let f = 2.0 / NC as f32;
         let gamma_phi = self.gravity_phase_active();
         let gam = if gamma_phi { self.grav.gamma_eff() } else { 0.0 };
+        let has_walls = self.has_walls;
+        let has_pot = self.has_potential;
         for z in 0..self.d {
             for y in 0..self.h {
                 for x in 0..self.w {
                     let i = (z * self.h + y) * self.w + x;
+                    if has_walls && self.wall[i] != 0 {
+                        let p = &mut self.buffer_read[i * stride..(i + 1) * stride];
+                        let ch_stride = 2 * nco;
+                        for pair in 0..NC / 2 {
+                            let o0 = (2 * pair) * ch_stride;
+                            let o1 = (2 * pair + 1) * ch_stride;
+                            for m in 0..ch_stride {
+                                p.swap(o0 + m, o1 + m);
+                            }
+                        }
+                        continue;
+                    }
                     let mut wnl = self.omega_nl_at::<NC>(x, y, z);
                     if gamma_phi {
                         wnl += gam * self.phi_total(i);
                     }
-                    let (ct, st) = crate::util::fast_cos_sin(self.potential[i] - wnl);
+                    let theta = if has_pot { self.potential[i] - wnl } else { -wnl };
+                    let (ct, st) = crate::util::fast_cos_sin(theta);
                     let p = &mut self.buffer_read[i * stride..(i + 1) * stride];
                     for a in 0..nco {
                         let (mut sr, mut si) = (0.0f32, 0.0f32);
@@ -419,7 +401,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        // desplazamiento con color: ψ'_{+a}(r) = U_a(r−â)·ψ_{+a}(r−â); ψ'_{−a}(r) = U_a(r)†·ψ_{−a}(r+â)
+        // desplazamiento con color: con em.mode != 0, ψ'_{+a}(r) = U_a(r−â)·ψ_{+a}(r−â) y
+        // ψ'_{−a}(r) = U_a(r)†·ψ_{−a}(r+â); con em.mode == 0, transporte identidad sin leer U.
+        let gauge = self.em.mode != 0;
         {
             let src = std::mem::take(&mut self.buffer_read);
             let mut dst = std::mem::take(&mut self.buffer_write);
@@ -435,17 +419,24 @@ impl QuantumSpacetimeUniverse {
                 for a in 0..self.dim {
                     let im = self.nb(i, a, -1);
                     let ip = self.nb(i, a, 1);
-                    let up = self.ym.link(a * n + im);
-                    let vp = up.apply(&load(&src, im, plus[a]));
-                    let uc = self.ym.link(a * n + i);
-                    let vm = uc.apply_dag(&load(&src, ip, minus[a]));
                     let bp = i * stride + 2 * plus[a] * nco;
                     let bm = i * stride + 2 * minus[a] * nco;
-                    for c in 0..nco {
-                        dst[bp + 2 * c] = vp[c].re as f32;
-                        dst[bp + 2 * c + 1] = vp[c].im as f32;
-                        dst[bm + 2 * c] = vm[c].re as f32;
-                        dst[bm + 2 * c + 1] = vm[c].im as f32;
+                    if gauge {
+                        let up = self.ym.link(a * n + im);
+                        let vp = up.apply(&load(&src, im, plus[a]));
+                        let uc = self.ym.link(a * n + i);
+                        let vm = uc.apply_dag(&load(&src, ip, minus[a]));
+                        for c in 0..nco {
+                            dst[bp + 2 * c] = vp[c].re as f32;
+                            dst[bp + 2 * c + 1] = vp[c].im as f32;
+                            dst[bm + 2 * c] = vm[c].re as f32;
+                            dst[bm + 2 * c + 1] = vm[c].im as f32;
+                        }
+                    } else {
+                        let sp = im * stride + 2 * plus[a] * nco;
+                        let sm = ip * stride + 2 * minus[a] * nco;
+                        dst[bp..bp + 2 * nco].copy_from_slice(&src[sp..sp + 2 * nco]);
+                        dst[bm..bm + 2 * nco].copy_from_slice(&src[sm..sm + 2 * nco]);
                     }
                 }
             }
@@ -601,8 +592,9 @@ impl QuantumSpacetimeUniverse {
         }
         for a in 0..self.dim {
             let im = self.nb(i, a, -1);
-            for c in 0..ng {
-                out[c] += self.ym.e[(a * n + i) * ng + c];
+            let e_here = &self.ym.e[(a * n + i) * ng..(a * n + i + 1) * ng];
+            for (o, &ev) in out[..ng].iter_mut().zip(e_here) {
+                *o += ev;
             }
             // Ad(U_a(r−â))·Ẽ_a(r−â)
             let u = self.ym.link(a * n + im);
@@ -618,6 +610,7 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn ym_store_gauss_ref(&mut self) {
         let ng = self.ym.ng;
         let mut g = std::mem::take(&mut self.ym.g_ref);
+        g.resize(self.n * ng, 0.0);
         let mut tmp = [0.0f64; 8];
         for i in 0..self.n {
             self.ym_gauss_at(i, &mut tmp);
@@ -628,12 +621,15 @@ impl QuantumSpacetimeUniverse {
 
     pub(crate) fn ym_gauss_residual(&self) -> f64 {
         let ng = self.ym.ng;
+        if self.ym.g_ref.len() < self.n * ng || self.ym.e.len() < self.dim * self.n * ng {
+            return 0.0;
+        }
         let mut tmp = [0.0f64; 8];
         let mut worst = 0.0f64;
         for i in 0..self.n {
             self.ym_gauss_at(i, &mut tmp);
-            for c in 0..ng {
-                worst = worst.max((tmp[c] - self.ym.g_ref[i * ng + c]).abs());
+            for (c, &tc) in tmp.iter().enumerate().take(ng) {
+                worst = crate::util::max_propagating_nan(worst, (tc - self.ym.g_ref[i * ng + c]).abs());
             }
         }
         worst
@@ -647,17 +643,17 @@ impl QuantumSpacetimeUniverse {
         let mut buf = vec![Complex::new(0.0, 0.0); n];
         for c in 0..ng {
             let mean = (0..n).map(|i| src[i * ng + c]).sum::<f64>() / n as f64;
-            for i in 0..n {
-                buf[i] = Complex::new(src[i * ng + c] - mean, 0.0);
+            for (i, bi) in buf.iter_mut().enumerate().take(n) {
+                *bi = Complex::new(src[i * ng + c] - mean, 0.0);
             }
             fft.forward(&mut buf);
-            for i in 0..n {
+            for (i, bi) in buf.iter_mut().enumerate().take(n) {
                 let (x, y, z) = self.coords(i);
                 let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos()) + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
                 if self.dim == 3 {
                     lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
                 }
-                buf[i] = if lam > 1e-12 { buf[i] / lam } else { Complex::new(0.0, 0.0) };
+                *bi = if lam > 1e-12 { *bi / lam } else { Complex::new(0.0, 0.0) };
             }
             fft.inverse(&mut buf);
             for a in 0..self.dim {
@@ -676,23 +672,21 @@ impl QuantumSpacetimeUniverse {
         let nn = self.ym.n;
         let m2 = 2 * nn * nn;
         for l in 0..self.dim * n {
-            for k in 0..m2 {
-                self.ym.u[l * m2 + k] = 0.0;
-            }
+            self.ym.u[l * m2..(l + 1) * m2].fill(0.0);
             for i in 0..nn {
                 self.ym.u[l * m2 + 2 * (i * nn + i)] = 1.0;
             }
         }
-        for v in self.ym.e.iter_mut() {
-            *v = 0.0;
-        }
+        self.ym.e.fill(0.0);
         let q2 = self.em.q * self.em.q;
         let mut src = vec![0.0; n * ng];
         let mut rho = [0.0f64; 8];
+        let has_ext = self.ym.rho_ext.len() >= n * ng;
         for i in 0..n {
             self.colour_density(i, &mut rho);
             for c in 0..ng {
-                src[i * ng + c] = q2 * (rho[c] + self.ym.rho_ext[i * ng + c]);
+                let rext = if has_ext { self.ym.rho_ext[i * ng + c] } else { 0.0 };
+                src[i * ng + c] = q2 * (rho[c] + rext);
             }
         }
         self.ym_add_gradient(&src);
@@ -707,13 +701,14 @@ impl QuantumSpacetimeUniverse {
             self.buffer_read = vec![0.0; len];
             self.buffer_write = vec![0.0; len];
         } else {
-            self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
-            self.buffer_write.iter_mut().for_each(|v| *v = 0.0);
+            self.buffer_read.fill(0.0);
+            self.buffer_write.fill(0.0);
         }
         if ncol > 1 {
+            self.ensure_nb_tables();
             self.ym = YmField::new(ncol, self.dim, self.n);
         } else {
-            self.ym = YmField::new(1, self.dim, 0);
+            self.ym = YmField::new_minimal(1, self.dim, 0);
         }
         self.em.mode = 0;
         if self.sw.active {
@@ -723,6 +718,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Paquete con vector de color: φ·e_colour en todos los canales (Grover) o el espinor de la
     /// banda ⊗ color (Dirac).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_colour_packet(&mut self, cx: f64, cy: f64, cz_: f64, sigma: f64, amount: f64, k: [f64; 3], colour: [C; 3]) {
         if !(cx.is_finite()
             && cy.is_finite()
@@ -752,8 +748,8 @@ impl QuantumSpacetimeUniverse {
             let th = k[0] * r[0] + k[1] * r[1] + k[2] * r[2];
             let ph = C::from_polar(amp * e * inv / cn, th);
             for ch in 0..nc {
-                for a in 0..nco {
-                    let v = ph * colour[a];
+                for (a, &col_a) in colour.iter().enumerate().take(nco) {
+                    let v = ph * col_a;
                     let o = cell * stride + 2 * (ch * nco + a);
                     buf[o] += v.re as f32;
                     buf[o + 1] += v.im as f32;
@@ -950,13 +946,13 @@ impl QuantumSpacetimeUniverse {
         let sg = (sigma as f64).max(0.3);
         let mut prof = vec![0.0f64; n];
         let mut tot = 0.0;
-        for i in 0..n {
+        for (i, p) in prof.iter_mut().enumerate() {
             let (px, py, pz) = self.coords(i);
             let dx = crate::util::min_image(px as f64 - cx as f64, dims[0]);
             let dy = crate::util::min_image(py as f64 - cy as f64, dims[1]);
             let dz = if self.dim == 3 { crate::util::min_image(pz as f64 - cz_ as f64, dims[2]) } else { 0.0 };
-            prof[i] = (-(dx * dx + dy * dy + dz * dz) / (2.0 * sg * sg)).exp();
-            tot += prof[i];
+            *p = (-(dx * dx + dy * dy + dz * dz) / (2.0 * sg * sg)).exp();
+            tot += *p;
         }
         if tot <= 0.0 {
             return;
@@ -1096,14 +1092,13 @@ impl QuantumSpacetimeUniverse {
         let mut comp: Vec<Vec<Complex<f64>>> = (0..dim).map(|_| vec![Complex::new(0.0, 0.0); n]).collect();
         let mut noise = vec![0.0f64; dim * n * ng];
         for c in 0..ng {
-            for a in 0..dim {
-                for i in 0..n {
-                    comp[a][i] = Complex::new(rng.gauss(), 0.0);
+            for comp_a in &mut comp {
+                for slot in comp_a.iter_mut() {
+                    *slot = Complex::new(rng.gauss(), 0.0);
                 }
-                fft.forward(&mut comp[a]);
+                fft.forward(comp_a);
             }
-            for i in 0..n {
-                let (x, y, z) = self.coords(i);
+            for (i, (x, y, z)) in (0..n).map(|i| self.coords(i)).enumerate() {
                 let ks = [2.0 * PI * x as f64 / self.w as f64, 2.0 * PI * y as f64 / self.h as f64, 2.0 * PI * z as f64 / self.d as f64];
                 // d_a = 1 − e^{−ik_a}; transversal: ê ← ê − d*(d·ê)/|d|²
                 let mut d = [Complex::new(0.0, 0.0); 3];
@@ -1113,8 +1108,8 @@ impl QuantumSpacetimeUniverse {
                     dn += d[a].norm_sqr();
                 }
                 if dn < 1e-14 {
-                    for a in 0..dim {
-                        comp[a][i] = Complex::new(0.0, 0.0);
+                    for comp_a in &mut comp {
+                        comp_a[i] = Complex::new(0.0, 0.0);
                     }
                     continue;
                 }
@@ -1136,14 +1131,14 @@ impl QuantumSpacetimeUniverse {
         let ms: f64 = noise.iter().map(|v| v * v).sum::<f64>() / (dim * n) as f64;
         let s = if ms > 0.0 { amplitude as f64 / ms.sqrt() } else { 0.0 };
         if self.ncol > 1 {
-            for l in 0..dim * n * ng {
-                self.ym.e[l] += s * noise[l];
+            for (ev, &nv) in self.ym.e.iter_mut().zip(&noise).take(dim * n * ng) {
+                *ev += s * nv;
             }
             self.ym_store_gauss_ref();
         } else {
             self.ensure_em_buffers();
-            for l in 0..dim * n {
-                self.em.e[l] += s * noise[l];
+            for (ev, &nv) in self.em.e.iter_mut().zip(&noise).take(dim * n) {
+                *ev += s * nv;
             }
             self.em.ph_valid = false;
         }
@@ -1157,31 +1152,21 @@ impl QuantumSpacetimeUniverse {
         if self.ncol > 1 {
             self.ym_compute_force();
             let fmax = self.ym.force.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            if fmax > 0.0 {
+            if fmax > 0.0 && fmax.is_finite() {
                 let s = epsilon as f64 / fmax;
-                for l in 0..self.ym.e.len() {
-                    self.ym.e[l] += s * self.ym.force[l];
+                for (ev, &fv) in self.ym.e.iter_mut().zip(&self.ym.force) {
+                    *ev += s * fv;
                 }
             }
         } else {
             self.ensure_em_buffers();
-            let n = self.n;
-            let mut f = vec![0.0f64; self.dim * n];
-            for a in 0..self.dim {
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for b in 0..self.dim {
-                        if b != a {
-                            s += self.plaquette_b(i, a, b) - self.plaquette_b(self.nb(i, b, -1), a, b);
-                        }
-                    }
-                    f[a * n + i] = s;
-                }
-            }
+            let mut f = vec![0.0f64; self.dim * self.n];
+            self.accumulate_curl_b(&self.em.a, &mut f, false, 0.0);
             let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            if fmax > 0.0 {
-                for l in 0..f.len() {
-                    self.em.e[l] += epsilon as f64 * f[l] / fmax;
+            if fmax > 0.0 && fmax.is_finite() {
+                let s = epsilon as f64 / fmax;
+                for (ev, &fv) in self.em.e.iter_mut().zip(&f) {
+                    *ev += s * fv;
                 }
             }
         }
@@ -1245,6 +1230,15 @@ impl QuantumSpacetimeUniverse {
         }
         let n = self.n;
         let ng = self.ym.ng;
+        if self.ym.elec_density.len() != n {
+            self.ym.elec_density.resize(n, 0.0);
+        }
+        if self.ym.mag_density.len() != n {
+            self.ym.mag_density.resize(n, 0.0);
+        }
+        if self.ym.energy_density.len() != n {
+            self.ym.energy_density.resize(n, 0.0);
+        }
         for i in 0..n {
             let mut el = 0.0;
             let mut mg = 0.0;
@@ -1359,17 +1353,17 @@ impl QuantumSpacetimeUniverse {
             let mut bufs = vec![std::mem::take(&mut self.sw.psi)];
             bufs.extend(std::mem::take(&mut self.sw.parts));
             for b in bufs.iter_mut() {
-                for i in 0..n {
+                for (i, omega) in omegas.iter().enumerate() {
                     for k in 0..ns {
                         let o = i * st + 2 * k * nco;
                         let mut v = [cz(); 3];
-                        for a in 0..nco {
-                            v[a] = Complex::new(b[o + 2 * a], b[o + 2 * a + 1]);
+                        for (a, slot) in v.iter_mut().enumerate().take(nco) {
+                            *slot = Complex::new(b[o + 2 * a], b[o + 2 * a + 1]);
                         }
-                        let r = omegas[i].apply(&v);
-                        for a in 0..nco {
-                            b[o + 2 * a] = r[a].re;
-                            b[o + 2 * a + 1] = r[a].im;
+                        let r = omega.apply(&v);
+                        for (a, &ra) in r.iter().enumerate().take(nco) {
+                            b[o + 2 * a] = ra.re;
+                            b[o + 2 * a + 1] = ra.im;
                         }
                     }
                 }
@@ -1379,14 +1373,14 @@ impl QuantumSpacetimeUniverse {
             self.sw_mirror();
         } else {
             let stride = self.stride();
-            for i in 0..n {
+            for (i, omega) in omegas.iter().enumerate() {
                 for k in 0..self.nc {
                     let v = self.colour_vec(i, k);
-                    let r = omegas[i].apply(&v);
+                    let r = omega.apply(&v);
                     let b = i * stride + 2 * k * nco;
-                    for a in 0..nco {
-                        self.buffer_read[b + 2 * a] = r[a].re as f32;
-                        self.buffer_read[b + 2 * a + 1] = r[a].im as f32;
+                    for (a, &ra) in r.iter().enumerate().take(nco) {
+                        self.buffer_read[b + 2 * a] = ra.re as f32;
+                        self.buffer_read[b + 2 * a + 1] = ra.im as f32;
                     }
                 }
             }
@@ -1404,15 +1398,21 @@ impl QuantumSpacetimeUniverse {
                 self.ym.e[l * ng..(l + 1) * ng].copy_from_slice(&tmp[..ng]);
             }
         }
-        for i in 0..n {
-            let x = self.ym.alg.combine(&self.ym.g_ref[i * ng..(i + 1) * ng]);
-            let ad = omegas[i].mul(&x).mul_dag(&omegas[i]);
-            self.ym.alg.components(&ad, &mut tmp);
-            self.ym.g_ref[i * ng..(i + 1) * ng].copy_from_slice(&tmp[..ng]);
-            let x = self.ym.alg.combine(&self.ym.rho_ext[i * ng..(i + 1) * ng]);
-            let ad = omegas[i].mul(&x).mul_dag(&omegas[i]);
-            self.ym.alg.components(&ad, &mut tmp);
-            self.ym.rho_ext[i * ng..(i + 1) * ng].copy_from_slice(&tmp[..ng]);
+        let has_gref = self.ym.g_ref.len() >= n * ng;
+        let has_rext = self.ym.rho_ext.len() >= n * ng;
+        for (i, om) in omegas.iter().enumerate() {
+            if has_gref {
+                let x = self.ym.alg.combine(&self.ym.g_ref[i * ng..(i + 1) * ng]);
+                let ad = om.mul(&x).mul_dag(om);
+                self.ym.alg.components(&ad, &mut tmp);
+                self.ym.g_ref[i * ng..(i + 1) * ng].copy_from_slice(&tmp[..ng]);
+            }
+            if has_rext {
+                let x = self.ym.alg.combine(&self.ym.rho_ext[i * ng..(i + 1) * ng]);
+                let ad = om.mul(&x).mul_dag(om);
+                self.ym.alg.components(&ad, &mut tmp);
+                self.ym.rho_ext[i * ng..(i + 1) * ng].copy_from_slice(&tmp[..ng]);
+            }
         }
     }
 
@@ -1459,9 +1459,9 @@ impl QuantumSpacetimeUniverse {
             }
             let e = amp * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp();
             let ph = C::from_polar(e, kx * dx + ky * dy);
-            for comp in 0..2 {
-                for a in 0..nco {
-                    let v = ph * spinor[comp] * col[a] / cn;
+            for (comp, &sp) in spinor.iter().enumerate() {
+                for (a, &ca) in col.iter().enumerate().take(nco) {
+                    let v = ph * sp * ca / cn;
                     let o = i * stride + 2 * (comp * nco + a);
                     self.buffer_read[o] += v.re as f32;
                     self.buffer_read[o + 1] += v.im as f32;

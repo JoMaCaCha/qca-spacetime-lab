@@ -3,12 +3,12 @@
 //! más potencia (FFT espacio-temporal) y se compara con la resonancia ε₀ − ε_b(−k) = ω_fotón(k)
 //! (módulo 2π), con las bandas exactas de la caminata lineal y la dispersión del fotón de red.
 
-use crate::linalg::{eig, C};
+use crate::linalg::{eigvals, C};
 use crate::util::wrap_angle;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
+use rustfft::FftPlanner;
 use std::collections::VecDeque;
-use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 /// Límite de memoria total aproximado (~128 MiB en f64) para `ModeCapture::frames`.
@@ -34,8 +34,8 @@ impl QuantumSpacetimeUniverse {
         let f = 2.0 / nc as f64;
         let src: [[f64; 3]; 6] = [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
         let mut u = vec![Complex::new(0.0, 0.0); nc * nc];
-        for r in 0..nc {
-            let ph = Complex::from_polar(1.0, k[0] * src[r][0] + k[1] * src[r][1] + k[2] * src[r][2]);
+        for (r, s_r) in src.iter().enumerate().take(nc) {
+            let ph = Complex::from_polar(1.0, k[0] * s_r[0] + k[1] * s_r[1] + k[2] * s_r[2]);
             for c in 0..nc {
                 // C(m) = cos m·I − i·sin m·G con G = (2/n_c)·J − I
                 let g = f - if r == c { 1.0 } else { 0.0 };
@@ -55,8 +55,8 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         let nc = self.nc_max;
-        let e = eig(self.grover_matrix([kx as f64, ky as f64, kz as f64]), nc);
-        let mut w: Vec<f64> = e.values.iter().map(|l| -l.arg()).collect();
+        let vals = eigvals(self.grover_matrix([kx as f64, ky as f64, kz as f64]), nc);
+        let mut w: Vec<f64> = vals.iter().map(|l| -l.arg()).collect();
         w.sort_by(f64::total_cmp);
         w
     }
@@ -68,13 +68,17 @@ impl QuantumSpacetimeUniverse {
         }
         let s = self.em.substeps.max(1) as f64;
         let k2 = ((kx as f64) / 2.0).sin().powi(2) + ((ky as f64) / 2.0).sin().powi(2) + if self.dim == 3 { ((kz as f64) / 2.0).sin().powi(2) } else { 0.0 };
-        2.0 * s * ((self.em.kappa.sqrt() / s) * k2.sqrt()).min(1.0).asin()
+        2.0 * s * ((self.em.kappa.max(0.0).sqrt() / s) * k2.sqrt()).min(1.0).asin()
     }
 
     /// Guarda una instantánea de E (todos los enlaces) para el análisis del modo que crece.
     pub fn capture_field_snapshot(&mut self) {
         let links = (self.dim * self.n).max(1);
-        let cap = self.modes.max_frames.min((MAX_CAPTURE_FLOATS / links).max(8));
+        if links > MAX_CAPTURE_FLOATS / 8 {
+            self.set_message("Malla demasiado grande para capturar instantáneas del campo dentro del presupuesto de memoria.");
+            return;
+        }
+        let cap = self.modes.max_frames.min(MAX_CAPTURE_FLOATS / links);
         while self.modes.frames.len() >= cap {
             self.modes.frames.pop_front();
         }
@@ -102,58 +106,67 @@ impl QuantumSpacetimeUniverse {
         if self.modes.frames.iter().any(|f| f.len() < 2 * n) {
             return vec![f64::NAN; 7];
         }
+        // Solo FFT espacial de la última instantánea (donde el modo ya ha crecido) para ubicar (k_x, k_y)
+        let last_f = &self.modes.frames[nt - 1];
         let mut fft = crate::fftn::FftN::<f64>::new(w, h, 1);
-        // FFT espacial de E_x y E_y en cada instantánea
-        let mut ex_k: Vec<Vec<Complex<f64>>> = Vec::with_capacity(nt);
-        let mut ey_k: Vec<Vec<Complex<f64>>> = Vec::with_capacity(nt);
-        for f in &self.modes.frames {
-            let mut bx: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(f[i], 0.0)).collect();
-            let mut by: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(f[n + i], 0.0)).collect();
-            fft.forward(&mut bx);
-            fft.forward(&mut by);
-            ex_k.push(bx);
-            ey_k.push(by);
-        }
-        // el k con más potencia en la última instantánea (el modo ya ha crecido)
-        let last = nt - 1;
+        let mut bx: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(last_f[i], 0.0)).collect();
+        let mut by: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(last_f[n + i], 0.0)).collect();
+        fft.forward(&mut bx);
+        fft.forward(&mut by);
         let mut best = (0.0f64, 1usize);
         for i in 1..n {
-            let p = ex_k[last][i].norm_sqr() + ey_k[last][i].norm_sqr();
+            let p = bx[i].norm_sqr() + by[i].norm_sqr();
             if p > best.0 {
                 best = (p, i);
             }
         }
+        if !best.0.is_finite() || best.0 <= 0.0 {
+            return vec![f64::NAN; 7];
+        }
         let i = best.1;
+        let use_x = bx[i].norm_sqr() > by[i].norm_sqr();
         let (ix, iy) = (i % w, i / w);
         let kx = crate::fftn::wavenumber(ix, w);
         let ky = crate::fftn::wavenumber(iy, h);
+        // Proyección DFT directa de un único modo (k_x, k_y) sobre 0..nt con tablas de fase 1D (memoria O(1))
+        let px: Vec<Complex<f64>> = (0..w).map(|x| Complex::from_polar(1.0, -kx * x as f64)).collect();
+        let py: Vec<Complex<f64>> = (0..h).map(|y| Complex::from_polar(1.0, -ky * y as f64)).collect();
         // fracción longitudinal: proyección de Ê sobre d = (1 − e^{−ik_x}, 1 − e^{−ik_y})
         let d = [Complex::new(1.0, 0.0) - Complex::from_polar(1.0, -kx), Complex::new(1.0, 0.0) - Complex::from_polar(1.0, -ky)];
         let dn = d[0].norm_sqr() + d[1].norm_sqr();
+        let n_fft = 4096usize.max(nt.next_power_of_two());
+        let mut tbuf = vec![Complex::new(0.0f64, 0.0); n_fft];
         let (mut lon, mut tot) = (0.0, 0.0);
-        for t in 0..nt {
-            let e = [ex_k[t][i], ey_k[t][i]];
-            let dot = d[0].conj() * e[0] + d[1].conj() * e[1];
+        for (t, f) in self.modes.frames.iter().enumerate() {
+            let (mut ex_m, mut ey_m) = (Complex::new(0.0, 0.0), Complex::new(0.0, 0.0));
+            for (y, &wy) in py.iter().enumerate() {
+                let row = y * w;
+                let (mut rx, mut ry) = (Complex::new(0.0, 0.0), Complex::new(0.0, 0.0));
+                for (x, &wx) in px.iter().enumerate() {
+                    let idx = row + x;
+                    rx += wx * f[idx];
+                    ry += wx * f[n + idx];
+                }
+                ex_m += wy * rx;
+                ey_m += wy * ry;
+            }
+            let dot = d[0].conj() * ex_m + d[1].conj() * ey_m;
             lon += dot.norm_sqr() / dn.max(1e-300);
-            tot += e[0].norm_sqr() + e[1].norm_sqr();
+            tot += ex_m.norm_sqr() + ey_m.norm_sqr();
+            tbuf[t] = if use_x { ex_m } else { ey_m };
         }
-        // frecuencia: rotación de fase de la componente dominante entre instantáneas
-        let comp: Vec<Complex<f64>> = (0..nt).map(|t| if ex_k[last][i].norm() > ey_k[last][i].norm() { ex_k[t][i] } else { ey_k[t][i] }).collect();
         // E real: el modo k y el −k son conjugados; la fase de Ê(k) gira a −ω o +ω según el sentido.
-        // Se mide la frecuencia con el pico de |Σ_t Ê_k(t)·e^{iωt}| en ω ∈ (−π, π].
-        let mut bw = (0.0f64, 0.0f64);
-        let steps = 4096;
-        for j in 0..steps {
-            let om = -PI + 2.0 * PI * (j as f64 + 0.5) / steps as f64;
-            let mut s = Complex::new(0.0, 0.0);
-            for (t, cv) in comp.iter().enumerate() {
-                s += cv * Complex::from_polar(1.0, om * t as f64);
-            }
-            if s.norm() > bw.0 {
-                bw = (s.norm(), om);
+        // Pico de |Σ_t Ê_k(t)·e^{iωt}| en ω ∈ (−π, π] mediante una única FFT 1D de 4096 puntos.
+        let mut planner = FftPlanner::<f64>::new();
+        planner.plan_fft_inverse(n_fft).process(&mut tbuf);
+        let mut bw = (0.0f64, 0usize);
+        for (k, z) in tbuf.iter().enumerate() {
+            let p = z.norm_sqr();
+            if p > bw.0 {
+                bw = (p, k);
             }
         }
-        let omega = bw.1.abs();
+        let omega = crate::fftn::wavenumber(bw.1, n_fft).abs();
         let wph = self.lattice_photon_omega(kx as f32, ky as f32, 0.0);
         // resonancia: min_b,± |ε₀ − ε_b(±k) − ω| (módulo 2π)
         let mut mis = (f64::INFINITY, 0usize);

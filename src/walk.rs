@@ -2,7 +2,7 @@
 //! los vecinos, desplazamiento *gather* y tope absoluto con lista de trabajo local.
 //! Un único código genérico en el número de canales (NC = 4 en 2D, 6 en 3D).
 
-use crate::util::fast_cos_sin;
+use crate::util::{e_eff_sat, fast_cos_sin};
 use crate::QuantumSpacetimeUniverse;
 
 /// Tolerancia relativa del tope: una celda solo reparte si E > E_cap·(1 + 5·10⁻⁷).
@@ -59,17 +59,26 @@ pub(crate) fn pair_sum_sq<const NC: usize>(p: &[f32]) -> f32 {
 impl QuantumSpacetimeUniverse {
     /// Paso 1: E_eff = E/(1 + E/E_max) de todas las celdas, antes de la moneda (que conserva E).
     pub(crate) fn compute_e_eff<const NC: usize>(&mut self) {
-        let inv = 1.0 / self.e_max;
+        let n = self.n;
+        if !self.e_max.is_finite() || self.e_max <= 0.0 {
+            self.e_eff[..n].fill(0.0);
+            return;
+        }
         let stride = 2 * NC;
         let psi = &self.buffer_read;
-        let n = self.n;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
+            let inv = 1.0 / self.e_max;
             assert!(self.e_eff.len() >= n && psi.len() >= n * stride);
+            // SAFETY: compilación condicional wasm32+simd128; arriba se comprobó que `self.e_eff.len() >= n`
+            // y `i + 4 <= n` en cada almacén `v128_store` de 16 bytes (en wasm32 SIMD no requiere alineación > 1).
             unsafe {
                 use core::arch::wasm32::*;
                 let v_one = f32x4_splat(1.0);
+                let v_zero = f32x4_splat(0.0);
+                let v_emax = f32x4_splat(self.e_max);
                 let v_inv = f32x4_splat(inv);
+                let v_cap = f32x4_splat((1.0e12_f32 * self.e_max).min(1.0e34));
                 let mut i = 0usize;
                 let out_ptr = self.e_eff.as_mut_ptr();
                 while i + 4 <= n {
@@ -78,22 +87,29 @@ impl QuantumSpacetimeUniverse {
                     let e2 = pair_sum_sq::<NC>(&psi[(i + 2) * stride..(i + 3) * stride]);
                     let e3 = pair_sum_sq::<NC>(&psi[(i + 3) * stride..(i + 4) * stride]);
                     let ev = f32x4(e0, e1, e2, e3);
-                    let eff = f32x4_div(ev, f32x4_add(v_one, f32x4_mul(ev, v_inv)));
+                    // `f32x4_le` devuelve falso en NaN y en +Inf o e > 1e12*e_max: esos carriles saturan a e_max.
+                    let in_range = f32x4_le(ev, v_cap);
+                    let ev_pos = f32x4_max(ev, v_zero);
+                    let ev_safe = v128_bitselect(ev_pos, v_zero, in_range);
+                    let raw = f32x4_div(ev_safe, f32x4_add(v_one, f32x4_mul(ev_safe, v_inv)));
+                    let eff = v128_bitselect(raw, v_emax, in_range);
                     v128_store(out_ptr.add(i) as *mut v128, eff);
                     i += 4;
                 }
                 while i < n {
                     let e = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
-                    self.e_eff[i] = e / (1.0 + e * inv);
+                    self.e_eff[i] = e_eff_sat(e, self.e_max);
                     i += 1;
                 }
-                return;
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        for (i, out) in self.e_eff.iter_mut().enumerate().take(n) {
-            let e = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
-            *out = e / (1.0 + e * inv);
+        {
+            let e_max = self.e_max;
+            for (i, out) in self.e_eff.iter_mut().enumerate().take(n) {
+                let e = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
+                *out = e_eff_sat(e, e_max);
+            }
         }
     }
 
@@ -147,21 +163,36 @@ impl QuantumSpacetimeUniverse {
             }
         }
 
+        #[inline(always)]
+        fn reflect_wall<const NC: usize>(p: &mut [f32]) {
+            // Reflexión perfecta: N↔S, W↔E, F↔B (una permutación unitaria).
+            for pair in 0..NC / 2 {
+                let a = 4 * pair;
+                p.swap(a, a + 2);
+                p.swap(a + 1, a + 3);
+            }
+        }
+
+        let g = self.g;
+        let alpha = self.alpha;
+        let alpha_zero = alpha == 0.0;
+        let has_walls = self.has_walls;
+        let has_pot = self.has_potential;
+
         // Ruta SIMD vertical (4 celdas contiguas en paralelo): vectoriza omega_nl, potential y
-        // fast_cos_sin_x4 sin ramas en el interior de cada fila cuando no hay muros.
+        // fast_cos_sin_x4 en cada bloque de 4 celdas sin muros (incluso si hay muros en otras partes de la malla).
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if !self.has_walls && w >= 6 {
+        if w >= 6 {
             use core::arch::wasm32::*;
             assert!(
                 self.e_eff.len() >= self.n
                     && self.potential.len() >= self.n
                     && self.buffer_read.len() >= self.n * stride
+                    && (!has_walls || self.wall.len() >= self.n)
             );
-            let g_v = f32x4_splat(self.g);
-            let c_own = f32x4_splat(self.g * (1.0 - self.alpha));
-            let c_nb = f32x4_splat(self.g * self.alpha / NC as f32);
-            let alpha_zero = self.alpha == 0.0;
-            let has_pot = self.has_potential;
+            let g_v = f32x4_splat(g);
+            let c_own = f32x4_splat(g * (1.0 - alpha));
+            let c_nb = f32x4_splat(g * alpha / NC as f32);
             let e_ptr = self.e_eff.as_ptr();
             let pot_ptr = self.potential.as_ptr();
             for z in 0..d {
@@ -176,18 +207,60 @@ impl QuantumSpacetimeUniverse {
                     let row_zm = (zm * h + y) * w;
                     let row_zp = (zp * h + y) * w;
                     // Borde izquierdo x = 0
-                    {
+                    if has_walls && self.wall[row] != 0 {
+                        reflect_wall::<NC>(&mut self.buffer_read[row * stride..(row + 1) * stride]);
+                    } else {
                         let mut wnl = self.omega_nl_at::<NC>(0, y, z);
                         if gamma_phi {
                             wnl += gam * self.phi_total(row);
                         }
-                        let (ct, st) = fast_cos_sin(self.potential[row] - wnl);
+                        let theta = if has_pot { self.potential[row] - wnl } else { -wnl };
+                        let (ct, st) = fast_cos_sin(theta);
                         apply_cell::<NC>(&mut self.buffer_read[row * stride..(row + 1) * stride], cm, sm, f, ct, st);
                     }
                     // Interior x = 1..w-1 en bloques de 4 celdas
                     let mut x = 1usize;
-                    while x + 4 <= w - 1 {
+                    while x + 4 < w {
                         let i = row + x;
+                        let block_has_wall = has_walls
+                            && (self.wall[i] | self.wall[i + 1] | self.wall[i + 2] | self.wall[i + 3]) != 0;
+                        if block_has_wall {
+                            for k in 0..4 {
+                                let ci = i + k;
+                                let cx = x + k;
+                                let b = ci * stride;
+                                if self.wall[ci] != 0 {
+                                    reflect_wall::<NC>(&mut self.buffer_read[b..b + stride]);
+                                    continue;
+                                }
+                                let own = self.e_eff[ci];
+                                let mut wnl = if alpha_zero {
+                                    g * own
+                                } else {
+                                    let mut nb = self.e_eff[ci - 1]
+                                        + self.e_eff[ci + 1]
+                                        + self.e_eff[row_ym + cx]
+                                        + self.e_eff[row_yp + cx];
+                                    if NC == 6 {
+                                        nb += self.e_eff[row_zm + cx] + self.e_eff[row_zp + cx];
+                                    }
+                                    g * ((1.0 - alpha) * own + alpha * nb / NC as f32)
+                                };
+                                if gamma_phi {
+                                    wnl += gam * self.phi_total(ci);
+                                }
+                                let theta = if has_pot { self.potential[ci] - wnl } else { -wnl };
+                                let (ct, st) = fast_cos_sin(theta);
+                                apply_cell::<NC>(&mut self.buffer_read[b..b + stride], cm, sm, f, ct, st);
+                            }
+                            x += 4;
+                            continue;
+                        }
+                        // SAFETY: `1 <= x` y `x + 4 <= w - 1`, por lo que `i - 1 >= row` e `i + 5 <= row + w <= self.n`;
+                        // todos los desplazamientos (`i`, `i-1`, `i+1`, `row_ym+x`, `row_yp+x`, `row_zm+x`, `row_zp+x`)
+                        // tienen al menos 4 `f32` válidos dentro de `self.e_eff`/`self.potential`, comprobados arriba;
+                        // `cta`/`sta` son arrays `[f32; 4]` de 16 bytes. En wasm32+simd128 `v128_load`/`v128_store` admiten
+                        // punteros sin alineación de 16 bytes.
                         let (ct_arr, st_arr) = unsafe {
                             let own = v128_load(e_ptr.add(i) as *const v128);
                             let mut wnl = if alpha_zero {
@@ -235,12 +308,18 @@ impl QuantumSpacetimeUniverse {
                     // Resto de la fila (incluye borde derecho x = w - 1)
                     while x < w {
                         let i = row + x;
-                        let mut wnl = self.omega_nl_at::<NC>(x, y, z);
-                        if gamma_phi {
-                            wnl += gam * self.phi_total(i);
+                        let b = i * stride;
+                        if has_walls && self.wall[i] != 0 {
+                            reflect_wall::<NC>(&mut self.buffer_read[b..b + stride]);
+                        } else {
+                            let mut wnl = self.omega_nl_at::<NC>(x, y, z);
+                            if gamma_phi {
+                                wnl += gam * self.phi_total(i);
+                            }
+                            let theta = if has_pot { self.potential[i] - wnl } else { -wnl };
+                            let (ct, st) = fast_cos_sin(theta);
+                            apply_cell::<NC>(&mut self.buffer_read[b..b + stride], cm, sm, f, ct, st);
                         }
-                        let (ct, st) = fast_cos_sin(self.potential[i] - wnl);
-                        apply_cell::<NC>(&mut self.buffer_read[i * stride..(i + 1) * stride], cm, sm, f, ct, st);
                         x += 1;
                     }
                 }
@@ -249,28 +328,55 @@ impl QuantumSpacetimeUniverse {
         }
 
         for z in 0..d {
+            let zm = if z == 0 { d - 1 } else { z - 1 };
+            let zp = if z + 1 == d { 0 } else { z + 1 };
             for y in 0..h {
-                for x in 0..w {
-                    let i = (z * h + y) * w + x;
+                let ym = if y == 0 { h - 1 } else { y - 1 };
+                let yp = if y + 1 == h { 0 } else { y + 1 };
+                let row = (z * h + y) * w;
+                let row_ym = (z * h + ym) * w;
+                let row_yp = (z * h + yp) * w;
+                let row_zm = (zm * h + y) * w;
+                let row_zp = (zp * h + y) * w;
+
+                let mut step_x = |x: usize, xm_i: usize, xp_i: usize| {
+                    let i = row + x;
                     let b = i * stride;
-                    if self.has_walls && self.wall[i] != 0 {
-                        // Reflexión perfecta: N↔S, W↔E, F↔B (una permutación unitaria).
-                        let p = &mut self.buffer_read[b..b + stride];
-                        for pair in 0..NC / 2 {
-                            let a = 4 * pair;
-                            p.swap(a, a + 2);
-                            p.swap(a + 1, a + 3);
-                        }
-                        continue;
+                    if has_walls && self.wall[i] != 0 {
+                        reflect_wall::<NC>(&mut self.buffer_read[b..b + stride]);
+                        return;
                     }
-                    let mut wnl = self.omega_nl_at::<NC>(x, y, z);
+                    let own = self.e_eff[i];
+                    let mut wnl = if alpha_zero {
+                        g * own
+                    } else {
+                        let mut nb = self.e_eff[xm_i]
+                            + self.e_eff[xp_i]
+                            + self.e_eff[row_ym + x]
+                            + self.e_eff[row_yp + x];
+                        if NC == 6 {
+                            nb += self.e_eff[row_zm + x] + self.e_eff[row_zp + x];
+                        }
+                        g * ((1.0 - alpha) * own + alpha * nb / NC as f32)
+                    };
                     if gamma_phi {
                         wnl += gam * self.phi_total(i);
                     }
-                    let theta = self.potential[i] - wnl;
+                    let theta = if has_pot { self.potential[i] - wnl } else { -wnl };
                     // ψ ← e^{−iθ}·C(m)·ψ
                     let (ct, st) = fast_cos_sin(theta);
                     apply_cell::<NC>(&mut self.buffer_read[b..b + stride], cm, sm, f, ct, st);
+                };
+
+                // Borde izquierdo x = 0
+                step_x(0, row + w - 1, row + usize::from(w > 1));
+                // Interior sin ramas x = 1..w - 1
+                for x in 1..w.saturating_sub(1) {
+                    step_x(x, row + x - 1, row + x + 1);
+                }
+                // Borde derecho x = w - 1
+                if w > 1 {
+                    step_x(w - 1, row + w - 2, row);
                 }
             }
         }
@@ -282,26 +388,37 @@ impl QuantumSpacetimeUniverse {
         let stride = 2 * NC;
         let (w, h, d) = (self.w, self.h, self.d);
         let cap = self.e_cap;
+        let cap_hi = cap * (1.0 + CAP_TOLERANCE);
+        let cap_active = cap > 0.0 && cap_hi.is_finite();
+        if cap_active {
+            self.ensure_cap_buffers();
+        }
         self.cap_stack.clear();
         {
             let src = &self.buffer_read;
             let dst = &mut self.buffer_write;
+            let cap_stack = &mut self.cap_stack;
+            let cap_flag = &mut self.cap_flag;
             for z in 0..d {
                 let zm = if z == 0 { d - 1 } else { z - 1 };
                 let zp = if z + 1 == d { 0 } else { z + 1 };
                 for y in 0..h {
                     let ym = if y == 0 { h - 1 } else { y - 1 };
                     let yp = if y + 1 == h { 0 } else { y + 1 };
-                    for x in 0..w {
-                        let xm = if x == 0 { w - 1 } else { x - 1 };
-                        let xp = if x + 1 == w { 0 } else { x + 1 };
-                        let i = (z * h + y) * w + x;
+                    let row = (z * h + y) * w;
+                    let row_ym = (z * h + ym) * w;
+                    let row_yp = (z * h + yp) * w;
+                    let row_zm = (zm * h + y) * w;
+                    let row_zp = (zp * h + y) * w;
+
+                    let mut shift_x = |x: usize, xm: usize, xp: usize| {
+                        let i = row + x;
                         let b = i * stride;
                         // N(0) ← (x, y+1); S(1) ← (x, y−1); W(2) ← (x+1, y); E(3) ← (x−1, y)
-                        let sn = ((z * h + yp) * w + x) * stride;
-                        let ss = ((z * h + ym) * w + x) * stride + 2;
-                        let sw = ((z * h + y) * w + xp) * stride + 4;
-                        let se = ((z * h + y) * w + xm) * stride + 6;
+                        let sn = (row_yp + x) * stride;
+                        let ss = (row_ym + x) * stride + 2;
+                        let sw = (row + xp) * stride + 4;
+                        let se = (row + xm) * stride + 6;
                         dst[b] = src[sn];
                         dst[b + 1] = src[sn + 1];
                         dst[b + 2] = src[ss];
@@ -312,20 +429,28 @@ impl QuantumSpacetimeUniverse {
                         dst[b + 7] = src[se + 1];
                         if NC == 6 {
                             // F(4) ← (x, y, z+1); B(5) ← (x, y, z−1)
-                            let sf = ((zp * h + y) * w + x) * stride + 8;
-                            let sb = ((zm * h + y) * w + x) * stride + 10;
+                            let sf = (row_zp + x) * stride + 8;
+                            let sb = (row_zm + x) * stride + 10;
                             dst[b + 8] = src[sf];
                             dst[b + 9] = src[sf + 1];
                             dst[b + 10] = src[sb];
                             dst[b + 11] = src[sb + 1];
                         }
-                        if cap > 0.0 {
+                        if cap_active {
                             let e = pair_sum_sq::<NC>(&dst[b..b + stride]);
-                            if e > cap * (1.0 + CAP_TOLERANCE) {
-                                self.cap_stack.push_back(i as u32);
-                                self.cap_flag[i] = 1;
+                            if e > cap_hi {
+                                cap_stack.push_back(i as u32);
+                                cap_flag[i] = 1;
                             }
                         }
+                    };
+
+                    shift_x(0, w - 1, usize::from(w > 1));
+                    for x in 1..w.saturating_sub(1) {
+                        shift_x(x, x - 1, x + 1);
+                    }
+                    if w > 1 {
+                        shift_x(w - 1, w - 2, 0);
                     }
                 }
             }
@@ -340,8 +465,8 @@ impl QuantumSpacetimeUniverse {
             self.cap_touched[i] = 1;
             self.cap_touched_list.push(i as u32);
             let b = i * stride;
-            for k in 0..stride {
-                self.cap_shadow[b + k] = self.buffer_read[b + k] as f64;
+            for (dst, &src) in self.cap_shadow[b..b + stride].iter_mut().zip(&self.buffer_read[b..b + stride]) {
+                *dst = src as f64;
             }
         }
     }
@@ -350,15 +475,32 @@ impl QuantumSpacetimeUniverse {
     fn shadow_energy(&self, i: usize, stride: usize) -> f64 {
         let b = i * stride;
         let mut e = 0.0f64;
-        for k in 0..stride {
-            let v = self.cap_shadow[b + k];
+        for &v in &self.cap_shadow[b..b + stride] {
             e += v * v;
         }
         e
     }
 
-    /// Reserva la sombra f64 del tope (fuera de `step`).
+    /// Reserva los búferes auxiliares del tope (`cap_flag`, `cap_touched`, colas) bajo demanda.
+    pub(crate) fn ensure_cap_buffers(&mut self) {
+        let n = self.n;
+        if self.cap_flag.len() < n {
+            self.cap_flag.resize(n, 0);
+        }
+        if self.cap_touched.len() < n {
+            self.cap_touched.resize(n, 0);
+        }
+        if self.cap_stack.capacity() < n.min(256) {
+            self.cap_stack.reserve(n.min(256));
+        }
+        if self.cap_touched_list.capacity() < n.min(256) {
+            self.cap_touched_list.reserve(n.min(256));
+        }
+    }
+
+    /// Reserva la sombra f64 y los búferes auxiliares del tope (fuera de `step`).
     pub(crate) fn ensure_cap_shadow(&mut self) {
+        self.ensure_cap_buffers();
         let len = self.n * 2 * self.nc_max;
         if self.cap_shadow.len() < len {
             self.cap_shadow = vec![0.0; len];
@@ -374,19 +516,26 @@ impl QuantumSpacetimeUniverse {
     /// f32 una sola vez al final: en f32 las transferencias pequeñas no son representables, se
     /// pierden o se duplican al redondear y el montón de arena no converge.
     pub(crate) fn capacity_pass<const NC: usize>(&mut self) {
-        if self.e_cap <= 0.0 || self.cap_stack.is_empty() {
+        if self.e_cap <= 0.0 || !self.e_cap.is_finite() || self.cap_stack.is_empty() {
             return;
         }
-        if self.cap_shadow.len() < self.n * 2 * NC {
-            // Solo si la sombra no se reservó antes (set_capacity y new la reservan).
-            self.ensure_cap_shadow();
-        }
-        let stride = 2 * NC;
         let cap = self.e_cap as f64;
         // Tolerancia relativa (excesos del orden del redondeo no se reparten). Cola FIFO: rondas.
         let cap_hi = cap * (1.0 + CAP_TOLERANCE as f64);
+        if !cap_hi.is_finite() || cap_hi <= 0.0 {
+            if self.cap_flag.len() >= self.n {
+                for &c in &self.cap_stack {
+                    self.cap_flag[c as usize] = 0;
+                }
+            }
+            self.cap_stack.clear();
+            return;
+        }
+        self.ensure_cap_shadow();
+        let stride = 2 * NC;
         let (w, h, d) = (self.w, self.h, self.d);
         let mut iters = 0usize;
+        let mut iter_limit = self.cap_max_iters;
         let book_u1 = self.u1_books_capacity();
         while let Some(ci) = self.cap_stack.pop_front() {
             let i = ci as usize;
@@ -397,7 +546,29 @@ impl QuantumSpacetimeUniverse {
                 continue;
             }
             iters += 1;
-            if iters > self.cap_max_iters {
+            // Si tras 2000 iteraciones el tope resulta inalcanzable por debajo de la densidad media,
+            // acotar el reparto en 2000 iteraciones para no bloquear `step()`.
+            if iters == 2000 {
+                let mut total_energy = 0.0f64;
+                let mut n_open = 0usize;
+                for cell in 0..self.n {
+                    if self.has_walls && self.wall[cell] != 0 {
+                        continue;
+                    }
+                    n_open += 1;
+                    let cb = cell * stride;
+                    let mut ce = 0.0f64;
+                    for &v in &self.buffer_read[cb..cb + stride] {
+                        let vf = v as f64;
+                        ce += vf * vf;
+                    }
+                    total_energy += ce;
+                }
+                if !total_energy.is_finite() || total_energy > (n_open as f64) * cap * 1.05 {
+                    iter_limit = 1999;
+                }
+            }
+            if iters > iter_limit {
                 // Corte de seguridad: vacía la lista sin perder norma.
                 for &c in &self.cap_stack {
                     self.cap_flag[c as usize] = 0;
@@ -425,8 +596,7 @@ impl QuantumSpacetimeUniverse {
                 axis_dir[5] = (2, 1);
             }
             let mut count = 0usize;
-            for k in 0..NC {
-                let j = nbrs[k];
+            for &j in &nbrs[..NC] {
                 if j != i && !(self.has_walls && self.wall[j] != 0) {
                     count += 1;
                 }
@@ -438,11 +608,10 @@ impl QuantumSpacetimeUniverse {
             // Reescala la celda a E_cap.
             let sc = (cap / e).sqrt();
             let b = i * stride;
-            for k in 0..stride {
-                self.cap_shadow[b + k] *= sc;
+            for v in &mut self.cap_shadow[b..b + stride] {
+                *v *= sc;
             }
-            for k in 0..NC {
-                let j = nbrs[k];
+            for (&j, &(axis, dir)) in nbrs[..NC].iter().zip(&axis_dir[..NC]) {
                 if j == i || (self.has_walls && self.wall[j] != 0) {
                     continue;
                 }
@@ -451,8 +620,8 @@ impl QuantumSpacetimeUniverse {
                 let bj = j * stride;
                 if ej > 1e-30 {
                     let s = ((ej + share) / ej).sqrt();
-                    for c in 0..stride {
-                        self.cap_shadow[bj + c] *= s;
+                    for v in &mut self.cap_shadow[bj..bj + stride] {
+                        *v *= s;
                     }
                 } else {
                     // Vecina vacía: recibe el espinor de la celda que reparte.
@@ -462,7 +631,6 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
                 if book_u1 {
-                    let (axis, dir) = axis_dir[k];
                     self.book_capacity_current(i, j, axis, dir, share);
                 }
                 if ej + share > cap_hi && self.cap_flag[j] == 0 {
@@ -476,8 +644,8 @@ impl QuantumSpacetimeUniverse {
         for &c in &list {
             let i = c as usize;
             let b = i * stride;
-            for k in 0..stride {
-                self.buffer_read[b + k] = self.cap_shadow[b + k] as f32;
+            for (dst, &src) in self.buffer_read[b..b + stride].iter_mut().zip(&self.cap_shadow[b..b + stride]) {
+                *dst = src as f32;
             }
             self.cap_touched[i] = 0;
         }
@@ -493,6 +661,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn grover_step<const NC: usize>(&mut self) {
         self.compute_e_eff::<NC>();
         self.coin_phase_pass::<NC>();
+        if self.e_cap > 0.0 {
+            self.ensure_cap_buffers();
+        }
         if self.u1_active() {
             self.u1_matter_step::<NC>();
         } else {

@@ -14,7 +14,7 @@
 //!    de deflexión de la luz en relatividad general frente a modelos escalares / grafos dinámicos.
 
 use crate::rng::SplitMix64;
-use crate::util::mm_dim_2d;
+use crate::util::{mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
@@ -46,12 +46,12 @@ fn eval_2order_bd(perm: &[usize]) -> (f64, usize, usize) {
     let mut n1 = 0i64;
     let mut n2 = 0i64;
     let mut n3 = 0i64;
-    for i in 0..n {
-        let mut mask = fut[i];
+    for &fi in fut.iter().take(n) {
+        let mut mask = fi;
         while mask != 0 {
             let j = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let k = (fut[i] & past[j]).count_ones();
+            let k = (fi & past[j]).count_ones();
             match k {
                 0 => n1 += 1,
                 1 => n2 += 1,
@@ -113,7 +113,7 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
                     perm.swap(a, b);
                 }
             }
-            if sw >= therm && (sw - therm) % 2 == 0 {
+            if sw >= therm && (sw - therm).is_multiple_of(2) {
                 s_sum += s_cur;
                 s2_sum += s_cur * s_cur;
                 r_sum += 2.0 * rel_cur as f64 / pairs_tot;
@@ -129,22 +129,13 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
         (s_mean / n as f64, var_s / n as f64, d_mm, r_mean, n1_sum / cf)
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let stats: Vec<(f64, f64, f64, f64, f64)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = betas
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| sc.spawn(move || run_beta(b, i)))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let stats: Vec<(f64, f64, f64, f64, f64)> = betas.iter().enumerate().map(|(i, &b)| run_beta(b, i)).collect();
+    let indexed_betas: Vec<(usize, f64)> = betas.iter().copied().enumerate().collect();
+    let stats: Vec<(f64, f64, f64, f64, f64)> = par_map(&indexed_betas, |&(i, b)| run_beta(b, i));
 
     // Índice 0: β = −0,25 (fase bipartita cristalina); índice 1: β = 0 (variedad 2D); último: β = 2,0 (fase ordenada)
     let st_neg = stats[0];
     let st_zero = stats[1];
-    let st_hi = *stats.last().unwrap();
+    let st_hi = stats[betas.len() - 1];
     let mut out = vec![
         st_zero.0,
         st_zero.2,
@@ -363,7 +354,7 @@ impl Lattice4D {
                 }
             }
         }
-        let inv = 1.0 / cnt as f64;
+        let inv = 1.0 / cnt.max(1) as f64;
         (w11 * inv, w21 * inv, w22 * inv)
     }
 }
@@ -407,17 +398,8 @@ pub fn run_su2_4d_mc(l_size: usize, therm: usize, meas: usize, seed: u64) -> Vec
         (w11, p_strong, p_weak, chi22)
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let res: Vec<(f64, f64, f64, f64)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = betas
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| sc.spawn(move || run_one(b, i)))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let res: Vec<(f64, f64, f64, f64)> = betas.iter().enumerate().map(|(i, &b)| run_one(b, i)).collect();
+    let indexed_betas: Vec<(usize, f64)> = betas.iter().copied().enumerate().collect();
+    let res: Vec<(f64, f64, f64, f64)> = par_map(&indexed_betas, |&(i, b)| run_one(b, i));
 
     let mut out = vec![
         res[0].0,
@@ -446,6 +428,7 @@ pub fn run_su2_4d_mc(l_size: usize, therm: usize, meas: usize, seed: u64) -> Vec
 ///    q = p' − p → 0 para helicidades h = 0, ½, 1, 2: para |h| = 2, la rotación de Wigner por
 ///    ángulo φ alrededor del eje de colisión da fase e^{2i h φ} = e^{4i φ}, ortogonal al rango 2
 ///    de un tensor covariante T^{μν} (que solo contiene momentos angulares |m| ≤ 2 ⇒ |h| ≤ 1!).
+///
 /// Devuelve [err_traza_transv, err_rot_45_spin2, ratio_luz_einstein, ratio_luz_nordstrom, ratio_luz_refractivo, max_helicidad_ww_permitida, ww_proyeccion_spin2].
 pub fn run_spin2_emergent_gravity_check() -> Vec<f64> {
     // 1. Tensores de polarización h₊ y h_× de onda gravitacional viajando en +z (k = (ω, 0, 0, ω))
@@ -462,21 +445,21 @@ pub fn run_spin2_emergent_gravity_check() -> Vec<f64> {
     let s = (PI / 4.0).sin();
     let rot = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
     let mut hp_rot = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
+    for (i, rot_i) in rot.iter().enumerate() {
+        for (j, rot_j) in rot.iter().enumerate() {
             let mut sum = 0.0;
-            for a in 0..3 {
-                for b in 0..3 {
-                    sum += rot[i][a] * hp[a][b] * rot[j][b];
+            for (a, hp_a) in hp.iter().enumerate() {
+                for (b, &hab) in hp_a.iter().enumerate() {
+                    sum += rot_i[a] * hab * rot_j[b];
                 }
             }
             hp_rot[i][j] = sum;
         }
     }
     let mut err_rot = 0.0f64;
-    for i in 0..3 {
-        for j in 0..3 {
-            err_rot = err_rot.max((hp_rot[i][j] - hx[i][j]).abs());
+    for (row_r, row_x) in hp_rot.iter().zip(&hx) {
+        for (&vr, &vx) in row_r.iter().zip(row_x) {
+            err_rot = err_rot.max((vr - vx).abs());
         }
     }
 

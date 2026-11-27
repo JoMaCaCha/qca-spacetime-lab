@@ -6,7 +6,7 @@
 //!    H = w Σ (σ⁺_n σ⁻_{n+1} + h.c.) + (m/2) Σ (−1)^n σ^z_n + J Σ E_n²,
 //!    con ley de Gauss exacta E_n = Σ_{j≤n} [½(σ^z_j + (−1)^j) + q_ext,j].
 //!    La evolución de exp(−i dt J Σ E_n²) y exp(−dτ J Σ E_n²) se aplica mediante un MPO exacto
-//!    de dimensión de enlace D = 5 (flujos E ∈ {−2, −1, 0, +1, +2}) con compresión *zip-up*
+//!    de dimensión de enlace configurable (por defecto E ∈ {−4, …, +4}, D = 9) con compresión *zip-up*
 //!    por SVD de Jacobi complejo (precisión ~10⁻¹⁵ sin dependencias externas).
 //!    Reproduce:
 //!      - **Confinamiento cuántico real:** potencial lineal V(d) = E₀(d) − E₀(0) con tensión de cuerda.
@@ -16,7 +16,7 @@
 //!    cadena cuántica interactuante (fermiones sin espín / modelo XXZ-Thirring) donde el acoplamiento
 //!    Δ modifica la velocidad efectiva del frente de correlación respecto al límite libre Δ = 0.
 
-use crate::linalg::complete_complex_isometry;
+use crate::linalg::svd_complex_tall;
 use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -31,126 +31,9 @@ fn cx(re: f64, im: f64) -> C {
 
 /// SVD complejo exacto de una matriz A de m × n (fila mayor): A = U · diag(s) · V†,
 /// con k = min(m, n), U (m × k), s (k, ordenados decrecientemente), V† (k × n).
-/// Usa rotaciones de Jacobi unilaterales de Hestenes directamente sobre las columnas.
+/// Delega al solucionador unificado de Jacobi en búferes planos (`crate::linalg::svd_complex_tall`).
 pub(crate) fn complex_svd(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C>) {
-    if m < n {
-        // Transponemos conjugando: A† (n × m) = U' · S · V'† ⇒ A = V' · S · U'†
-        let mut ad = vec![cx(0.0, 0.0); n * m];
-        for i in 0..m {
-            for j in 0..n {
-                ad[j * m + i] = a[i * n + j].conj();
-            }
-        }
-        let (u_t, s, vt_t) = complex_svd_tall(&ad, n, m);
-        let k = s.len();
-        // U = (V'†)† (m × k), V† = U'† (k × n)
-        let mut u = vec![cx(0.0, 0.0); m * k];
-        for i in 0..m {
-            for j in 0..k {
-                u[i * k + j] = vt_t[j * m + i].conj();
-            }
-        }
-        let mut vt = vec![cx(0.0, 0.0); k * n];
-        for i in 0..k {
-            for j in 0..n {
-                vt[i * n + j] = u_t[j * k + i].conj();
-            }
-        }
-        return (u, s, vt);
-    }
-    complex_svd_tall(a, m, n)
-}
-
-/// SVD de Hestenes para matriz alta/cuadrada (m ≥ n).
-fn complex_svd_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C>) {
-    // Column-major para acceso contiguo por columna: cols[j][i] = A[i, j]
-    let mut cols: Vec<Vec<C>> = (0..n).map(|j| (0..m).map(|i| a[i * n + j]).collect()).collect();
-    let mut vcols: Vec<Vec<C>> = (0..n)
-        .map(|j| {
-            let mut v = vec![cx(0.0, 0.0); n];
-            v[j] = cx(1.0, 0.0);
-            v
-        })
-        .collect();
-
-    let max_sweeps = 40;
-    for _ in 0..max_sweeps {
-        let mut converged = true;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let mut alpha = 0.0;
-                let mut beta = 0.0;
-                let mut gam = cx(0.0, 0.0);
-                for i in 0..m {
-                    let ap = cols[p][i];
-                    let aq = cols[q][i];
-                    alpha += ap.norm_sqr();
-                    beta += aq.norm_sqr();
-                    gam += ap.conj() * aq;
-                }
-                let r = gam.norm();
-                if r <= 1e-14 * (alpha * beta).sqrt().max(1e-300) {
-                    continue;
-                }
-                converged = false;
-                let e_ip = gam / r; // e^{iφ}
-                let e_im = e_ip.conj(); // e^{−iφ}
-                let tau = (beta - alpha) / (2.0 * r);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let se_im = e_im * s;
-                let se_ip = e_ip * s;
-                for i in 0..m {
-                    let ap = cols[p][i];
-                    let aq = cols[q][i];
-                    cols[p][i] = ap * c - aq * se_im;
-                    cols[q][i] = ap * se_ip + aq * c;
-                }
-                for i in 0..n {
-                    let vp = vcols[p][i];
-                    let vq = vcols[q][i];
-                    vcols[p][i] = vp * c - vq * se_im;
-                    vcols[q][i] = vp * se_ip + vq * c;
-                }
-            }
-        }
-        if converged {
-            break;
-        }
-    }
-
-    let norms: Vec<f64> = (0..n).map(|j| cols[j].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt()).collect();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
-
-    let k = n;
-    let mut u = vec![cx(0.0, 0.0); m * k];
-    let mut s = vec![0.0f64; k];
-    let mut vt = vec![cx(0.0, 0.0); k * n];
-    let mut rank = 0usize;
-    for (idx, &col) in order.iter().enumerate() {
-        let sig = norms[col];
-        s[idx] = sig;
-        if sig > 1e-15 {
-            rank += 1;
-            let inv = 1.0 / sig;
-            for i in 0..m {
-                u[i * k + idx] = cols[col][i] * inv;
-            }
-        }
-        for j in 0..n {
-            vt[idx * n + j] = vcols[col][j].conj();
-        }
-    }
-    if rank < k {
-        complete_complex_isometry(&mut u, m, k, rank);
-    }
-    (u, s, vt)
+    svd_complex_tall(a, m, n)
 }
 
 /// Estado Producto de Matrices (MPS) de L sitios con dimensión física d = 2.
@@ -186,12 +69,15 @@ impl Mps {
     /// Vacío de Néel de la red escalonada de Kogut–Susskind:
     /// par (n = 0, 2, …): |↓⟩ (σ^z = −1, Q = 0); impar (n = 1, 3, …): |↑⟩ (σ^z = +1, Q = 0).
     pub fn neel_vacuum(l: usize) -> Self {
-        let bits: Vec<usize> = (0..l).map(|i| if i % 2 == 0 { 1 } else { 0 }).collect();
+        let bits: Vec<usize> = (0..l).map(|i| usize::from(i.is_multiple_of(2))).collect();
         Self::from_product(&bits)
     }
 
     /// Puerta de un sitio `u` (2 × 2, fila mayor) en el sitio `i`.
     pub fn apply_one_site(&mut self, i: usize, u: &[C; 4]) {
+        if i >= self.l {
+            return;
+        }
         let dl = self.dl[i];
         let dr = self.dr[i];
         let src = &self.a[i];
@@ -207,9 +93,100 @@ impl Mps {
         self.a[i] = dst;
     }
 
+    /// Desplaza el centro de ortogonalidad un sitio hacia la derecha (`i → i + 1`) mediante SVD/QR.
+    fn move_center_right(&mut self, i: usize) {
+        if i + 1 >= self.l {
+            return;
+        }
+        let rows = self.dl[i] * 2;
+        let cols = self.dr[i];
+        let (u, s, vt) = complex_svd(&self.a[i], rows, cols);
+        let k = s.len();
+        if k == 0 {
+            return;
+        }
+        // Absorber S · V† en a[i + 1]
+        let dr_next = self.dr[i + 1];
+        let mut nb = vec![cx(0.0, 0.0); k * 2 * dr_next];
+        for c in 0..k {
+            let sv = s[c];
+            for m in 0..cols {
+                let f = vt[c * cols + m] * sv;
+                if f.re == 0.0 && f.im == 0.0 {
+                    continue;
+                }
+                for s_idx in 0..2 {
+                    let src_off = (m * 2 + s_idx) * dr_next;
+                    let dst_off = (c * 2 + s_idx) * dr_next;
+                    for r in 0..dr_next {
+                        nb[dst_off + r] += f * self.a[i + 1][src_off + r];
+                    }
+                }
+            }
+        }
+        self.a[i] = u;
+        self.a[i + 1] = nb;
+        self.dr[i] = k;
+        self.dl[i + 1] = k;
+    }
+
+    /// Desplaza el centro de ortogonalidad un sitio hacia la izquierda (`i → i - 1`) mediante SVD/LQ.
+    fn move_center_left(&mut self, i: usize, record_bond: bool) {
+        if i == 0 || i >= self.l {
+            return;
+        }
+        let dl = self.dl[i];
+        let cols = 2 * self.dr[i];
+        let (u, s, vt) = complex_svd(&self.a[i], dl, cols);
+        let k = s.len();
+        if k == 0 {
+            return;
+        }
+        if record_bond && i - 1 < self.bond_s.len() {
+            let s_nrm = s.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+            self.bond_s[i - 1] = s.iter().map(|v| v / s_nrm).collect();
+        }
+        // Absorber U · S en a[i - 1]
+        let dl_prev = self.dl[i - 1];
+        let mut na = vec![cx(0.0, 0.0); dl_prev * 2 * k];
+        for l in 0..dl_prev {
+            for s_idx in 0..2 {
+                let src_off = (l * 2 + s_idx) * dl;
+                let dst_off = (l * 2 + s_idx) * k;
+                for c in 0..k {
+                    let sv = s[c];
+                    let mut sum = cx(0.0, 0.0);
+                    for m in 0..dl {
+                        sum += self.a[i - 1][src_off + m] * u[m * k + c];
+                    }
+                    na[dst_off + c] = sum * sv;
+                }
+            }
+        }
+        self.a[i] = vt;
+        self.a[i - 1] = na;
+        self.dl[i] = k;
+        self.dr[i - 1] = k;
+    }
+
+    /// Lleva el centro de ortogonalidad al sitio 0 (forma canónica derecha en `1..L`).
+    fn right_canonicalize_to_zero(&mut self) {
+        if self.l < 2 {
+            return;
+        }
+        for i in (1..self.l).rev() {
+            self.move_center_left(i, false);
+        }
+    }
+
     /// Puerta de dos sitios `u` (4 × 4, fila mayor, índice `2*s0 + s1`) en el enlace `(i, i + 1)`,
     /// con compresión SVD hasta `chi_max` y umbral relativo `tol`.
-    pub fn apply_two_site(&mut self, i: usize, u: &[C; 16], chi_max: usize, tol: f64) {
+    /// Si `move_right` es `true`, deja el centro de ortogonalidad en `i + 1` (`U` en `i`, `S V†` en `i + 1`);
+    /// si es `false`, deja el centro en `i` (`U S` en `i`, `V†` en `i + 1`).
+    fn apply_two_site_dir(&mut self, i: usize, u: &[C; 16], chi_max: usize, tol: f64, move_right: bool) {
+        if i + 1 >= self.l || chi_max == 0 {
+            return;
+        }
         let dl = self.dl[i];
         let dm = self.dr[i];
         let dr = self.dr[i + 1];
@@ -241,13 +218,13 @@ impl Mps {
         for l in 0..dl {
             for r in 0..dr {
                 let mut x = [cx(0.0, 0.0); 4];
-                for s in 0..4 {
-                    x[s] = th[(l * 4 + s) * dr + r];
+                for (s, xs) in x.iter_mut().enumerate() {
+                    *xs = th[(l * 4 + s) * dr + r];
                 }
                 for out_s in 0..4 {
                     let mut val = cx(0.0, 0.0);
-                    for in_s in 0..4 {
-                        val += u[out_s * 4 + in_s] * x[in_s];
+                    for (in_s, &xin) in x.iter().enumerate() {
+                        val += u[out_s * 4 + in_s] * xin;
                     }
                     let s0 = out_s >> 1;
                     let s1 = out_s & 1;
@@ -257,6 +234,9 @@ impl Mps {
         }
         let (umat, svals, vt) = complex_svd(&mat, rows, cols);
         let k_full = svals.len();
+        if k_full == 0 {
+            return;
+        }
         let s0_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
         let mut chi = 0usize;
         for &sv in svals.iter().take(chi_max.min(k_full)) {
@@ -264,21 +244,33 @@ impl Mps {
                 chi += 1;
             }
         }
-        chi = chi.max(1);
+        chi = chi.max(1).min(k_full);
         let s_norm = svals[..chi].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
         self.bond_s[i] = svals[..chi].iter().map(|v| v / s_norm).collect();
-        // Repartimos √s entre ambos tensores (forma equilibrada) o s en el derecho
         let mut na0 = vec![cx(0.0, 0.0); dl * 2 * chi];
-        for row in 0..rows {
-            for c in 0..chi {
-                na0[row * chi + c] = umat[row * k_full + c];
-            }
-        }
         let mut na1 = vec![cx(0.0, 0.0); chi * 2 * dr];
-        for c in 0..chi {
-            let sv = svals[c];
-            for col in 0..cols {
-                na1[c * cols + col] = vt[c * cols + col] * sv;
+        if move_right {
+            for row in 0..rows {
+                for c in 0..chi {
+                    na0[row * chi + c] = umat[row * k_full + c];
+                }
+            }
+            for c in 0..chi {
+                let sv = svals[c];
+                for col in 0..cols {
+                    na1[c * cols + col] = vt[c * cols + col] * sv;
+                }
+            }
+        } else {
+            for row in 0..rows {
+                for c in 0..chi {
+                    na0[row * chi + c] = umat[row * k_full + c] * svals[c];
+                }
+            }
+            for c in 0..chi {
+                for col in 0..cols {
+                    na1[c * cols + col] = vt[c * cols + col];
+                }
             }
         }
         self.a[i] = na0;
@@ -287,91 +279,81 @@ impl Mps {
         self.dl[i + 1] = chi;
     }
 
+    /// Aplica una capa de enlaces (pares si `start == 0`, impares si `start == 1`) barriendo de
+    /// izquierda a derecha desde centro `0` hasta centro `L − 1` en gauge canónico mixto óptimo.
+    fn apply_bond_layer_lr(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64) {
+        if self.l < 2 || chi_max == 0 {
+            return;
+        }
+        let mut center = 0usize;
+        for i in (start..(self.l - 1)).step_by(2) {
+            while center < i {
+                self.move_center_right(center);
+                center += 1;
+            }
+            self.apply_two_site_dir(i, u, chi_max, tol, true);
+            center = i + 1;
+        }
+        while center + 1 < self.l {
+            self.move_center_right(center);
+            center += 1;
+        }
+    }
+
+    /// Aplica una capa de enlaces (pares si `start == 0`, impares si `start == 1`) barriendo de
+    /// derecha a izquierda desde centro `L − 1` hasta centro `0` en gauge canónico mixto óptimo.
+    fn apply_bond_layer_rl(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64) {
+        if self.l < 2 || chi_max == 0 {
+            return;
+        }
+        let mut center = self.l - 1;
+        let bonds: Vec<usize> = (start..(self.l - 1)).step_by(2).collect();
+        for &i in bonds.iter().rev() {
+            while center > i + 1 {
+                self.move_center_left(center, false);
+                center -= 1;
+            }
+            self.apply_two_site_dir(i, u, chi_max, tol, false);
+            center = i;
+        }
+        while center > 0 {
+            self.move_center_left(center, false);
+            center -= 1;
+        }
+    }
+
     /// Normaliza el MPS canónicamente (barrido izquierda → derecha y derecha → izquierda),
     /// actualizando los valores singulares exactos de cada enlace para S_vN.
     pub fn canonicalize_and_normalize(&mut self) -> f64 {
+        if self.l == 0 {
+            return 0.0;
+        }
+        if self.l == 1 {
+            let norm = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+            let inv = 1.0 / norm;
+            for z in &mut self.a[0] {
+                *z *= inv;
+            }
+            return norm;
+        }
         // Barrido izquierda → derecha (QR vía SVD)
         for i in 0..(self.l - 1) {
-            let rows = self.dl[i] * 2;
-            let cols = self.dr[i];
-            let (u, s, vt) = complex_svd(&self.a[i], rows, cols);
-            let k = s.len();
-            let mut na = vec![cx(0.0, 0.0); rows * k];
-            for r in 0..rows {
-                for c in 0..k {
-                    na[r * k + c] = u[r * k + c];
-                }
-            }
-            // Absorber S · V† en a[i + 1]
-            let dr_next = self.dr[i + 1];
-            let mut nb = vec![cx(0.0, 0.0); k * 2 * dr_next];
-            for c in 0..k {
-                let sv = s[c];
-                for m in 0..cols {
-                    let f = vt[c * cols + m] * sv;
-                    if f.re == 0.0 && f.im == 0.0 {
-                        continue;
-                    }
-                    for s_idx in 0..2 {
-                        let src_off = (m * 2 + s_idx) * dr_next;
-                        let dst_off = (c * 2 + s_idx) * dr_next;
-                        for r in 0..dr_next {
-                            nb[dst_off + r] += f * self.a[i + 1][src_off + r];
-                        }
-                    }
-                }
-            }
-            self.a[i] = na;
-            self.a[i + 1] = nb;
-            self.dr[i] = k;
-            self.dl[i + 1] = k;
+            self.move_center_right(i);
         }
         // Norma en el último sitio
         let last = self.l - 1;
         let norm = self.a[last].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
         let inv = 1.0 / norm;
-        for z in self.a[last].iter_mut() {
+        for z in &mut self.a[last] {
             *z *= inv;
         }
         // Barrido derecha → izquierda: obtiene los valores singulares exactos de Schmidt en cada enlace
         for i in (1..self.l).rev() {
-            let dl = self.dl[i];
-            let cols = 2 * self.dr[i];
-            let (u, s, vt) = complex_svd(&self.a[i], dl, cols);
-            let k = s.len();
-            let s_nrm = s.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
-            self.bond_s[i - 1] = s.iter().map(|v| v / s_nrm).collect();
-            let mut nb = vec![cx(0.0, 0.0); k * cols];
-            for c in 0..k {
-                for col in 0..cols {
-                    nb[c * cols + col] = vt[c * cols + col];
-                }
-            }
-            // Absorber U · S en a[i - 1]
-            let dl_prev = self.dl[i - 1];
-            let mut na = vec![cx(0.0, 0.0); dl_prev * 2 * k];
-            for l in 0..dl_prev {
-                for s_idx in 0..2 {
-                    let src_off = (l * 2 + s_idx) * dl;
-                    let dst_off = (l * 2 + s_idx) * k;
-                    for c in 0..k {
-                        let sv = s[c];
-                        let mut sum = cx(0.0, 0.0);
-                        for m in 0..dl {
-                            sum += self.a[i - 1][src_off + m] * u[m * k + c];
-                        }
-                        na[dst_off + c] = sum * sv;
-                    }
-                }
-            }
-            self.a[i] = nb;
-            self.a[i - 1] = na;
-            self.dl[i] = k;
-            self.dr[i - 1] = k;
+            self.move_center_left(i, true);
         }
         // Normalizar sitio 0
         let n0 = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        for z in self.a[0].iter_mut() {
+        for z in &mut self.a[0] {
             *z /= n0;
         }
         norm
@@ -379,12 +361,35 @@ impl Mps {
 
     /// Aplica el operador diagonal exacto de campo eléctrico cuantizado
     ///   exp(−α · Σ_{n=0}^{L−2} E_n²)   (α = i·dt·J en tiempo real; α = dτ·J en tiempo imaginario)
-    /// mediante el MPO exacto de flujo eléctrico (E ∈ {−2, −1, 0, +1, +2}, D = 5) con compresión *zip-up*.
+    /// mediante el MPO exacto de flujo eléctrico con cota por defecto `E_MAX = 4` (D = 9) y compresión *zip-up*.
     pub fn apply_schwinger_electric_mpo(&mut self, alpha: C, q_ext: &[i32], chi_max: usize, tol: f64) {
-        const E_MIN: i32 = -2;
-        const E_MAX: i32 = 2;
-        const D_FLUX: usize = (E_MAX - E_MIN + 1) as usize; // 5 estados de flujo
-        let e_zero = (-E_MIN) as usize; // índice 2 corresponde a E = 0
+        let _ = self.apply_schwinger_electric_mpo_with_cutoff(alpha, q_ext, 4, chi_max, tol);
+    }
+
+    /// Aplica el MPO de flujo eléctrico con cota explícita `|E_n| ≤ e_max` (ampliada automáticamente si
+    /// `q_ext` acumulado exige un flujo mayor, hasta 8). Devuelve el número de transiciones recortadas
+    /// fuera de `[−e_lim, +e_lim]` para trazabilidad explícita.
+    pub fn apply_schwinger_electric_mpo_with_cutoff(
+        &mut self,
+        alpha: C,
+        q_ext: &[i32],
+        e_max: i32,
+        chi_max: usize,
+        tol: f64,
+    ) -> usize {
+        if self.l == 0 || q_ext.len() < self.l || chi_max == 0 {
+            return 0;
+        }
+        let mut q_cum = 0i32;
+        let mut q_peak = 0i32;
+        for &qe in q_ext.iter().take(self.l) {
+            q_cum = q_cum.saturating_add(qe);
+            q_peak = q_peak.max(q_cum.abs());
+        }
+        let e_lim = e_max.max(q_peak + 2).clamp(2, 8);
+        let e_min = -e_lim;
+        let d_flux = (2 * e_lim + 1) as usize;
+        let mut clipped_flux = 0usize;
 
         let mut c_rem = vec![cx(1.0, 0.0)]; // forma (chi_new=1, d_left=1, chi_old=1)
         let mut chi_new = 1usize;
@@ -392,17 +397,16 @@ impl Mps {
         // En el sitio 0 solo entra el flujo E = 0 (un único estado)
         let mut left_fluxes: Vec<i32> = vec![0];
 
-        for i in 0..self.l {
+        for (i, &qe) in q_ext.iter().enumerate().take(self.l) {
             let chi_old = self.dl[i];
             let chi_next = self.dr[i];
             let is_last = i + 1 == self.l;
-            let d_right = if is_last { 1 } else { D_FLUX };
+            let d_right = if is_last { 1 } else { d_flux };
             let rows = chi_new * 2;
             let cols = d_right * chi_next;
             let mut tmat = vec![cx(0.0, 0.0); rows * cols];
 
-            let stag = if i % 2 == 0 { 1i32 } else { -1i32 };
-            let qe = q_ext[i];
+            let stag = if i.is_multiple_of(2) { 1i32 } else { -1i32 };
             let ai = &self.a[i];
 
             for s in 0..2usize {
@@ -416,10 +420,11 @@ impl Mps {
                         if e_out != 0 {
                             continue;
                         }
-                    } else if !(E_MIN..=E_MAX).contains(&e_out) {
+                    } else if !(e_min..=e_lim).contains(&e_out) {
+                        clipped_flux += 1;
                         continue;
                     }
-                    let er_idx = if is_last { 0 } else { (e_out - E_MIN) as usize };
+                    let er_idx = if is_last { 0 } else { (e_out - e_min) as usize };
                     let weight = if is_last {
                         cx(1.0, 0.0)
                     } else {
@@ -450,6 +455,9 @@ impl Mps {
             } else {
                 let (u, svals, vt) = complex_svd(&tmat, rows, cols);
                 let k_full = svals.len();
+                if k_full == 0 {
+                    return clipped_flux;
+                }
                 let s_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
                 let mut chi = 0usize;
                 for &sv in svals.iter().take(chi_max.min(k_full)) {
@@ -457,7 +465,7 @@ impl Mps {
                         chi += 1;
                     }
                 }
-                chi = chi.max(1);
+                chi = chi.max(1).min(k_full);
                 let mut na = vec![cx(0.0, 0.0); rows * chi];
                 for r in 0..rows {
                     for c in 0..chi {
@@ -475,12 +483,12 @@ impl Mps {
                 self.dl[i] = chi_new;
                 self.dr[i] = chi;
                 chi_new = chi;
-                d_left = D_FLUX;
-                left_fluxes = (E_MIN..=E_MAX).collect();
+                d_left = d_flux;
+                left_fluxes = (e_min..=e_lim).collect();
                 c_rem = next_rem;
             }
         }
-        let _ = e_zero;
+        clipped_flux
     }
 
     /// Entropía de entrelazamiento de von Neumann S_vN(cut) = −Σ λ² ln λ² en el enlace `cut`.
@@ -499,9 +507,8 @@ impl Mps {
         ent
     }
 
-    /// Valores esperados locales ⟨σ^z_i⟩ en todos los sitios (requiere MPS normalizado).
-    pub fn expect_sz(&self) -> Vec<f64> {
-        // Entornos derechos R[i] de tamaño dl[i] × dl[i]
+    /// Construye la cadena de entornos derechos `R[0..=L]` (compartida por `expect_sz` y `expect_xy_sum`).
+    fn build_right_envs(&self) -> Vec<Vec<C>> {
         let mut r_env: Vec<Vec<C>> = vec![Vec::new(); self.l + 1];
         r_env[self.l] = vec![cx(1.0, 0.0)];
         for i in (0..self.l).rev() {
@@ -536,11 +543,17 @@ impl Mps {
             }
             r_env[i] = cur;
         }
+        r_env
+    }
 
+    fn expect_sz_with_renv(&self, r_env: &[Vec<C>]) -> Vec<f64> {
+        if self.l == 0 {
+            return Vec::new();
+        }
         let mut sz_out = vec![0.0f64; self.l];
         let mut l_env = vec![cx(1.0, 0.0)]; // dl[0] × dl[0] = 1 × 1
         let norm2 = r_env[0][0].re.max(1e-30);
-        for i in 0..self.l {
+        for (i, sz_slot) in sz_out.iter_mut().enumerate() {
             let dl = self.dl[i];
             let dr = self.dr[i];
             let ai = &self.a[i];
@@ -583,68 +596,53 @@ impl Mps {
                 }
                 exp_val += sign * tr;
             }
-            sz_out[i] = exp_val / norm2;
+            *sz_slot = exp_val / norm2;
             l_env = next_l;
         }
         sz_out
     }
 
+    /// Valores esperados locales ⟨σ^z_i⟩ en todos los sitios (requiere MPS normalizado).
+    pub fn expect_sz(&self) -> Vec<f64> {
+        if self.l == 0 {
+            return Vec::new();
+        }
+        let r_env = self.build_right_envs();
+        self.expect_sz_with_renv(&r_env)
+    }
+
     /// Energía exacta ⟨H_Schwinger⟩ evaluando el término cinético, de masa y eléctrico
-    /// (incluyendo el término eléctrico exacto ⟨Σ E_n²⟩ vía contracción directa del flujo).
+    /// (reutilizando un único barrido de entornos derechos `r_env` y simetría hermítica).
     pub fn schwinger_energy(&self, w: f64, m: f64, j_coup: f64, q_ext: &[i32]) -> (f64, Vec<f64>) {
-        // Calculamos ⟨E_n⟩ y ⟨E_n²⟩ y ⟨σ⁺_n σ⁻_{n+1} + h.c.⟩ con precisión exacta
-        let sz = self.expect_sz();
+        if self.l == 0 || q_ext.len() < self.l {
+            return (0.0, Vec::new());
+        }
+        let r_env = self.build_right_envs();
+        let sz = self.expect_sz_with_renv(&r_env);
         let mut e_mass = 0.0;
-        let mut e_field = vec![0.0f64; self.l - 1];
+        let mut e_field = vec![0.0f64; self.l.saturating_sub(1)];
         let mut q_cum = 0.0;
-        for i in 0..self.l {
-            let stag = if i % 2 == 0 { 1.0 } else { -1.0 };
-            e_mass += 0.5 * m * stag * sz[i];
-            q_cum += 0.5 * (sz[i] + stag) + q_ext[i] as f64;
+        for (i, &szi) in sz.iter().enumerate() {
+            let stag = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+            e_mass += 0.5 * m * stag * szi;
+            q_cum += 0.5 * (szi + stag) + q_ext[i] as f64;
             if i + 1 < self.l {
                 e_field[i] = q_cum;
             }
         }
-        // Término cinético ⟨σ⁺_i σ⁻_{i+1} + σ⁻_i σ⁺_{i+1}⟩ y ⟨E_n²⟩ usando entornos exactos
-        let e_kin = self.expect_xy_sum() * w;
+        if self.l < 2 {
+            return (e_mass, e_field);
+        }
+        let e_kin = self.expect_xy_sum_with_renv(&r_env) * w;
         let e_elec = self.expect_electric_sq_sum(q_ext) * j_coup;
         (e_kin + e_mass + e_elec, e_field)
     }
 
-    /// Suma exacta Σ_{i=0}^{L-2} ⟨σ⁺_i σ⁻_{i+1} + σ⁻_i σ⁺_{i+1}⟩.
-    fn expect_xy_sum(&self) -> f64 {
-        let mut r_env: Vec<Vec<C>> = vec![Vec::new(); self.l + 1];
-        r_env[self.l] = vec![cx(1.0, 0.0)];
-        for i in (0..self.l).rev() {
-            let dl = self.dl[i];
-            let dr = self.dr[i];
-            let rn = &r_env[i + 1];
-            let ai = &self.a[i];
-            let mut cur = vec![cx(0.0, 0.0); dl * dl];
-            for s in 0..2 {
-                let mut tmp = vec![cx(0.0, 0.0); dl * dr];
-                for l in 0..dl {
-                    for r in 0..dr {
-                        let av = ai[(l * 2 + s) * dr + r];
-                        if av.re == 0.0 && av.im == 0.0 {
-                            continue;
-                        }
-                        for rp in 0..dr {
-                            tmp[l * dr + rp] += av * rn[r * dr + rp];
-                        }
-                    }
-                }
-                for lp in 0..dl {
-                    for l in 0..dl {
-                        let mut sum = cx(0.0, 0.0);
-                        for rp in 0..dr {
-                            sum += ai[(lp * 2 + s) * dr + rp].conj() * tmp[l * dr + rp];
-                        }
-                        cur[lp * dl + l] += sum;
-                    }
-                }
-            }
-            r_env[i] = cur;
+    /// Suma exacta Σ_{i=0}^{L-2} ⟨σ⁺_i σ⁻_{i+1} + σ⁻_i σ⁺_{i+1}⟩ = 2 Σ Re⟨σ⁺_i σ⁻_{i+1}⟩
+    /// reutilizando los entornos derechos `r_env`.
+    fn expect_xy_sum_with_renv(&self, r_env: &[Vec<C>]) -> f64 {
+        if self.l < 2 {
+            return 0.0;
         }
         let norm2 = r_env[0][0].re.max(1e-30);
         let mut total = 0.0;
@@ -656,42 +654,52 @@ impl Mps {
             let a0 = &self.a[i];
             let a1 = &self.a[i + 1];
             let rn = &r_env[i + 2];
-            // Dos términos: (01 ← 10) y (10 ← 01)
-            for &(s0_bra, s1_bra, s0_ket, s1_ket) in &[(0usize, 1usize, 1usize, 0usize), (1, 0, 0, 1)] {
-                // T_ket[l, r] = Σ_m A0[l, s0_ket, m] A1[m, s1_ket, r]
-                let mut tk = vec![cx(0.0, 0.0); dl * dr];
-                let mut tb = vec![cx(0.0, 0.0); dl * dr];
-                for l in 0..dl {
-                    for m in 0..dm {
-                        let v0k = a0[(l * 2 + s0_ket) * dm + m];
-                        let v0b = a0[(l * 2 + s0_bra) * dm + m];
+            // Por hermiticidad de L y R, ⟨σ⁻_i σ⁺_{i+1}⟩ = ⟨σ⁺_i σ⁻_{i+1}⟩* ⇒ 2·Re⟨01 ← 10⟩
+            let mut tk = vec![cx(0.0, 0.0); dl * dr];
+            let mut tb = vec![cx(0.0, 0.0); dl * dr];
+            for l in 0..dl {
+                for m in 0..dm {
+                    let v0k = a0[(l * 2 + 1) * dm + m];
+                    let v0b = a0[(l * 2) * dm + m];
+                    if v0k.re != 0.0 || v0k.im != 0.0 {
                         for r in 0..dr {
-                            tk[l * dr + r] += v0k * a1[(m * 2 + s1_ket) * dr + r];
-                            tb[l * dr + r] += v0b * a1[(m * 2 + s1_bra) * dr + r];
+                            tk[l * dr + r] += v0k * a1[(m * 2) * dr + r];
+                        }
+                    }
+                    if v0b.re != 0.0 || v0b.im != 0.0 {
+                        for r in 0..dr {
+                            tb[l * dr + r] += v0b * a1[(m * 2 + 1) * dr + r];
                         }
                     }
                 }
-                // Σ_{l',l,r',r} L[l',l] tb*[l',r'] tk[l,r] R[r,r']
-                let mut lt = vec![cx(0.0, 0.0); dl * dr];
-                for lp in 0..dl {
-                    for l in 0..dl {
-                        let lv = l_env[lp * dl + l];
-                        for r in 0..dr {
-                            lt[lp * dr + r] += lv * tk[l * dr + r];
-                        }
-                    }
-                }
-                let mut val = cx(0.0, 0.0);
-                for lp in 0..dl {
-                    for rp in 0..dr {
-                        let bc = tb[lp * dr + rp].conj();
-                        for r in 0..dr {
-                            val += bc * lt[lp * dr + r] * rn[r * dr + rp];
-                        }
-                    }
-                }
-                total += val.re;
             }
+            // Σ_{l',l,r',r} L[l',l] tb*[l',r'] tk[l,r] R[r,r']
+            let mut lt = vec![cx(0.0, 0.0); dl * dr];
+            for lp in 0..dl {
+                for l in 0..dl {
+                    let lv = l_env[lp * dl + l];
+                    if lv.re == 0.0 && lv.im == 0.0 {
+                        continue;
+                    }
+                    for r in 0..dr {
+                        lt[lp * dr + r] += lv * tk[l * dr + r];
+                    }
+                }
+            }
+            let mut val = cx(0.0, 0.0);
+            for lp in 0..dl {
+                for rp in 0..dr {
+                    let bc = tb[lp * dr + rp].conj();
+                    if bc.re == 0.0 && bc.im == 0.0 {
+                        continue;
+                    }
+                    for r in 0..dr {
+                        val += bc * lt[lp * dr + r] * rn[r * dr + rp];
+                    }
+                }
+            }
+            total += 2.0 * val.re;
+
             // Avanzar l_env al sitio i + 1
             let mut next_l = vec![cx(0.0, 0.0); dm * dm];
             for s in 0..2 {
@@ -699,6 +707,9 @@ impl Mps {
                 for lp in 0..dl {
                     for l in 0..dl {
                         let lv = l_env[lp * dl + l];
+                        if lv.re == 0.0 && lv.im == 0.0 {
+                            continue;
+                        }
                         for r in 0..dm {
                             m1[lp * dm + r] += lv * a0[(l * 2 + s) * dm + r];
                         }
@@ -719,66 +730,70 @@ impl Mps {
         total / norm2
     }
 
-    /// Suma exacta ⟨Σ_{n=0}^{L-2} E_n²⟩ mediante seguimiento de los momentos (1, E, E²) en el barrido izquierdo.
+    /// Suma exacta ⟨Σ_{n=0}^{L-2} E_n²⟩ mediante seguimiento de los momentos (1, E, E²) en el barrido izquierdo,
+    /// factorizando cada transferencia de canal `T_s(env)` una sola vez por sitio y estado físico.
     fn expect_electric_sq_sum(&self, q_ext: &[i32]) -> f64 {
-        // Propagamos tres matrices de entorno izquierdo: L0 = ⟨1⟩, L1 = ⟨E_n⟩, L2 = ⟨E_n²⟩
-        // y un acumulador L_acc = ⟨Σ_{k≤n} E_k²⟩. Como E_n = E_{n-1} + Q_n:
-        //   E_n   = E_{n-1} + Q_n
-        //   E_n²  = E_{n-1}² + 2 Q_n E_{n-1} + Q_n²
+        if self.l < 2 || q_ext.len() < self.l {
+            return 0.0;
+        }
         let mut l0 = vec![cx(1.0, 0.0)];
         let mut l1 = vec![cx(0.0, 0.0)];
         let mut l2 = vec![cx(0.0, 0.0)];
         let mut lacc = vec![cx(0.0, 0.0)];
-        for i in 0..self.l {
+        let transfer_s = |env: &[C], ai: &[C], dl: usize, dr: usize, s: usize| -> Vec<C> {
+            let mut m1 = vec![cx(0.0, 0.0); dl * dr];
+            for lp in 0..dl {
+                for l in 0..dl {
+                    let ev = env[lp * dl + l];
+                    if ev.re == 0.0 && ev.im == 0.0 {
+                        continue;
+                    }
+                    for r in 0..dr {
+                        m1[lp * dr + r] += ev * ai[(l * 2 + s) * dr + r];
+                    }
+                }
+            }
+            let mut out = vec![cx(0.0, 0.0); dr * dr];
+            for rp in 0..dr {
+                for r in 0..dr {
+                    let mut sum = cx(0.0, 0.0);
+                    for lp in 0..dl {
+                        sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
+                    }
+                    out[rp * dr + r] = sum;
+                }
+            }
+            out
+        };
+        for (i, &qe_i) in q_ext.iter().enumerate().take(self.l) {
             let dl = self.dl[i];
             let dr = self.dr[i];
             let ai = &self.a[i];
-            let stag = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let qe = q_ext[i] as f64;
+            let stag = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let qe = qe_i as f64;
             let mut n0 = vec![cx(0.0, 0.0); dr * dr];
             let mut n1 = vec![cx(0.0, 0.0); dr * dr];
             let mut n2 = vec![cx(0.0, 0.0); dr * dr];
             let mut nacc = vec![cx(0.0, 0.0); dr * dr];
-            let add_ch = |env: &[C], s: usize, w: f64, dst: &mut [C]| {
-                if w == 0.0 {
-                    return;
-                }
-                let mut m1 = vec![cx(0.0, 0.0); dl * dr];
-                for lp in 0..dl {
-                    for l in 0..dl {
-                        let ev = env[lp * dl + l];
-                        if ev.re == 0.0 && ev.im == 0.0 {
-                            continue;
-                        }
-                        for r in 0..dr {
-                            m1[lp * dr + r] += ev * ai[(l * 2 + s) * dr + r];
-                        }
-                    }
-                }
-                for rp in 0..dr {
-                    for r in 0..dr {
-                        let mut sum = cx(0.0, 0.0);
-                        for lp in 0..dl {
-                            sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
-                        }
-                        dst[rp * dr + r] += sum * w;
-                    }
-                }
-            };
             for s in 0..2 {
                 let sz = if s == 0 { 1.0 } else { -1.0 };
                 let q = 0.5 * (sz + stag) + qe;
-                add_ch(&l0, s, 1.0, &mut n0);
-                add_ch(&l1, s, 1.0, &mut n1);
-                add_ch(&l0, s, q, &mut n1);
-                add_ch(&l2, s, 1.0, &mut n2);
-                add_ch(&l1, s, 2.0 * q, &mut n2);
-                add_ch(&l0, s, q * q, &mut n2);
-                add_ch(&lacc, s, 1.0, &mut nacc);
+                let t0 = transfer_s(&l0, ai, dl, dr, s);
+                let t1 = transfer_s(&l1, ai, dl, dr, s);
+                let t2 = transfer_s(&l2, ai, dl, dr, s);
+                let tacc = transfer_s(&lacc, ai, dl, dr, s);
+                let q2 = q * q;
+                let two_q = 2.0 * q;
+                for k in 0..(dr * dr) {
+                    n0[k] += t0[k];
+                    n1[k] += t1[k] + t0[k] * q;
+                    n2[k] += t2[k] + t1[k] * two_q + t0[k] * q2;
+                    nacc[k] += tacc[k];
+                }
             }
             if i + 1 < self.l {
-                for k in 0..(dr * dr) {
-                    nacc[k] += n2[k];
+                for (dst, &src) in nacc.iter_mut().zip(&n2) {
+                    *dst += src;
                 }
             }
             l0 = n0;
@@ -812,40 +827,43 @@ pub(crate) fn xxz_gate(alpha: C, w: f64, delta: f64) -> [C; 16] {
 
 /// Puerta de un sitio exp(−α · (m/2) · (−1)^i · σ^z).
 fn mass_gate(alpha: C, m: f64, site: usize) -> [C; 4] {
-    let sgn = if site % 2 == 0 { 1.0 } else { -1.0 };
+    let sgn = if site.is_multiple_of(2) { 1.0 } else { -1.0 };
     let e_up = (-alpha * (0.5 * m * sgn)).exp();
     let e_dn = (alpha * (0.5 * m * sgn)).exp();
     [e_up, cx(0.0, 0.0), cx(0.0, 0.0), e_dn]
 }
 
-/// Un paso de Strang de 2º orden para el modelo de Schwinger cuántico en MPS:
+/// Un paso de Strang de 2º orden para el modelo de Schwinger cuántico en MPS con barridos
+/// canónicos alternantes izquierda→derecha y derecha→izquierda para truncado SVD globalmente óptimo:
 /// `alpha = i·dt` (tiempo real) o `alpha = dτ` (enfriamiento en tiempo imaginario).
 #[allow(clippy::too_many_arguments)]
 fn schwinger_step(mps: &mut Mps, alpha: C, w: f64, m: f64, j_coup: f64, q_ext: &[i32], chi_max: usize) {
     let l = mps.l;
+    if l < 2 || q_ext.len() < l || chi_max == 0 {
+        return;
+    }
     let half = alpha * 0.5;
     let u_even = xxz_gate(half, w, 0.0);
     let u_odd = xxz_gate(alpha, w, 0.0);
-    // 1. Mitad de masa + enlaces pares
+    // 1. Mitad de masa + barrido canónico de enlaces pares (centro 0 → L − 1)
     for i in 0..l {
         let g = mass_gate(half, m, i);
         mps.apply_one_site(i, &g);
     }
-    for i in (0..(l - 1)).step_by(2) {
-        mps.apply_two_site(i, &u_even, chi_max, 1e-10);
+    if alpha.re != 0.0 {
+        // En tiempo imaginario mass_gate no es unitaria: restauramos gauge canónico derecho antes de truncar
+        mps.right_canonicalize_to_zero();
     }
-    // 2. Campo eléctrico cuantizado exacto (MPO D = 5)
+    mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+    // 2. Campo eléctrico cuantizado exacto (MPO E_MAX = 4, D = 9) desde gauge canónico derecho (centro 0 → L − 1)
     if j_coup.abs() > 0.0 {
+        mps.right_canonicalize_to_zero();
         mps.apply_schwinger_electric_mpo(alpha * j_coup, q_ext, chi_max, 1e-10);
     }
-    // 3. Enlaces impares (paso completo)
-    for i in (1..(l - 1)).step_by(2) {
-        mps.apply_two_site(i, &u_odd, chi_max, 1e-10);
-    }
-    // 4. Enlaces pares + mitad de masa
-    for i in (0..(l - 1)).step_by(2) {
-        mps.apply_two_site(i, &u_even, chi_max, 1e-10);
-    }
+    // 3. Enlaces impares en barrido inverso (centro L − 1 → 0)
+    mps.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
+    // 4. Enlaces pares en barrido directo (centro 0 → L − 1) + mitad de masa
+    mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
     for i in 0..l {
         let g = mass_gate(half, m, i);
         mps.apply_one_site(i, &g);
@@ -855,6 +873,9 @@ fn schwinger_step(mps: &mut Mps, alpha: C, w: f64, m: f64, j_coup: f64, q_ext: &
 /// Calcula el estado fundamental del modelo de Schwinger cuántico en MPS con cargas externas ±1
 /// separadas `dist` enlaces (dist = 0 ⇒ vacío sin cargas). Devuelve `(energía_fundamental, E_centro, S_vN_centro)`.
 pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize, chi_max: usize, cool_steps: usize) -> (f64, f64, f64) {
+    if l < 2 || chi_max == 0 {
+        return (0.0, 0.0, 0.0);
+    }
     let mut q_ext = vec![0i32; l];
     if dist > 0 && dist < l {
         let xp = (l - dist) / 2;
@@ -872,7 +893,7 @@ pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize
     let (energy, ef) = mps.schwinger_energy(w, m, j_coup, &q_ext);
     let mid = (l / 2).saturating_sub(1);
     let s_mid = mps.entanglement_entropy(mid);
-    (energy, ef[mid], s_mid)
+    (energy, ef.get(mid).copied().unwrap_or(0.0), s_mid)
 }
 
 /// Evolución en tiempo real de la rotura cuántica de la cuerda en el modelo de Schwinger (MPS):
@@ -880,6 +901,9 @@ pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize
 /// y registra en cada paso `[t, E_centro(t), S_vN_centro(t), E_total(t)]`.
 #[allow(clippy::too_many_arguments)]
 pub fn schwinger_string_breaking_mps(l: usize, w: f64, m: f64, j_coup: f64, dist: usize, chi_max: usize, dt: f64, steps: usize) -> Vec<f64> {
+    if l < 4 || chi_max == 0 {
+        return vec![0.0; 8];
+    }
     let mut q_ext = vec![0i32; l];
     let d = dist.clamp(2, l - 2);
     let xp = (l - d) / 2;
@@ -920,21 +944,18 @@ pub fn schwinger_string_breaking_mps(l: usize, w: f64, m: f64, j_coup: f64, dist
 /// que supera v_F (renormalización de la velocidad límite por interacciones de muchos cuerpos).
 /// Mide directamente el frente de luz del conmutador/perturbación local en el vacío interactuante MPS.
 pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, dt: f64, steps: usize) -> Vec<f64> {
+    if l < 2 || steps < 2 || chi_max == 0 {
+        return vec![0.0; 5];
+    }
     // 1. Preparamos el estado fundamental interactuante (vacío a llenado mitad, Sz_tot = 0)
     let mut gs = Mps::neel_vacuum(l);
     for cool in 0..50 {
         let dtau = if cool < 25 { 0.08 } else { 0.03 };
         let u_even_im = xxz_gate(cx(0.5 * dtau, 0.0), w, delta);
         let u_odd_im = xxz_gate(cx(dtau, 0.0), w, delta);
-        for i in (0..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_even_im, chi_max, 1e-10);
-        }
-        for i in (1..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_odd_im, chi_max, 1e-10);
-        }
-        for i in (0..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_even_im, chi_max, 1e-10);
-        }
+        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
+        gs.apply_bond_layer_rl(1, &u_odd_im, chi_max, 1e-10);
+        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
         gs.canonicalize_and_normalize();
     }
     let sz_bg = gs.expect_sz();
@@ -954,21 +975,15 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     let mut radii = Vec::with_capacity(steps);
     let mut s_fin = s_gs;
     for step in 1..=steps {
-        for i in (0..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_even, chi_max, 1e-10);
-        }
-        for i in (1..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_odd, chi_max, 1e-10);
-        }
-        for i in (0..(l - 1)).step_by(2) {
-            gs.apply_two_site(i, &u_even, chi_max, 1e-10);
-        }
+        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+        gs.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
+        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
         gs.canonicalize_and_normalize();
         let sz = gs.expect_sz();
         let mut num = 0.0;
         let mut den = 0.0;
-        for i in 0..l {
-            let dn = (0.5 * (sz[i] - sz_bg[i])).max(0.0);
+        for (i, (&szi, &bgi)) in sz.iter().zip(&sz_bg).enumerate() {
+            let dn = (0.5 * (szi - bgi)).max(0.0);
             let dist = (i as f64 - center as f64).abs();
             num += dn * dist * dist;
             den += dn;
@@ -982,8 +997,8 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         }
     }
     // Ajuste lineal de √2·r_rms(t) en la ventana balística (evitando el transitorio inicial y el borde)
-    let i0 = (steps / 5).max(1);
-    let i1 = (steps * 3 / 4).max(i0 + 3).min(steps);
+    let i0 = (steps / 5).max(1).min(steps.saturating_sub(2));
+    let i1 = (steps * 3 / 4).max(i0 + 2).min(steps);
     let (_, v_front) = crate::util::fit_linear(&ts[i0..i1], &radii[i0..i1]);
     // Predicción exacta de Bethe para la velocidad de Luttinger (|Δ_XXZ| ≤ 1):
     // H = w (σ⁺σ⁻ + h.c.) + Δ σ^z σ^z = (w/2)(σ^x σ^x + σ^y σ^y) + Δ σ^z σ^z ⇒ Δ_XXZ = 2Δ/w, J = 2w

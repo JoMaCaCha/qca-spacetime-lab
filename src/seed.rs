@@ -70,16 +70,28 @@ impl QuantumSpacetimeUniverse {
         let z0 = if self.dim == 3 { cz_w.round() as i32 } else { 0 };
         let zr = if self.dim == 3 { rc } else { 0 };
         let rc2 = (3.0 * sigma) * (3.0 * sigma);
-        // evita visitar dos veces la misma celda si 3σ supera media malla
-        let rx = rc.min((self.w as i32 - 1) / 2);
-        let ry = rc.min((self.h as i32 - 1) / 2);
-        let rz = zr.min((self.d as i32 - 1) / 2);
-        for dz in -rz..=rz {
-            for dy in -ry..=ry {
-                for dx in -rx..=rx {
-                    let xi = x0 + dx;
-                    let yi = y0 + dy;
-                    let zi = z0 + dz;
+        // Si 2·rc + 1 cubre la dimensión completa, recorre 0..L directamente (sin omitir la columna
+        // antípoda en mallas de lado par ni visitar dos veces la misma celda).
+        let (x_lo, x_hi) = if 2 * rc + 1 >= self.w as i32 {
+            (0, self.w as i32 - 1)
+        } else {
+            (x0 - rc, x0 + rc)
+        };
+        let (y_lo, y_hi) = if 2 * rc + 1 >= self.h as i32 {
+            (0, self.h as i32 - 1)
+        } else {
+            (y0 - rc, y0 + rc)
+        };
+        let (z_lo, z_hi) = if self.dim != 3 {
+            (0, 0)
+        } else if 2 * zr + 1 >= self.d as i32 {
+            (0, self.d as i32 - 1)
+        } else {
+            (z0 - zr, z0 + zr)
+        };
+        for zi in z_lo..=z_hi {
+            for yi in y_lo..=y_hi {
+                for xi in x_lo..=x_hi {
                     let ddx = min_image(xi as f64 - cx_w, w);
                     let ddy = min_image(yi as f64 - cy_w, h);
                     let ddz = if self.dim == 3 { min_image(zi as f64 - cz_w, d) } else { 0.0 };
@@ -99,7 +111,12 @@ impl QuantumSpacetimeUniverse {
 
     /// Suma un paquete φ(r) = A·env(r)·e^{iθ(r)} con el espinor simétrico (1, …, 1)/√n_c,
     /// normalizado para que la norma añadida sobre un campo vacío sea `amount`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_symmetric_packet(&mut self, cx: f64, cy: f64, cz: f64, sigma: f64, amount: f64, k: [f64; 3], phase0: f64) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        let amount = amount.min(1e12);
         if self.ncol > 1 {
             // con SU(N), el color 0 de la base (§4.3) y la fase global como factor
             let mut col = crate::sun::basis_colour(self.ncol, 0);
@@ -109,7 +126,7 @@ impl QuantumSpacetimeUniverse {
         }
         let mut sum = 0.0f64;
         self.for_gaussian_cells(cx, cy, cz, sigma, |_, _, e| sum += e * e);
-        if sum <= 0.0 || amount <= 0.0 {
+        if sum <= 0.0 {
             return;
         }
         let amp = (amount / sum).sqrt();
@@ -139,12 +156,18 @@ impl QuantumSpacetimeUniverse {
         if self.em.mode == 0 || self.em.a.len() < self.dim * self.n {
             return [0.0; 3];
         }
-        let c = self.wrap_cell(cx.round() as i32, cy.round() as i32, cz.round() as i32);
+        if !(cx.is_finite() && cy.is_finite() && cz.is_finite()) {
+            return [0.0; 3];
+        }
+        let x = cx.rem_euclid(self.w as f64).round() as i32;
+        let y = cy.rem_euclid(self.h as f64).round() as i32;
+        let z = if self.dim == 3 { cz.rem_euclid(self.d as f64).round() as i32 } else { 0 };
+        let c = self.wrap_cell(x, y, z);
         let n = self.n;
         let q = self.em.q;
         let mut out = [0.0; 3];
-        for a in 0..self.dim {
-            out[a] = q * 0.5 * (self.em.a[a * n + c] + self.em.a[a * n + self.nb(c, a, -1)]);
+        for (a, slot) in out.iter_mut().enumerate().take(self.dim) {
+            *slot = q * 0.5 * (self.em.a[a * n + c] + self.em.a[a * n + self.nb(c, a, -1)]);
         }
         out
     }
@@ -168,7 +191,7 @@ impl QuantumSpacetimeUniverse {
     /// los canales. Reemplaza el campo y pone t = 0.
     pub fn seed_random_soup(&mut self, energy_level: f32, seed: u32) {
         let n = self.n;
-        let level = if energy_level.is_finite() { energy_level.max(0.0) as f64 } else { 0.0 };
+        let level = crate::util::clamp_finite(energy_level as f64, 0.0, 1e12, 0.0);
         let mut rng = SplitMix64::new(seed as u64);
         let mut field = std::mem::take(&mut self.buffer_write);
         for i in 0..n {
@@ -259,11 +282,12 @@ impl QuantumSpacetimeUniverse {
         if !(radius.is_finite() && amount.is_finite()) || radius <= 0.0 || amount <= 0.0 {
             return;
         }
+        let amount = (amount as f64).min(1e12);
         let c = self.wrap_cell(x, y, z);
         let (sr, si) = self.sum_psi_at(c);
         let ph = if sr * sr + si * si > 1e-24 { (si as f64).atan2(sr as f64) } else { 0.0 };
         let (cx, cy, cz) = self.coords(c);
-        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount as f64, [0.0; 3], ph);
+        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount, [0.0; 3], ph);
     }
 
     /// Como `inject_energy_blob`, con el factor de fase e^{i(k·(r − r₀)) + i·phase}. Mantén |k| ≲ 0,6.
@@ -275,10 +299,11 @@ impl QuantumSpacetimeUniverse {
         {
             return;
         }
+        let amount = (amount as f64).min(1e12);
         let c = self.wrap_cell(x, y, z);
         let (cx, cy, cz) = self.coords(c);
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
-        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount as f64, [kx as f64, ky as f64, kz], phase as f64);
+        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
 
     /// Variante con centro real (para el laboratorio): igual que `inject_wavepacket`.
@@ -287,20 +312,23 @@ impl QuantumSpacetimeUniverse {
         if ![x, y, z, sigma, amount, kx, ky, kz, phase].iter().all(|v| v.is_finite()) || sigma <= 0.0 || amount <= 0.0 {
             return;
         }
+        let amount = (amount as f64).min(1e12);
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
         let cz = if self.dim == 3 { z as f64 } else { 0.0 };
-        self.add_symmetric_packet(x as f64, y as f64, cz, sigma as f64, amount as f64, [kx as f64, ky as f64, kz], phase as f64);
+        self.add_symmetric_packet(x as f64, y as f64, cz, sigma as f64, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
 
     /// Fija V = v (limitado a [−π, π]) en el rectángulo (prisma en 3D). No acumula (§2.4).
     #[allow(clippy::too_many_arguments)]
     pub fn add_barrier(&mut self, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32, v: f32) {
-        if !v.is_finite() {
+        if !v.is_finite() || w == 0 || h == 0 || (self.dim == 3 && d == 0) {
             return;
         }
         let v = v.clamp(-std::f32::consts::PI, std::f32::consts::PI);
-        self.has_potential = true;
-        let dd = if self.dim == 3 { d.max(1).min(self.d as u32) } else { 1 };
+        if v == 0.0 && !self.has_potential {
+            return;
+        }
+        let dd = if self.dim == 3 { d.clamp(1, self.d as u32) } else { 1 };
         let x0 = wrap_i(x, self.w) as i32;
         let y0 = wrap_i(y, self.h) as i32;
         let z0 = if self.dim == 3 { wrap_i(z, self.d) as i32 } else { 0 };
@@ -312,12 +340,20 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        if v != 0.0 {
+            self.has_potential = true;
+        } else {
+            self.has_potential = self.potential.iter().any(|&val| val != 0.0);
+        }
     }
 
     /// Muro duro: reflexión perfecta en esas celdas; pone a cero la amplitud que haya dentro.
     #[allow(clippy::too_many_arguments)]
     pub fn add_wall(&mut self, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32) {
-        let dd = if self.dim == 3 { d.max(1).min(self.d as u32) } else { 1 };
+        if w == 0 || h == 0 || (self.dim == 3 && d == 0) {
+            return;
+        }
+        let dd = if self.dim == 3 { d.clamp(1, self.d as u32) } else { 1 };
         let stride = self.stride();
         let sw_active = self.sw.active;
         let sw_st = if sw_active { 2 * self.sw_namp() } else { 0 };
@@ -500,10 +536,13 @@ impl QuantumSpacetimeUniverse {
         if !(k0.is_finite() && mean_density.is_finite()) {
             return;
         }
-        let mean_density = (mean_density as f64).max(0.0);
+        let mean_density = (mean_density as f64).clamp(0.0, 1e12);
         let n = self.n;
         let mut rng = SplitMix64::new(seed as u64 ^ 0xB05E_57A2);
         let k0 = (k0 as f64).max(1e-6);
+        if self.cbuf.len() != n {
+            self.cbuf.resize(n, rustfft::num_complex::Complex::new(0.0, 0.0));
+        }
         let mut buf = std::mem::take(&mut self.cbuf);
         for (i, v) in buf.iter_mut().enumerate().take(n) {
             let (x, y, z) = self.coords(i);
@@ -515,23 +554,37 @@ impl QuantumSpacetimeUniverse {
             *v = rustfft::num_complex::Complex::new((amp * th.cos()) as f32, (amp * th.sin()) as f32);
         }
         self.fft.inverse(&mut buf);
-        let s: f64 = buf.iter().take(n).map(|c| c.norm_sqr() as f64).sum();
-        let scale = if s > 0.0 { ((mean_density * n as f64) / s).sqrt() } else { 0.0 };
+        let mut s = 0.0f64;
+        let mut cnt = 0usize;
+        for (i, c) in buf.iter().enumerate().take(n) {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
+            s += c.norm_sqr() as f64;
+            cnt += 1;
+        }
+        let scale = if s > 0.0 { ((mean_density * cnt as f64) / s).sqrt() } else { 0.0 };
         let namp = self.namp();
         let stride = self.stride();
         let inv = 1.0 / (namp.max(1) as f64).sqrt();
-        for i in 0..n {
-            let re = (buf[i].re as f64 * scale * inv) as f32;
-            let im = (buf[i].im as f64 * scale * inv) as f32;
+        for (i, c) in buf.iter().enumerate().take(n) {
+            let b = i * stride;
+            if self.has_walls && self.wall[i] != 0 {
+                self.buffer_read[b..b + stride].fill(0.0);
+                continue;
+            }
+            let re = (c.re as f64 * scale * inv) as f32;
+            let im = (c.im as f64 * scale * inv) as f32;
             for k in 0..namp {
-                self.buffer_read[i * stride + 2 * k] = re;
-                self.buffer_read[i * stride + 2 * k + 1] = im;
+                self.buffer_read[b + 2 * k] = re;
+                self.buffer_read[b + 2 * k + 1] = im;
             }
         }
         self.cbuf = buf;
         self.t = 0;
         self.theta_ref = 0.0;
         self.sol.reset();
+        self.reset_capacity_stats();
     }
 
     /// Fondo uniforme modulado: ρ(x) = ρ̄(1 + δ₀·cos(kx)) con k = 2π·mode/W y fase
@@ -541,37 +594,61 @@ impl QuantumSpacetimeUniverse {
         if !(rho.is_finite() && delta0.is_finite() && s_phase.is_finite()) {
             return;
         }
+        let rho = (rho as f64).clamp(0.0, 1e12);
+        let delta0 = delta0 as f64;
+        let s_phase = s_phase as f64;
         let namp = self.namp();
         let stride = self.stride();
         let inv = 1.0 / (namp.max(1) as f64).sqrt();
-        let k = 2.0 * std::f64::consts::PI * mode as f64 / self.w as f64;
-        for i in 0..self.n {
-            let x = (i % self.w) as f64;
-            let c = (k * x).cos();
-            let r = ((rho as f64).max(0.0) * (1.0 + delta0 as f64 * c)).max(0.0);
-            let s = s_phase as f64 * delta0 as f64 * c;
-            let a = r.sqrt() * inv;
-            let (re, im) = ((a * s.cos()) as f32, (a * s.sin()) as f32);
-            for ch in 0..namp {
-                self.buffer_read[i * stride + 2 * ch] = re;
-                self.buffer_read[i * stride + 2 * ch + 1] = im;
+        let w = self.w;
+        let k = 2.0 * std::f64::consts::PI * mode as f64 / w as f64;
+        let cols: Vec<(f32, f32)> = (0..w)
+            .map(|x| {
+                let c = (k * x as f64).cos();
+                let r = (rho * (1.0 + delta0 * c)).clamp(0.0, 1e12);
+                let s = s_phase * delta0 * c;
+                let a = r.sqrt() * inv;
+                let (sn, cs) = s.sin_cos();
+                ((a * cs) as f32, (a * sn) as f32)
+            })
+            .collect();
+        let rows = self.h * self.d;
+        for row in 0..rows {
+            let base_i = row * w;
+            for (x, &(re, im)) in cols.iter().enumerate() {
+                let i = base_i + x;
+                let b = i * stride;
+                if self.has_walls && self.wall[i] != 0 {
+                    self.buffer_read[b..b + stride].fill(0.0);
+                    continue;
+                }
+                for ch in 0..namp {
+                    self.buffer_read[b + 2 * ch] = re;
+                    self.buffer_read[b + 2 * ch + 1] = im;
+                }
             }
         }
         self.t = 0;
         self.theta_ref = 0.0;
         self.sol.reset();
+        self.reset_capacity_stats();
     }
 
     /// Componente coseno (con signo) del modo de densidad: 2·Σ E·cos(kx)/(N·⟨E⟩), k = 2π·mode/W.
     /// Una onda estacionaria oscila con su frecuencia (el módulo de `density_mode_amplitude` la duplica).
     pub fn density_mode_cos(&self, mode: u32) -> f64 {
-        let k = 2.0 * std::f64::consts::PI * mode as f64 / self.w as f64;
+        let w = self.w;
+        let k = 2.0 * std::f64::consts::PI * mode as f64 / w as f64;
+        let cos_tab: Vec<f64> = (0..w).map(|x| (k * x as f64).cos()).collect();
         let (mut c, mut tot) = (0.0f64, 0.0f64);
-        for i in 0..self.n {
-            let x = (i % self.w) as f64;
-            let e = self.density(i) as f64;
-            c += e * (k * x).cos();
-            tot += e;
+        let rows = self.h * self.d;
+        for row in 0..rows {
+            let base = row * w;
+            for (x, &cx) in cos_tab.iter().enumerate() {
+                let e = self.density(base + x) as f64;
+                c += e * cx;
+                tot += e;
+            }
         }
         if tot > 0.0 {
             2.0 * c / tot
@@ -582,14 +659,24 @@ impl QuantumSpacetimeUniverse {
 
     /// Amplitud relativa del modo cos(2π·mode·x/W) de la densidad: 2|Σ E e^{−ikx}|/(N·⟨E⟩).
     pub fn density_mode_amplitude(&self, mode: u32) -> f64 {
-        let k = 2.0 * std::f64::consts::PI * mode as f64 / self.w as f64;
+        let w = self.w;
+        let k = 2.0 * std::f64::consts::PI * mode as f64 / w as f64;
+        let cs_tab: Vec<(f64, f64)> = (0..w)
+            .map(|x| {
+                let (sn, cs) = (k * x as f64).sin_cos();
+                (cs, sn)
+            })
+            .collect();
         let (mut c, mut s, mut tot) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..self.n {
-            let x = (i % self.w) as f64;
-            let e = self.density(i) as f64;
-            c += e * (k * x).cos();
-            s += e * (k * x).sin();
-            tot += e;
+        let rows = self.h * self.d;
+        for row in 0..rows {
+            let base = row * w;
+            for (x, &(cx, sx)) in cs_tab.iter().enumerate() {
+                let e = self.density(base + x) as f64;
+                c += e * cx;
+                s += e * sx;
+                tot += e;
+            }
         }
         if tot > 0.0 {
             2.0 * (c * c + s * s).sqrt() / tot

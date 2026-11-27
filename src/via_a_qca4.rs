@@ -25,8 +25,8 @@ fn expm8_iso(a: &G8) -> G8 {
         let row_sum: f64 = r.iter().map(|z| z.norm()).sum();
         if !row_sum.is_finite() {
             let mut id = [[cx(0.0, 0.0); 8]; 8];
-            for i in 0..8 {
-                id[i][i] = cx(1.0, 0.0);
+            for (i, row) in id.iter_mut().enumerate() {
+                row[i] = cx(1.0, 0.0);
             }
             return id;
         }
@@ -68,9 +68,9 @@ fn expm8_iso(a: &G8) -> G8 {
                 *z *= f;
             }
         }
-        for i in 0..8 {
-            for j in 0..8 {
-                res[i][j] += term[i][j];
+        for (res_r, term_r) in res.iter_mut().zip(&term) {
+            for (rv, &tv) in res_r.iter_mut().zip(term_r) {
+                *rv += tv;
             }
         }
     }
@@ -122,11 +122,11 @@ fn build_iso_bonds(r_wilson: f64) -> Vec<IsoBondSpec> {
     let mut specs = Vec::with_capacity(9);
 
     // 3 enlaces SC: M_j = (i/6) α_j − (r/2) β  ⇒  ⅓ sin(k_j) α_j − r cos(k_j) β
-    for j in 0..3 {
+    for (j, alpha_j) in alphas.iter().enumerate() {
         let mut mm = m4_zero();
         for a in 0..4 {
             for b in 0..4 {
-                mm[a][b] = alphas[j][a][b] * cx(0.0, 1.0 / 6.0) - beta[a][b] * (0.5 * r_wilson);
+                mm[a][b] = alpha_j[a][b] * cx(0.0, 1.0 / 6.0) - beta[a][b] * (0.5 * r_wilson);
             }
         }
         let mut d = [0isize; 3];
@@ -206,8 +206,7 @@ fn path_peierls_and_links(
     let mut cur_site = i;
     let mut theta = 0.0;
     let mut touched = [(0usize, 0.0f64); 2];
-    for s in 0..nsteps {
-        let (axis, sgn) = path[s];
+    for (s, &(axis, sgn)) in path.iter().enumerate().take(nsteps) {
         let mut d = [0isize; 3];
         d[axis] = sgn;
         if sgn > 0 {
@@ -260,12 +259,12 @@ fn apply_iso_layer(
         }
         let before: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
         let mut w = [cx(0.0, 0.0); 8];
-        for a in 0..8 {
+        for (wa, row) in w.iter_mut().zip(gate.iter()) {
             let mut s = cx(0.0, 0.0);
-            for b in 0..8 {
-                s += gate[a][b] * v[b];
+            for (&gab, &vb) in row.iter().zip(&v) {
+                s += gab * vb;
             }
-            w[a] = s;
+            *wa = s;
         }
         let back = e_ph * tw.conj();
         for a in 0..4 {
@@ -275,8 +274,7 @@ fn apply_iso_layer(
         if let Some(cu) = cur.as_deref_mut() {
             let after: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
             let dq = after - before;
-            for s in 0..nsteps {
-                let (lidx, sgn) = touched[s];
+            for &(lidx, sgn) in touched.iter().take(nsteps) {
                 cu[lidx] += sgn * dq;
             }
         }
@@ -344,11 +342,12 @@ fn iso_suzuki_s4_step(
     let w0 = 1.0 - 2.0 * w1;
     iso_strang_s2_step(psi, bx, specs, gates_w1, r_wilson, mass, w1 * dt, a_links, q, cur.as_deref_mut());
     iso_strang_s2_step(psi, bx, specs, gates_w0, r_wilson, mass, w0 * dt, a_links, q, cur.as_deref_mut());
-    iso_strang_s2_step(psi, bx, specs, gates_w1, r_wilson, mass, w1 * dt, a_links, q, cur.as_deref_mut());
+    iso_strang_s2_step(psi, bx, specs, gates_w1, r_wilson, mass, w1 * dt, a_links, q, cur);
 }
 
 /// Cuasi-energía exacta ω(k) de la red infinita del circuito real de compuertas locales de 2 sitios
 /// (S₂ o S₄) obtenida por teorema de Bloch en la supercelda 2×2×2 (matriz unitaria exacta 32×32).
+#[allow(clippy::too_many_arguments)]
 fn brickwall_exact_omega(
     specs: &[IsoBondSpec],
     gates_s2: &[G8],
@@ -385,10 +384,10 @@ fn brickwall_exact_omega(
     let res = eig(u, dim);
     // Proyectamos sobre el subespacio de onda plana e^{i k·x} para elegir la rama física k (no doblada)
     let mut pw = [cx(0.0, 0.0); 8];
-    for s in 0..8 {
+    for (s, slot) in pw.iter_mut().enumerate() {
         let c = bx.coords(s);
         let ph = k[0] * c[0] as f64 + k[1] * c[1] as f64 + k[2] * c[2] as f64;
-        pw[s] = C::from_polar(1.0 / (8.0f64).sqrt(), ph);
+        *slot = C::from_polar(1.0 / (8.0f64).sqrt(), ph);
     }
     let mut best_ov = -1.0;
     let mut best_om = 0.0;
@@ -497,12 +496,23 @@ fn yee4_photon_omega(k: [f64; 3], dt: f64) -> f64 {
 fn published_photon_omega(model: usize, k: [f64; 3]) -> f64 {
     let (kx, ky, kz) = (k[0], k[1], k[2]);
     match model {
-        0 | 2 => {
+        0 => {
+            // Mlodinow & Brun (PRD 112, 074513, 2025): rotación 6c SO(3) de orden fijo R_z R_y R_x
             let tr = kx.cos() * ky.cos()
                 + kx.cos() * kz.cos()
                 + ky.cos() * kz.cos()
                 + kx.sin() * ky.sin() * kz.sin();
             (0.5 * (tr - 1.0)).clamp(-1.0, 1.0).acos()
+        }
+        2 => {
+            // Eon, Di Molfetta, Magnifico & Arrighi (Quantum 7, 1179, 2023): QCA QED split-step 3D
+            // de orden fijo U_z(k_z/2) U_y(k_y/2) U_x(k_x/2) en SU(2); comparte asimetría CPT-impar
+            // O(k_x k_y k_z / |k|) pero con dispersión O(k²) distinta y doblador en (π, π, π).
+            let (sx, cx_) = (0.5 * kx).sin_cos();
+            let (sy, cy_) = (0.5 * ky).sin_cos();
+            let (sz, cz_) = (0.5 * kz).sin_cos();
+            let half_tr = (cx_ * cy_ * cz_ + sx * sy * sz).clamp(-1.0, 1.0);
+            2.0 * half_tr.acos()
         }
         1 => {
             // BCC compuesto: 4 ejes (±1,±1,±1)/√3 en orden fijo (mismo patrón j = 3 CPT-impar)
@@ -530,6 +540,24 @@ fn published_photon_omega(model: usize, k: [f64; 3]) -> f64 {
         }
         _ => yee4_photon_omega(k, 0.25),
     }
+}
+
+/// 10 direcciones unitarias 3D (ejes, diagonales de cara/cuerpo y 3 direcciones oblicuas a precisión f64).
+fn iso_unit_dirs() -> [[f64; 3]; 10] {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let s3 = 1.0 / 3.0f64.sqrt();
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [s2, s2, 0.0],
+        [s2, 0.0, s2],
+        [0.0, s2, s2],
+        [s3, s3, s3],
+        [0.85, 0.40, (1.0f64 - 0.85 * 0.85 - 0.40 * 0.40).sqrt()],
+        [0.25, 0.90, (1.0f64 - 0.25 * 0.25 - 0.90 * 0.90).sqrt()],
+        [0.50, 0.30, (1.0f64 - 0.50 * 0.50 - 0.30 * 0.30).sqrt()],
+    ]
 }
 
 /// Ejecuta la verificación completa de la **Vía A**:
@@ -657,15 +685,15 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
     for _ in 0..6 {
         cur.fill(0.0);
         iso_suzuki_s4_step(&mut psi, &bx, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_links, q_charge, Some(&mut cur));
-        for k in 0..(3 * n) {
-            e_links[k] -= q_charge * cur[k];
+        for (ev, &cv) in e_links.iter_mut().zip(&cur) {
+            *ev -= q_charge * cv;
         }
         maxwell_3d_substeps(&bx, &mut a_links, &mut e_links, dt, 4);
 
         cur_g.fill(0.0);
         iso_suzuki_s4_step(&mut psi_g, &bx, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_g, q_charge, Some(&mut cur_g));
-        for k in 0..(3 * n) {
-            e_g[k] -= q_charge * cur_g[k];
+        for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
+            *ev -= q_charge * cv;
         }
         maxwell_3d_substeps(&bx, &mut a_g, &mut e_g, dt, 4);
     }
@@ -678,26 +706,15 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
         let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
         gauge_dens_err = gauge_dens_err.max((r1 - r2).abs());
     }
-    for k in 0..(3 * n) {
-        gauge_e_err = gauge_e_err.max((e_links[k] - e_g[k]).abs());
+    for (&el, &eg) in e_links.iter().zip(&e_g) {
+        gauge_e_err = gauge_e_err.max((el - eg).abs());
     }
 
     // --- Parte 2: Espectro exacto del circuito local en espacio real (S₂ vs S₄ en supercelda 2×2×2) ---
     // Evaluamos en dos momentos (k₁ = 0,03, k₂ = 0,06) para separar de forma exacta:
     //   c_eff(n̂) = velocidad de la luz infrarroja (k → 0), donde S₂ desvía O(dt²) y S₄ solo O(dt⁴),
     //   A₂(n̂)    = coeficiente de dispersión O(k²) alrededor de c_eff!
-    let dirs = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0 / 2.0f64.sqrt(), 1.0 / 2.0f64.sqrt(), 0.0],
-        [1.0 / 2.0f64.sqrt(), 0.0, 1.0 / 2.0f64.sqrt()],
-        [0.0, 1.0 / 2.0f64.sqrt(), 1.0 / 2.0f64.sqrt()],
-        [1.0 / 3.0f64.sqrt(), 1.0 / 3.0f64.sqrt(), 1.0 / 3.0f64.sqrt()],
-        [0.85, 0.40, 0.34278273],
-        [0.25, 0.90, 0.35707142],
-        [0.50, 0.30, 0.81240384],
-    ];
+    let dirs = iso_unit_dirs();
     let k1 = 0.03;
     let k2 = 0.06;
     let dk2 = k2 * k2 - k1 * k1;
@@ -799,11 +816,12 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
 /// Fase 19 (Vía A — Extensión quiral 4+1D): incrusta el núcleo isotrópico SC+FCC y el núcleo de
 /// cuarto orden Symanzik-4 dentro de la losa finita abierta 4+1D de **Kaplan y Sen (PRL 2024)**
 /// comparando tres hamiltonianos quirales de frontera (L_s sitios en la 4.ª dimensión espacial):
-///   - Modelo 0: Kaplan–Sen cúbico estándar S_a = sin k_a (anisótropo O(k²), spread(A₂) ≈ 0,111),
-///   - Modelo 1: Kaplan–Sen isotrópico SC+FCC S_a = ⅓ sin k_a (1 + cos k_b + cos k_c)
-///               (anula la anisotropía direccional O(k²) en >200×, spread(A₂) < 10⁻⁴),
-///   - Modelo 2: Kaplan–Sen Symanzik-4 S_a = (4/3) sin k_a − (1/6) sin(2 k_a)
-///               (anula TANTO spread(A₂) COMO ⟨A₂⟩: cono de Weyl quiral de orden n = 4 exacto!).
+/// - Modelo 0: Kaplan–Sen cúbico estándar S_a = sin k_a (anisótropo O(k²), spread(A₂) ≈ 0,111),
+/// - Modelo 1: Kaplan–Sen isotrópico SC+FCC S_a = ⅓ sin k_a (1 + cos k_b + cos k_c)
+///   (anula la anisotropía direccional O(k²) en >200×, spread(A₂) < 10⁻⁴),
+/// - Modelo 2: Kaplan–Sen Symanzik-4 S_a = (4/3) sin k_a − (1/6) sin(2 k_a)
+///   (anula TANTO spread(A₂) COMO ⟨A₂⟩: cono de Weyl quiral de orden n = 4 exacto!).
+///
 /// En los tres modelos verifica además: (i) quiralidad ⟨γ⁵⟩_L > +0,99 en la frontera s = 0,
 /// (ii) ausencia total de los 7 dobladores en los vértices BZ (hueco > 1,3), y
 /// (iii) cancelación exacta entre fronteras opuestas ⟨γ⁵⟩_L + ⟨γ⁵⟩_R = 0 (Golterman–Shamir 2025).
@@ -859,18 +877,7 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
         hermitian_eig(h, dim)
     };
 
-    let dirs = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0 / 2.0f64.sqrt(), 1.0 / 2.0f64.sqrt(), 0.0],
-        [1.0 / 2.0f64.sqrt(), 0.0, 1.0 / 2.0f64.sqrt()],
-        [0.0, 1.0 / 2.0f64.sqrt(), 1.0 / 2.0f64.sqrt()],
-        [1.0 / 3.0f64.sqrt(), 1.0 / 3.0f64.sqrt(), 1.0 / 3.0f64.sqrt()],
-        [0.85, 0.40, 0.34278273],
-        [0.25, 0.90, 0.35707142],
-        [0.50, 0.30, 0.81240384],
-    ];
+    let dirs = iso_unit_dirs();
     let corners = [
         [PI, 0.0, 0.0],
         [0.0, PI, 0.0],
@@ -886,15 +893,21 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     let mut out = Vec::with_capacity(21);
     for model in 0..3usize {
         // 1. Quiralidad de las dos fronteras en k = (k_eval, 0, 0)
+        // Seleccionamos explícitamente entre modos de energía positiva ordenados por |E| creciente
+        // (sin riesgo de que ambos índices colapsen a order[0] si los 4 menores |E| no incluyen modos > 0).
         let (ev0, vec0) = build_and_diag(model, [k_eval, 0.0, 0.0]);
+        let mut pos_order: Vec<usize> = (0..dim).filter(|&i| ev0[i] > 0.0).collect();
+        pos_order.sort_by(|&i, &j| ev0[i].total_cmp(&ev0[j]));
         let mut order: Vec<usize> = (0..dim).collect();
         order.sort_by(|&i, &j| ev0[i].abs().total_cmp(&ev0[j].abs()));
-        let (mut left_idx, mut right_idx) = (order[0], order[0]);
+        let candidates: Vec<usize> = if pos_order.len() >= 2 {
+            pos_order.iter().copied().take(4).collect()
+        } else {
+            order.iter().copied().take(4).collect()
+        };
+        let (mut left_idx, mut right_idx) = (candidates[0], candidates[1.min(candidates.len() - 1)]);
         let (mut best_l, mut best_r) = (-1.0, -1.0);
-        for &idx in order.iter().take(4) {
-            if ev0[idx] <= 0.0 {
-                continue;
-            }
+        for &idx in &candidates {
             let wl: f64 = (0..(l / 2)).map(|s| (0..4).map(|c| vec0[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
             let wr: f64 = ((l / 2)..l).map(|s| (0..4).map(|c| vec0[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
             if wl > best_l {
@@ -905,6 +918,9 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
                 best_r = wr;
                 right_idx = idx;
             }
+        }
+        if left_idx == right_idx && candidates.len() >= 2 {
+            right_idx = if candidates[0] == left_idx { candidates[1] } else { candidates[0] };
         }
         let g5_of = |idx: usize| -> f64 {
             (0..l)
@@ -953,6 +969,33 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     out
 }
 
+/// Búferes reutilizables del integrador `Yee-4` para evitar asignaciones de heap en cada subpaso.
+struct Yee4Scratch {
+    f_ab: Vec<f64>,
+    t1: Vec<f64>,
+    w_ab: Vec<f64>,
+    t2: Vec<f64>,
+    g_plaq: [Vec<f64>; 3],
+    force: Vec<f64>,
+    u1: Vec<f64>,
+    me: Vec<f64>,
+}
+
+impl Yee4Scratch {
+    fn new(n: usize) -> Self {
+        Self {
+            f_ab: vec![0.0; n],
+            t1: vec![0.0; n],
+            w_ab: vec![0.0; n],
+            t2: vec![0.0; n],
+            g_plaq: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
+            force: vec![0.0; 3 * n],
+            u1: vec![0.0; n],
+            me: vec![0.0; n],
+        }
+    }
+}
+
 /// Operador 1D simétrico K_a = 1 − (1/24) Δ_a = (13/12) I − (1/24)(T_{+a} + T_{-a}) a lo largo del eje `axis`.
 fn apply_k_1d(bx: &TwdBox, src: &[f64], axis: usize, dst: &mut [f64]) {
     let n = bx.n();
@@ -960,32 +1003,31 @@ fn apply_k_1d(bx: &TwdBox, src: &[f64], axis: usize, dst: &mut [f64]) {
     let mut dm = [0isize; 3];
     dp[axis] = 1;
     dm[axis] = -1;
-    for i in 0..n {
+    for (i, dst_i) in dst.iter_mut().enumerate().take(n) {
         let ip = box_shift(bx, i, dp).0;
         let im = box_shift(bx, i, dm).0;
-        dst[i] = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[ip] + src[im]);
+        *dst_i = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[ip] + src[im]);
     }
 }
 
 /// Operador 1D simétrico y estrictamente local M_a = 1 − 2 u_a + 3 u_a² con u_a = −(1/24) Δ_a,
 /// que satisface K_a² · M_a = (1 + u_a)² (1 − 2 u_a + 3 u_a²) = 1 + O(k_a⁶) y M_a ≥ 2/3 > 0!
-fn apply_m_inv2_1d(bx: &TwdBox, src: &[f64], axis: usize, dst: &mut [f64]) {
+fn apply_m_inv2_1d_scratch(bx: &TwdBox, src: &[f64], axis: usize, u1: &mut [f64], dst: &mut [f64]) {
     let n = bx.n();
     let mut dp = [0isize; 3];
     let mut dm = [0isize; 3];
     dp[axis] = 1;
     dm[axis] = -1;
-    let mut u1 = vec![0.0; n];
-    for i in 0..n {
+    for (i, u1_i) in u1.iter_mut().enumerate().take(n) {
         let ip = box_shift(bx, i, dp).0;
         let im = box_shift(bx, i, dm).0;
-        u1[i] = -(1.0 / 24.0) * (src[ip] - 2.0 * src[i] + src[im]);
+        *u1_i = -(1.0 / 24.0) * (src[ip] - 2.0 * src[i] + src[im]);
     }
-    for i in 0..n {
+    for (i, dst_i) in dst.iter_mut().enumerate().take(n) {
         let ip = box_shift(bx, i, dp).0;
         let im = box_shift(bx, i, dm).0;
         let u2 = -(1.0 / 24.0) * (u1[ip] - 2.0 * u1[i] + u1[im]);
-        dst[i] = src[i] - 2.0 * u1[i] + 3.0 * u2;
+        *dst_i = src[i] - 2.0 * u1[i] + 3.0 * u2;
     }
 }
 
@@ -993,15 +1035,10 @@ fn apply_m_inv2_1d(bx: &TwdBox, src: &[f64], axis: usize, dst: &mut [f64]) {
 ///   H_B = ½ Σ_{a<b} ‖K_a K_b F_{ab}‖²  ⇒  G_{ab} = K_a² K_b² F_{ab},  Ė_a = −Σ_{b≠a} D_b† G_{ab}.
 /// Cumple: (i) invariancia gauge exacta bajo A_a → A_a + D_a χ, (ii) ∇·Ė ≡ 0 a 10⁻¹⁵ (ley de Gauss exacta!),
 /// y (iii) junto a Ȧ_a = −M_a E_a da ω²(k) = |k|² + O(k⁶) para AMBAS polarizaciones y toda dirección 3D!
-fn yee4_magnetic_force_and_energy(bx: &TwdBox, a_links: &[f64]) -> (Vec<f64>, f64) {
+fn yee4_magnetic_force_into(bx: &TwdBox, a_links: &[f64], sc: &mut Yee4Scratch) -> f64 {
     let n = bx.n();
     let pairs = [(0usize, 1usize), (0, 2), (1, 2)];
-    let mut g_plaq = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
     let mut e_mag = 0.0;
-    let mut f_ab = vec![0.0; n];
-    let mut t1 = vec![0.0; n];
-    let mut w_ab = vec![0.0; n];
-    let mut t2 = vec![0.0; n];
 
     for (pidx, &(a, b)) in pairs.iter().enumerate() {
         let mut da = [0isize; 3];
@@ -1011,79 +1048,96 @@ fn yee4_magnetic_force_and_energy(bx: &TwdBox, a_links: &[f64]) -> (Vec<f64>, f6
         for i in 0..n {
             let ip_a = box_shift(bx, i, da).0;
             let ip_b = box_shift(bx, i, db).0;
-            f_ab[i] = a_links[a * n + i] + a_links[b * n + ip_a] - a_links[a * n + ip_b] - a_links[b * n + i];
+            sc.f_ab[i] = a_links[a * n + i] + a_links[b * n + ip_a] - a_links[a * n + ip_b] - a_links[b * n + i];
         }
-        apply_k_1d(bx, &f_ab, b, &mut t1);
-        apply_k_1d(bx, &t1, a, &mut w_ab);
-        e_mag += 0.5 * w_ab.iter().map(|v| v * v).sum::<f64>();
-        apply_k_1d(bx, &w_ab, a, &mut t2);
-        apply_k_1d(bx, &t2, b, &mut g_plaq[pidx]);
+        apply_k_1d(bx, &sc.f_ab, b, &mut sc.t1);
+        apply_k_1d(bx, &sc.t1, a, &mut sc.w_ab);
+        e_mag += 0.5 * sc.w_ab.iter().map(|v| v * v).sum::<f64>();
+        apply_k_1d(bx, &sc.w_ab, a, &mut sc.t2);
+        apply_k_1d(bx, &sc.t2, b, &mut sc.g_plaq[pidx]);
     }
 
-    let mut force = vec![0.0; 3 * n];
+    sc.force.fill(0.0);
     for (pidx, &(a, b)) in pairs.iter().enumerate() {
         let mut da_m = [0isize; 3];
         let mut db_m = [0isize; 3];
         da_m[a] = -1;
         db_m[b] = -1;
-        let gp = &g_plaq[pidx];
+        let gp = &sc.g_plaq[pidx];
         for i in 0..n {
             // −∂/∂A_a(i) ½ Σ F_{ab}·G_{ab} = −(G_{ab}(i) − G_{ab}(i − b̂))
             let im_b = box_shift(bx, i, db_m).0;
-            force[a * n + i] -= gp[i] - gp[im_b];
+            sc.force[a * n + i] -= gp[i] - gp[im_b];
             // −∂/∂A_b(i) ½ Σ F_{ab}·G_{ab} = +(G_{ab}(i) − G_{ab}(i − â))
             let im_a = box_shift(bx, i, da_m).0;
-            force[b * n + i] += gp[i] - gp[im_a];
+            sc.force[b * n + i] += gp[i] - gp[im_a];
         }
     }
-    (force, e_mag)
+    e_mag
 }
 
 /// Energía electromagnética exacta del hamiltoniano `Yee-4`: H = ½ Σ_a ⟨E_a, M_a E_a⟩ + ½ Σ_{a<b} ‖W_{ab}‖².
 fn yee4_total_energy(bx: &TwdBox, a_links: &[f64], e_links: &[f64]) -> f64 {
     let n = bx.n();
-    let (_, e_mag) = yee4_magnetic_force_and_energy(bx, a_links);
+    let mut sc = Yee4Scratch::new(n);
+    let e_mag = yee4_magnetic_force_into(bx, a_links, &mut sc);
     let mut e_el = 0.0;
-    let mut tmp = vec![0.0; n];
     for a in 0..3 {
         let es = &e_links[(a * n)..((a + 1) * n)];
-        apply_m_inv2_1d(bx, es, a, &mut tmp);
-        e_el += 0.5 * es.iter().zip(&tmp).map(|(x, y)| x * y).sum::<f64>();
+        apply_m_inv2_1d_scratch(bx, es, a, &mut sc.u1, &mut sc.me);
+        e_el += 0.5 * es.iter().zip(&sc.me).map(|(x, y)| x * y).sum::<f64>();
     }
     e_el + e_mag
 }
 
-/// Paso simpléctico de 2.º orden S₂(h) para el fotón `Yee-4` en espacio real 3D:
-/// Ȧ_a = −M_a E_a,   Ė_a = +∂H_B/∂A_a = −f_a  ⇒  Ä_a = −M_a ∂H_B/∂A_a (oscilatorio y simpléctico exacto!).
-fn yee4_s2_step(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], h: f64) {
-    let n = bx.n();
-    let (f1, _) = yee4_magnetic_force_and_energy(bx, a_links);
-    for k in 0..(3 * n) {
-        e_links[k] -= 0.5 * h * f1[k];
-    }
-    let mut me = vec![0.0; n];
-    for a in 0..3 {
-        let es = &e_links[(a * n)..((a + 1) * n)];
-        apply_m_inv2_1d(bx, es, a, &mut me);
-        for i in 0..n {
-            a_links[a * n + i] -= h * me[i];
-        }
-    }
-    let (f2, _) = yee4_magnetic_force_and_energy(bx, a_links);
-    for k in 0..(3 * n) {
-        e_links[k] -= 0.5 * h * f2[k];
-    }
-}
-
-/// Integrador simpléctico de 4.º orden de Yoshida–Suzuki S₄ para el fotón real `Yee-4` en 3D.
+/// Integrador simpléctico de 4.º orden de Yoshida–Suzuki S₄ para el fotón real `Yee-4` en 3D
+/// con fusión de medios impulsos consecutivos (FSAL) y búferes reutilizados (0 asignaciones por subpaso).
 fn yee4_suzuki_s4_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt: f64, sub: usize) {
+    if sub == 0 {
+        return;
+    }
+    let n = bx.n();
+    let mut sc = Yee4Scratch::new(n);
     let w1 = 1.0 / (2.0 - 2.0f64.cbrt());
     let w0 = 1.0 - 2.0 * w1;
     let h = dt / sub as f64;
-    for _ in 0..sub {
-        yee4_s2_step(bx, a_links, e_links, w1 * h);
-        yee4_s2_step(bx, a_links, e_links, w0 * h);
-        yee4_s2_step(bx, a_links, e_links, w1 * h);
+    let kick_half = 0.5 * w1 * h;
+    let kick_mid = 0.5 * (w1 + w0) * h;
+    let kick_join = w1 * h;
+
+    let drift = |a_links: &mut [f64], e_links: &[f64], step: f64, sc: &mut Yee4Scratch| {
+        for a in 0..3 {
+            let es = &e_links[(a * n)..((a + 1) * n)];
+            apply_m_inv2_1d_scratch(bx, es, a, &mut sc.u1, &mut sc.me);
+            let a_dst = &mut a_links[(a * n)..((a + 1) * n)];
+            for (av, &mv) in a_dst.iter_mut().zip(&sc.me) {
+                *av -= step * mv;
+            }
+        }
+    };
+
+    // Primer medio impulso FSAL: E ← E − (w₁ h / 2) F(A)
+    let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+    for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
+        *ev -= kick_half * fv;
+    }
+    for s in 0..sub {
+        drift(a_links, e_links, w1 * h, &mut sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
+            *ev -= kick_mid * fv;
+        }
+        drift(a_links, e_links, w0 * h, &mut sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
+            *ev -= kick_mid * fv;
+        }
+        drift(a_links, e_links, w1 * h, &mut sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        let k_end = if s + 1 < sub { kick_join } else { kick_half };
+        for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
+            *ev -= k_end * fv;
+        }
     }
 }
 
@@ -1183,15 +1237,15 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
     for _ in 0..6 {
         cur.fill(0.0);
         iso_suzuki_s4_step(&mut psi, &bx6, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_links, q_ch, Some(&mut cur));
-        for k in 0..(3 * n6) {
-            e_links[k] -= q_ch * cur[k];
+        for (ev, &cv) in e_links.iter_mut().zip(&cur) {
+            *ev -= q_ch * cv;
         }
         yee4_suzuki_s4_substeps(&bx6, &mut a_links, &mut e_links, dt, 2);
 
         cur_g.fill(0.0);
         iso_suzuki_s4_step(&mut psi_g, &bx6, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_g, q_ch, Some(&mut cur_g));
-        for k in 0..(3 * n6) {
-            e_g[k] -= q_ch * cur_g[k];
+        for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
+            *ev -= q_ch * cv;
         }
         yee4_suzuki_s4_substeps(&bx6, &mut a_g, &mut e_g, dt, 2);
     }
@@ -1211,8 +1265,8 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         gauge_dens_err = gauge_dens_err.max((r1 - r2).abs());
     }
     let mut gauge_e_err = 0.0f64;
-    for k in 0..(3 * n6) {
-        gauge_e_err = gauge_e_err.max((e_links[k] - e_g[k]).abs());
+    for (&el, &eg) in e_links.iter().zip(&e_g) {
+        gauge_e_err = gauge_e_err.max((el - eg).abs());
     }
 
     // --- Parte 2: Propagación real en malla 3D 16³ (isotropía Yee-2 vs Yee-4 S₄ + birrefringencia 45°) ---
@@ -1245,21 +1299,18 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
                 d[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
                 d[p][q] = 0.0;
                 d[q][p] = 0.0;
-                for r in 0..3 {
-                    if r != p && r != q {
-                        let arp = d[r][p];
-                        let arq = d[r][q];
-                        d[r][p] = c * arp - s * arq;
-                        d[p][r] = d[r][p];
-                        d[r][q] = s * arp + c * arq;
-                        d[q][r] = d[r][q];
-                    }
-                }
-                for r in 0..3 {
-                    let vrp = v[r][p];
-                    let vrq = v[r][q];
-                    v[r][p] = c * vrp - s * vrq;
-                    v[r][q] = s * vrp + c * vrq;
+                let r = 3 - p - q;
+                let arp = d[r][p];
+                let arq = d[r][q];
+                d[r][p] = c * arp - s * arq;
+                d[p][r] = d[r][p];
+                d[r][q] = s * arp + c * arq;
+                d[q][r] = d[r][q];
+                for row in &mut v {
+                    let vrp = row[p];
+                    let vrq = row[q];
+                    row[p] = c * vrp - s * vrq;
+                    row[q] = s * vrp + c * vrq;
                 }
             }
         }

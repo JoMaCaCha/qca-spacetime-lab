@@ -9,7 +9,7 @@
 
 use crate::spinor::cx;
 use crate::sun::C;
-use crate::util::{min_image, wrap_angle};
+use crate::util::{clamp_finite, min_image, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
 use wasm_bindgen::prelude::*;
 
@@ -92,6 +92,7 @@ impl QuantumSpacetimeUniverse {
             self.set_message("set_dirac_slice solo actúa en el escenario Dirac en 2D.");
             return;
         }
+        self.fl = crate::flavour::Flavour::new();
         let kz = self.sw.kz;
         if on {
             self.nc = 4;
@@ -176,11 +177,13 @@ impl QuantumSpacetimeUniverse {
             self.set_message("El fondo de monopolos necesita el Dirac 3D con SU(2) (set_dirac_colour(2)).");
             return;
         }
+        let d_val = clamp_finite(d as f64, 0.5, self.d as f64, 0.5 * self.d as f64);
+        let gv_val = clamp_finite(gv as f64, -10.0, 10.0, 0.6);
+        let xi = clamp_finite(xi as f64, 0.3, 100.0, 2.0);
         let (cx0, cy0, cz0) = (0.5 * self.w as f64, 0.5 * self.h as f64, 0.5 * self.d as f64);
-        let p1 = [cx0, cy0, cz0 + 0.5 * d as f64];
-        let p2 = [cx0, cy0, cz0 - 0.5 * d as f64];
-        let sig2 = 2.0 * (0.5 * d as f64).powi(2).max(1.0);
-        let xi = (xi as f64).max(0.3);
+        let p1 = [cx0, cy0, cz0 + 0.5 * d_val];
+        let p2 = [cx0, cy0, cz0 - 0.5 * d_val];
+        let sig2 = 2.0 * (0.5 * d_val).powi(2).max(1.0);
         let hat = |p: [f64; 3]| -> ([f64; 3], f64) {
             let r1 = [p[0] - p1[0], p[1] - p1[1], p[2] - p1[2]];
             let r2 = [p[0] - p2[0], p[1] - p2[1], p[2] - p2[2]];
@@ -199,7 +202,7 @@ impl QuantumSpacetimeUniverse {
         for i in 0..n {
             let (x, y, z) = self.coords(i);
             let (dir, h) = hat([x as f64, y as f64, z as f64]);
-            let (s, c) = (gv as f64 * h).sin_cos();
+            let (s, c) = (gv_val * h).sin_cos();
             mc[4 * i] = c;
             for k in 0..3 {
                 mc[4 * i + 1 + k] = s * dir[k];
@@ -207,12 +210,10 @@ impl QuantumSpacetimeUniverse {
             dirs[i] = dir;
         }
         // enlaces: U = cos(α/2) − i·sin(α/2)·m·τ con m = φ̂ × φ̂', α = ángulo entre φ̂ y φ̂'
+        // Usando el vecino periódico `nb(i, a, 1)` para que Dφ̂ = 0 también en la costura del toro.
         for a in 0..3 {
             for i in 0..n {
-                let (x, y, z) = self.coords(i);
-                let mut q = [x as f64, y as f64, z as f64];
-                q[a] += 1.0;
-                let (n0, n1) = (dirs[i], hat(q).0);
+                let (n0, n1) = (dirs[i], dirs[self.nb(i, a, 1)]);
                 let cr = [n0[1] * n1[2] - n0[2] * n1[1], n0[2] * n1[0] - n0[0] * n1[2], n0[0] * n1[1] - n0[1] * n1[0]];
                 let sn = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
                 let cs = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
@@ -251,32 +252,37 @@ impl QuantumSpacetimeUniverse {
         let positive = (self.sw.string_winding > 0) == (core == 0);
         let sp = Self::string_core_spinor(positive);
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
+        let z_val = clamp_finite(z as f64, -1e6, 1e6, 0.5 * d);
+        let wd = clamp_finite(width as f64, 0.3, 1e4, 2.0);
+        let sz = clamp_finite(sigma_z as f64, 0.3, 1e4, 4.0);
         let nco = self.ncol;
         let st = 2 * 4 * nco;
         let mut b = vec![0.0f64; self.n * st];
         let mut norm = 0.0;
-        let (wd, sz) = ((width as f64).max(0.3), (sigma_z as f64).max(0.3));
         for i in 0..self.n {
             let (x, y, zz) = self.coords(i);
             let dx = min_image(x as f64 - c[0], w);
             let dy = min_image(y as f64 - c[1], h);
-            let dz = if self.dim == 3 { min_image(zz as f64 - z as f64, d) } else { 0.0 };
+            let dz = if self.dim == 3 { min_image(zz as f64 - z_val, d) } else { 0.0 };
             let arg = (dx * dx + dy * dy) / (2.0 * wd * wd) + dz * dz / (2.0 * sz * sz);
             if arg > 40.0 {
                 continue;
             }
             let e = (-arg).exp();
-            for k in 0..4 {
-                let v = sp[k] * e;
+            for (k, &spk) in sp.iter().enumerate() {
+                let v = spk * e;
                 b[i * st + 2 * k * nco] = v.re;
                 b[i * st + 2 * k * nco + 1] = v.im;
                 norm += v.norm_sqr();
             }
         }
-        let s = (self.packet_norm / norm.max(1e-300)).sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return;
+        }
+        let s = (self.packet_norm / norm).sqrt();
         for v in b.iter_mut() {
             *v *= s;
         }
-        self.sw_add_buffer(b, [c[0], c[1], if self.dim == 3 { z as f64 } else { 0.0 }]);
+        self.sw_add_buffer(b, [c[0], c[1], if self.dim == 3 { z_val } else { 0.0 }]);
     }
 }

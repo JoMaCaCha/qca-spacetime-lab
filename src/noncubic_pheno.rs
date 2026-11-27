@@ -3,8 +3,9 @@
 //! IceCube/KM3NeT) y fermiones quirales de frontera finita (Kaplan y Sen, PRL 132, 141604, 2024;
 //! Golterman y Shamir, 2025) + escáner QCA de 4 componentes.
 
+use crate::linalg::{eig, jacobi_symmetric};
 use crate::rng::SplitMix64;
-use crate::util::{clamp_finite, fibonacci_sphere};
+use crate::util::{clamp_finite, fibonacci_sphere, par_map};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -170,6 +171,9 @@ const KK_TABLE_IV: [(usize, usize, bool, f64); 16] = [
 ///   K_n(z) = ((1 + n) / (2 H₀)) ∫_0^z (1 + z')^n / √(Ω_m (1+z')³ + Ω_Λ) dz'
 /// con parámetros Planck 2018: H₀ = 67,4 km/s/Mpc (1/H₀ = 4,578e17 s), Ω_m = 0,315, Ω_Λ = 0,685.
 fn cosmic_k_n(z: f64, n: i32) -> f64 {
+    if !z.is_finite() || z <= 0.0 {
+        return 0.0;
+    }
     let inv_h0 = 4.578e17f64; // segundos
     let om = 0.315;
     let ol = 0.685;
@@ -184,17 +188,27 @@ fn cosmic_k_n(z: f64, n: i32) -> f64 {
     0.5 * (1 + n) as f64 * inv_h0 * sum * dz
 }
 
-/// Armónicos esféricos Y_3m(n̂) para m = 0, 1, 2, 3 (patrón puro j = 3 de n_x·n_y·n_z).
-fn y3_all(n: [f64; 3]) -> [C; 4] {
-    let (x, y, z) = (n[0], n[1], n[2]);
-    let w = C::new(x, y);
-    let w2 = w * w;
-    let k = |num: f64| (num / PI).sqrt();
+/// Proyección analítica exacta sobre los armónicos esféricos Y_{3,m} (m = 0..3) del campo puro j = 3
+/// f(s) = −½ (R^T s)_x (R^T s)_y (R^T s)_z = −½ (u·s)(v·s)(w·s), donde u, v, w son las columnas
+/// ortonormales de R ∈ SO(3):
+///   k_{3,m}(R) = ∫_{S²} Y_{3,m}^*(s) f(s) dΩ = −(4π/35) Ỹ_{3,m}^*(u, v, w),
+/// obtenida por polarización exacta de tensores armónicos de rango 3 (exacta a precisión de máquina).
+fn exact_k3_from_rot(rot: &[[f64; 3]; 3]) -> [C; 4] {
+    let um = C::new(rot[0][0], -rot[1][0]);
+    let uz = rot[2][0];
+    let vm = C::new(rot[0][1], -rot[1][1]);
+    let vz = rot[2][1];
+    let wm = C::new(rot[0][2], -rot[1][2]);
+    let wz = rot[2][2];
+    let c0 = -(PI / 7.0).sqrt();
+    let c1 = (PI / 84.0).sqrt();
+    let c2 = -(PI / 210.0).sqrt();
+    let c3 = (PI / 140.0).sqrt();
     [
-        C::new(k(7.0 / 16.0) * (5.0 * z * z * z - 3.0 * z), 0.0),
-        w * (-k(21.0 / 64.0) * (5.0 * z * z - 1.0)),
-        w2 * (k(105.0 / 32.0) * z),
-        w2 * w * (-k(35.0 / 64.0)),
+        C::new(c0 * uz * vz * wz, 0.0),
+        (um * (vz * wz) + vm * (wz * uz) + wm * (uz * vz)) * c1,
+        (um * vm * wz + vm * wm * uz + wm * um * vz) * c2,
+        (um * vm * wm) * c3,
     ]
 }
 
@@ -216,12 +230,9 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
 
     // 2. Perfil χ²(Δx/ℓ_P) de polarimetría óptica (72 fuentes, Kislat & Krawczynski 2017):
     //    Para Mlodinow–Brun, A₁(n̂) = −n_x n_y n_z ⇒ Σ Y_jm k_jm = −½ n_x n_y n_z Δx.
-    //    En cada orientación R ∈ SO(3), proyectamos −½ (R^T s)_x (R^T s)_y (R^T s)_z sobre Y_{3,m} (j=3 puro)
+    //    En cada orientación R ∈ SO(3), evaluamos k_{3,m}(R) analíticamente sin cuadratura numérica
     //    y acumulamos S(R) = Σ_{a ∈ j=3} (c_a(R) / σ_a)² (en unidades de (Δx/ℓ_P)⁻²),
     //    de modo que χ²_perfil(x) = x² · min_R S(R) exactamente!
-    let ndirs = 400usize;
-    let dirs = fibonacci_sphere(ndirs);
-    let wq = 4.0 * PI / ndirs as f64;
     // Extraemos las 7 entradas j = 3 de KK_TABLE_IV (1σ = lim_95 / 1,96)
     let j3_lims: Vec<(usize, bool, f64)> = KK_TABLE_IV
         .iter()
@@ -229,80 +240,38 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
         .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))
         .collect();
 
-    let eval_chunk = |start: usize, end: usize| -> (f64, Vec<f64>) {
-        let mut s_min = f64::INFINITY;
-        let mut s_vals = Vec::with_capacity(end - start);
-        for idx in start..end {
-            let mut rng = SplitMix64::new(0xC47A_1060u64 ^ (idx as u64 * 0x9E37_79B9_7F4A_7C15));
-            let u0 = rng.next_f64();
-            let u1 = rng.next_f64();
-            let u2 = rng.next_f64();
-            let (a, b) = ((1.0 - u0).sqrt(), u0.sqrt());
-            let (q0, q1, q2, q3) = (
-                a * (2.0 * PI * u1).sin(),
-                a * (2.0 * PI * u1).cos(),
-                b * (2.0 * PI * u2).sin(),
-                b * (2.0 * PI * u2).cos(),
-            );
-            let rot = [
-                [q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2.0 * (q1 * q2 - q0 * q3), 2.0 * (q1 * q3 + q0 * q2)],
-                [2.0 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2.0 * (q2 * q3 - q0 * q1)],
-                [2.0 * (q1 * q3 - q0 * q2), 2.0 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3],
-            ];
-            let mut k3 = [C::new(0.0, 0.0); 4];
-            for &d in &dirs {
-                let s_vec = [0, 1, 2].map(|r| rot[r][0] * d[0] + rot[r][1] * d[1] + rot[r][2] * d[2]);
-                let fval = -0.5 * d[0] * d[1] * d[2] * wq;
-                let y3 = y3_all(s_vec);
-                for m in 0..4 {
-                    k3[m] += y3[m].conj() * fval;
-                }
-            }
-            // χ² por unidad de (Δx / ℓ_P)² = Σ ((|k_{3m}| / E_P) / σ_{3m})²
-            let mut s_chi2 = 0.0;
-            for &(m, re, sig) in &j3_lims {
-                let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
-                let z_score = val / sig;
-                s_chi2 += z_score * z_score;
-            }
-            if s_chi2 < s_min {
-                s_min = s_chi2;
-            }
-            s_vals.push(s_chi2);
+    let indices: Vec<usize> = (0..n_or).collect();
+    let mut all_s: Vec<f64> = par_map(&indices, |&idx| {
+        let mut rng = SplitMix64::new(0xC47A_1060u64 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let u0 = rng.next_f64();
+        let u1 = rng.next_f64();
+        let u2 = rng.next_f64();
+        let (a, b) = ((1.0 - u0).sqrt(), u0.sqrt());
+        let (q0, q1, q2, q3) = (
+            a * (2.0 * PI * u1).sin(),
+            a * (2.0 * PI * u1).cos(),
+            b * (2.0 * PI * u2).sin(),
+            b * (2.0 * PI * u2).cos(),
+        );
+        let rot = [
+            [q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2.0 * (q1 * q2 - q0 * q3), 2.0 * (q1 * q3 + q0 * q2)],
+            [2.0 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2.0 * (q2 * q3 - q0 * q1)],
+            [2.0 * (q1 * q3 - q0 * q2), 2.0 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3],
+        ];
+        let k3 = exact_k3_from_rot(&rot);
+        // χ² por unidad de (Δx / ℓ_P)² = Σ ((|k_{3m}| / E_P) / σ_{3m})²
+        let mut s_chi2 = 0.0;
+        for &(m, re, sig) in &j3_lims {
+            let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
+            let z_score = val / sig;
+            s_chi2 += z_score * z_score;
         }
-        (s_min, s_vals)
-    };
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let (s_min, mut all_s) = {
-        let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-        let chunk = n_or.div_ceil(nt);
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..nt)
-                .map(|t| {
-                    let st = t * chunk;
-                    let en = (st + chunk).min(n_or);
-                    sc.spawn(move || if st < en { eval_chunk(st, en) } else { (f64::INFINITY, Vec::new()) })
-                })
-                .collect();
-            let mut gmin = f64::INFINITY;
-            let mut merged = Vec::with_capacity(n_or);
-            for h in handles {
-                let (m, v) = h.join().unwrap();
-                if m < gmin {
-                    gmin = m;
-                }
-                merged.extend(v);
-            }
-            (gmin, merged)
-        })
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (s_min, mut all_s) = eval_chunk(0, n_or);
+        s_chi2
+    });
 
     all_s.sort_by(f64::total_cmp);
-    let s_med = all_s[all_s.len() / 2].max(1e-30);
-    let s_min = s_min.max(1e-30);
+    let s_min = all_s.first().copied().unwrap_or(1e-30).max(1e-30);
+    let s_med = all_s.get(all_s.len() / 2).copied().unwrap_or(1e-30).max(1e-30);
 
     // Cotas de exclusión de perfil χ² en la PEOR orientación de la red (conservadoras):
     //   95 % CL (1 dof, Δχ² = 3,8415) y 5σ (Δχ² = 25,0)
@@ -345,65 +314,35 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
 
 // ------------------------------------------------------------------ 3. Kaplan–Sen (2024) frontera finita 4+1D y QCA de 4 componentes
 
-/// Diagonalización hermítica completa por Jacobi complejo (para matrices pequeñas n ≤ 80).
-pub(crate) fn hermitian_eig(mut a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
-    let mut v = vec![C::new(0.0, 0.0); n * n];
-    for i in 0..n {
-        v[i * n + i] = C::new(1.0, 0.0);
+/// Diagonalización hermítica completa delegando en `crate::linalg::jacobi_symmetric` (si es real
+/// simétrica) o en `crate::linalg::eig` (si tiene entradas imaginarias). Devuelve `(evals, v)` con
+/// los autovectores como columnas en orden fila mayor `v[row * n + col]`.
+pub(crate) fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
+    let Some(n2) = n.checked_mul(n) else {
+        return (Vec::new(), Vec::new());
+    };
+    if n == 0 || a.len() < n2 {
+        return (Vec::new(), Vec::new());
     }
-    for _ in 0..50 {
-        let mut max_off = 0.0;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p * n + q];
-                let r = apq.norm();
-                if r > max_off {
-                    max_off = r;
-                }
-                if r < 1e-14 {
-                    continue;
-                }
-                let e_ip = apq / r;
-                let e_im = e_ip.conj();
-                let app = a[p * n + p].re;
-                let aqq = a[q * n + q].re;
-                let tau = (aqq - app) / (2.0 * r);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let se_ip = e_ip * s;
-                let se_im = e_im * s;
-                a[p * n + p] = C::new(app - t * r, 0.0);
-                a[q * n + q] = C::new(aqq + t * r, 0.0);
-                a[p * n + q] = C::new(0.0, 0.0);
-                a[q * n + p] = C::new(0.0, 0.0);
-                for k in 0..n {
-                    if k != p && k != q {
-                        let akp = a[k * n + p];
-                        let akq = a[k * n + q];
-                        let nkp = akp * c - akq * se_im;
-                        let nkq = akp * se_ip + akq * c;
-                        a[k * n + p] = nkp;
-                        a[p * n + k] = nkp.conj();
-                        a[k * n + q] = nkq;
-                        a[q * n + k] = nkq.conj();
-                    }
-                    let vkp = v[k * n + p];
-                    let vkq = v[k * n + q];
-                    v[k * n + p] = vkp * c - vkq * se_im;
-                    v[k * n + q] = vkp * se_ip + vkq * c;
-                }
+    if a[..n2].iter().all(|z| z.im == 0.0) {
+        let real_a: Vec<f64> = a[..n2].iter().map(|z| z.re).collect();
+        let (evals, vecs) = jacobi_symmetric(&real_a, n);
+        let mut v = vec![C::new(0.0, 0.0); n2];
+        for (col, col_vec) in vecs.iter().enumerate() {
+            for (row, &val) in col_vec.iter().enumerate() {
+                v[row * n + col] = C::new(val, 0.0);
             }
         }
-        if max_off < 1e-13 {
-            break;
+        return (evals, v);
+    }
+    let res = eig(a, n);
+    let evals: Vec<f64> = res.values.iter().map(|z| z.re).collect();
+    let mut v = vec![C::new(0.0, 0.0); n2];
+    for (col, col_vec) in res.vectors.iter().enumerate().take(n) {
+        for (row, &val) in col_vec.iter().enumerate().take(n) {
+            v[row * n + col] = val;
         }
     }
-    let evals: Vec<f64> = (0..n).map(|i| a[i * n + i].re).collect();
     (evals, v)
 }
 
@@ -419,7 +358,7 @@ pub(crate) fn hermitian_eig(mut a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
 /// 3) Compara además el hueco de dobladores de un QCA local de 4 componentes (Wilson–Dirac) en r = 0 frente a r = 1.
 pub fn run_kaplan_sen_and_4comp_qca(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     let l = l_slab.clamp(8, 20);
-    let m = m_bulk.clamp(0.15, 0.85);
+    let m = clamp_finite(m_bulk, 0.15, 0.85, 0.45);
     let dim = 4 * l;
 
     let build_and_diag = |kx: f64, ky: f64, kz: f64| -> (Vec<f64>, Vec<C>) {
@@ -495,11 +434,11 @@ pub fn run_kaplan_sen_and_4comp_qca(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     let calc_chiral = |idx: usize| -> (f64, Vec<f64>) {
         let mut g5 = 0.0;
         let mut prof = vec![0.0; l];
-        for s in 0..l {
+        for (s, slot) in prof.iter_mut().enumerate() {
             let p_l = vec0[(4 * s) * dim + idx].norm_sqr() + vec0[(4 * s + 1) * dim + idx].norm_sqr();
             let p_r = vec0[(4 * s + 2) * dim + idx].norm_sqr() + vec0[(4 * s + 3) * dim + idx].norm_sqr();
             g5 += p_l - p_r;
-            prof[s] = p_l + p_r;
+            *slot = p_l + p_r;
         }
         (g5, prof)
     };

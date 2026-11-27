@@ -21,10 +21,10 @@
 //!    IceCube / KM3NeT.
 
 use crate::analog::{bogoliubov_block, focusing_band, parametric_rate_impl};
-use crate::linalg::eigvals;
+use crate::linalg::{eigvals, solve_linear_dense};
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, pauli_eigenbasis};
-use crate::util::clamp_finite;
+use crate::util::{clamp_finite, par_map};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -43,7 +43,11 @@ type C = Complex<f64>;
 /// Con regulador de red (S(k) = sin k, M(k) = m_f + r(1 − cos k), Ω(q) = √(4 sin²(q/2) + M_φ²), q ∈ [−π, π)):
 ///   los modos UV de la zona de Brillouin rompen los boosts y generan δc² = c_ren² − 1 = O(g_y²) ≠ 0
 ///   de dimensión 4, NO suprimido por ninguna potencia de E/E_P (Collins et al., PRL 2004).
+#[allow(clippy::too_many_arguments)]
 fn one_loop_delta_e2(k: f64, mf: f64, m_phi: f64, g_y: f64, lattice: bool, wilson_r: f64, q_max: f64, nq: usize) -> f64 {
+    if nq == 0 || !q_max.is_finite() || q_max <= 0.0 {
+        return 0.0;
+    }
     let disp_f = |p: f64| -> (f64, f64, f64) {
         if lattice {
             let s = p.sin();
@@ -85,6 +89,10 @@ fn one_loop_delta_e2(k: f64, mf: f64, m_phi: f64, g_y: f64, lattice: bool, wilso
 /// 2) red de Wilson–Dirac / autómata discreto (q ∈ [−π, π)): δc² ≠ 0 de orden g_y²;
 /// 3) segunda especie con acoplamiento g_2 = 0 (espectador: δc² = 0) → diferencia Δc entre especies!
 pub fn compute_collins_one_loop_lv(mf: f64, m_phi: f64, g_y: f64, wilson_r: f64) -> Vec<f64> {
+    let mf = clamp_finite(mf, 0.05, 1.5, 0.25);
+    let m_phi = clamp_finite(m_phi, 0.2, 4.0, 1.2);
+    let g_y = clamp_finite(g_y, 0.0, 2.0, 0.5);
+    let wilson_r = clamp_finite(wilson_r, 0.0, 2.0, 1.0);
     let dk = 1e-3;
     let d2_e2 = |lattice: bool, q_max: f64, nq: usize| -> (f64, f64) {
         let f0 = one_loop_delta_e2(0.0, mf, m_phi, g_y, lattice, wilson_r, q_max, nq);
@@ -152,6 +160,9 @@ fn lazy_axis_step(axis: usize, k_a: f64, theta: f64) -> M2 {
 /// Busca la mínima cuasi-energía |ε(k)| fuera del cono físico |k| < 0,35 (dobladores / ceros espurios).
 /// Devuelve [eps_min_fuera_cono, kx_min, ky_min, kz_min, velocidad_cono_c, num_minimos_bajos].
 pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n: usize) -> Vec<f64> {
+    let tx = clamp_finite(tx, -PI, PI, 0.0);
+    let ty = clamp_finite(ty, -PI, PI, 0.0);
+    let tz = clamp_finite(tz, -PI, PI, 0.0);
     let ng = grid_n.clamp(12, 48);
     let step_u = |kx: f64, ky: f64, kz: f64| -> f64 {
         let ux = lazy_axis_step(0, kx, tx);
@@ -230,9 +241,14 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
 }
 
 /// Barrido sistemático en el espacio de parámetros θ = (θ_x, θ_y, θ_z) para caminatas 3D de tipo luz
-/// (usa paralelismo nativo con `std::thread::scope` fuera de wasm32).
+/// (usa paralelismo acotado con `crate::util::par_map` en nativo y secuencial en wasm32).
 /// Devuelve [mejor_hueco_doblador, best_tx, best_ty, best_tz, c_cono_mejor, hueco_estandar_0, hueco_gs_simetrico].
 pub fn search_3d_lightlike_obstruction(grid_n: usize) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let grid_n = grid_n.clamp(12, 24);
+    #[cfg(not(target_arch = "wasm32"))]
+    let grid_n = grid_n.clamp(12, 32);
+
     let std_w = scan_3d_lightlike_walk_impl(0.0, 0.0, 0.0, false, grid_n);
     let gs_sym = scan_3d_lightlike_walk_impl(0.4, 0.4, 0.4, false, grid_n);
     let vals = [0.0, 0.25, 0.5, 0.75, 1.0];
@@ -247,25 +263,10 @@ pub fn search_3d_lightlike_obstruction(grid_n: usize) -> Vec<f64> {
             }
         }
     }
-    let eval_cand = |(tx, ty, tz): (f64, f64, f64)| -> (f64, f64, f64, f64, f64) {
+    let results: Vec<(f64, f64, f64, f64, f64)> = par_map(&candidates, |&(tx, ty, tz)| {
         let r = scan_3d_lightlike_walk_impl(tx, ty, tz, false, grid_n);
         (r[0], tx, ty, tz, r[4])
-    };
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let results: Vec<(f64, f64, f64, f64, f64)> = {
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-        let chunk = candidates.len().div_ceil(n_threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = candidates
-                .chunks(chunk)
-                .map(|sl| s.spawn(move || sl.iter().copied().map(eval_cand).collect::<Vec<_>>()))
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        })
-    };
-    #[cfg(target_arch = "wasm32")]
-    let results: Vec<(f64, f64, f64, f64, f64)> = candidates.into_iter().map(eval_cand).collect();
+    });
 
     let mut best = (-1.0f64, 0.0, 0.0, 0.0, 0.0);
     for r in results {
@@ -279,8 +280,29 @@ pub fn search_3d_lightlike_obstruction(grid_n: usize) -> Vec<f64> {
 
 // ------------------------------------------------------------------ 3. Aprendizaje del mapa discreto de Floquet (§8.10)
 
-/// Resuelve sistema lineal complejo A · x = b (n × n) por eliminación gaussiana con pivoteo parcial.
+/// Resuelve sistema lineal complejo A · x = b (n × n) por eliminación gaussiana con pivoteo parcial
+/// y umbral relativo de pivote + validación de finitud.
 fn solve_complex(mut a: Vec<C>, mut b: Vec<C>, n: usize) -> Vec<C> {
+    let Some(n2) = n.checked_mul(n) else {
+        return Vec::new();
+    };
+    if n == 0 || a.len() < n2 || b.len() < n {
+        return vec![cx(0.0, 0.0); n];
+    }
+    if !a[..n2].iter().all(|z| z.re.is_finite() && z.im.is_finite())
+        || !b[..n].iter().all(|z| z.re.is_finite() && z.im.is_finite())
+    {
+        return vec![cx(0.0, 0.0); n];
+    }
+    let scale = a[..n2]
+        .iter()
+        .map(|z| z.re.hypot(z.im))
+        .fold(0.0f64, f64::max);
+    if scale <= 0.0 || !scale.is_finite() {
+        return vec![cx(0.0, 0.0); n];
+    }
+    let piv_tol_sq = (scale * 1e-13).max(1e-150).powi(2);
+
     for p in 0..n {
         let mut piv = p;
         let mut best = a[p * n + p].norm_sqr();
@@ -298,7 +320,7 @@ fn solve_complex(mut a: Vec<C>, mut b: Vec<C>, n: usize) -> Vec<C> {
             b.swap(p, piv);
         }
         let d = a[p * n + p];
-        if d.norm_sqr() < 1e-28 {
+        if d.norm_sqr() <= piv_tol_sq {
             continue;
         }
         for r in (p + 1)..n {
@@ -318,45 +340,7 @@ fn solve_complex(mut a: Vec<C>, mut b: Vec<C>, n: usize) -> Vec<C> {
             s -= a[i * n + j] * x[j];
         }
         let d = a[i * n + i];
-        x[i] = if d.norm_sqr() > 1e-28 { s / d } else { cx(0.0, 0.0) };
-    }
-    x
-}
-
-/// Resuelve sistema lineal real simétrico A · x = b (n × n).
-fn solve_real(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Vec<f64> {
-    for p in 0..n {
-        let mut piv = p;
-        for r in (p + 1)..n {
-            if a[r * n + p].abs() > a[piv * n + p].abs() {
-                piv = r;
-            }
-        }
-        if piv != p {
-            for c in p..n {
-                a.swap(p * n + c, piv * n + c);
-            }
-            b.swap(p, piv);
-        }
-        let d = a[p * n + p];
-        if d.abs() < 1e-28 {
-            continue;
-        }
-        for r in (p + 1)..n {
-            let f = a[r * n + p] / d;
-            for c in p..n {
-                a[r * n + c] -= f * a[p * n + c];
-            }
-            b[r] -= f * b[p];
-        }
-    }
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..n {
-            s -= a[i * n + j] * x[j];
-        }
-        x[i] = if a[i * n + i].abs() > 1e-28 { s / a[i * n + i] } else { 0.0 };
+        x[i] = if d.norm_sqr() > piv_tol_sq { s / d } else { cx(0.0, 0.0) };
     }
     x
 }
@@ -367,6 +351,9 @@ fn solve_real(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Vec<f64> {
 /// (la EDP continua aprendida en Fase 12 daba 0).
 /// Devuelve [tasa_mapa_aprendido, tasa_caminata_exacta, q_aprendido, q_exacto, err_moneda_aprendida, err_theta_prima, tasa_edp_continua].
 pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64) -> Vec<f64> {
+    let m = clamp_finite(m, 0.1, 1.4, 0.5);
+    let g = clamp_finite(g, -0.5, 0.5, -0.05);
+    let rho_bar = clamp_finite(rho_bar, 0.05, 1.5, 0.5);
     const W: usize = 256;
     let emax = 1.0;
     let mut rng = SplitMix64::new(seed ^ 0xF100_E715);
@@ -376,20 +363,19 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
     let step_exact = |psi: &[[C; 4]]| -> Vec<[C; 4]> {
         let mut tmp = vec![[cx(0.0, 0.0); 4]; W];
         let mut out = vec![[cx(0.0, 0.0); 4]; W];
-        for x in 0..W {
-            let e: f64 = psi[x].iter().map(|z| z.norm_sqr()).sum();
+        for (tmp_x, &p) in tmp.iter_mut().zip(psi.iter()) {
+            let e: f64 = p.iter().map(|z| z.norm_sqr()).sum();
             let eff = e / (1.0 + e / emax);
             let rot = C::from_polar(1.0, g * eff);
-            let p = psi[x];
             let s = (p[0] + p[1] + p[2] + p[3]) * 0.5;
-            for c in 0..4 {
-                tmp[x][c] = (p[c] * cm - isn * (s - p[c])) * rot;
+            for (tc, &pc) in tmp_x.iter_mut().zip(&p) {
+                *tc = (pc * cm - isn * (s - pc)) * rot;
             }
         }
-        for x in 0..W {
+        for (x, out_x) in out.iter_mut().enumerate() {
             let xp = if x + 1 == W { 0 } else { x + 1 };
             let xm = if x == 0 { W - 1 } else { x - 1 };
-            out[x] = [tmp[x][0], tmp[x][1], tmp[xp][2], tmp[xm][3]];
+            *out_x = [tmp[x][0], tmp[x][1], tmp[xp][2], tmp[xm][3]];
         }
         out
     };
@@ -398,8 +384,8 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
     // mapa lineal exacto de 1 paso: 12 entradas locales [ψ(x−1), ψ(x), ψ(x+1)] → 4 salidas ψ(x, t+1)
     let mut psi_lin = vec![[cx(0.0, 0.0); 4]; W];
     for p in psi_lin.iter_mut() {
-        for c in 0..4 {
-            p[c] = cx(rng.gauss(), rng.gauss()) * 1e-4;
+        for pc in p.iter_mut() {
+            *pc = cx(rng.gauss(), rng.gauss()) * 1e-4;
         }
     }
     let psi_lin_next = step_exact(&psi_lin);
@@ -423,9 +409,9 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
         }
     }
     let mut lin_rows = [[cx(0.0, 0.0); 12]; 4];
-    for c in 0..4 {
-        let sol = solve_complex(gram.clone(), rhs[c].clone(), 12);
-        lin_rows[c].copy_from_slice(&sol);
+    for (row, rhs_c) in lin_rows.iter_mut().zip(&rhs) {
+        let sol = solve_complex(gram.clone(), rhs_c.clone(), 12);
+        row.copy_from_slice(&sol);
     }
     // Extraemos la matriz de moneda aprendida C_learned (4 × 4) en el bloque correspondiente a cada
     // canal desplazado (c=0,1 vienen de x [4..8]; c=2 viene de x+1 [8..12]; c=3 viene de x−1 [0..4])
@@ -449,16 +435,16 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
     // Paso 2: datos de entrenamiento a densidad finita (E ∈ [0.05, 1.2]) para aprender la ley de
     // fase no lineal θ(E) = a1·E + a2·E² + a3·E³ + a4·E⁴ directamente desde arg(ψ_obs / ψ_lin)
     let mut psi_nl = vec![[cx(0.0, 0.0); 4]; W];
-    for x in 0..W {
+    for (x, row) in psi_nl.iter_mut().enumerate() {
         let target_e = 0.05 + 1.15 * (x as f64 / W as f64);
         let mut e = 0.0;
-        for c in 0..4 {
-            psi_nl[x][c] = cx(rng.gauss(), rng.gauss());
-            e += psi_nl[x][c].norm_sqr();
+        for z in row.iter_mut() {
+            *z = cx(rng.gauss(), rng.gauss());
+            e += z.norm_sqr();
         }
         let sc = (target_e / e.max(1e-30)).sqrt();
-        for c in 0..4 {
-            psi_nl[x][c] *= sc;
+        for z in row.iter_mut() {
+            *z *= sc;
         }
     }
     let psi_nl_next = step_exact(&psi_nl);
@@ -466,15 +452,15 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
     // (usando los canales 0 y 1 que no se desplazan en x, así la fase corresponde exactamente a E_x!)
     let mut g_poly = vec![0.0f64; 16];
     let mut h_poly = vec![0.0f64; 4];
-    for x in 0..W {
-        let e: f64 = psi_nl[x].iter().map(|z| z.norm_sqr()).sum();
+    for (psi_x, next_x) in psi_nl.iter().zip(&psi_nl_next) {
+        let e: f64 = psi_x.iter().map(|z| z.norm_sqr()).sum();
         let mut pred0 = cx(0.0, 0.0);
         let mut pred1 = cx(0.0, 0.0);
-        for col in 0..4 {
-            pred0 += c_learned[col] * psi_nl[x][col];
-            pred1 += c_learned[4 + col] * psi_nl[x][col];
+        for (col, &pz) in psi_x.iter().enumerate() {
+            pred0 += c_learned[col] * pz;
+            pred1 += c_learned[4 + col] * pz;
         }
-        let ov = pred0.conj() * psi_nl_next[x][0] + pred1.conj() * psi_nl_next[x][1];
+        let ov = pred0.conj() * next_x[0] + pred1.conj() * next_x[1];
         let th_obs = ov.arg();
         let b = [e, e * e, e * e * e, e * e * e * e];
         for r in 0..4 {
@@ -484,7 +470,7 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
             }
         }
     }
-    let coef = solve_real(g_poly, h_poly, 4);
+    let coef = solve_linear_dense(g_poly, h_poly, 0.0).unwrap_or_else(|| vec![0.0; 4]);
     // Derivada aprendida θ′(ρ̄) = a1 + 2 a2 ρ̄ + 3 a3 ρ̄² + 4 a4 ρ̄³
     let th_prime_learned = coef[0] + 2.0 * coef[1] * rho_bar + 3.0 * coef[2] * rho_bar * rho_bar + 4.0 * coef[3] * rho_bar.powi(3);
     let th_prime_exact = g / (1.0 + rho_bar / emax).powi(2);
@@ -529,6 +515,7 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
 /// - Con el neutrino de mayor energía observado (KM3-230213A ≈ 220 PeV = 2,2·10⁸ GeV; IceCube ~ 6 PeV),
 ///   comprueba la cota sobre Δx/ℓ_P para Weyl de orden fijo frente a la inmunidad de las reglas
 ///   palindrómicas (donde A₁ = 0).
+///
 /// Devuelve [A1_rms_fermion, E_th_GeV_a_lP, cota_dx_lP_IceCube_6PeV, cota_dx_lP_KM3NeT_220PeV, asym_palindromica].
 pub fn fermion_cpt_cohen_glashow_bounds() -> Vec<f64> {
     // En la caminata de Weyl de orden fijo (Fase 13), ω(k) = |k| − s·k²·Δx con s = n_x·n_y·n_z:

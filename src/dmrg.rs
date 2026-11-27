@@ -2,197 +2,60 @@
 //! (Bethe y carga central CFT de Calabrese–Cardy) y estudio del flujo RG de restauración de Lorentz
 //! en teorías de dos especies acopladas (Collins et al., 2004 frente a Chadha y Nielsen, 1983).
 
-use crate::linalg::complete_real_isometry;
-use crate::util::clamp_finite;
+use crate::linalg::{jacobi_symmetric, svd_real_tall};
+use crate::util::{clamp_finite, par_map};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 // ------------------------------------------------------------------ Álgebra lineal real de precisión (SVD + Lanczos)
 
-/// SVD real exacto de A (m × n, fila mayor): A = U · diag(s) · V^T por rotaciones de Jacobi de Hestenes.
-fn real_svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    if m < n {
-        let mut at = vec![0.0; n * m];
-        for i in 0..m {
-            for j in 0..n {
-                at[j * m + i] = a[i * n + j];
-            }
-        }
-        let (ut, s, vtt) = real_svd_tall(&at, n, m);
-        let k = s.len();
-        let mut u = vec![0.0; m * k];
-        for i in 0..m {
-            for j in 0..k {
-                u[i * k + j] = vtt[j * m + i];
-            }
-        }
-        let mut vt = vec![0.0; k * n];
-        for i in 0..k {
-            for j in 0..n {
-                vt[i * n + j] = ut[j * k + i];
-            }
-        }
-        return (u, s, vt);
-    }
-    real_svd_tall(a, m, n)
-}
-
-fn real_svd_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut cols: Vec<Vec<f64>> = (0..n).map(|j| (0..m).map(|i| a[i * n + j]).collect()).collect();
-    let mut vcols: Vec<Vec<f64>> = (0..n)
-        .map(|j| {
-            let mut v = vec![0.0; n];
-            v[j] = 1.0;
-            v
-        })
-        .collect();
-
-    for _ in 0..35 {
-        let mut converged = true;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let mut alpha = 0.0;
-                let mut beta = 0.0;
-                let mut gam = 0.0;
-                for i in 0..m {
-                    let ap = cols[p][i];
-                    let aq = cols[q][i];
-                    alpha += ap * ap;
-                    beta += aq * aq;
-                    gam += ap * aq;
-                }
-                if gam.abs() <= 1e-14 * (alpha * beta).sqrt().max(1e-300) {
-                    continue;
-                }
-                converged = false;
-                let tau = (beta - alpha) / (2.0 * gam);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                for i in 0..m {
-                    let ap = cols[p][i];
-                    let aq = cols[q][i];
-                    cols[p][i] = ap * c - aq * s;
-                    cols[q][i] = ap * s + aq * c;
-                }
-                for i in 0..n {
-                    let vp = vcols[p][i];
-                    let vq = vcols[q][i];
-                    vcols[p][i] = vp * c - vq * s;
-                    vcols[q][i] = vp * s + vq * c;
-                }
-            }
-        }
-        if converged {
-            break;
-        }
-    }
-
-    let norms: Vec<f64> = (0..n).map(|j| cols[j].iter().map(|v| v * v).sum::<f64>().sqrt()).collect();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
-
-    let k = n;
-    let mut u = vec![0.0; m * k];
-    let mut s = vec![0.0; k];
-    let mut vt = vec![0.0; k * n];
-    let mut rank = 0usize;
-    for (idx, &col) in order.iter().enumerate() {
-        let sig = norms[col];
-        s[idx] = sig;
-        if sig > 1e-15 {
-            rank += 1;
-            let inv = 1.0 / sig;
-            for i in 0..m {
-                u[i * k + idx] = cols[col][i] * inv;
-            }
-        }
-        for j in 0..n {
-            vt[idx * n + j] = vcols[col][j];
-        }
-    }
-    if rank < k {
-        complete_real_isometry(&mut u, m, k, rank);
-    }
-    (u, s, vt)
-}
-
 /// Autovalor y autovector mínimo de una matriz tridiagonal real simétrica T (diag `a`, subdiag `b`).
 fn tridiag_ground_state(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
     let n = a.len();
+    if n == 0 {
+        return (0.0, Vec::new());
+    }
     if n == 1 {
         return (a[0], vec![1.0]);
     }
-    // Jacobi simétrico directo sobre la matriz pequeña (n ≤ 35)
     let mut mat = vec![0.0; n * n];
-    let mut vecs = vec![0.0; n * n];
     for i in 0..n {
         mat[i * n + i] = a[i];
-        vecs[i * n + i] = 1.0;
         if i + 1 < n {
-            mat[i * n + i + 1] = b[i];
-            mat[(i + 1) * n + i] = b[i];
+            let bi = b[i];
+            mat[i * n + i + 1] = bi;
+            mat[(i + 1) * n + i] = bi;
         }
     }
-    for _ in 0..60 {
-        let mut max_off = 0.0;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = mat[p * n + q];
-                if apq.abs() > max_off {
-                    max_off = apq.abs();
-                }
-                if apq.abs() < 1e-15 {
-                    continue;
-                }
-                let tau = (mat[q * n + q] - mat[p * n + p]) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let app = mat[p * n + p];
-                let aqq = mat[q * n + q];
-                mat[p * n + p] = app - t * apq;
-                mat[q * n + q] = aqq + t * apq;
-                mat[p * n + q] = 0.0;
-                mat[q * n + p] = 0.0;
-                for r in 0..n {
-                    if r != p && r != q {
-                        let arp = mat[r * n + p];
-                        let arq = mat[r * n + q];
-                        mat[r * n + p] = c * arp - s * arq;
-                        mat[p * n + r] = mat[r * n + p];
-                        mat[r * n + q] = s * arp + c * arq;
-                        mat[q * n + r] = mat[r * n + q];
-                    }
-                    let vrp = vecs[r * n + p];
-                    let vrq = vecs[r * n + q];
-                    vecs[r * n + p] = c * vrp - s * vrq;
-                    vecs[r * n + q] = s * vrp + c * vrq;
-                }
+    let (vals, vecs) = jacobi_symmetric(&mat, n);
+    if vals.is_empty() || vecs.is_empty() {
+        return (a[0], vec![1.0; n]);
+    }
+    (vals[0], vecs[0].clone())
+}
+
+/// Reortogonaliza `w` contra `basis` mediante Gram–Schmidt modificado con segunda pasada DGKS
+/// cuando `||w_after|| < 0.7 * ||w_before||`. Devuelve `||w||_2`.
+fn reorthogonalize_dgks(w: &mut [f64], basis: &[Vec<f64>]) -> f64 {
+    let n_before = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    for vk in basis {
+        let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+        for (wi, &vi) in w.iter_mut().zip(vk) {
+            *wi -= dot * vi;
+        }
+    }
+    let mut n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if n_after < 0.7 * n_before {
+        for vk in basis {
+            let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+            for (wi, &vi) in w.iter_mut().zip(vk) {
+                *wi -= dot * vi;
             }
         }
-        if max_off < 1e-14 {
-            break;
-        }
+        n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
     }
-    let mut best = 0;
-    for i in 1..n {
-        if mat[i * n + i] < mat[best * n + best] {
-            best = i;
-        }
-    }
-    let e0 = mat[best * n + best];
-    let v0: Vec<f64> = (0..n).map(|r| vecs[r * n + best]).collect();
-    (e0, v0)
+    n_after
 }
 
 /// Eigensolucionador de Lanczos para el estado fundamental de un operador hermítico real `matvec`.
@@ -200,17 +63,24 @@ fn lanczos_ground<F>(dim: usize, init: &[f64], max_iter: usize, mut matvec: F) -
 where
     F: FnMut(&[f64], &mut [f64]),
 {
+    if dim == 0 {
+        return (0.0, Vec::new());
+    }
     let kmax = max_iter.min(dim).max(1);
     let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
-    let mut v0 = init.to_vec();
+    let mut v0 = if init.len() == dim {
+        init.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect::<Vec<f64>>()
+    } else {
+        vec![0.0; dim]
+    };
     let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if n0 < 1e-15 {
+    if !n0.is_finite() || n0 < 1e-15 {
         for (i, x) in v0.iter_mut().enumerate() {
             *x = ((i * 7 + 3) % 13) as f64 - 6.0;
         }
     }
     let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in v0.iter_mut() {
+    for x in &mut v0 {
         *x /= n0;
     }
     vs.push(v0);
@@ -224,41 +94,68 @@ where
         matvec(&vs[j], &mut w);
         let alpha: f64 = vs[j].iter().zip(&w).map(|(a, b)| a * b).sum();
         alphas.push(alpha);
-        for i in 0..dim {
-            w[i] -= alpha * vs[j][i];
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= alpha * vi;
         }
         if j > 0 {
             let bp = betas[j - 1];
-            for i in 0..dim {
-                w[i] -= bp * vs[j - 1][i];
+            if bp != 0.0 {
+                for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                    *wi -= bp * vi;
+                }
             }
         }
-        // Reortogonalización completa (Gram–Schmidt) para estabilidad numérica exacta
-        for vk in &vs {
-            let dot: f64 = vk.iter().zip(&w).map(|(a, b)| a * b).sum();
-            for i in 0..dim {
-                w[i] -= dot * vk[i];
-            }
-        }
-        let beta = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if beta < 1e-13 || j + 1 == kmax {
+        // Reortogonalización completa con segunda pasada DGKS
+        let beta = reorthogonalize_dgks(&mut w, &vs);
+        if j + 1 == kmax {
             break;
         }
-        betas.push(beta);
-        let inv = 1.0 / beta;
-        let next: Vec<f64> = w.iter().map(|x| x * inv).collect();
-        vs.push(next);
+        if !beta.is_finite() || beta < 1e-12 {
+            // Reinicio ortogonal determinista ante subespacio invariante (bloque tridiagonal con β = 0)
+            let mut restarted = false;
+            let n_probes = dim.min(32);
+            for attempt in 0..(2 + n_probes) {
+                let mut cand = vec![0.0; dim];
+                if attempt < 2 {
+                    for (i, x) in cand.iter_mut().enumerate() {
+                        *x = (((i.wrapping_mul(17 + attempt * 6) + attempt * 31 + j * 13 + 5) % 29) as f64) - 14.0;
+                    }
+                } else {
+                    let idx = (j * 7 + (attempt - 2) * 11) % dim;
+                    cand[idx] = 1.0;
+                }
+                let nrm = reorthogonalize_dgks(&mut cand, &vs);
+                if nrm.is_finite() && nrm > 1e-10 {
+                    let inv = 1.0 / nrm;
+                    for x in &mut cand {
+                        *x *= inv;
+                    }
+                    betas.push(0.0);
+                    vs.push(cand);
+                    restarted = true;
+                    break;
+                }
+            }
+            if !restarted {
+                break;
+            }
+        } else {
+            betas.push(beta);
+            let inv = 1.0 / beta;
+            let next: Vec<f64> = w.iter().map(|x| x * inv).collect();
+            vs.push(next);
+        }
     }
 
     let (e0, y) = tridiag_ground_state(&alphas, &betas);
     let mut out = vec![0.0; dim];
     for (k, &yk) in y.iter().enumerate() {
-        for i in 0..dim {
-            out[i] += yk * vs[k][i];
+        for (oi, &vi) in out.iter_mut().zip(&vs[k]) {
+            *oi += yk * vi;
         }
     }
     let nrm = out.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in out.iter_mut() {
+    for x in &mut out {
         *x /= nrm;
     }
     (e0, out)
@@ -266,32 +163,42 @@ where
 
 // ------------------------------------------------------------------ MPO disperso real y DMRG de dos sitios
 
+/// Entrada dispersa de un MPO: `(w_left, w_right, s_out, s_in, val)`.
+pub type MpoEntry = (usize, usize, usize, usize, f64);
+
 /// Operador de matriz producto (MPO) en cada sitio: lista dispersa de entradas `(w_left, w_right, s_out, s_in, val)`.
 pub struct SparseMpo {
     pub l: usize,
     pub d_bond: usize,
-    pub entries: Vec<Vec<(usize, usize, usize, usize, f64)>>,
+    pub entries: Vec<Vec<MpoEntry>>,
 }
 
 impl SparseMpo {
     /// MPO exacto D = 5 para la cadena XXZ/Heisenberg:
     /// H = Σ [ (J_xy/2)(S⁺_i S⁻_{i+1} + S⁻_i S⁺_{i+1}) + J_z S^z_i S^z_{i+1} ].
     pub fn xxz(l: usize, j_xy: f64, j_z: f64) -> Self {
+        if l < 2 {
+            return SparseMpo {
+                l,
+                d_bond: 5,
+                entries: vec![Vec::new(); l],
+            };
+        }
         let mut entries = Vec::with_capacity(l);
         let half_xy = 0.5 * j_xy;
         for i in 0..l {
             let mut e = Vec::new();
-            let push_i = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+            let push_i = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
                 e.push((wl, wr, 0, 0, c));
                 e.push((wl, wr, 1, 1, c));
             };
-            let push_sp = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+            let push_sp = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
                 e.push((wl, wr, 0, 1, c));
             };
-            let push_sm = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+            let push_sm = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
                 e.push((wl, wr, 1, 0, c));
             };
-            let push_sz = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+            let push_sz = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
                 e.push((wl, wr, 0, 0, 0.5 * c));
                 e.push((wl, wr, 1, 1, -0.5 * c));
             };
@@ -343,23 +250,23 @@ impl SparseMpo {
     ) -> Self {
         let l = 2 * n_rungs;
         let mut entries = Vec::with_capacity(l);
-        let push_i = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+        let push_i = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
             e.push((wl, wr, 0, 0, c));
             e.push((wl, wr, 1, 1, c));
         };
-        let push_sp = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+        let push_sp = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
             e.push((wl, wr, 0, 1, c));
         };
-        let push_sm = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+        let push_sm = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
             e.push((wl, wr, 1, 0, c));
         };
-        let push_sz = |e: &mut Vec<(usize, usize, usize, usize, f64)>, wl: usize, wr: usize, c: f64| {
+        let push_sz = |e: &mut Vec<MpoEntry>, wl: usize, wr: usize, c: f64| {
             e.push((wl, wr, 0, 0, 0.5 * c));
             e.push((wl, wr, 1, 1, -0.5 * c));
         };
         for i in 0..l {
             let mut e = Vec::new();
-            let even = i % 2 == 0;
+            let even = i.is_multiple_of(2);
             if i == 0 {
                 // Primer sitio (A_0): solo fila inicial (mapeada a 0)
                 push_sm(&mut e, 0, 1, 1.0);
@@ -424,6 +331,15 @@ impl RealMps {
     /// Estado inicial aleatorio con dimensión de enlace χ₀ = 8 (evita quedar atrapado en el
     /// mínimo local clásico de Néel con S = 0 en cadenas críticas sin hueco).
     fn initial_neel_perturbed(l: usize, seed: u64) -> Self {
+        if l == 0 {
+            return RealMps {
+                l: 0,
+                a: Vec::new(),
+                dl: Vec::new(),
+                dr: Vec::new(),
+                bond_s: Vec::new(),
+            };
+        }
         let mut rng = crate::rng::SplitMix64::new(seed ^ 0xD009_1616);
         let mut a = Vec::with_capacity(l);
         let mut dl = vec![1; l];
@@ -442,7 +358,7 @@ impl RealMps {
             dl[i] = ldim;
             dr[i] = rdim;
             let mut t = vec![0.0; ldim * 2 * rdim];
-            for v in t.iter_mut() {
+            for v in &mut t {
                 *v = rng.next_f64() - 0.5;
             }
             a.push(t);
@@ -459,11 +375,17 @@ impl RealMps {
     }
 
     fn right_canonicalize(&mut self) {
+        if self.l == 0 {
+            return;
+        }
         for i in (1..self.l).rev() {
             let dl = self.dl[i];
             let cols = 2 * self.dr[i];
-            let (u, s, vt) = real_svd(&self.a[i], dl, cols);
+            let (u, s, vt) = svd_real_tall(&self.a[i], dl, cols);
             let k = s.len();
+            if k == 0 {
+                continue;
+            }
             let sn = s.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
             self.bond_s[i - 1] = s.iter().map(|v| v / sn).collect();
             self.a[i] = vt;
@@ -487,7 +409,7 @@ impl RealMps {
             self.dr[i - 1] = k;
         }
         let n0 = self.a[0].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
-        for v in self.a[0].iter_mut() {
+        for v in &mut self.a[0] {
             *v /= n0;
         }
     }
@@ -736,8 +658,11 @@ fn apply_two_site_heff(
 /// Ejecuta DMRG variacional de dos sitios (Lanczos) para un MPO disperso arbitrario.
 /// Devuelve `(energía_fundamental, mps_convergido)`.
 pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f64, RealMps) {
-    let chi_max = chi_max.max(1);
     let l = mpo.l;
+    if l < 2 || mpo.entries.len() < l || chi_max == 0 {
+        return (0.0, RealMps::initial_neel_perturbed(l, seed));
+    }
+    let chi_max = chi_max.max(1);
     let dw = mpo.d_bond;
     let mut mps = RealMps::initial_neel_perturbed(l, seed);
 
@@ -791,8 +716,11 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         });
         let rows = dl * 2;
         let cols = 2 * dr;
-        let (u, svals, vt) = real_svd(&theta_opt, rows, cols);
+        let (u, svals, vt) = svd_real_tall(&theta_opt, rows, cols);
         let k_full = svals.len();
+        if k_full == 0 {
+            return e0;
+        }
         let smax = svals.first().copied().unwrap_or(0.0).max(1e-30);
         let mut chi = 0usize;
         for &sv in svals.iter().take(chi_cap.min(k_full)) {
@@ -800,7 +728,7 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
                 chi += 1;
             }
         }
-        chi = chi.max(1);
+        chi = chi.max(1).min(k_full);
         let sn = svals[..chi].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
         mps.bond_s[i] = svals[..chi].iter().map(|v| v / sn).collect();
 
@@ -865,6 +793,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
 /// estado fundamental DMRG de la escalera de dos especies.
 fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
     let l = mps.l;
+    if l < 2 {
+        return 0.0;
+    }
     let mut r_env: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
     r_env[l] = vec![1.0];
     for i in (0..l).rev() {
@@ -906,7 +837,7 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
         let dl = mps.dl[i];
         let dr = mps.dr[i];
         let ai = &mps.a[i];
-        if i % 2 == 0 && i + 1 < l {
+        if i.is_multiple_of(2) && i + 1 < l {
             let dm = dr;
             let dr1 = mps.dr[i + 1];
             let a1 = &mps.a[i + 1];
@@ -994,26 +925,21 @@ pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
         let prof: Vec<f64> = (0..(l - 1)).map(|cut| mps.entanglement_entropy(cut)).collect();
         (e0 / l as f64, prof)
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let runs: Vec<(f64, Vec<f64>)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = ls.iter().enumerate().map(|(i, &l)| sc.spawn(move || run_l(i, l))).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let runs: Vec<(f64, Vec<f64>)> = ls.iter().enumerate().map(|(i, &l)| run_l(i, l)).collect();
+    let tasks: Vec<(usize, usize)> = ls.iter().copied().enumerate().collect();
+    let runs: Vec<(f64, Vec<f64>)> = par_map(&tasks, |&(i, l)| run_l(i, l));
 
     let e_per_site: Vec<f64> = runs.iter().map(|r| r.0).collect();
-    let s_profile = runs.last().unwrap().1.clone();
+    let s_profile = runs.last().map(|r| r.1.clone()).unwrap_or_default();
     // Extrapolación de tamaño finito: e(L) = e_∞ + b/L + c/L² (mínimos cuadrados 3×3)
     let mut g = [[0.0f64; 3]; 3];
     let mut h = [0.0f64; 3];
     for (&l, &e) in ls.iter().zip(&e_per_site) {
         let inv = 1.0 / l as f64;
         let v = [1.0, inv, inv * inv];
-        for r in 0..3 {
-            h[r] += v[r] * e;
-            for c in 0..3 {
-                g[r][c] += v[r] * v[c];
+        for (r, &vr) in v.iter().enumerate() {
+            h[r] += vr * e;
+            for (grc, &vc) in g[r].iter_mut().zip(&v) {
+                *grc += vr * vc;
             }
         }
     }
@@ -1041,35 +967,35 @@ pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
     let c_cft = 6.0 * slope_fs;
 
     // Perfil interior de L = 48 sin el término alternante de Friedel (−1)^ℓ / d_chord^K (K = 3/4 en Δ = 1/2)
-    let l_big = *ls.last().unwrap() as f64;
+    let l_big = ls[ls.len() - 1] as f64;
     let mut g_cft = [[0.0f64; 3]; 3];
     let mut h_cft = [0.0f64; 3];
     let mut curve_pts = Vec::new();
-    for cut in 3..(s_profile.len() - 3) {
+    let end_cut = s_profile.len().saturating_sub(3);
+    for (cut, &y) in s_profile.iter().enumerate().take(end_cut).skip(3) {
         let ell = (cut + 1) as f64;
         let d_chord = (2.0 * l_big / PI) * (PI * ell / l_big).sin();
         let x = d_chord.ln();
-        let alt = if (cut + 1) % 2 == 0 { 1.0 } else { -1.0 } / d_chord.powf(0.75);
+        let alt = if (cut + 1).is_multiple_of(2) { 1.0 } else { -1.0 } / d_chord.powf(0.75);
         let v = [x, 1.0, alt];
-        let y = s_profile[cut];
-        for r in 0..3 {
-            h_cft[r] += v[r] * y;
-            for c in 0..3 {
-                g_cft[r][c] += v[r] * v[c];
+        for (r, &vr) in v.iter().enumerate() {
+            h_cft[r] += vr * y;
+            for (grc, &vc) in g_cft[r].iter_mut().zip(&v) {
+                *grc += vr * vc;
             }
         }
     }
     let cft_coef = crate::util::solve_n::<3>(g_cft, h_cft);
     let a_osc = cft_coef[2];
-    for cut in 3..(s_profile.len() - 3) {
+    for (cut, &y) in s_profile.iter().enumerate().take(end_cut).skip(3) {
         let ell = (cut + 1) as f64;
         let d_chord = (2.0 * l_big / PI) * (PI * ell / l_big).sin();
         let x = d_chord.ln();
-        let alt = if (cut + 1) % 2 == 0 { 1.0 } else { -1.0 } / d_chord.powf(0.75);
-        let s_uni = s_profile[cut] - a_osc * alt;
+        let alt = if (cut + 1).is_multiple_of(2) { 1.0 } else { -1.0 } / d_chord.powf(0.75);
+        let s_uni = y - a_osc * alt;
         curve_pts.push((ell, s_uni, x));
     }
-    let s_mid = s_profile[s_profile.len() / 2];
+    let s_mid = s_profile.get(s_profile.len() / 2).copied().unwrap_or(0.0);
 
     // Cabecera: [e_inf_extrap, e_bethe, err_rel_bethe, c_cft, s_mid, e(16), e(24), e(32), e(48), n_pts, ...]
     let mut out = vec![
@@ -1140,7 +1066,7 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
     for step in 0..=n_steps {
         let frac = step as f64 / n_steps as f64; // 0 = UV (M_P), 1 = IR (m_e)
         let log10_mu = mu_uv.log10() * (1.0 - frac) + mu_ir.log10() * frac;
-        if step % 4 == 0 {
+        if step.is_multiple_of(4) {
             curve.push((log10_mu, dc_qed.log10(), dc_strong.log10()));
         }
         if step < n_steps {

@@ -8,6 +8,7 @@
 //!   campo de color) y en un anillo en espacio real con la reacción E ← E − q·j (rotura de la cuerda).
 //! - 3D: el Dirac de §2.16 y los Weyl de §2.17 con el orden alternado, nodo por nodo (Higgs → f f̄,
 //!   W¹ → ℓν y Z → f f̄), integrando |q| alrededor de cada nodo en 24 direcciones.
+//!
 //! No usa la malla del universo. Solo cuantiza fermiones libres en campos clásicos; el W, el Z y el
 //! Higgs son condensados clásicos y su "desintegración" es producción de pares a primer orden.
 
@@ -16,7 +17,7 @@ use crate::linalg::eig;
 use crate::rng::SplitMix64;
 use crate::spinor::{band_projector_s, cx, m4_identity, m4_mul, m4_zero, pauli_eigenbasis, SpinorWalk, M4};
 use crate::sun::Algebra;
-use crate::util::{clamp_finite, fibonacci_sphere};
+use crate::util::{clamp_finite, fibonacci_sphere, solve3};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
@@ -40,23 +41,28 @@ fn braket(v: &[C64; 2], p: &[C64; 2]) -> C64 {
 
 impl Lazy {
     pub fn new(m: f64, theta: f64) -> Self {
-        let ket = |t: f64| [cx((0.5 * t).cos(), 0.0), cx(0.0, -(0.5 * t).sin())];
+        let m = if m.is_finite() { m } else { 0.0 };
+        let theta = if theta.is_finite() { theta } else { 0.0 };
+        let ket = |t: f64| {
+            let (sn, cs) = (0.5 * t).sin_cos();
+            [cx(cs, 0.0), cx(0.0, -sn)]
+        };
         let (s, c) = m.sin_cos();
         Lazy { a: ket(theta), b: ket(-theta), w: [[cx(c, 0.0), cx(0.0, -s)], [cx(0.0, -s), cx(c, 0.0)]] }
     }
 
-    /// Un paso de un modo homogéneo con κ = k − q·A: devuelve (lo que cruza a la derecha en A, lo
-    /// que cruza a la izquierda en B), las dos partes de la corriente.
+    /// Un paso de un modo homogéneo con fase precalculada `eik = exp(i·κ)`: devuelve (lo que cruza a
+    /// la derecha en A, lo que cruza a la izquierda en B), sin llamadas trigonométricas internas.
     #[inline(always)]
-    pub fn step(&self, psi: &mut [C64; 2], kappa: f64) -> (f64, f64) {
+    pub fn step_phase(&self, psi: &mut [C64; 2], eik: C64) -> (f64, f64) {
         let pb = braket(&self.b, psi);
         let bbar = [psi[0] - self.b[0] * pb, psi[1] - self.b[1] * pb];
         let left = bbar[0].norm_sqr() + bbar[1].norm_sqr();
-        let f = C64::from_polar(1.0, kappa) - cx(1.0, 0.0);
+        let f = eik - cx(1.0, 0.0);
         let phi = [psi[0] + bbar[0] * f, psi[1] + bbar[1] * f];
         let pa = braket(&self.a, &phi);
         let right = pa.norm_sqr();
-        let g = (C64::from_polar(1.0, -kappa) - cx(1.0, 0.0)) * pa;
+        let g = (eik.conj() - cx(1.0, 0.0)) * pa;
         let chi = [phi[0] + self.a[0] * g, phi[1] + self.a[1] * g];
         psi[0] = self.w[0][0] * chi[0] + self.w[0][1] * chi[1];
         psi[1] = self.w[1][0] * chi[0] + self.w[1][1] * chi[1];
@@ -65,11 +71,13 @@ impl Lazy {
 
     /// El operador de un paso en κ.
     pub fn matrix(&self, kappa: f64) -> M2 {
+        let (s, c) = kappa.sin_cos();
+        let eik = cx(c, s);
         let mut m = [[cx(0.0, 0.0); 2]; 2];
         for j in 0..2 {
             let mut v = [cx(0.0, 0.0); 2];
             v[j] = cx(1.0, 0.0);
-            self.step(&mut v, kappa);
+            self.step_phase(&mut v, eik);
             m[0][j] = v[0];
             m[1][j] = v[1];
         }
@@ -84,6 +92,9 @@ impl Lazy {
 
 /// c_ef del ajuste ε² = m² + c²·k² + d·k⁴ en k ∈ (0; 0,04].
 pub fn lazy_c_eff(m: f64, theta: f64) -> f64 {
+    if !m.is_finite() || !theta.is_finite() {
+        return 0.0;
+    }
     let lw = Lazy::new(m, theta);
     let e0 = lw.omega(0.0);
     // mínimos cuadrados de (ε² − ε₀²)/k² = c² + d·k²
@@ -136,6 +147,7 @@ pub struct Ring {
     pub a: Vec<f64>,
     pub modes: Vec<Vec<[C64; 2]>>,
     pub tmp: Vec<[C64; 2]>,
+    ph: Vec<C64>,
     pub j: Vec<f64>,
     pub t: u32,
     /// Sin reacción (para el mar inerte con fases aleatorias).
@@ -144,6 +156,8 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(n: usize, m: f64, theta: f64, q: f64, d: usize) -> Self {
+        let n = n.max(2);
+        let q = if q.is_finite() { q } else { 0.0 };
         let lw = Lazy::new(m, theta);
         let d = d.clamp(1, n - 1);
         let xp = (n - d) / 2;
@@ -167,7 +181,23 @@ impl Ring {
                 }).collect()
             })
             .collect();
-        Ring { n, lw, q, xp, xm, d, rho_ext, e, a: vec![0.0; n], modes, tmp: vec![[cx(0.0, 0.0); 2]; n], j: vec![0.0; n], t: 0, backreaction: true }
+        Ring {
+            n,
+            lw,
+            q,
+            xp,
+            xm,
+            d,
+            rho_ext,
+            e,
+            a: vec![0.0; n],
+            modes,
+            tmp: vec![[cx(0.0, 0.0); 2]; n],
+            ph: vec![cx(1.0, 0.0); n],
+            j: vec![0.0; n],
+            t: 0,
+            backreaction: true,
+        }
     }
 
     /// Un paso de un modo con las fases de enlace; acumula la corriente en `j` si `cur`.
@@ -205,15 +235,22 @@ impl Ring {
 
     pub fn step(&mut self) {
         let n = self.n;
-        let ph: Vec<C64> = self.a.iter().map(|a| C64::from_polar(1.0, self.q * a)).collect();
-        for v in self.j.iter_mut() {
-            *v = 0.0;
+        let q = self.q;
+        let mut ph = std::mem::take(&mut self.ph);
+        if ph.len() != n {
+            ph.resize(n, cx(1.0, 0.0));
         }
+        for (dst, &a) in ph.iter_mut().zip(&self.a) {
+            let (s, c) = (q * a).sin_cos();
+            *dst = cx(c, s);
+        }
+        self.j.fill(0.0);
         let mut tmp = std::mem::take(&mut self.tmp);
         for psi in self.modes.iter_mut() {
             Self::step_mode(&self.lw, psi, &mut tmp, &ph, &mut self.j, true);
         }
         self.tmp = tmp;
+        self.ph = ph;
         if self.backreaction {
             for x in 0..n {
                 self.e[x] -= self.q * self.j[x];
@@ -249,9 +286,9 @@ impl Ring {
             self.q * s
         };
         let mut gauss = 0.0f64;
-        for x in 0..n {
+        for (x, ((&ex, &rx), &dx)) in self.e.iter().zip(&self.rho_ext).zip(&dens).enumerate().take(n) {
             let xm = if x == 0 { n - 1 } else { x - 1 };
-            gauss = gauss.max((self.e[x] - self.e[xm] - self.rho_ext[x] - self.q * (dens[x] - 1.0)).abs());
+            gauss = gauss.max((ex - self.e[xm] - rx - self.q * (dx - 1.0)).abs());
         }
         let energy = 0.5 * self.e.iter().map(|v| v * v).sum::<f64>();
         [inside, near(self.xp), near(self.xm), gauss, energy]
@@ -260,23 +297,86 @@ impl Ring {
     /// Pares y energía de los fermiones: se diagonaliza el operador de un paso de 2N×2N con los
     /// enlaces del momento; pares = Σ_modos |P₊ψ|², energía = Σ_modos ⟨ψ|ε|ψ⟩ (ε ∈ (−π, π]).
     pub fn pairs_energy(&self) -> [f64; 2] {
+        #[cfg(target_arch = "wasm32")]
+        const MAX_EIG_CELLS: usize = 128;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_EIG_CELLS: usize = 256;
+
         let n = self.n;
+        if n == 0 || n > MAX_EIG_CELLS {
+            return [f64::NAN, f64::NAN];
+        }
         let nn = 2 * n;
-        let ph: Vec<C64> = self.a.iter().map(|a| C64::from_polar(1.0, self.q * a)).collect();
+        let ph: Vec<C64> = self
+            .a
+            .iter()
+            .map(|&a| {
+                let (s, c) = (self.q * a).sin_cos();
+                cx(c, s)
+            })
+            .collect();
         let mut mat = vec![cx(0.0, 0.0); nn * nn];
-        let mut tmp = vec![[cx(0.0, 0.0); 2]; n];
-        let mut jj = vec![0.0; n];
-        for col in 0..nn {
+        let lw = &self.lw;
+        if n >= 3 {
+            // Cada columna tiene soporte estricto en los 3 sitios {x₀ − 1, x₀, x₀ + 1} (módulo n):
+            // ensamblado en O(N) en lugar de O(N²) y sin asignaciones en el bucle.
+            let apply_w = |chi: [C64; 2]| -> [C64; 2] {
+                [
+                    lw.w[0][0] * chi[0] + lw.w[0][1] * chi[1],
+                    lw.w[1][0] * chi[0] + lw.w[1][1] * chi[1],
+                ]
+            };
+            for col in 0..nn {
+                let x0 = col / 2;
+                let s0 = col & 1;
+                let xm = if x0 == 0 { n - 1 } else { x0 - 1 };
+                let xp = if x0 + 1 == n { 0 } else { x0 + 1 };
+                // Paso B: soporte en x₀ y x₋
+                let pb0 = lw.b[s0].conj();
+                let tmp_x0 = [lw.b[0] * pb0, lw.b[1] * pb0];
+                let e0 = if s0 == 0 { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+                let e1 = if s0 == 1 { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+                let hop_xm = [e0 - tmp_x0[0], e1 - tmp_x0[1]];
+                let ph_xm_conj = ph[xm].conj();
+                let tmp_xm = [hop_xm[0] * ph_xm_conj, hop_xm[1] * ph_xm_conj];
+
+                // Paso A + W en x₋, x₀ y x₊
+                let pa_xm = braket(&lw.a, &tmp_xm);
+                let out_xm = apply_w([tmp_xm[0] - lw.a[0] * pa_xm, tmp_xm[1] - lw.a[1] * pa_xm]);
+
+                let pa_x0 = braket(&lw.a, &tmp_x0);
+                let pm_x0 = pa_xm * ph[xm];
+                let out_x0 = apply_w([
+                    tmp_x0[0] + lw.a[0] * (pm_x0 - pa_x0),
+                    tmp_x0[1] + lw.a[1] * (pm_x0 - pa_x0),
+                ]);
+
+                let pm_xp = pa_x0 * ph[x0];
+                let out_xp = apply_w([lw.a[0] * pm_xp, lw.a[1] * pm_xp]);
+
+                for (site, out) in [(xm, out_xm), (x0, out_x0), (xp, out_xp)] {
+                    mat[(2 * site) * nn + col] = out[0];
+                    mat[(2 * site + 1) * nn + col] = out[1];
+                }
+            }
+        } else {
             let mut v = vec![[cx(0.0, 0.0); 2]; n];
-            v[col / 2][col % 2] = cx(1.0, 0.0);
-            Self::step_mode(&self.lw, &mut v, &mut tmp, &ph, &mut jj, false);
-            for x in 0..n {
-                for s in 0..2 {
-                    mat[(2 * x + s) * nn + col] = v[x][s];
+            let mut tmp = vec![[cx(0.0, 0.0); 2]; n];
+            let mut jj = vec![0.0; n];
+            for col in 0..nn {
+                v.fill([cx(0.0, 0.0); 2]);
+                v[col / 2][col & 1] = cx(1.0, 0.0);
+                Self::step_mode(lw, &mut v, &mut tmp, &ph, &mut jj, false);
+                for (x, vx) in v.iter().enumerate() {
+                    mat[(2 * x) * nn + col] = vx[0];
+                    mat[(2 * x + 1) * nn + col] = vx[1];
                 }
             }
         }
         let e = eig(mat, nn);
+        if e.values.len() != nn || e.vectors.len() != nn {
+            return [f64::NAN, f64::NAN];
+        }
         // base ortonormal de cada subespacio (Gram–Schmidt por si hay degeneraciones)
         let mut order: Vec<usize> = (0..nn).collect();
         let eps: Vec<f64> = e.values.iter().map(|l| -l.arg()).collect();
@@ -299,8 +399,8 @@ impl Ring {
             for (bi, &i) in order.iter().enumerate() {
                 let b = &basis[bi];
                 let mut ov = cx(0.0, 0.0);
-                for x in 0..n {
-                    ov += b[2 * x].conj() * psi[x][0] + b[2 * x + 1].conj() * psi[x][1];
+                for (x, px) in psi.iter().enumerate() {
+                    ov += b[2 * x].conj() * px[0] + b[2 * x + 1].conj() * px[1];
                 }
                 let w = ov.norm_sqr();
                 energy += eps[i] * w;
@@ -325,7 +425,7 @@ pub fn node_k(node: u32) -> [f64; 3] {
 /// Nodo de cuasi-energía π (un número impar de componentes ±π/2).
 pub fn node_odd(node: u32) -> bool {
     let n = node.min(63) as usize;
-    [n / 16, (n / 4) % 4, n % 4].iter().filter(|&&i| i == 1 || i == 3).count() % 2 == 1
+    ([n / 16, (n / 4) % 4, n % 4].iter().filter(|&&i| i == 1 || i == 3).count() & 1) == 1
 }
 
 /// n direcciones casi uniformes (esfera de Fibonacci).
@@ -394,20 +494,31 @@ impl Process3 {
             Process3::Z { .. } => 2,
         }
     }
+
+    fn is_finite(&self) -> bool {
+        match *self {
+            Process3::Higgs { mf, mh, dm } => mf.is_finite() && mh.is_finite() && dm.is_finite(),
+            Process3::W { mw, theta0 } => mw.is_finite() && theta0.is_finite(),
+            Process3::Z { mz, phi0, .. } => mz.is_finite() && phi0.is_finite(),
+        }
+    }
 }
 
 /// pre/post de la paridad p en k: Higgs, todos los saltos (pre) y nada (post); W y Z, lo anterior al
 /// salto en z (incluida la entrada en su base) y lo posterior (con la vuelta a la base estándar).
 fn split_matrices(proc_: &Process3, sw: &SpinorWalk, s2: &Seq2, p: usize, k: [f64; 3]) -> (M4, M4, [C64; 2]) {
-    let hop = |kk: f64, sg: i32| -> C64 { C64::from_polar(1.0, -(sg as f64) * kk) };
+    let hop = |kk: f64, sg: i32| -> C64 {
+        let (sn, cs) = (-(sg as f64) * kk).sin_cos();
+        cx(cs, sn)
+    };
     match proc_ {
         Process3::Higgs { .. } => {
             let mut u = m4_identity();
             for (s, sub) in sw.seq[p].iter().enumerate() {
                 u = m4_mul(&sw.mat_in[p][s], &u);
                 let mut d = m4_identity();
-                for c in 0..4 {
-                    d[c][c] = hop(k[sub.axis], sub.sign[c] as i32);
+                for (c, &sg) in sub.sign.iter().enumerate() {
+                    d[c][c] = hop(k[sub.axis], sg as i32);
                 }
                 u = m4_mul(&d, &u);
             }
@@ -453,9 +564,11 @@ fn split_matrices(proc_: &Process3, sw: &SpinorWalk, s2: &Seq2, p: usize, k: [f6
 
 /// Integra un nodo: devuelve los pares por volumen y por paso, Σ_q w·n(q)/T.
 pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndirs: usize, steps: u32) -> f64 {
-    if !qmin.is_finite() || !qmax.is_finite() || !dq.is_finite() || dq <= 0.0 || qmax < qmin {
+    if !proc_.is_finite() || !qmin.is_finite() || !qmax.is_finite() || !dq.is_finite() || dq <= 0.0 || qmax < qmin {
         return 0.0;
     }
+    let qmin = qmin.clamp(0.0, 2.0 * PI);
+    let qmax = qmax.clamp(qmin, 2.0 * PI);
     let dim = proc_.dim();
     let mut sw = SpinorWalk::new();
     sw.ns = 4;
@@ -477,14 +590,26 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
     let dirs = fibonacci_dirs(ndirs);
     let dq = dq.max(1e-5);
     let nr = (((qmax - qmin) / dq).round().max(1.0) as usize).min(4096);
-    let free = match proc_ {
-        Process3::Higgs { mf, mh, .. } => Process3::Higgs { mf, mh, dm: 0.0 },
-        Process3::W { mw, .. } => Process3::W { mw, theta0: 0.0 },
-        Process3::Z { right, mz, .. } => Process3::Z { right, mz, phi0: 0.0 },
-    };
-    let steps = steps.min(200_000);
+    #[cfg(target_arch = "wasm32")]
+    let max_steps = 20_000u32;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_steps = 200_000u32;
+    let steps = steps.min(max_steps);
     let steps = steps.saturating_add(steps & 1).max(2);
+    // Tabla trigonométrica del campo T(t) precalculada una sola vez para todos los (dir, ir) y modos.
+    let trig_free: (f64, f64) = match proc_ {
+        Process3::Higgs { mf, .. } => mf.sin_cos(),
+        Process3::W { .. } | Process3::Z { .. } => (0.0, 1.0),
+    };
+    let t_tab: Vec<(f64, f64)> = (0..steps)
+        .map(|t| match proc_ {
+            Process3::Higgs { mf, mh, dm } => (mf + dm * (mh * t as f64).cos()).sin_cos(),
+            Process3::W { mw, theta0 } => (0.5 * theta0 * (mw * t as f64).cos()).sin_cos(),
+            Process3::Z { mz, phi0, .. } => (phi0 * (mz * t as f64).cos()).sin_cos(),
+        })
+        .collect();
     let mut total = 0.0;
+    let mut occ: Vec<[C64; 4]> = Vec::with_capacity(2);
     for dir in &dirs {
         for ir in 0..nr {
             let q = qmin + (ir as f64 + 0.5) * dq;
@@ -501,7 +626,7 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
             // operador libre de dos pasos y su banda negativa (relativa al nodo)
             let step_free = |p: usize, v: &mut [C64; 4]| {
                 *v = mat4_apply(&pre[p], v, dim);
-                apply_t_field(&free, 0, &zph[p], v, &zsign);
+                apply_t_field_precomp(&proc_, trig_free, &zph[p], v, &zsign);
                 *v = mat4_apply(&post[p], v, dim);
             };
             let mut w2 = m4_zero();
@@ -520,32 +645,34 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
                 None => crate::spinor::band_projector_eig(&w2, dim, band_neg),
             };
             // base ortonormal del mar (columnas de P₋)
-            let mut occ: Vec<[C64; 4]> = Vec::new();
-            for col in 0..dim {
-                let mut v = [cx(0.0, 0.0); 4];
-                for r in 0..dim {
-                    v[r] = pm[r][col];
+            occ.clear();
+            let mut cols = [[cx(0.0, 0.0); 4]; 4];
+            for (r, pm_r) in pm.iter().enumerate().take(dim) {
+                for (c, &val) in pm_r.iter().enumerate().take(dim) {
+                    cols[c][r] = val;
                 }
+            }
+            for mut v in cols.into_iter().take(dim) {
                 for o in &occ {
-                    let ov: C64 = (0..dim).map(|r| o[r].conj() * v[r]).sum();
-                    for r in 0..dim {
-                        v[r] -= ov * o[r];
+                    let ov: C64 = o.iter().zip(&v).take(dim).map(|(or, vr)| or.conj() * vr).sum();
+                    for (vr, &or) in v.iter_mut().zip(o.iter()).take(dim) {
+                        *vr -= ov * or;
                     }
                 }
-                let nr2: f64 = (0..dim).map(|r| v[r].norm_sqr()).sum();
+                let nr2: f64 = v.iter().take(dim).map(|vr| vr.norm_sqr()).sum();
                 if nr2 > 1e-6 && occ.len() < dim / 2 {
                     let s = 1.0 / nr2.sqrt();
-                    for r in 0..dim {
-                        v[r] *= s;
+                    for vr in v.iter_mut().take(dim) {
+                        *vr *= s;
                     }
                     occ.push(v);
                 }
             }
-            for t in 0..steps {
-                let p = (t & 1) as usize;
+            for (t, &trig) in t_tab.iter().enumerate() {
+                let p = t & 1;
                 for v in occ.iter_mut() {
                     *v = mat4_apply(&pre[p], v, dim);
-                    apply_t_field(&proc_, t, &zph[p], v, &zsign);
+                    apply_t_field_precomp(&proc_, trig, &zph[p], v, &zsign);
                     *v = mat4_apply(&post[p], v, dim);
                 }
             }
@@ -576,22 +703,20 @@ fn mat4_apply(m: &M4, v: &[C64; 4], dim: usize) -> [C64; 4] {
     r
 }
 
-/// T(t) con el campo: masa (Higgs), U(t) del W o la fase del Z en el salto en z; `zsign` dice qué
-/// componente de espín avanza en z (+1) y cuál retrocede (−1).
+/// T(t) con (sin, cos) precalculados del campo: masa (Higgs), U(t) del W o fase del Z en z;
+/// `zsign` dice qué componente de espín avanza en z (+1) y cuál retrocede (−1).
 #[inline(always)]
-fn apply_t_field(proc_: &Process3, t: u32, zph: &[C64; 2], v: &mut [C64; 4], zsign: &[i32; 2]) {
+fn apply_t_field_precomp(proc_: &Process3, trig: (f64, f64), zph: &[C64; 2], v: &mut [C64; 4], zsign: &[i32; 2]) {
+    let (sn, cs) = trig;
     match *proc_ {
-        Process3::Higgs { mf, mh, dm } => {
-            let m = mf + dm * (mh * t as f64).cos();
-            let (e1, e2) = (C64::from_polar(1.0, -m), C64::from_polar(1.0, m));
+        Process3::Higgs { .. } => {
+            let (e1, e2) = (cx(cs, -sn), cx(cs, sn));
             v[0] *= e1;
             v[1] *= e1;
             v[2] *= e2;
             v[3] *= e2;
         }
-        Process3::W { mw, theta0 } => {
-            let th = theta0 * (mw * t as f64).cos();
-            let (sn, cs) = (0.5 * th).sin_cos();
+        Process3::W { .. } => {
             for s in 0..2 {
                 // U = cos(θ/2) − i·sin(θ/2)·σ_x a lo que avanza; U† a lo que retrocede
                 let sg = if zsign[s] > 0 { -1.0 } else { 1.0 };
@@ -602,10 +727,10 @@ fn apply_t_field(proc_: &Process3, t: u32, zph: &[C64; 2], v: &mut [C64; 4], zsi
                 v[2 * s + 1] = nb * zph[s];
             }
         }
-        Process3::Z { mz, phi0, .. } => {
-            let ph = phi0 * (mz * t as f64).cos();
+        Process3::Z { .. } => {
             for s in 0..2 {
-                v[s] *= zph[s] * C64::from_polar(1.0, zsign[s] as f64 * ph);
+                let sg = if zsign[s] > 0 { sn } else { -sn };
+                v[s] *= zph[s] * cx(cs, sg);
             }
         }
     }
@@ -617,6 +742,7 @@ fn apply_t_field(proc_: &Process3, t: u32, zph: &[C64; 2], v: &mut [C64; 4], zsi
 /// generaciones sin el top, fermiones sin masa. [invisible, hadrones, leptones cargados,
 /// Γ(νν̄)/Γ(ℓ⁺ℓ⁻)].
 pub fn z_branching(s2: f64) -> [f64; 4] {
+    let s2 = clamp_finite(s2, 0.0, 1.0, 0.231);
     let g = |t3: f64, q: f64| (t3 - s2 * q).powi(2) + (s2 * q).powi(2);
     let nu = 0.25;
     let lep = g(-0.5, -1.0);
@@ -646,6 +772,12 @@ impl PairLab {
     }
 }
 
+impl Default for PairLab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl QuantumSpacetimeUniverse {
     /// Copia los observables y los perfiles del anillo a los búferes que lee JS.
     fn string_breaking_refresh(&mut self) {
@@ -657,6 +789,16 @@ impl QuantumSpacetimeUniverse {
             self.pairs.profiles = pr;
         }
     }
+}
+
+/// Tabla precalculada de fases `e^{i k_j}` para `k_j = 2π j / l`.
+fn phase_table_1d(l: usize) -> Vec<C64> {
+    (0..l)
+        .map(|j| {
+            let (s, c) = (2.0 * PI * j as f64 / l as f64).sin_cos();
+            cx(c, s)
+        })
+        .collect()
 }
 
 #[wasm_bindgen]
@@ -676,7 +818,12 @@ impl QuantumSpacetimeUniverse {
         let qe = (q_e as f64).abs();
         let l = (modes as usize).clamp(8, 4096);
         let mut sea = sea_1d(&lw, l);
-        let t2 = ((3.0 / qe).round() as u32).min(200_000);
+        let eik_tab = phase_table_1d(l);
+        #[cfg(target_arch = "wasm32")]
+        let max_t2 = 40_000u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_t2 = 200_000u32;
+        let t2 = ((3.0 / qe).round() as u32).min(max_t2);
         let t1 = ((1.5 / qe).round() as u32).min(t2.saturating_sub(1));
         if t2 <= t1 {
             return 0.0;
@@ -695,9 +842,10 @@ impl QuantumSpacetimeUniverse {
             s / l as f64
         };
         for t in 0..t2 {
-            for (j, p) in sea.iter_mut().enumerate() {
-                let k = 2.0 * PI * j as f64 / l as f64;
-                lw.step(p, k - qa);
+            let (sq, cq) = (-qa).sin_cos();
+            let e_mqa = cx(cq, sq);
+            for (p, &eik) in sea.iter_mut().zip(&eik_tab) {
+                lw.step_phase(p, eik * e_mqa);
             }
             // A ← A − E: q·A baja q·E por paso (k − q·A barre la zona a ritmo q·E)
             qa -= qe;
@@ -726,16 +874,22 @@ impl QuantumSpacetimeUniverse {
         let lw = Lazy::new(clamp_finite(m as f64, -10.0, 10.0, 0.1), clamp_finite(theta as f64, -PI, PI, 0.0));
         let l = 4096usize;
         let mut sea = sea_1d(&lw, l);
+        let eik_tab = phase_table_1d(l);
         let q = clamp_finite(q as f64, -10.0, 10.0, 0.1);
         let mut e = clamp_finite(e0 as f64, -10.0, 10.0, 0.0);
         let mut a = 0.0f64;
-        let steps = (steps as usize).min(200_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = 20_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 200_000usize;
+        let steps = (steps as usize).min(max_steps);
         let mut out = vec![0.0; 2 * steps];
         for t in 0..steps {
+            let (sq, cq) = (-q * a).sin_cos();
+            let e_mqa = cx(cq, sq);
             let mut j = 0.0;
-            for (jk, p) in sea.iter_mut().enumerate() {
-                let k = 2.0 * PI * jk as f64 / l as f64;
-                let (r, lft) = lw.step(p, k - q * a);
+            for (p, &eik) in sea.iter_mut().zip(&eik_tab) {
+                let (r, lft) = lw.step_phase(p, eik * e_mqa);
                 j += r - lft;
             }
             j /= l as f64;
@@ -753,8 +907,12 @@ impl QuantumSpacetimeUniverse {
     /// §3.21: el mar de la caminata convencional en un anillo de `cells` celdas con fases de enlace
     /// aleatorias en [−π, π) que cambian cada paso: máximo de |n − 1| y de |j| en `steps` pasos.
     pub fn sea_inertness(&mut self, cells: u32, steps: u32, seed: u64) -> f64 {
-        let n = (cells as usize).clamp(4, 512) & !1;
-        let steps = steps.min(200_000);
+        #[cfg(target_arch = "wasm32")]
+        let (max_cells, max_steps) = (128usize, 4_000u32);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (max_cells, max_steps) = (512usize, 200_000u32);
+        let n = (cells as usize).clamp(4, max_cells) & !1;
+        let steps = steps.min(max_steps);
         let mut ring = Ring::new(n, 0.1, 0.0, 1.0, n / 2);
         ring.backreaction = false;
         let mut rng = SplitMix64::new(seed);
@@ -765,8 +923,8 @@ impl QuantumSpacetimeUniverse {
             }
             ring.step();
             let d = ring.density();
-            for x in 0..n {
-                worst = worst.max((d[x] - 1.0).abs()).max(ring.j[x].abs());
+            for (&dx, &jx) in d.iter().zip(&ring.j).take(n) {
+                worst = worst.max((dx - 1.0).abs()).max(jx.abs());
             }
         }
         worst
@@ -775,7 +933,11 @@ impl QuantumSpacetimeUniverse {
     /// §2.23: anillo 1D con el mar lleno (cells modos de 2 componentes), cargas ±q a distancia d,
     /// E = q entre ellas, y la reacción E ← E − q·j, A ← A − E en cada paso. Vacío libre al empezar.
     pub fn string_breaking_start(&mut self, cells: u32, m: f32, theta: f32, q: f32, d: u32) {
-        let n = (cells as usize).clamp(8, 512) & !1;
+        #[cfg(target_arch = "wasm32")]
+        let max_cells = 128usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_cells = 256usize;
+        let n = (cells as usize).clamp(8, max_cells) & !1;
         let mf = clamp_finite(m as f64, -10.0, 10.0, 0.1);
         let th = clamp_finite(theta as f64, -PI, PI, 0.0);
         let qf = clamp_finite(q as f64, -10.0, 10.0, 0.2);
@@ -786,7 +948,11 @@ impl QuantumSpacetimeUniverse {
     /// Avanza y devuelve [campo medio dentro, carga inducida junto a +q y −q, residuo de Gauss,
     /// energía del campo].
     pub fn string_breaking_step(&mut self, steps: u32) -> *const f64 {
-        let steps = steps.min(200_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = 10_000u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 200_000u32;
+        let steps = steps.min(max_steps);
         if let Some(r) = self.pairs.ring.as_mut() {
             for _ in 0..steps {
                 r.step();
@@ -887,12 +1053,16 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let e = eig(a, 3);
+        if e.values.len() < 3 || e.vectors.len() < 3 {
+            return 0.0;
+        }
         let lam: Vec<f64> = e.values.iter().map(|l| l.re).collect();
-        let vecs = e.vectors.clone();
+        let vecs = e.vectors;
         let lmax = lam.iter().fold(0.0f64, |m, l| m.max(l.abs())).max(1e-6);
         let ge = (g_e as f64).abs();
         let lw = Lazy::new(clamp_finite(m as f64, -10.0, 10.0, 0.1), clamp_finite(theta as f64, -PI, PI, 0.0));
         let l = (modes as usize).clamp(8, 4096);
+        let eik_tab = phase_table_1d(l);
         // mar: banda negativa ⊗ cada color de la base estándar
         let base = sea_1d(&lw, l);
         let mut sea: Vec<[[C64; 3]; 2]> = Vec::with_capacity(3 * l);
@@ -904,7 +1074,11 @@ impl QuantumSpacetimeUniverse {
                 sea.push(v);
             }
         }
-        let t2 = ((3.0 / (ge * lmax)).round() as u32).min(200_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_t2 = 20_000u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_t2 = 200_000u32;
+        let t2 = ((3.0 / (ge * lmax)).round() as u32).min(max_t2);
         let t1 = ((1.5 / (ge * lmax)).round() as u32).min(t2.saturating_sub(1));
         if t2 <= t1 {
             return 0.0;
@@ -917,7 +1091,10 @@ impl QuantumSpacetimeUniverse {
                 let k = 2.0 * PI * (idx / 3) as f64 / l as f64;
                 for i in 0..3 {
                     let ev = &vecs[i];
-                    let proj = [ev[0].conj() * v[0][0] + ev[1].conj() * v[0][1] + ev[2].conj() * v[0][2], ev[0].conj() * v[1][0] + ev[1].conj() * v[1][1] + ev[2].conj() * v[1][2]];
+                    let proj = [
+                        ev[0].conj() * v[0][0] + ev[1].conj() * v[0][1] + ev[2].conj() * v[0][2],
+                        ev[0].conj() * v[1][0] + ev[1].conj() * v[1][1] + ev[2].conj() * v[1][2],
+                    ];
                     s += occupation(&lw, &proj, k + lam[i] * th);
                 }
             }
@@ -927,13 +1104,12 @@ impl QuantumSpacetimeUniverse {
         let mut th = 0.0f64;
         for t in 0..t2 {
             let mut thv = [0.0f64; 8];
-            for c in 0..8 {
-                thv[c] = th * nv[c];
+            for (dst, &src) in thv.iter_mut().zip(&nv) {
+                *dst = th * src;
             }
             let u = alg.exp_minus_i(&thv);
             for (idx, v) in sea.iter_mut().enumerate() {
-                let k = 2.0 * PI * (idx / 3) as f64 / l as f64;
-                // B: Π_b + Π_b̄ ⊗ e^{ik}·U†
+                // B: Π_b + Π_b̄ ⊗ e^{ik}·U† (tabla de fases e^{ik} precalculada fuera del bucle)
                 let mut bbar = [[cx(0.0, 0.0); 3]; 2];
                 for c in 0..3 {
                     let pb = lw.b[0].conj() * v[0][c] + lw.b[1].conj() * v[1][c];
@@ -941,7 +1117,7 @@ impl QuantumSpacetimeUniverse {
                         bbar[s][c] = v[s][c] - lw.b[s] * pb;
                     }
                 }
-                let eik = C64::from_polar(1.0, k);
+                let eik = eik_tab[idx / 3];
                 let mut phi = [[cx(0.0, 0.0); 3]; 2];
                 for s in 0..2 {
                     let hop = u.apply_dag(&bbar[s]);
@@ -1013,9 +1189,14 @@ impl QuantumSpacetimeUniverse {
         let l = (modes as usize).clamp(32, 2048);
         let lw = Lazy::new(mf, th);
         let mut sea = sea_1d(&lw, l);
+        let eik_tab = phase_table_1d(l);
         let w_lat = 2.0 * (0.5 * om).sin();
         let a0 = amp_e / w_lat;
-        let t_total = (steps as usize).clamp(120, 200_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = 20_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 200_000usize;
+        let t_total = (steps as usize).clamp(120, max_steps);
         let t_ramp = (t_total / 3).max(40);
         // Ajuste por mínimos cuadrados de J(t) = c0 + ac·cos(ω t_mid) + as·sin(ω t_mid) tras la rampa
         let mut m_mat = [[0.0f64; 3]; 3];
@@ -1039,11 +1220,13 @@ impl QuantumSpacetimeUniverse {
             } else {
                 1.0
             };
-            let a_t = -a0 * s_env * (om * t as f64).sin();
+            let (s_om, c_om) = (om * t as f64).sin_cos();
+            let a_t = -a0 * s_env * s_om;
+            let (sq, cq) = (-qf * a_t).sin_cos();
+            let e_mqa = cx(cq, sq);
             let mut j_sum = 0.0;
-            for (j, v) in sea.iter_mut().enumerate() {
-                let k = 2.0 * PI * j as f64 / l as f64;
-                let (r, lf) = lw.step(v, k - qf * a_t);
+            for (v, &eik) in sea.iter_mut().zip(&eik_tab) {
+                let (r, lf) = lw.step_phase(v, eik * e_mqa);
                 j_sum += r - lf;
             }
             let j_ind = qf * j_sum / l as f64;
@@ -1055,8 +1238,7 @@ impl QuantumSpacetimeUniverse {
             }
             if t >= t_ramp {
                 // La corriente j(t) de Lazy::step usa A(t) = −a0·sin(ωt), en fase con t entero
-                let tm = t as f64;
-                let b = [1.0, (om * tm).cos(), (om * tm).sin()];
+                let b = [1.0, c_om, s_om];
                 for r in 0..3 {
                     rhs[r] += b[r] * j_ind;
                     for c in 0..3 {
@@ -1065,39 +1247,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        // Resolvemos 3 × 3 (eliminación gaussiana simple)
-        let mut aug = [[0.0f64; 4]; 3];
-        for r in 0..3 {
-            for c in 0..3 {
-                aug[r][c] = m_mat[r][c];
-            }
-            aug[r][3] = rhs[r];
-        }
-        for p in 0..3 {
-            let mut piv = p;
-            for r in (p + 1)..3 {
-                if aug[r][p].abs() > aug[piv][p].abs() {
-                    piv = r;
-                }
-            }
-            aug.swap(p, piv);
-            let d = aug[p][p].abs().max(1e-30);
-            let sgn = if aug[p][p] >= 0.0 { 1.0 } else { -1.0 };
-            for r in (p + 1)..3 {
-                let f = aug[r][p] / (sgn * d);
-                for c in p..4 {
-                    aug[r][c] -= f * aug[p][c];
-                }
-            }
-        }
-        let mut sol = [0.0f64; 3];
-        for r in (0..3).rev() {
-            let mut s = aug[r][3];
-            for c in (r + 1)..3 {
-                s -= aug[r][c] * sol[c];
-            }
-            sol[r] = if aug[r][r].abs() > 1e-15 { s / aug[r][r] } else { 0.0 };
-        }
+        let sol = solve3(m_mat, rhs);
         let ac = sol[1];
         let as_ = sol[2];
         let chi_re = -as_ / (w_lat * amp_e);

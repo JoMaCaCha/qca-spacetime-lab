@@ -18,12 +18,23 @@ pub struct AutoCorr {
     pub c: Vec<Complex<f64>>,
     pub count: usize,
     pub spec: Vec<f32>,
+    pub spec_f64: Vec<f64>,
+    pub spec_count: usize,
     pub bins: usize,
 }
 
 impl AutoCorr {
     pub fn new() -> Self {
-        AutoCorr { active: false, psi0: Vec::new(), c: Vec::new(), count: 0, spec: Vec::new(), bins: 0 }
+        AutoCorr {
+            active: false,
+            psi0: Vec::new(),
+            c: Vec::new(),
+            count: 0,
+            spec: Vec::new(),
+            spec_f64: Vec::new(),
+            spec_count: 0,
+            bins: 0,
+        }
     }
 
     pub fn ensure_buf(&mut self) {
@@ -140,8 +151,11 @@ impl QuantumSpacetimeUniverse {
                 *v = rng.gauss() as f32;
             }
         } else {
-            let mut field = vec![0.0f32; 2 * n];
-            for v in field.iter_mut() {
+            let mut field = std::mem::take(&mut self.buffer_write);
+            if field.len() < 2 * n {
+                field.resize(2 * n, 0.0);
+            }
+            for v in field.iter_mut().take(2 * n) {
                 *v = rng.gauss() as f32;
             }
             let mut line = vec![0.0f32; 2 * self.w.max(self.h).max(self.d)];
@@ -152,17 +166,21 @@ impl QuantumSpacetimeUniverse {
             }
             let inv = 1.0 / (namp.max(1) as f32).sqrt();
             for i in 0..n {
+                let re = field[2 * i] * inv;
+                let im = field[2 * i + 1] * inv;
+                let b = i * stride;
                 for k in 0..namp {
-                    self.buffer_read[i * stride + 2 * k] = field[2 * i] * inv;
-                    self.buffer_read[i * stride + 2 * k + 1] = field[2 * i + 1] * inv;
+                    self.buffer_read[b + 2 * k] = re;
+                    self.buffer_read[b + 2 * k + 1] = im;
                 }
             }
+            field[..2 * n].fill(0.0);
+            self.buffer_write = field;
         }
         for i in 0..n {
             if self.has_walls && self.wall[i] != 0 {
-                for k in 0..stride {
-                    self.buffer_read[i * stride + k] = 0.0;
-                }
+                let b = i * stride;
+                self.buffer_read[b..b + stride].fill(0.0);
             }
         }
         let norm: f64 = self.buffer_read[..n * stride].iter().map(|v| (*v as f64).powi(2)).sum();
@@ -172,6 +190,8 @@ impl QuantumSpacetimeUniverse {
         }
         self.autocorr.psi0 = self.buffer_read[..n * stride].to_vec();
         self.autocorr.count = 0;
+        self.autocorr.spec_count = 0;
+        self.autocorr.bins = 0;
         self.autocorr.active = true;
         self.autocorr_record();
     }
@@ -187,6 +207,8 @@ impl QuantumSpacetimeUniverse {
         let s = if norm > 0.0 { (1.0 / norm).sqrt() as f32 } else { 0.0 };
         self.autocorr.psi0 = self.buffer_read[..n].iter().map(|v| v * s).collect();
         self.autocorr.count = 0;
+        self.autocorr.spec_count = 0;
+        self.autocorr.bins = 0;
         self.autocorr.active = true;
         self.autocorr_record();
     }
@@ -249,12 +271,16 @@ impl QuantumSpacetimeUniverse {
         self.sw_mirror();
         self.autocorr.psi0 = self.buffer_read[..n * st].to_vec();
         self.autocorr.count = 0;
+        self.autocorr.spec_count = 0;
+        self.autocorr.bins = 0;
         self.autocorr.active = true;
         self.autocorr_record();
     }
 
     pub fn stop_autocorrelation(&mut self) {
         self.autocorr.active = false;
+        self.autocorr.psi0.clear();
+        self.autocorr.psi0.shrink_to_fit();
     }
 
     pub fn autocorrelation_length(&self) -> u32 {
@@ -263,23 +289,38 @@ impl QuantumSpacetimeUniverse {
 
     /// S(ω) = |Σ_t c(t)·Hann(t)·e^{iωt}|² con relleno de ceros ×4; devuelve el número de bins.
     /// Los pares [ω, S(ω)] quedan en `autocorrelation_spectrum_ptr`, con ω ∈ [−π, π) creciente.
+    /// El resultado se cachea por `spec_count` para evitar recomputar la FFT en consultas repetidas.
     pub fn autocorrelation_spectrum(&mut self) -> u32 {
         let nt = self.autocorr.count;
         if nt < 4 {
             return 0;
         }
         let l = 4 * nt;
+        if self.autocorr.spec_count == nt && self.autocorr.bins == l && self.autocorr.spec_f64.len() == l {
+            return l as u32;
+        }
         let mut buf = vec![Complex::new(0.0f64, 0.0); l];
-        for t in 0..nt {
+        for (t, dst) in buf.iter_mut().enumerate().take(nt) {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
-            buf[t] = self.autocorr.c[t] * wv;
+            *dst = self.autocorr.c[t] * wv;
         }
         let mut planner = FftPlanner::<f64>::new();
         // e^{+iωt}: la transformada inversa sin normalizar
         planner.plan_fft_inverse(l).process(&mut buf);
-        self.autocorr.spec.clear();
+        self.autocorr.spec_f64.resize(l, 0.0);
+        let mut smax = 0.0f64;
+        for (j, dst) in self.autocorr.spec_f64.iter_mut().enumerate().take(l) {
+            let src = (j + l / 2) % l;
+            let p = buf[src].norm_sqr();
+            *dst = p;
+            if p.is_finite() {
+                smax = smax.max(p);
+            }
+        }
+        // Evitar desbordamiento a +Inf en f32 cuando S(ω) es muy grande
+        let scale_f32 = if smax > 1.0e30 { 1.0e30 / smax } else { 1.0 };
         self.autocorr.spec.resize(2 * l, 0.0);
-        for j in 0..l {
+        for (j, &p) in self.autocorr.spec_f64.iter().enumerate().take(l) {
             // orden creciente en ω ∈ [−π, π)
             let src = (j + l / 2) % l;
             let mut om = 2.0 * PI * src as f64 / l as f64;
@@ -287,15 +328,16 @@ impl QuantumSpacetimeUniverse {
                 om -= 2.0 * PI;
             }
             self.autocorr.spec[2 * j] = om as f32;
-            self.autocorr.spec[2 * j + 1] = buf[src].norm_sqr() as f32;
+            self.autocorr.spec[2 * j + 1] = (p * scale_f32) as f32;
         }
         self.autocorr.bins = l;
+        self.autocorr.spec_count = nt;
         l as u32
     }
 
     /// Peso espectral en [lo, hi]: A(ω) = Σ_{|t|≤T} w(t)·c(t)·e^{iωt} con c(−t) = c(t)* y una ventana
-    /// de Hann simétrica (w(0) = 1), integrado en [lo, hi] y dividido entre ∫A dω (= 2π·c(0)): la
-    /// fracción de ⟨ψ₀|ψ₀⟩ en los estados con cuasi-energía en el intervalo.
+    /// de Hann simétrica (w(0) = 1), integrado analíticamente en [lo, hi] en O(nt) y dividido entre
+    /// ∫A dω (= 2π·c(0)): la fracción de ⟨ψ₀|ψ₀⟩ en los estados con cuasi-energía en el intervalo.
     pub fn autocorrelation_weight(&self, lo: f32, hi: f32) -> f64 {
         let nt = self.autocorr.count;
         if nt < 4 || nt > self.autocorr.c.len() || !(lo.is_finite() && hi.is_finite()) {
@@ -308,20 +350,13 @@ impl QuantumSpacetimeUniverse {
         }
         let c = &self.autocorr.c[..nt];
         let tmax = (nt - 1) as f64;
-        let w = |t: usize| 0.5 * (1.0 + (PI * t as f64 / (tmax + 1.0)).cos());
-        let a = |om: f64| -> f64 {
-            let mut s = c[0].re;
-            for t in 1..nt {
-                let e = Complex::from_polar(1.0, om * t as f64);
-                s += 2.0 * w(t) * (c[t] * e).re;
-            }
-            s
-        };
-        let steps = ((hi - lo) / (PI / (8.0 * nt as f64))).ceil().clamp(16.0, 200_000.0) as usize;
-        let dw = (hi - lo) / steps as f64;
-        let mut acc = 0.0;
-        for j in 0..steps {
-            acc += a(lo + (j as f64 + 0.5) * dw) * dw;
+        // ∫_{lo}^{hi} 2·w(t)·Re[c(t)·e^{iωt}] dω = 2·(w(t)/t)·Im[c(t)·(e^{i·hi·t} − e^{i·lo·t})]
+        let mut acc = c[0].re * (hi - lo);
+        for (t, &ct) in c.iter().enumerate().skip(1) {
+            let tf = t as f64;
+            let wt = 0.5 * (1.0 + (PI * tf / (tmax + 1.0)).cos());
+            let d_e = Complex::from_polar(1.0, hi * tf) - Complex::from_polar(1.0, lo * tf);
+            acc += 2.0 * (wt / tf) * (ct * d_e).im;
         }
         acc / (2.0 * PI * c[0].re.max(1e-300))
     }
@@ -334,16 +369,23 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let nb = self.autocorrelation_spectrum() as usize;
-        let sp = &self.autocorr.spec;
+        if nb == 0 || self.autocorr.spec_f64.len() < nb {
+            return 0.0;
+        }
+        let (lo64, hi64) = (lo as f64, hi as f64);
         let (mut a, mut t) = (0.0f64, 0.0f64);
-        for j in 0..nb {
-            let (om, s) = (sp[2 * j], sp[2 * j + 1] as f64);
+        for (j, &s) in self.autocorr.spec_f64.iter().enumerate().take(nb) {
+            let src = (j + nb / 2) % nb;
+            let mut om = 2.0 * PI * src as f64 / nb as f64;
+            if om >= PI {
+                om -= 2.0 * PI;
+            }
             t += s;
-            if om >= lo && om <= hi {
+            if om >= lo64 && om <= hi64 {
                 a += s;
             }
         }
-        if t > 0.0 {
+        if t > 0.0 && t.is_finite() {
             a / t
         } else {
             0.0
@@ -358,16 +400,16 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let c = &self.autocorr.c[..nt];
-        let (mut ts, mut ph) = (Vec::with_capacity(nt), Vec::with_capacity(nt));
-        let mut acc = 0.0;
-        for t in 0..nt {
-            if t > 0 {
-                acc += crate::util::wrap_angle(c[t].arg() - c[t - 1].arg());
-            }
-            ts.push(t as f64);
-            ph.push(acc);
+        let n = nt as f64;
+        let mx = 0.5 * (n - 1.0);
+        let sxx = n * (n * n - 1.0) / 12.0;
+        let mut acc = 0.0f64;
+        let mut sxy = 0.0f64;
+        for t in 1..nt {
+            acc += crate::util::wrap_angle(c[t].arg() - c[t - 1].arg());
+            sxy += (t as f64 - mx) * acc;
         }
-        -crate::util::fit_linear(&ts, &ph).1
+        -(sxy / sxx)
     }
 
     pub fn autocorrelation_spectrum_ptr(&self) -> *const f32 {

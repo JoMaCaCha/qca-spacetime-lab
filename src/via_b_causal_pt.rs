@@ -6,9 +6,9 @@
 
 use crate::research_io::{block_bootstrap_mean_err, integrated_autocorr_time, lin_fit_r2, susceptibility_cv_binder};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::research_io::{read_research_file, write_research_file};
+use crate::research_io::{format_json_f64, read_research_file, write_research_file};
 use crate::rng::SplitMix64;
-use crate::util::mm_dim_2d;
+use crate::util::{clamp_finite, mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
 use wasm_bindgen::prelude::*;
 
@@ -151,6 +151,65 @@ fn eval_2order_fast_scratch(
     (s_bd, log_det_half, n_rel)
 }
 
+/// Precalcula las máscaras de adyacencia no dirigida de enlaces causales (N₁) para un 2-orden fijo `perm`,
+/// permitiendo giros locales de espines de Ising en O(deg) con `ΔE = 2 · s_i · Σ_{j ~ i} s_j`.
+fn build_link_adj(perm: &[usize]) -> [u128; 128] {
+    let n = perm.len();
+    let mut fut = [0u128; 128];
+    let mut past = [0u128; 128];
+    for i in 0..n {
+        let pi = perm[i];
+        let mut fi = 0u128;
+        for (j, &pj) in perm.iter().enumerate().skip(i + 1) {
+            if pi < pj {
+                fi |= 1u128 << j;
+                past[j] |= 1u128 << i;
+            }
+        }
+        fut[i] = fi;
+    }
+    let mut adj = [0u128; 128];
+    for i in 0..n {
+        let mut mask = fut[i];
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if (fut[i] & past[j]) == 0 {
+                adj[i] |= 1u128 << j;
+                adj[j] |= 1u128 << i;
+            }
+        }
+    }
+    adj
+}
+
+/// Realiza `n / 2` intentos de giro de espines de Ising a orden causal fijo en O(deg) por giro.
+fn ising_spin_sweep_fixed_order(perm: &[usize], spins: &mut [i8], m_cur: &mut f64, j_ising: f64, rng: &mut SplitMix64) {
+    let n = perm.len();
+    if n == 0 {
+        return;
+    }
+    let adj = build_link_adj(perm);
+    for _ in 0..(n / 2) {
+        let idx = (rng.next_u64() as usize) % n;
+        let si = spins[idx] as i64;
+        let mut nb_sum = 0i64;
+        let mut mask = adj[idx];
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            nb_sum += spins[j] as i64;
+        }
+        // E = −Σ_{links} s_i s_j  ⇒  al invertir s_idx → −s_idx, ΔE = +2 · s_idx · Σ_{j ~ idx} s_j
+        let delta_e = (2 * si * nb_sum) as f64;
+        let dw = -j_ising * delta_e;
+        if dw >= 0.0 || rng.next_f64() < dw.exp() {
+            spins[idx] = -spins[idx];
+            *m_cur += delta_e;
+        }
+    }
+}
+
 /// Evalúa S_BD, número de relaciones y energía de Ising sobre enlaces causales (N₁) para el control
 /// de materia clásica de Ising (benchmark estilo Glaser–Surya).
 fn eval_2order_with_ising(perm: &[usize], spins: &[i8]) -> (f64, f64, usize) {
@@ -237,7 +296,22 @@ pub fn run_parallel_tempering_2d(
     seed: u64,
 ) -> PtRunResult {
     let n = n_elem.clamp(12, 96);
-    assert!(!betas.is_empty(), "run_parallel_tempering_2d requiere al menos una temperatura β");
+    let betas: Vec<f64> = betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+    if betas.is_empty() {
+        return PtRunResult {
+            n_elem: n,
+            matter_mode,
+            swap_acceptance: 0.0,
+            min_pair_swap: 0.0,
+            beta_c_est: 0.0,
+            chi_peak: 0.0,
+            beta_c_main: 0.0,
+            chi_peak_main: 0.0,
+            binder_min_main: 0.0,
+            beta_zero_idx: 0,
+            replicas: Vec::new(),
+        };
+    }
     let m_rep = betas.len();
     let therm = sweeps / 3;
     let m_scalar = 0.8f64;
@@ -313,19 +387,9 @@ pub fn run_parallel_tempering_2d(
                     perms[r].swap(a, b);
                 }
             }
-            // Si hay espines de Ising, hacemos además un barrido de giro de espines a orden fijo
+            // Si hay espines de Ising, hacemos además un barrido O(deg) de giro de espines a orden fijo
             if is_ising {
-                for _ in 0..(n / 2) {
-                    let idx = (rng.next_u64() as usize) % n;
-                    spins[r][idx] = -spins[r][idx];
-                    let (_, mn, _) = eval_2order_with_ising(&perms[r], &spins[r]);
-                    let dw = -j_ising * (mn - m_cur[r]);
-                    if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                        m_cur[r] = mn;
-                    } else {
-                        spins[r][idx] = -spins[r][idx];
-                    }
-                }
+                ising_spin_sweep_fixed_order(&perms[r], &mut spins[r], &mut m_cur[r], j_ising, &mut rng);
             }
         }
 
@@ -486,18 +550,16 @@ fn sanitize_ckpt_tag(tag: &str) -> Option<&str> {
     }
 }
 
+/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
+/// incluyendo metadatos (`n_elem`, `matter_mode`), `rng_seed` y la escalera adaptada `betas`.
 #[cfg(not(target_arch = "wasm32"))]
-fn json_f64(v: f64) -> f64 {
-    if v.is_finite() { v } else { 0.0 }
-}
-
-/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo).
-#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn save_pt_checkpoint(
     tag: &str,
     n_elem: usize,
     matter_mode: i32,
     sweeps: usize,
+    rng_seed: u64,
     betas: &[f64],
     perms: &[Vec<usize>],
     spins: &[Vec<i8>],
@@ -509,21 +571,24 @@ fn save_pt_checkpoint(
     };
     let mut s = String::new();
     s.push_str("{\n");
-    s.push_str(&format!("  \"n_elem\": {},\n  \"matter_mode\": {},\n  \"sweeps\": {},\n", n_elem, matter_mode, sweeps));
     s.push_str(&format!(
-        "  \"swap_acc\": {:.6},\n  \"min_pair_swap\": {:.6},\n  \"beta_c_main\": {:.6},\n  \"chi_peak_main\": {:.6},\n  \"binder_min_main\": {:.6},\n",
-        json_f64(res.swap_acceptance),
-        json_f64(res.min_pair_swap),
-        json_f64(res.beta_c_main),
-        json_f64(res.chi_peak_main),
-        json_f64(res.binder_min_main)
+        "  \"n_elem\": {},\n  \"matter_mode\": {},\n  \"sweeps\": {},\n  \"rng_seed\": {},\n",
+        n_elem, matter_mode, sweeps, rng_seed
+    ));
+    s.push_str(&format!(
+        "  \"swap_acc\": {},\n  \"min_pair_swap\": {},\n  \"beta_c_main\": {},\n  \"chi_peak_main\": {},\n  \"binder_min_main\": {},\n",
+        format_json_f64(res.swap_acceptance, 6),
+        format_json_f64(res.min_pair_swap, 6),
+        format_json_f64(res.beta_c_main, 6),
+        format_json_f64(res.chi_peak_main, 6),
+        format_json_f64(res.binder_min_main, 6)
     ));
     s.push_str("  \"betas\": [");
-    for (i, b) in betas.iter().enumerate() {
+    for (i, &b) in betas.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format!("{:.6}", json_f64(*b)));
+        s.push_str(&format_json_f64(b, 8));
     }
     s.push_str("],\n  \"perms\": [\n");
     for (r, p) in perms.iter().enumerate() {
@@ -553,48 +618,228 @@ fn save_pt_checkpoint(
     }
 }
 
-/// Intenta cargar las permutaciones y espines iniciales desde un checkpoint existente (solo nativo),
-/// validando estrictamente que cada permutación sea una biyección de `0..n_elem` y cada espín sea `±1`.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_pt_checkpoint_states(tag: &str, n_elem: usize, m_rep: usize) -> Option<(Vec<Vec<usize>>, Vec<Vec<i8>>)> {
+struct LoadedPtCheckpoint {
+    betas: Vec<f64>,
+    perms: Vec<Vec<usize>>,
+    spins: Vec<Vec<i8>>,
+    rng_seed: Option<u64>,
+}
+
+/// Intenta cargar estado completo (`betas`, `perms`, `spins`, `rng_seed`) desde un checkpoint existente
+/// (solo nativo), validando estrictamente metadatos (`n_elem`, `matter_mode`), sintaxis JSON sin
+/// caracteres espurios, biyección de `0..n_elem` en `perms` y valores `±1` en `spins`.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pt_checkpoint_states(
+    tag: &str,
+    n_elem: usize,
+    matter_mode: i32,
+    m_rep: usize,
+) -> Option<LoadedPtCheckpoint> {
     let clean_tag = sanitize_ckpt_tag(tag)?;
     let txt = read_research_file(&format!("checkpoints/{}.json", clean_tag))?;
-    let parse_matrix = |key: &str| -> Option<Vec<Vec<i64>>> {
+
+    let after_key_colon = |key: &str| -> Option<&str> {
         let pos = txt.find(key)?;
-        let rest = &txt[pos..];
-        let start = rest.find('[')?;
+        let rest = txt[pos + key.len()..].trim_start();
+        let rest = rest.strip_prefix(':')?;
+        Some(rest.trim_start())
+    };
+    let parse_i64_field = |key: &str| -> Option<i64> {
+        let rest = after_key_colon(key)?;
+        let mut end = 0usize;
+        for (idx, b) in rest.bytes().enumerate() {
+            if (idx == 0 && b == b'-') || b.is_ascii_digit() {
+                end = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        let next = rest.as_bytes().get(end).copied();
+        if !matches!(next, None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')) {
+            return None;
+        }
+        rest[..end].parse::<i64>().ok()
+    };
+    let parse_u64_field = |key: &str| -> Option<u64> {
+        let rest = after_key_colon(key)?;
+        let mut end = 0usize;
+        for (idx, b) in rest.bytes().enumerate() {
+            if b.is_ascii_digit() {
+                end = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        let next = rest.as_bytes().get(end).copied();
+        if !matches!(next, None | Some(b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')) {
+            return None;
+        }
+        rest[..end].parse::<u64>().ok()
+    };
+
+    // Validar metadatos de compatibilidad
+    if parse_i64_field("\"n_elem\"")? != n_elem as i64 {
+        return None;
+    }
+    if parse_i64_field("\"matter_mode\"")? != matter_mode as i64 {
+        return None;
+    }
+    let rng_seed = if txt.contains("\"rng_seed\"") {
+        Some(parse_u64_field("\"rng_seed\"")?)
+    } else {
+        None
+    };
+
+    // Parseo estricto de array 1D de f64 ("betas")
+    let parse_f64_array = |key: &str| -> Option<Vec<f64>> {
+        let rest = after_key_colon(key)?;
+        let rest = rest.strip_prefix('[')?;
+        let mut vals = Vec::new();
+        let mut tok = String::new();
+        let mut saw_ws_after_tok = false;
+        let mut closed = false;
+        for ch in rest.chars() {
+            match ch {
+                ']' => {
+                    if !tok.is_empty() {
+                        let v = tok.parse::<f64>().ok()?;
+                        if !v.is_finite() {
+                            return None;
+                        }
+                        vals.push(v);
+                    }
+                    closed = true;
+                    break;
+                }
+                ',' => {
+                    if tok.is_empty() {
+                        return None;
+                    }
+                    let v = tok.parse::<f64>().ok()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    vals.push(v);
+                    tok.clear();
+                    saw_ws_after_tok = false;
+                }
+                ' ' | '\n' | '\r' | '\t' => {
+                    if !tok.is_empty() {
+                        saw_ws_after_tok = true;
+                    }
+                }
+                '-' | '+' | '.' | 'e' | 'E' | '0'..='9' => {
+                    if saw_ws_after_tok {
+                        return None;
+                    }
+                    tok.push(ch);
+                }
+                _ => return None,
+            }
+        }
+        if !closed {
+            return None;
+        }
+        Some(vals)
+    };
+
+    // Parseo estricto de matriz JSON 2D de enteros: rechaza cualquier carácter no permitido
+    let parse_matrix = |key: &str| -> Option<Vec<Vec<i64>>> {
+        let rest = after_key_colon(key)?;
+        if !rest.starts_with('[') {
+            return None;
+        }
         let mut depth = 0i32;
         let mut rows = Vec::new();
         let mut cur = Vec::new();
         let mut num = String::new();
-        for ch in rest[start..].chars() {
+        let mut saw_ws_after_num = false;
+        let mut expect_elem = false;
+        let mut closed = false;
+        for ch in rest.chars() {
             match ch {
-                '[' => depth += 1,
-                ']' => {
-                    if !num.is_empty() {
-                        cur.push(num.parse::<i64>().ok()?);
-                        num.clear();
-                    }
-                    if depth == 2 {
-                        rows.push(std::mem::take(&mut cur));
-                    }
-                    depth -= 1;
+                '[' => {
                     if depth == 0 {
+                        depth = 1;
+                    } else if depth == 1 && num.is_empty() {
+                        depth = 2;
+                        expect_elem = false;
+                    } else {
+                        return None;
+                    }
+                }
+                ']' => {
+                    if depth == 2 {
+                        if !num.is_empty() {
+                            cur.push(num.parse::<i64>().ok()?);
+                            num.clear();
+                        } else if expect_elem {
+                            return None;
+                        }
+                        saw_ws_after_num = false;
+                        expect_elem = false;
+                        rows.push(std::mem::take(&mut cur));
+                        depth = 1;
+                    } else if depth == 1 {
+                        if expect_elem {
+                            return None;
+                        }
+                        depth = 0;
+                        closed = true;
                         break;
+                    } else {
+                        return None;
                     }
                 }
                 ',' => {
-                    if !num.is_empty() {
+                    if depth == 2 {
+                        if num.is_empty() {
+                            return None;
+                        }
                         cur.push(num.parse::<i64>().ok()?);
                         num.clear();
+                        saw_ws_after_num = false;
+                        expect_elem = true;
+                    } else if depth == 1 {
+                        if rows.is_empty() || expect_elem {
+                            return None;
+                        }
+                        expect_elem = true;
+                    } else {
+                        return None;
                     }
                 }
-                '-' | '0'..='9' if depth == 2 => num.push(ch),
-                _ => {}
+                ' ' | '\n' | '\r' | '\t' => {
+                    if !num.is_empty() {
+                        saw_ws_after_num = true;
+                    }
+                }
+                '-' if depth == 2 && num.is_empty() && !saw_ws_after_num => {
+                    num.push(ch);
+                }
+                '0'..='9' if depth == 2 && !saw_ws_after_num => {
+                    num.push(ch);
+                }
+                _ => return None,
             }
+        }
+        if !closed || depth != 0 {
+            return None;
         }
         Some(rows)
     };
+
+    let betas = parse_f64_array("\"betas\"")?;
+    if betas.len() != m_rep {
+        return None;
+    }
     let p_rows = parse_matrix("\"perms\"")?;
     let s_rows = parse_matrix("\"spins\"")?;
     if p_rows.len() != m_rep || s_rows.len() != m_rep {
@@ -630,11 +875,17 @@ fn load_pt_checkpoint_states(tag: &str, n_elem: usize, m_rep: usize) -> Option<(
         perms.push(perm_row);
         spins.push(spin_row);
     }
-    Some((perms, spins))
+    Some(LoadedPtCheckpoint {
+        betas,
+        perms,
+        spins,
+        rng_seed,
+    })
 }
 
 /// Fase 19 (Vía B): *Parallel Tempering* con escalera adaptativa de 20 réplicas (Katzgraber–Trebst)
-/// fijando β = 0 en `zero_idx` + *checkpoints* JSON reanudables en `datos_investigacion/checkpoints/`.
+/// fijando β = 0 en `zero_idx`. Determinista por defecto (guarda checkpoint si `ckpt_tag` es `Some`,
+/// pero NO reanuda automáticamente a menos que se invoque `run_parallel_tempering_adaptive_ex(..., true)`).
 pub fn run_parallel_tempering_adaptive(
     n_elem: usize,
     base_betas: &[f64],
@@ -644,11 +895,31 @@ pub fn run_parallel_tempering_adaptive(
     seed: u64,
     ckpt_tag: Option<&str>,
 ) -> PtRunResult {
+    run_parallel_tempering_adaptive_ex(n_elem, base_betas, zero_idx, sweeps, matter_mode, seed, ckpt_tag, false)
+}
+
+/// Versión extendida de `run_parallel_tempering_adaptive` con reanudación explícita (`resume: bool`)
+/// desde `datos_investigacion/checkpoints/<tag>.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_tempering_adaptive_ex(
+    n_elem: usize,
+    base_betas: &[f64],
+    zero_idx: usize,
+    sweeps: usize,
+    matter_mode: i32,
+    seed: u64,
+    ckpt_tag: Option<&str>,
+    resume: bool,
+) -> PtRunResult {
     let n = n_elem.clamp(12, 96);
-    assert!(base_betas.len() >= 2, "run_parallel_tempering_adaptive requiere al menos 2 réplicas β");
-    let m_rep = base_betas.len();
+    let sanitized_base: Vec<f64> = if base_betas.len() >= 2 {
+        base_betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect()
+    } else {
+        VIA_B_BETAS_20.to_vec()
+    };
+    let m_rep = sanitized_base.len();
     let zero_idx = zero_idx.min(m_rep - 1);
-    let mut betas = base_betas.to_vec();
+    let mut betas = sanitized_base;
     let m_scalar = 0.8f64;
     let nf = if matter_mode > 0 { matter_mode as f64 } else { 0.0 };
     let is_ising = matter_mode < 0;
@@ -657,14 +928,28 @@ pub fn run_parallel_tempering_adaptive(
     let mut sc = OrderEvalScratch::new(n, matter_mode > 0);
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 24) ^ ((matter_mode as u64).wrapping_mul(0x9E37_79B9)));
 
+    let mut resumed = false;
     let (mut perms, mut spins) = {
         #[cfg(not(target_arch = "wasm32"))]
-        let loaded = ckpt_tag.and_then(|tag| load_pt_checkpoint_states(tag, n, m_rep));
+        let loaded = if resume {
+            ckpt_tag.and_then(|tag| load_pt_checkpoint_states(tag, n, matter_mode, m_rep))
+        } else {
+            None
+        };
         #[cfg(target_arch = "wasm32")]
-        let loaded: Option<(Vec<Vec<usize>>, Vec<Vec<i8>>)> = None;
+        let loaded: Option<(Vec<f64>, Vec<Vec<usize>>, Vec<Vec<i8>>, Option<u64>)> = {
+            let _ = resume;
+            None
+        };
 
-        if let Some(st) = loaded {
-            st
+        #[cfg(not(target_arch = "wasm32"))]
+        let state_pair = if let Some(ck) = loaded {
+            betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+            if let Some(rs) = ck.rng_seed {
+                rng = SplitMix64::from_state(rs);
+            }
+            resumed = true;
+            (ck.perms, ck.spins)
         } else {
             let mut ps = Vec::with_capacity(m_rep);
             let mut ss = Vec::with_capacity(m_rep);
@@ -679,7 +964,25 @@ pub fn run_parallel_tempering_adaptive(
                 ss.push(sp);
             }
             (ps, ss)
-        }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let state_pair = {
+            let _ = loaded;
+            let mut ps = Vec::with_capacity(m_rep);
+            let mut ss = Vec::with_capacity(m_rep);
+            for _ in 0..m_rep {
+                let mut p: Vec<usize> = (0..n).collect();
+                for i in (1..n).rev() {
+                    let j = (rng.next_u64() as usize) % (i + 1);
+                    p.swap(i, j);
+                }
+                let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+                ps.push(p);
+                ss.push(sp);
+            }
+            (ps, ss)
+        };
+        state_pair
     };
 
     let mut s_cur = vec![0.0; m_rep];
@@ -736,17 +1039,7 @@ pub fn run_parallel_tempering_adaptive(
                 }
             }
             if is_ising {
-                for _ in 0..(n / 2) {
-                    let idx = (rng.next_u64() as usize) % n;
-                    spins[r][idx] = -spins[r][idx];
-                    let (_, mn, _) = eval_2order_with_ising(&perms[r], &spins[r]);
-                    let dw = -j_ising * (mn - m_cur[r]);
-                    if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                        m_cur[r] = mn;
-                    } else {
-                        spins[r][idx] = -spins[r][idx];
-                    }
-                }
+                ising_spin_sweep_fixed_order(&perms[r], &mut spins[r], &mut m_cur[r], j_ising, rng);
             }
         }
         let mut r = sw % 2;
@@ -765,16 +1058,38 @@ pub fn run_parallel_tempering_adaptive(
         }
     };
 
-    // Fase 1: calentamiento y ajuste adaptativo de la escalera β
-    let warmup = (sweeps / 5).clamp(40, 220);
-    let mut w_tries = vec![0usize; m_rep - 1];
-    let mut w_accs = vec![0usize; m_rep - 1];
-    for sw in 0..warmup {
-        do_sweep(sw, &betas, &mut perms, &mut spins, &mut s_cur, &mut m_cur, &mut r_cur, &mut w_tries, &mut w_accs, &mut sc, &mut rng);
+    // Fase 1: calentamiento y ajuste adaptativo de la escalera β (2 rondas iterativas cuando N ≥ 48
+    // para aliviar el cuello de botella de intercambio; si se reanuda desde checkpoint, se conservan los β).
+    if !resumed {
+        let adapt_rounds = if n >= 48 { 2usize } else { 1usize };
+        let warmup = if adapt_rounds == 1 {
+            (sweeps / 5).clamp(40, 220)
+        } else {
+            (sweeps / 8).clamp(35, 160)
+        };
+        for _round in 0..adapt_rounds {
+            let mut w_tries = vec![0usize; m_rep - 1];
+            let mut w_accs = vec![0usize; m_rep - 1];
+            for sw in 0..warmup {
+                do_sweep(
+                    sw,
+                    &betas,
+                    &mut perms,
+                    &mut spins,
+                    &mut s_cur,
+                    &mut m_cur,
+                    &mut r_cur,
+                    &mut w_tries,
+                    &mut w_accs,
+                    &mut sc,
+                    &mut rng,
+                );
+            }
+            let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
+            adapt_beta_segment(&mut betas, &w_rates, 0, zero_idx);
+            adapt_beta_segment(&mut betas, &w_rates, zero_idx, m_rep - 1);
+        }
     }
-    let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
-    adapt_beta_segment(&mut betas, &w_rates, 0, zero_idx);
-    adapt_beta_segment(&mut betas, &w_rates, zero_idx, m_rep - 1);
 
     // Fase 2: producción con escalera adaptada (termalización corta + mediciones)
     let therm = (sweeps / 4).max(30);
@@ -859,7 +1174,7 @@ pub fn run_parallel_tempering_adaptive(
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(tag) = ckpt_tag {
-        save_pt_checkpoint(tag, n, matter_mode, sweeps, &betas, &perms, &spins, &res);
+        save_pt_checkpoint(tag, n, matter_mode, sweeps, rng.state(), &betas, &perms, &spins, &res);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ckpt_tag;
@@ -881,8 +1196,18 @@ pub struct FssModeFit {
 }
 
 /// Ejecuta la batería FSS completa con 20 réplicas adaptativas sobre los tamaños `sizes`
-/// (con paralelismo total en nativo y checkpoints reanudables opcionales) y extrae los ajustes FSS.
+/// (con paralelismo acotado en nativo y checkpoints deterministas por defecto) y extrae los ajustes FSS.
 pub fn run_via_b_fss_suite(sizes: &[usize], sweeps_per_size: &[usize], save_ckpt: bool) -> (Vec<PtRunResult>, Vec<FssModeFit>) {
+    run_via_b_fss_suite_ex(sizes, sweeps_per_size, save_ckpt, false)
+}
+
+/// Versión extendida de `run_via_b_fss_suite` con reanudación explícita (`resume: bool`).
+pub fn run_via_b_fss_suite_ex(
+    sizes: &[usize],
+    sweeps_per_size: &[usize],
+    save_ckpt: bool,
+    resume: bool,
+) -> (Vec<PtRunResult>, Vec<FssModeFit>) {
     let modes = [0i32, 1, 2, -1];
     let mut tasks = Vec::with_capacity(sizes.len() * modes.len());
     for (si, &n) in sizes.iter().enumerate() {
@@ -892,54 +1217,33 @@ pub fn run_via_b_fss_suite(sizes: &[usize], sweeps_per_size: &[usize], save_ckpt
             sweeps_per_size[si.min(sweeps_per_size.len() - 1)]
         };
         for &m in &modes {
-            tasks.push((n, m, sw));
+            tasks.push((tasks.len(), n, m, sw));
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let runs: Vec<PtRunResult> = {
-        let max_threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(tasks.len().max(1));
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let results: Vec<std::sync::Mutex<Option<PtRunResult>>> = (0..tasks.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|sc| {
-            for _ in 0..max_threads {
-                sc.spawn(|| loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= tasks.len() {
-                        break;
-                    }
-                    let (n, m, sw) = tasks[idx];
-                    let tag = if save_ckpt {
-                        Some(format!("via_b_N{}_m{}", n, if m < 0 { "ising".to_string() } else { m.to_string() }))
-                    } else {
-                        None
-                    };
-                    let res = run_parallel_tempering_adaptive(
-                        n,
-                        &VIA_B_BETAS_20,
-                        4,
-                        sw,
-                        m,
-                        0x19B0_2026 ^ (idx as u64 * 104729),
-                        tag.as_deref(),
-                    );
-                    *results[idx].lock().unwrap() = Some(res);
-                });
-            }
-        });
-        results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let runs: Vec<PtRunResult> = {
-        let _ = save_ckpt;
-        tasks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (n, m, sw))| {
-                run_parallel_tempering_adaptive(n, &VIA_B_BETAS_20, 4, sw, m, 0x19B0_2026 ^ (idx as u64 * 104729), None)
-            })
-            .collect()
-    };
+    let runs: Vec<PtRunResult> = par_map(&tasks, |&(idx, n, m, sw)| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let tag = if save_ckpt {
+            Some(format!("via_b_N{}_m{}", n, if m < 0 { "ising".to_string() } else { m.to_string() }))
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let tag: Option<String> = {
+            let _ = (save_ckpt, resume);
+            None
+        };
+        run_parallel_tempering_adaptive_ex(
+            n,
+            &VIA_B_BETAS_20,
+            4,
+            sw,
+            m,
+            0x19B0_2026 ^ (idx as u64 * 104729),
+            tag.as_deref(),
+            resume,
+        )
+    });
 
     let mut fits = Vec::with_capacity(modes.len());
     for &m in &modes {

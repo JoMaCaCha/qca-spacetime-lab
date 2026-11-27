@@ -5,7 +5,7 @@
   "v_b": 0.45,
   "v_geom_pred": 0.670820,
   "u1_dmrg_xxz_e": -0.368019,
-  "mpo6_exact_err": 5.539726e-10,
+  "mpo6_exact_err": 3.552714e-15,
   "c_eff_j0": 2.3929,
-  "c_eff_j15": 1.5476
+  "c_eff_j10": 1.5486
 }

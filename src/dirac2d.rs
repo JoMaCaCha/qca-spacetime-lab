@@ -24,13 +24,10 @@ pub fn c(re: f64, im: f64) -> C64 {
 }
 
 pub fn mat2_mul(a: &M2, b: &M2) -> M2 {
-    let mut r = [[c(0.0, 0.0); 2]; 2];
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
-        }
-    }
-    r
+    [
+        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
+    ]
 }
 
 /// Operador del paso de Dirac 2D en Fourier, U(k) = M(m)·T_y(k_y)·T_x(k_x).
@@ -232,6 +229,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        if self.has_walls {
+            self.absorb_walls();
+        }
         self.em.ph = ph;
         self.t = self.t.wrapping_add(1);
     }
@@ -276,8 +276,8 @@ impl QuantumSpacetimeUniverse {
             let e = amp * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp();
             let ph = C64::from_polar(e, (kx + ax) * dx + (ky + ay) * dy);
             let b = i * stride;
-            for comp in 0..2 {
-                let v = ph * spinor[comp];
+            for (comp, &sp) in spinor.iter().enumerate() {
+                let v = ph * sp;
                 let o = b + 2 * (comp * nco);
                 self.buffer_read[o] += v.re as f32;
                 self.buffer_read[o + 1] += v.im as f32;
@@ -306,8 +306,8 @@ impl QuantumSpacetimeUniverse {
     /// espinor ↑ puro con band = 0 (mezcla las dos bandas: Zitterbewegung). Escenario Dirac 2D.
     pub fn inject_dirac_packet(&mut self, x: f32, y: f32, sigma: f32, kx: f32, ky: f32, band: i32) {
         self.message.clear();
-        if self.scenario != 2 || self.dim != 2 {
-            self.set_message("inject_dirac_packet necesita el escenario Dirac en 2D.");
+        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active {
+            self.set_message("inject_dirac_packet necesita el escenario Dirac en 2D de un solo sabor.");
             return;
         }
         if !(x.is_finite() && y.is_finite() && sigma.is_finite() && kx.is_finite() && ky.is_finite()) || sigma <= 0.0 {

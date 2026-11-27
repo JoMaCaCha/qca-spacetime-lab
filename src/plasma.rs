@@ -5,9 +5,9 @@
 //! lentos (κ = 0,1) es estable: el fotón adquiere masa y el campo se expulsa (Meissner).
 //! Es una onda clásica de una partícula con mucha norma, no un mar de Dirac.
 
-use crate::fftn::FftN;
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, m4_apply};
+use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -45,50 +45,76 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let ns = self.sw.ns;
-        let nco = self.ncol;
+        let nco = self.ncol.max(1);
         let namp = ns * nco;
         let n = self.n;
-        let rho = rho.max(0.0) as f64;
-        let u0 = self.sw_band_spinor([0.0; 3], 1);
-        let k = 2.0 * PI * mode as f64 / self.w as f64;
-        let mut comps: Vec<Vec<Complex<f64>>> = vec![vec![cx(0.0, 0.0); n]; namp];
-        for i in 0..n {
-            let x = (i % self.w) as f64;
-            let amp = rho.sqrt() * (1.0 + modulation as f64 * (k * x).cos());
-            for s in 0..ns {
-                comps[s * nco][i] = u0[s] * amp;
-            }
+        let w = self.w;
+        if n == 0 || w == 0 {
+            return;
         }
-        if modulation != 0.0 {
-            let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
-            for c in comps.iter_mut() {
-                fft.forward(c);
+        let rho = clamp_finite(rho as f64, 0.0, 1e6, 0.0);
+        let modulation = clamp_finite(modulation as f64, -10.0, 10.0, 0.0);
+        let noise = clamp_finite(noise as f64, 0.0, 10.0, 0.0);
+        let amp0 = rho.sqrt();
+        let u0 = self.sw_band_spinor([0.0; 3], 1);
+        let kz0 = if self.dim == 3 { 0.0 } else { self.sw.kz };
+        // Proyección analítica exacta de los 3 únicos modos de Fourier no nulos (0, +k, −k)
+        // sin asignar ninguna malla FFT 3D.
+        let mut row_psi = vec![[cx(0.0, 0.0); 4]; w];
+        if modulation == 0.0 {
+            let mut v0 = [cx(0.0, 0.0); 4];
+            for s in 0..ns {
+                v0[s] = u0[s] * amp0;
             }
+            row_psi.fill(v0);
+        } else {
             let start = (self.t & 1) as usize;
-            for i in 0..n {
-                let (x, y, z) = self.coords(i);
-                let kv = [crate::fftn::wavenumber(x, self.w), crate::fftn::wavenumber(y, self.h), if self.dim == 3 { crate::fftn::wavenumber(z, self.d) } else { self.sw.kz }];
-                let p = self.sw_projector(start, kv, 1);
-                for a in 0..nco {
-                    let mut v = [cx(0.0, 0.0); 4];
+            let proj_at = |kx: f64| -> [Complex<f64>; 4] {
+                let p = self.sw_projector(start, [kx, 0.0, kz0], 1);
+                let mut v = [cx(0.0, 0.0); 4];
+                v[..ns].copy_from_slice(&u0[..ns]);
+                m4_apply(&p, &v)
+            };
+            let m_pos = (mode as usize) % w;
+            let m_neg = (w - m_pos) % w;
+            let p0 = proj_at(0.0);
+            if m_pos == 0 {
+                // mode ≡ 0 (mod W): cos(kx) ≡ 1
+                let scale = amp0 * (1.0 + modulation);
+                let mut v0 = [cx(0.0, 0.0); 4];
+                for s in 0..ns {
+                    v0[s] = p0[s] * scale;
+                }
+                row_psi.fill(v0);
+            } else if m_pos == m_neg {
+                // Modo de Nyquist (k = π): +k y −k coinciden en el mismo bin W/2
+                let p_nyq = proj_at(crate::fftn::wavenumber(m_pos, w));
+                for (x, slot) in row_psi.iter_mut().enumerate() {
+                    let sgn = if x.is_multiple_of(2) { 1.0 } else { -1.0 };
                     for s in 0..ns {
-                        v[s] = comps[s * nco + a][i];
+                        slot[s] = p0[s] * amp0 + p_nyq[s] * (amp0 * modulation * sgn);
                     }
-                    let r = m4_apply(&p, &v);
+                }
+            } else {
+                let pp = proj_at(crate::fftn::wavenumber(m_pos, w));
+                let pn = proj_at(crate::fftn::wavenumber(m_neg, w));
+                let k = 2.0 * PI * m_pos as f64 / w as f64;
+                let half_mod = 0.5 * amp0 * modulation;
+                for (x, slot) in row_psi.iter_mut().enumerate() {
+                    let ep = Complex::from_polar(half_mod, k * x as f64);
+                    let en = ep.conj();
                     for s in 0..ns {
-                        comps[s * nco + a][i] = r[s];
+                        slot[s] = p0[s] * amp0 + pp[s] * ep + pn[s] * en;
                     }
                 }
             }
-            for c in comps.iter_mut() {
-                fft.inverse(c);
-            }
         }
         let mut rng = SplitMix64::new(seed as u64 ^ 0xC0DE);
-        let sn = noise as f64 * rho.sqrt();
+        let sn = noise * amp0;
         for i in 0..n {
+            let x = i % w;
             for kk in 0..namp {
-                let v = comps[kk][i];
+                let v = if kk.is_multiple_of(nco) { row_psi[x][kk / nco] } else { cx(0.0, 0.0) };
                 let (nr, ni) = if sn > 0.0 { (sn * rng.gauss(), sn * rng.gauss()) } else { (0.0, 0.0) };
                 self.sw.psi[i * 2 * namp + 2 * kk] = v.re + nr;
                 self.sw.psi[i * 2 * namp + 2 * kk + 1] = v.im + ni;
@@ -179,24 +205,26 @@ impl QuantumSpacetimeUniverse {
         }
         let last = nt - 1;
         let mut best = (0.0f64, 1usize);
-        for j in 1..w {
-            let p = lines[last][j].norm_sqr();
+        for (j, z) in lines[last].iter().enumerate().take(w).skip(1) {
+            let p = z.norm_sqr();
             if p > best.0 {
                 best = (p, j);
             }
         }
         let j = best.1;
         let kx = crate::fftn::wavenumber(j, w);
+        let n_fft = nt.next_power_of_two().max(8192);
+        let inv_t = planner.plan_fft_inverse(n_fft);
+        let mut tbuf = vec![cx(0.0, 0.0); n_fft];
+        for (t, l) in lines.iter().enumerate() {
+            tbuf[t] = l[j];
+        }
+        inv_t.process(&mut tbuf);
         let mut bw = (0.0f64, 0.0f64);
-        let steps = 8192;
-        for s in 0..steps {
-            let om = -PI + 2.0 * PI * (s as f64 + 0.5) / steps as f64;
-            let mut acc = cx(0.0, 0.0);
-            for (t, l) in lines.iter().enumerate() {
-                acc += l[j] * Complex::from_polar(1.0, om * t as f64);
-            }
-            if acc.norm() > bw.0 {
-                bw = (acc.norm(), om);
+        for (s, z) in tbuf.iter().enumerate() {
+            let mag2 = z.norm_sqr();
+            if mag2 > bw.0 {
+                bw = (mag2, crate::fftn::wavenumber(s, n_fft));
             }
         }
         vec![kx.abs(), bw.1.abs(), self.lattice_photon_omega(kx as f32, 0.0, 0.0)]
@@ -209,23 +237,43 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let m = self.sw_omega([0.0; 3]);
+        if !m.is_finite() {
+            return f64::NAN;
+        }
         let f = |k: f64| m + self.sw_omega([k, 0.0, 0.0]) - self.lattice_photon_omega(k as f32, 0.0, 0.0);
         let mut prev = (1e-3, f(1e-3));
+        if prev.1.is_finite() && prev.1 == 0.0 {
+            return prev.0;
+        }
         let steps = 2000;
         for s in 1..=steps {
             let k = PI * s as f64 / steps as f64;
             let v = f(k);
-            if v.signum() != prev.1.signum() {
-                let (mut lo, mut hi) = (prev.0, k);
-                for _ in 0..60 {
-                    let mid = 0.5 * (lo + hi);
-                    if f(mid).signum() == f(lo).signum() {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
+            if v.is_finite() {
+                if v == 0.0 {
+                    return k;
                 }
-                return 0.5 * (lo + hi);
+                if prev.1.is_finite() && (v > 0.0) != (prev.1 > 0.0) {
+                    let (mut lo, mut hi) = (prev.0, k);
+                    let mut flo = prev.1;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        let fmid = f(mid);
+                        if !fmid.is_finite() {
+                            break;
+                        }
+                        if fmid == 0.0 {
+                            return mid;
+                        }
+                        if (fmid > 0.0) == (flo > 0.0) {
+                            lo = mid;
+                            flo = fmid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    return 0.5 * (lo + hi);
+                }
             }
             prev = (k, v);
         }

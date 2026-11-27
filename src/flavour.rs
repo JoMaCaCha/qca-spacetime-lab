@@ -18,6 +18,9 @@ pub struct Flavour {
     pub masses: Vec<f64>,
     /// U (nf × nf, fila mayor): columnas = estados de masa en la base de sabor.
     pub u: Vec<C64>,
+    /// Matrices de masa precalculadas: `C_mass = U·diag(cos m)·U†` y `S_mass = U·diag(sin m)·U†`.
+    pub c_mass: [C64; 9],
+    pub s_mass: [C64; 9],
     /// ψ por celda: [sabor][componente ↑/↓].
     pub psi: Vec<C64>,
     pub tmp: Vec<C64>,
@@ -26,7 +29,17 @@ pub struct Flavour {
 
 impl Flavour {
     pub fn new() -> Self {
-        Flavour { active: false, nf: 0, masses: Vec::new(), u: Vec::new(), psi: Vec::new(), tmp: Vec::new(), norms: vec![0.0; 3] }
+        Flavour {
+            active: false,
+            nf: 0,
+            masses: Vec::new(),
+            u: Vec::new(),
+            c_mass: [c(0.0, 0.0); 9],
+            s_mass: [c(0.0, 0.0); 9],
+            psi: Vec::new(),
+            tmp: Vec::new(),
+            norms: vec![0.0; 3],
+        }
     }
 }
 
@@ -93,32 +106,48 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        // paso de masa: ψ_masa = U†ψ, exp(−i m σ_y) = [[cos m, −sin m], [sin m, cos m]], ψ = Uψ_masa
-        let u = &self.fl.u;
-        let cs: Vec<(f64, f64)> = self.fl.masses.iter().map(|m| (m.cos(), m.sin())).collect();
-        let mut pm = [[c(0.0, 0.0); 2]; 3];
+        // paso de masa: matrices precalculadas C_mass = U·diag(cos m)·U† y S_mass = U·diag(sin m)·U†
+        let c_mass = self.fl.c_mass;
+        let s_mass = self.fl.s_mass;
+        let has_walls = self.has_walls;
+        let has_v = self.has_potential;
+        let mut up_in = [c(0.0, 0.0); 3];
+        let mut dn_in = [c(0.0, 0.0); 3];
         for i in 0..n {
-            for k in 0..nf {
-                for comp in 0..2 {
-                    let mut acc = c(0.0, 0.0);
-                    for f in 0..nf {
-                        acc += u[f * nf + k].conj() * psi[i * st + 2 * f + comp];
-                    }
-                    pm[k][comp] = acc;
-                }
-                let (co, si) = cs[k];
-                let (a, b) = (pm[k][0], pm[k][1]);
-                pm[k][0] = a * co - b * si;
-                pm[k][1] = a * si + b * co;
+            if has_walls && self.wall[i] != 0 {
+                psi[i * st..(i + 1) * st].fill(c(0.0, 0.0));
+                continue;
             }
             for f in 0..nf {
-                for comp in 0..2 {
-                    let mut acc = c(0.0, 0.0);
-                    for k in 0..nf {
-                        acc += u[f * nf + k] * pm[k][comp];
-                    }
-                    psi[i * st + 2 * f + comp] = acc;
+                up_in[f] = psi[i * st + 2 * f];
+                dn_in[f] = psi[i * st + 2 * f + 1];
+            }
+            let ph_v = if has_v {
+                let v = self.potential[i] as f64;
+                if v != 0.0 {
+                    let (sv, cv) = v.sin_cos();
+                    Some(c(cv, -sv))
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            for f in 0..nf {
+                let mut out_u = c(0.0, 0.0);
+                let mut out_d = c(0.0, 0.0);
+                for fp in 0..nf {
+                    let cm = c_mass[f * nf + fp];
+                    let sm = s_mass[f * nf + fp];
+                    out_u += cm * up_in[fp] - sm * dn_in[fp];
+                    out_d += sm * up_in[fp] + cm * dn_in[fp];
+                }
+                if let Some(pv) = ph_v {
+                    out_u *= pv;
+                    out_d *= pv;
+                }
+                psi[i * st + 2 * f] = out_u;
+                psi[i * st + 2 * f + 1] = out_d;
             }
         }
         self.fl.psi = psi;
@@ -134,9 +163,9 @@ impl QuantumSpacetimeUniverse {
         let mut norms = [0.0f64; 3];
         for i in 0..n {
             let (mut a, mut b) = (c(0.0, 0.0), c(0.0, 0.0));
-            for f in 0..nf {
+            for (f, norm_f) in norms.iter_mut().enumerate().take(nf) {
                 let (p, q) = (self.fl.psi[i * 2 * nf + 2 * f], self.fl.psi[i * 2 * nf + 2 * f + 1]);
-                norms[f] += p.norm_sqr() + q.norm_sqr();
+                *norm_f += p.norm_sqr() + q.norm_sqr();
                 a += p;
                 b += q;
             }
@@ -197,7 +226,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let nf = masses.len();
-        if nf < 2 || nf > 3 {
+        if !(2..=3).contains(&nf) {
             self.fl = Flavour::new();
             return;
         }
@@ -208,6 +237,22 @@ impl QuantumSpacetimeUniverse {
         self.fl.nf = nf;
         self.fl.masses = masses.iter().map(|m| *m as f64).collect();
         self.fl.u = mixing_matrix(&ang, delta as f64, nf);
+        self.fl.c_mass = [c(0.0, 0.0); 9];
+        self.fl.s_mass = [c(0.0, 0.0); 9];
+        let cs: Vec<(f64, f64)> = self.fl.masses.iter().map(|&m| m.sin_cos()).collect();
+        for f in 0..nf {
+            for fp in 0..nf {
+                let mut cm = c(0.0, 0.0);
+                let mut sm = c(0.0, 0.0);
+                for (k, &(sk, ck)) in cs.iter().enumerate() {
+                    let prod = self.fl.u[f * nf + k] * self.fl.u[fp * nf + k].conj();
+                    cm += prod * ck;
+                    sm += prod * sk;
+                }
+                self.fl.c_mass[f * nf + fp] = cm;
+                self.fl.s_mass[f * nf + fp] = sm;
+            }
+        }
         self.fl.psi = vec![c(0.0, 0.0); self.w * self.h * 2 * nf];
         self.fl.tmp = self.fl.psi.clone();
         self.fl.active = true;
@@ -218,7 +263,7 @@ impl QuantumSpacetimeUniverse {
     /// masas, U*_αi por la envolvente con el autovector de la banda +1 de la masa m_i en cada k.
     /// Gaussiano en x (σ) con portadora k₀, uniforme en y. Norma 1.
     pub fn inject_flavour_packet(&mut self, x: f32, sigma: f32, k0: f32, flavour: u32) {
-        if !self.fl.active {
+        if !self.fl.active || !(x.is_finite() && sigma.is_finite() && k0.is_finite()) {
             return;
         }
         let (w, h, nf) = (self.w, self.h, self.fl.nf);
@@ -251,12 +296,10 @@ impl QuantumSpacetimeUniverse {
         }
         let tot: f64 = fl.iter().map(|v| v.iter().map(|z| z.norm_sqr()).sum::<f64>()).sum::<f64>() * h as f64;
         let sc = 1.0 / tot.max(1e-300).sqrt();
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                for f in 0..nf {
-                    self.fl.psi[i * 2 * nf + 2 * f] += fl[2 * f][x] * sc;
-                    self.fl.psi[i * 2 * nf + 2 * f + 1] += fl[2 * f + 1][x] * sc;
+        for row in self.fl.psi.chunks_exact_mut(w * 2 * nf).take(h) {
+            for (x, cell) in row.chunks_exact_mut(2 * nf).enumerate() {
+                for (dst, fl_k) in cell.iter_mut().zip(&fl) {
+                    *dst += fl_k[x] * sc;
                 }
             }
         }
@@ -275,16 +318,16 @@ impl QuantumSpacetimeUniverse {
     /// P(α → β, t) exacta: Σ_k |env(k)|²·Σ_comp |Σ_i U_βi·U*_αi·e^{−iω_i(k)·t}·u_i(k)|², con ω_i la
     /// banda de la red de masa m_i y u_i su autovector (el mismo paquete que `inject_flavour_packet`).
     pub fn flavour_transition_exact(&self, alpha: u32, beta: u32, t: f32, sigma: f32, k0: f32) -> f64 {
-        if !self.fl.active {
+        if !self.fl.active || !(t.is_finite() && sigma.is_finite() && k0.is_finite()) {
             return f64::NAN;
         }
         let (w, nf) = (self.w, self.fl.nf);
         let (a, b) = ((alpha as usize).min(nf - 1), (beta as usize).min(nf - 1));
         let env = self.flavour_envelope(0.0, (sigma as f64).max(0.5), k0 as f64);
         let (mut num, mut den) = (0.0, 0.0);
-        for j in 0..w {
+        for (j, env_j) in env.iter().enumerate().take(w) {
             let k = wavenumber(j, w);
-            let wgt = env[j].norm_sqr();
+            let wgt = env_j.norm_sqr();
             if wgt < 1e-30 {
                 continue;
             }

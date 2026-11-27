@@ -6,8 +6,8 @@
 //! Los espectros exactos de una tira (para cada k_y) se calculan aparte, sin simulación.
 
 use crate::dirac2d::c;
-use crate::linalg::{eig, Eigen, C};
-use crate::util::min_image;
+use crate::linalg::{eig, eigvals, Eigen, C};
+use crate::util::{clamp_finite, min_image};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
@@ -23,6 +23,8 @@ pub struct DiracMass {
     pub y: f64,
     pub v: f64,
     pub mh: f64,
+    /// Amortiguamiento propio del Higgs de Yukawa (0 = usar el global de `set_relaxation`, `em.eta`).
+    pub(crate) eta: f64,
     pub phi: Vec<f64>,
     pub pi: Vec<f64>,
     /// Búfer reutilizado para la fuente fermiónica ψ†σ_yψ en `yukawa_step`.
@@ -39,6 +41,7 @@ impl DiracMass {
             y: 0.3,
             v: 1.0,
             mh: 0.3,
+            eta: 0.0,
             phi: Vec::new(),
             pi: Vec::new(),
             src_buf: Vec::new(),
@@ -194,14 +197,17 @@ impl QuantumSpacetimeUniverse {
         }
         let (v, mh, y) = (self.dmass.v, self.dmass.mh, self.dmass.y);
         let lam = if v > 0.0 { mh * mh / (2.0 * v * v) } else { 0.0 };
-        let damp = 1.0 - self.em.eta;
+        // Si `dmass.eta == 0`, se respeta el amortiguamiento global fijado con `set_relaxation` (`em.eta`),
+        // usado por el protocolo de relajación de kinks de §3.10 (tests 67–69).
+        let eta = if self.dmass.eta > 0.0 { self.dmass.eta } else { self.em.eta };
+        let damp = (1.0 - eta).clamp(0.0, 1.0);
         let dt = 0.5;
         // ψ†σ_yψ = 2·Im(conj(ψ↑)·ψ↓), sumado sobre colores si ncol > 1
         let mut src = std::mem::take(&mut self.dmass.src_buf);
         if src.len() != n {
             src.resize(n, 0.0);
         }
-        for i in 0..n {
+        for (i, dst) in src.iter_mut().enumerate().take(n) {
             let mut s = 0.0f64;
             let base = i * stride;
             for a in 0..nco {
@@ -210,19 +216,19 @@ impl QuantumSpacetimeUniverse {
                 s += 2.0 * (self.buffer_read[ou] as f64 * self.buffer_read[od + 1] as f64
                     - self.buffer_read[ou + 1] as f64 * self.buffer_read[od] as f64);
             }
-            src[i] = s;
+            *dst = s;
         }
         for _ in 0..2 {
-            for i in 0..n {
+            for (i, &si) in src.iter().enumerate() {
                 let f = self.dmass.phi[i];
                 let mut lap = -4.0 * f;
                 for a in 0..2 {
                     lap += self.dmass.phi[self.nb(i, a, 1)] + self.dmass.phi[self.nb(i, a, -1)];
                 }
-                self.dmass.pi[i] = (self.dmass.pi[i] + dt * (lap - lam * (f * f - v * v) * f - y * src[i])) * damp;
+                self.dmass.pi[i] = (self.dmass.pi[i] + dt * (lap - lam * (f * f - v * v) * f - y * si)) * damp;
             }
-            for i in 0..n {
-                self.dmass.phi[i] += dt * self.dmass.pi[i];
+            for (phi, &pi) in self.dmass.phi.iter_mut().zip(&self.dmass.pi) {
+                *phi += dt * pi;
             }
         }
         self.dmass.src_buf = src;
@@ -255,6 +261,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.dmass.yukawa = 0;
+        self.conf_kind = 0;
         self.dmass_refresh();
     }
 
@@ -269,6 +276,7 @@ impl QuantumSpacetimeUniverse {
             self.dmass.m[i] = if x < self.w / 2 { m } else { -m };
         }
         self.dmass.yukawa = 0;
+        self.conf_kind = 0;
         self.dmass_refresh();
     }
 
@@ -316,6 +324,7 @@ impl QuantumSpacetimeUniverse {
             self.dmass.m[i] = m as f32;
         }
         self.dmass.yukawa = 0;
+        self.conf_kind = 0;
         self.dmass_refresh();
     }
 
@@ -323,10 +332,11 @@ impl QuantumSpacetimeUniverse {
     pub fn clear_dirac_mass(&mut self) {
         self.dmass.active = false;
         self.dmass.yukawa = 0;
+        self.conf_kind = 0;
     }
 
     pub fn dirac_mass_at(&self, x: i32, y: i32) -> f32 {
-        if !self.dmass.active {
+        if !self.dmass.active || self.dmass.m.len() != self.n {
             return self.mass;
         }
         self.dmass.m[self.wrap_cell(x, y, 0)]
@@ -336,16 +346,18 @@ impl QuantumSpacetimeUniverse {
     /// Higgs). λ = m_H²/(2v²), así que m_H² = 2λv². Al activarlo, φ = v uniforme.
     pub fn set_yukawa(&mut self, mode: u32, y: f32, v: f32, m_h: f32) {
         self.message.clear();
-        if self.scenario != 2 || self.dim != 2 {
+        if self.scenario != 2 || self.dim != 2 || self.sw.active {
             self.set_message("La masa de Yukawa con paredes es del escenario Dirac 2D (§2.13).");
             return;
         }
         if !(y.is_finite() && v.is_finite() && m_h.is_finite()) {
             return;
         }
-        self.dmass.y = y as f64;
-        self.dmass.v = (v as f64).max(0.0);
-        self.dmass.mh = (m_h as f64).max(0.0);
+        self.dmass.y = clamp_finite(y as f64, -10.0, 10.0, 0.3);
+        self.dmass.v = clamp_finite(v as f64, 1e-3, 10.0, 1.0);
+        // Límite CFL para el salto de rana con dt = 0,5 y laplaciano 2D
+        self.dmass.mh = clamp_finite(m_h as f64, 0.0, 2.0, 0.3);
+        self.conf_kind = 0;
         if mode == 0 {
             self.dmass.yukawa = 0;
             return;
@@ -416,17 +428,21 @@ impl QuantumSpacetimeUniverse {
     /// Anchura del kink cercano a x: ajuste de φ = ±v·tanh((x − x₀)/ℓ) en ±8 celdas; devuelve ℓ
     /// (la predicción es 2c/m_H).
     pub fn yukawa_kink_width(&self, x: f32) -> f64 {
-        if self.dmass.phi.len() != self.n || !x.is_finite() || self.dmass.v.abs() < 1e-15 {
+        if self.dmass.phi.len() != self.n || self.w == 0 || self.h == 0 || !x.is_finite() || self.dmass.v.abs() < 1e-15 {
             return 0.0;
         }
         let x0 = self.yukawa_kink_position(x);
+        if !x0.is_finite() {
+            return 0.0;
+        }
         let w = self.w;
         let v = self.dmass.v;
         let col: Vec<f64> = (0..w).map(|xx| (0..self.h).map(|y| self.dmass.phi[y * w + xx]).sum::<f64>() / self.h as f64).collect();
         // atanh(φ/v) es lineal en x − x₀ con pendiente ±1/ℓ
+        let base = x0.floor().rem_euclid(w as f64) as i32;
         let (mut ts, mut ls) = (Vec::new(), Vec::new());
         for d in -8i32..=8 {
-            let xx = ((x0.floor() as i32 + d).rem_euclid(w as i32)) as usize;
+            let xx = (base + d).rem_euclid(w as i32) as usize;
             let r = (col[xx] / v).clamp(-0.98, 0.98);
             if r.abs() < 0.95 {
                 ts.push(min_image(xx as f64 - x0, w as f64));
@@ -448,13 +464,13 @@ impl QuantumSpacetimeUniverse {
     /// tira (perfil de masa de la fila y, con k_y) con |ω| mínimo y centroide más cercano a x,
     /// por una gaussiana de anchura σ en y.
     pub fn inject_wall_packet(&mut self, x: i32, y: f32, sigma: f32, ky: f32) {
-        if self.scenario != 2 || self.dim != 2 || self.ncol > 1 || self.w > 256 {
+        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.ncol > 1 || self.w > 256 || self.h == 0 {
             return;
         }
         if !(y.is_finite() && sigma.is_finite() && ky.is_finite()) || sigma <= 0.0 {
             return;
         }
-        let row = (y.round() as i32).rem_euclid(self.h as i32) as usize;
+        let row = y.round().rem_euclid(self.h as f32) as usize % self.h;
         let masses = self.mass_row(row);
         let e = strip_eigen(&masses, ky as f64);
         // borde del volumen a este k_y: cos ω = √((cos m·cos k_y)² + (sin m·sin k_y)²) en su máximo
@@ -463,12 +479,12 @@ impl QuantumSpacetimeUniverse {
         let gap = ((mmax.cos() * cy).powi(2) + (mmax.sin() * sy).powi(2)).sqrt().min(1.0).acos();
         let w = self.w as f64;
         let mut best = (f64::INFINITY, 0usize);
-        for k in 0..e.values.len() {
-            let om = omega_of(e.values[k]);
+        for (k, (&val, vec)) in e.values.iter().zip(&e.vectors).enumerate() {
+            let om = omega_of(val);
             if om.abs() >= 0.95 * gap {
                 continue;
             }
-            let (xc, _) = mode_stats(&mode_profile(&e.vectors[k]));
+            let (xc, _) = mode_stats(&mode_profile(vec));
             let score = min_image(xc - x as f64, w).abs() + 50.0 * om.abs();
             if score < best.0 {
                 best = (score, k);
@@ -485,7 +501,7 @@ impl QuantumSpacetimeUniverse {
         let qay: Vec<f64> = (0..self.w).map(|px| if self.em.mode != 0 { self.packet_gauge_phase(px as f64, y as f64).1 } else { 0.0 }).collect();
         let mut norm = 0.0f64;
         let mut vals = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64); self.n];
-        for i in 0..self.n {
+        for (i, slot) in vals.iter_mut().enumerate() {
             let (px, py, _) = self.coords(i);
             let dy = min_image(py as f64 - y as f64, hh);
             let env = (-dy * dy / (2.0 * sig * sig)).exp();
@@ -494,12 +510,14 @@ impl QuantumSpacetimeUniverse {
             }
             let ph = C::from_polar(env, (ky as f64 + qay[px]) * dy);
             let (u, d) = (v[2 * px] * ph, v[2 * px + 1] * ph);
-            vals[i] = (u.re, u.im, d.re, d.im);
+            *slot = (u.re, u.im, d.re, d.im);
             norm += u.norm_sqr() + d.norm_sqr();
         }
-        let s = 1.0 / norm.sqrt().max(1e-300);
-        for i in 0..self.n {
-            let (a, b, cc, d) = vals[i];
+        if !norm.is_finite() || norm <= 0.0 {
+            return;
+        }
+        let s = 1.0 / norm.sqrt();
+        for (i, &(a, b, cc, d)) in vals.iter().enumerate() {
             self.buffer_read[4 * i] += (a * s) as f32;
             self.buffer_read[4 * i + 1] += (b * s) as f32;
             self.buffer_read[4 * i + 2] += (cc * s) as f32;
@@ -535,11 +553,11 @@ impl QuantumSpacetimeUniverse {
         if !self.dmass.active {
             return dist;
         }
-        for i in 0..n {
+        for (i, d) in dist.iter_mut().enumerate() {
             let m = self.dmass.m[i];
             let wall = (0..2).any(|a| m * self.dmass.m[self.nb(i, a, 1)] < 0.0 || m * self.dmass.m[self.nb(i, a, -1)] < 0.0);
             if wall {
-                dist[i] = 0;
+                *d = 0;
                 queue.push_back(i);
             }
         }
@@ -562,11 +580,9 @@ impl QuantumSpacetimeUniverse {
     pub fn mask_near_dirac_wall(&mut self, half_width: u32) {
         let dist = self.wall_distance();
         let stride = self.stride();
-        for i in 0..self.n {
-            if dist[i] > half_width {
-                for k in 0..stride {
-                    self.buffer_read[i * stride + k] = 0.0;
-                }
+        for (i, &d) in dist.iter().enumerate() {
+            if d > half_width {
+                self.buffer_read[i * stride..(i + 1) * stride].fill(0.0);
             }
         }
     }
@@ -575,10 +591,10 @@ impl QuantumSpacetimeUniverse {
     pub fn near_wall_fraction(&self, half_width: u32) -> f64 {
         let dist = self.wall_distance();
         let (mut near, mut tot) = (0.0f64, 0.0f64);
-        for i in 0..self.n {
+        for (i, &d) in dist.iter().enumerate() {
             let e = self.density(i) as f64;
             tot += e;
-            if dist[i] <= half_width {
+            if d <= half_width {
                 near += e;
             }
         }
@@ -596,8 +612,9 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         let masses = synthetic_profile(width.clamp(4, 256) as usize, m_out as f64, m_in as f64, inner as f64);
-        let e = strip_eigen(&masses, ky as f64);
-        let mut w: Vec<f64> = e.values.iter().map(|l| omega_of(*l)).collect();
+        let ky_eff = if (ky as f64).abs() < 1e-4 { 1e-4 } else { ky as f64 };
+        let vals = eigvals(strip_matrix(&masses, ky_eff), 2 * masses.len());
+        let mut w: Vec<f64> = vals.iter().map(|l| omega_of(*l)).collect();
         w.sort_by(f64::total_cmp);
         w
     }

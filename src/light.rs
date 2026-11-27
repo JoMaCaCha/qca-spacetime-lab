@@ -9,11 +9,11 @@
 //! - Con θ(r): c(r) = cos θ(r)/2 y n(r) = c₀/cos θ(r). Es la propagación de la luz en una métrica
 //!   dada: no resuelve las ecuaciones de Einstein y no sirve para una partícula con masa (§3.17).
 
+use crate::dirac2d::su2_band;
 use crate::fftn::{wavenumber, FftN};
-use crate::linalg::eig;
 use crate::spinor::cx;
 use crate::sun::C;
-use crate::util::min_image;
+use crate::util::{clamp_finite, min_image};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use wasm_bindgen::prelude::*;
@@ -76,10 +76,14 @@ impl Light {
 
     /// θ_x y θ_y uniformes de la métrica que depende del tiempo, en el instante t (rondas).
     pub fn metric_thetas(&self, t: f64) -> (f64, f64) {
+        if !t.is_finite() {
+            return (self.theta0, self.theta0);
+        }
         let c0 = self.theta0.cos();
         match self.metric_kind {
             1 => {
-                let a = (1.0 + t / self.metric_period.max(1e-9)).powf(2.0 / 3.0).min(self.metric_amp.max(1.0));
+                let base = (1.0 + t / self.metric_period.max(1e-9)).max(1e-12);
+                let a = base.powf(2.0 / 3.0).min(self.metric_amp.max(1.0));
                 let th = (c0 / a).clamp(-1.0, 1.0).acos();
                 (th, th)
             }
@@ -136,30 +140,26 @@ pub fn light_round_matrix(thx: f64, thy: f64, k: [f64; 2]) -> M2 {
 }
 
 /// Cuasi-energía (por ronda) y autovector de la banda superior (la de mayor ω = −arg λ).
+/// Como W ∈ SU(2) (det W = 1), se obtiene en forma cerrada sin asignaciones mediante `su2_band`.
 pub fn light_upper(thx: f64, thy: f64, k: [f64; 2]) -> (f64, [C; 2]) {
     let w = light_round_matrix(thx, thy, k);
-    let e = eig(vec![w[0][0], w[0][1], w[1][0], w[1][1]], 2);
-    let (a, b) = (-e.values[0].arg(), -e.values[1].arg());
-    let i = if a >= b { 0 } else { 1 };
-    (a.max(b), [e.vectors[i][0], e.vectors[i][1]])
+    su2_band(&w, 1)
 }
 
 impl QuantumSpacetimeUniverse {
     pub(crate) fn light_alloc(&mut self) {
         let n = self.w * self.h;
         let th0 = self.light.theta0;
+        let (sn, cs) = th0.sin_cos();
+        let (sh, ch) = (0.5 * th0).sin_cos();
         for half in 0..2 {
-            self.light.th[half] = vec![0.0; n];
-            self.light.cs[half] = vec![0.0; n];
-            self.light.sn[half] = vec![0.0; n];
-            self.light.ch[half] = vec![0.0; n];
-            self.light.sh[half] = vec![0.0; n];
-            for i in 0..n {
-                self.light.set_theta(half, i, th0);
-            }
+            self.light.th[half] = vec![th0; n];
+            self.light.cs[half] = vec![cs; n];
+            self.light.sn[half] = vec![sn; n];
+            self.light.ch[half] = vec![ch; n];
+            self.light.sh[half] = vec![sh; n];
         }
-        self.light.psi = vec![cx(0.0, 0.0); n];
-        self.light.psi.extend(vec![cx(0.0, 0.0); n]);
+        self.light.psi = vec![cx(0.0, 0.0); 2 * n];
         self.light.tmp = vec![cx(0.0, 0.0); 2 * n];
     }
 
@@ -169,9 +169,14 @@ impl QuantumSpacetimeUniverse {
         let n = w * h;
         if self.light.metric_kind != 0 {
             let (tx, ty) = self.light.metric_thetas(self.light.rounds as f64 + 0.5);
-            for i in 0..n {
-                self.light.set_theta(0, i, tx);
-                self.light.set_theta(1, i, ty);
+            for (half, th) in [(0usize, tx), (1usize, ty)] {
+                let (sn, cs) = th.sin_cos();
+                let (sh, ch) = (0.5 * th).sin_cos();
+                self.light.th[half].fill(th);
+                self.light.cs[half].fill(cs);
+                self.light.sn[half].fill(sn);
+                self.light.ch[half].fill(ch);
+                self.light.sh[half].fill(sh);
             }
         }
         let mut psi = std::mem::take(&mut self.light.psi);
@@ -211,9 +216,9 @@ impl QuantumSpacetimeUniverse {
         }
         // --- mitad y: R_y†, (moneda e^{−iθσ_z}, desplazamiento en la base σ_x)², R_y
         let rot_y = |p: &mut [C], i: usize, dagger: bool| {
-            let half = if dagger { 0.5 * l.th[1][i] } else { -0.5 * l.th[1][i] };
-            p[i] *= C::from_polar(1.0, half);
-            p[n + i] *= C::from_polar(1.0, -half);
+            let (c, s) = (l.ch[1][i], if dagger { l.sh[1][i] } else { -l.sh[1][i] });
+            p[i] *= cx(c, s);
+            p[n + i] *= cx(c, -s);
         };
         for i in 0..n {
             rot_y(&mut psi, i, true);
@@ -221,8 +226,8 @@ impl QuantumSpacetimeUniverse {
         let s = FRAC_1_SQRT_2;
         for _ in 0..2 {
             for i in 0..n {
-                let th = l.th[1][i];
-                let (a, b) = (psi[i] * C::from_polar(1.0, -th), psi[n + i] * C::from_polar(1.0, th));
+                let (c, sn) = (l.cs[1][i], l.sn[1][i]);
+                let (a, b) = (psi[i] * cx(c, -sn), psi[n + i] * cx(c, sn));
                 // a la base σ_x: (+, −) = H·(a, b)
                 psi[i] = (a + b) * s;
                 psi[n + i] = (a - b) * s;
@@ -248,9 +253,8 @@ impl QuantumSpacetimeUniverse {
         self.t = self.t.wrapping_add(4);
         if self.light.tracking {
             let c = self.light_circular_centroid();
-            for a in 0..2 {
-                let l = [w as f64, h as f64][a];
-                self.light.unwrapped[a] += min_image(c[a] - self.light.last[a], l);
+            for (a, &len) in [w as f64, h as f64].iter().enumerate() {
+                self.light.unwrapped[a] += min_image(c[a] - self.light.last[a], len);
             }
             self.light.last = c;
         }
@@ -307,7 +311,10 @@ impl QuantumSpacetimeUniverse {
         fft.inverse(&mut a);
         fft.inverse(&mut b);
         let nrm: f64 = a.iter().chain(b.iter()).map(|c| c.norm_sqr()).sum();
-        let s = 1.0 / nrm.max(1e-300).sqrt();
+        if !nrm.is_finite() || nrm <= 0.0 {
+            return;
+        }
+        let s = 1.0 / nrm.sqrt();
         for i in 0..n {
             self.light.psi[i] += a[i] * s;
             self.light.psi[n + i] += b[i] * s;
@@ -376,31 +383,35 @@ impl QuantumSpacetimeUniverse {
 
     /// §2.19: paquete con portadora (π/2 + q, π/2), proyectado sobre la banda superior de W(k).
     pub fn inject_light_packet(&mut self, x: f32, y: f32, sigma_x: f32, sigma_y: f32, q: f32) {
-        if self.scenario != 4 {
+        if self.scenario != 4 || ![x, y, sigma_x, sigma_y, q].iter().all(|v| v.is_finite()) {
             return;
         }
-        self.light_inject(x as f64, y as f64, (sigma_x as f64).max(0.5), (sigma_y as f64).max(0.5), [0.5 * PI + q as f64, 0.5 * PI]);
+        let sx = clamp_finite(sigma_x as f64, 0.5, 1e4, 1.0);
+        let sy = clamp_finite(sigma_y as f64, 0.5, 1e4, 1.0);
+        let qv = clamp_finite(q as f64, -1e6, 1e6, 0.0);
+        self.light_inject(x as f64, y as f64, sx, sy, [0.5 * PI + qv, 0.5 * PI]);
     }
 
     /// La misma, con portadora (π/2, π/2 + q): viaja en y.
     pub fn inject_light_packet_y(&mut self, x: f32, y: f32, sigma: f32, q: f32) {
-        if self.scenario != 4 {
+        if self.scenario != 4 || ![x, y, sigma, q].iter().all(|v| v.is_finite()) {
             return;
         }
-        let s = (sigma as f64).max(0.5);
-        self.light_inject(x as f64, y as f64, s, s, [0.5 * PI, 0.5 * PI + q as f64]);
+        let s = clamp_finite(sigma as f64, 0.5, 1e4, 1.0);
+        let qv = clamp_finite(q as f64, -1e6, 1e6, 0.0);
+        self.light_inject(x as f64, y as f64, s, s, [0.5 * PI, 0.5 * PI + qv]);
     }
 
     /// §2.19, uniforme y dependiente del tiempo: 0 = nada; 1 = expansión a(t) = (1 + t/t₁)^(2/3)
     /// con t₁ = period (amplitude = a máximo); 2 = onda gravitacional h(t) = amplitude·sin(2πt/period).
     /// t en rondas desde ahora.
     pub fn set_light_metric_t(&mut self, kind: u32, amplitude: f32, period: f32) {
-        if self.scenario != 4 {
+        if self.scenario != 4 || !(amplitude.is_finite() && period.is_finite()) {
             return;
         }
         self.light.metric_kind = kind.min(2);
-        self.light.metric_amp = amplitude as f64;
-        self.light.metric_period = (period as f64).max(1e-6);
+        self.light.metric_amp = clamp_finite(amplitude as f64, -1e6, 1e6, 0.0);
+        self.light.metric_period = clamp_finite(period as f64, 1e-6, 1e9, 1.0);
         self.light.rounds = 0;
         if kind == 0 {
             self.set_light_index(0.0, 0.0, 0.0, 4.0);
@@ -428,21 +439,36 @@ impl QuantumSpacetimeUniverse {
     /// Velocidad del cono (por paso) en la dirección (dx, dy) con θ uniforme, por autovalores:
     /// ω(|q|)/(4|q|) con |q| = 0,02 alrededor de (π/2, π/2).
     pub fn light_cone_speed(&self, theta: f32, dx: f32, dy: f32) -> f64 {
-        let nn = ((dx * dx + dy * dy) as f64).sqrt().max(1e-12);
+        if !(theta.is_finite() && dx.is_finite() && dy.is_finite()) {
+            return 0.0;
+        }
+        let nn = (dx as f64).hypot(dy as f64);
+        if !nn.is_finite() || nn < 1e-12 {
+            return 0.0;
+        }
+        let th = clamp_finite(theta as f64, -1e6, 1e6, self.light.theta0);
         let q = 0.02;
         let k = [0.5 * PI + q * dx as f64 / nn, 0.5 * PI + q * dy as f64 / nn];
-        light_upper(theta as f64, theta as f64, k).0 / (4.0 * q)
+        light_upper(th, th, k).0 / (4.0 * q)
     }
 
     /// Cuasi-energía por ronda de la banda superior en k con los θ de la métrica en el instante t.
     pub fn light_band_energy(&self, kx: f32, ky: f32, t: f32) -> f64 {
-        let (tx, ty) = self.light.metric_thetas(t as f64);
+        if !(kx.is_finite() && ky.is_finite() && t.is_finite()) {
+            return 0.0;
+        }
+        let (tx, ty) = self.light.metric_thetas(clamp_finite(t as f64, -1e12, 1e12, 0.0));
         light_upper(tx, ty, [kx as f64, ky as f64]).0
     }
 
     /// Cuasi-energía por ronda de la banda superior en k con θ_x y θ_y dados.
     pub fn light_band_energy_th(&self, thx: f32, thy: f32, kx: f32, ky: f32) -> f64 {
-        light_upper(thx as f64, thy as f64, [kx as f64, ky as f64]).0
+        if ![thx, thy, kx, ky].iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let thx_f = clamp_finite(thx as f64, -1e6, 1e6, self.light.theta0);
+        let thy_f = clamp_finite(thy as f64, -1e6, 1e6, self.light.theta0);
+        light_upper(thx_f, thy_f, [kx as f64, ky as f64]).0
     }
 
     /// Fracción de la norma en la banda superior (θ uniformes del instante actual).

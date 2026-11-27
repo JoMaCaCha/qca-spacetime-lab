@@ -12,9 +12,8 @@ fn t165_false_vacuum_cosmic_lockdown() {
     let mut u = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.1, 1.0);
     // Pozo doble asimétrico: energía inicial estrictamente por debajo de la barrera
     let run = |u: &mut QuantumSpacetimeUniverse, gamma: f32, kind: u32| -> Vec<f64> {
-        let p = u.false_vacuum_lockdown(0.5, 1.45, 0.025, 1.0, gamma, kind, 14.0, 350);
-        let n = u.open_quantum_out_len() as usize;
-        unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+        let _ = u.false_vacuum_lockdown(0.5, 1.45, 0.025, 1.0, gamma, kind, 14.0, 350);
+        u.open_quantum_out_slice().to_vec()
     };
     let closed = run(&mut u, 0.0, 1);
     let mid = run(&mut u, 1.0, 1);
@@ -72,8 +71,8 @@ fn t165_false_vacuum_cosmic_lockdown() {
 fn t166_wigner_negativity_and_decoherence() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let run = |u: &mut QuantumSpacetimeUniverse, om: f32, xi: f32, g3: f32, g4: f32, gphi: f32, gth: f32, nth: f32, init: u32, a0: f32, tm: f32| -> Vec<f64> {
-        let p = u.wigner_open_oscillator(om, xi, g3, g4, gphi, gth, nth, init, a0, tm, 200, 48, 4.5);
-        unsafe { std::slice::from_raw_parts(p, 9) }.to_vec()
+        let _ = u.wigner_open_oscillator(om, xi, g3, g4, gphi, gth, nth, init, a0, tm, 200, 48, 4.5);
+        u.open_quantum_out_slice()[..9].to_vec()
     };
     // 1. Teorema de Hudson: compresión gaussiana pura (g3 = g4 = 0, γ = 0) ⇒ N_W ≈ 0 pese a compresión fuerte
     let gauss = run(&mut u, 0.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 1.4);
@@ -106,10 +105,10 @@ fn t166_wigner_negativity_and_decoherence() {
 fn t167_gaussian_desqueezing_and_entanglement() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. Evolución libre vs canal abierto (des-compresión de Micheli, Oshima y Takahashi, PRD 2026)
-    let p_free = u.gaussian_desqueezing_run(0.0, 0.5, 0.0, 0.0, 0.0, 2.0, 400);
-    let free = unsafe { std::slice::from_raw_parts(p_free, 7) }.to_vec();
-    let p_open = u.gaussian_desqueezing_run(0.0, 0.5, 0.8, 0.3, 0.0, 2.0, 400);
-    let open = unsafe { std::slice::from_raw_parts(p_open, 7) }.to_vec();
+    let _ = u.gaussian_desqueezing_run(0.0, 0.5, 0.0, 0.0, 0.0, 2.0, 400);
+    let free = u.an.out[..7].to_vec();
+    let _ = u.gaussian_desqueezing_run(0.0, 0.5, 0.8, 0.3, 0.0, 2.0, 400);
+    let open = u.an.out[..7].to_vec();
     // Libre: puro, r = λ·t = 1,0, E_N = 2r / ln 2
     assert!((free[0] - 1.0).abs() < 1e-10, "libre puro: {}", free[0]);
     assert!((free[1] - 1.0).abs() < 1e-8, "r libre = λt = 1: {}", free[1]);
@@ -141,8 +140,7 @@ fn t168_eft_compression_and_soup_assembly() {
     let mut u = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.1, 1.0);
     // 1. Complejidad efectiva EFT (envelope.rs): suave y diluida vs k_c alto y denso vs Floquet repulsivo
     let get_eft = |u: &mut QuantumSpacetimeUniverse, g: f32, rho: f32, kc: f32| -> Vec<f64> {
-        let p = u.envelope_eft_complexity(0.5, g, 0.0, rho, kc, 1);
-        unsafe { std::slice::from_raw_parts(p, 7) }.to_vec()
+        u.envelope_eft_complexity(0.5, g, 0.0, rho, kc, 1)
     };
     let smooth = get_eft(&mut u, 0.1, 0.02, 0.20);
     let rough = get_eft(&mut u, 0.1, 0.25, 0.70);

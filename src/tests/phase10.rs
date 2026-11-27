@@ -93,7 +93,9 @@ fn t147_twd_landau_zener() {
 fn t148_twd_backreaction() {
     let mut u = twd(4, 0.3, 0.2, 0.0, false);
     let p = u.twd_homogeneous_run(0.3, 0.3, 0.01, 6, 200.0, 0.2);
+    // SAFETY: `twd_homogeneous_run` writes `[n, E_0..E_{n-1}, H_0..H_{n-1}]` into `u.twd.out` and returns its valid pointer.
     let n = unsafe { *p } as usize;
+    // SAFETY: `p` points to `1 + 2 * n` initialized `f64` elements in `u.twd.out` while `u` is not mutated.
     let v = unsafe { std::slice::from_raw_parts(p, 1 + 2 * n) };
     let es = &v[1..n + 1];
     let en: Vec<f64> = v[n + 1..].iter().cloned().filter(|x| x.is_finite()).collect();
@@ -122,7 +124,9 @@ fn t149_twd_anomaly() {
 fn t150_skyrme_baryon() {
     let mut u = U::new(8, 8, 8, 0.5, 0.0, 1.0);
     u.set_scenario(8);
-    let q = unsafe { std::slice::from_raw_parts(u.skyrme_radial_quantization(), 7).to_vec() };
+    let p = u.skyrme_radial_quantization();
+    // SAFETY: `skyrme_radial_quantization` writes 7 initialized `f64` values into `u`'s output buffer and returns its valid pointer.
+    let q = unsafe { std::slice::from_raw_parts(p, 7).to_vec() };
     println!("radial: E/12π² = {:.5}, Λ = {:.3}, e = {:.4}, F_π = {:.2} MeV, M = {:.1} MeV, radio {:.4} fm, C = {:.4}", q[0], q[1], q[2], q[3], q[4], q[5], q[6]);
     assert!((q[0] - 1.2315).abs() < 0.001);
     assert!((q[1] - 51.0).abs() < 0.3);

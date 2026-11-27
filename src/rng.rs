@@ -12,6 +12,19 @@ impl SplitMix64 {
         SplitMix64 { state: seed ^ 0x6A09_E667_F3BC_C908, spare: None }
     }
 
+    /// Devuelve el estado interno exacto para serializar checkpoints deterministas.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// Reconstruye el generador desde un estado serializado por `state()`.
+    #[inline]
+    pub fn from_state(state: u64) -> Self {
+        SplitMix64 { state, spare: None }
+    }
+
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);

@@ -75,6 +75,9 @@ pub(crate) const MAX_SOLITONS: usize = 2048;
 /// Floats por solitón en `soliton_stats_ptr`.
 pub(crate) const SOLITON_FIELDS: usize = 12;
 /// Tope global de celdas de la malla para impedir desbordamientos de `usize` de 32 bits y OOM en WASM.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_CELLS: usize = 1_048_576;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_CELLS: usize = 4_194_304;
 
 #[cfg(target_arch = "wasm32")]
@@ -134,6 +137,7 @@ pub struct QuantumSpacetimeUniverse {
     /// Exponente del brillo b = (E_eff/E_max)^γ (0,5 por defecto, §4.4).
     pub(crate) brightness_gamma: f32,
     pub(crate) image: Vec<u8>,
+    pub(crate) render_scratch: render::RenderScratch,
     pub(crate) message: String,
     // --- análisis ---
     pub(crate) fft: fftn::FftN<f32>,
@@ -251,7 +255,14 @@ impl QuantumSpacetimeUniverse {
         self.em.mode != 0
     }
     pub(crate) fn u1_matter_step<const NC: usize>(&mut self) {
+        if self.e_cap > 0.0 {
+            self.ensure_cap_buffers();
+        }
         self.grover_u1_step::<NC>();
+    }
+    #[inline]
+    pub(crate) fn spectrum_l_min(&self) -> usize {
+        [self.w, self.h, self.d].into_iter().filter(|&x| x > 1).min().unwrap_or(2)
     }
     #[inline(always)]
     pub(crate) fn u1_books_capacity(&self) -> bool {
@@ -291,7 +302,7 @@ impl QuantumSpacetimeUniverse {
         let mut d = depth.clamp(1, 256);
         // Acotar el volumen total (w * h * d <= MAX_CELLS) con aritmética comprobada para impedir
         // desbordamientos de usize en wasm32 (32 bits) y agotamiento de memoria.
-        while w.checked_mul(h).and_then(|wh| wh.checked_mul(d)).map_or(true, |n| n > MAX_CELLS) {
+        while w.checked_mul(h).and_then(|wh| wh.checked_mul(d)).is_none_or(|n| n > MAX_CELLS) {
             if d > 1 && d >= h && d >= w {
                 d = (d / 2).max(1);
             } else if h >= w && h > 1 {
@@ -303,11 +314,11 @@ impl QuantumSpacetimeUniverse {
         let dim = if d > 1 { 3 } else { 2 };
         let nc_max = 2 * dim;
         let n = w * h * d;
-        let e_max = if e_max.is_finite() { e_max.max(1e-6) } else { 1.0 };
-        let mass = if mass.is_finite() { mass.clamp(0.0, std::f32::consts::FRAC_PI_2) } else { 0.5 };
-        let g = if g.is_finite() { g } else { 0.0 };
+        let e_max = util::clamp_finite32(e_max, 1e-6, 1e12, 1.0);
+        let mass = util::clamp_finite32(mass, 0.0, std::f32::consts::FRAC_PI_2, 0.5);
+        let g = util::clamp_finite32(g, -10.0, 10.0, 0.0);
         let fft = fftn::FftN::new(w, h, d);
-        let l_min = if dim == 3 { w.min(h).min(d) } else { w.min(h) };
+        let l_min = [w, h, d].into_iter().filter(|&x| x > 1).min().unwrap_or(2);
         let kmax = std::f64::consts::PI * (dim as f64).sqrt();
         let dk = 2.0 * std::f64::consts::PI / l_min as f64;
         let spectrum_len = (kmax / dk).round() as usize + 1;
@@ -325,7 +336,7 @@ impl QuantumSpacetimeUniverse {
             g,
             e_max,
             alpha: 0.5,
-            e_cap: Self::default_capacity_ratio(dim) * e_max,
+            e_cap: (Self::default_capacity_ratio(dim) * e_max).clamp(0.0, 1e15),
             buffer_read: vec![0.0; n * 2 * nc_max],
             buffer_write: vec![0.0; n * 2 * nc_max],
             e_eff: vec![0.0; n],
@@ -333,11 +344,11 @@ impl QuantumSpacetimeUniverse {
             wall: vec![0; n],
             has_walls: false,
             has_potential: false,
-            cap_stack: std::collections::VecDeque::with_capacity(n + 1),
-            cap_flag: vec![0; n],
+            cap_stack: std::collections::VecDeque::new(),
+            cap_flag: Vec::new(),
             cap_shadow: Vec::new(),
-            cap_touched: vec![0; n],
-            cap_touched_list: Vec::with_capacity(n),
+            cap_touched: Vec::new(),
+            cap_touched_list: Vec::new(),
             cap_max_iters: 200_000,
             cap_steps_active: 0,
             cap_last_iters: 0,
@@ -350,9 +361,10 @@ impl QuantumSpacetimeUniverse {
             slice: d / 2,
             brightness_gamma: 0.5,
             image: vec![0; w * h * 4],
+            render_scratch: render::RenderScratch::new(),
             message: String::new(),
             fft,
-            cbuf: vec![Complex::new(0.0, 0.0); n],
+            cbuf: Vec::new(),
             spectrum: vec![0.0; spectrum_len],
             spectrum_count: vec![0; spectrum_len],
             spectrum_len,
@@ -387,11 +399,12 @@ impl QuantumSpacetimeUniverse {
             an: analog::Analog::new(),
             oq: open_quantum::OpenQuantum::new(),
         };
-        for p in u.image.chunks_mut(4) {
+        let (pixels, _) = u.image.as_chunks_mut::<4>();
+        for p in pixels {
             p[3] = 255;
         }
-        // La sombra f64 del tope se reserva aquí si el tope está activo por defecto y la malla
-        // no es enorme; en universos auxiliares grandes, al activar el tope.
+        // La sombra f64 y búferes del tope se reservan aquí si el tope está activo por defecto y la malla
+        // no es enorme; en universos auxiliares grandes, al activar o disparar el tope.
         if u.e_cap > 0.0 && n <= 64 * 64 * 64 {
             u.ensure_cap_shadow();
         }
@@ -488,6 +501,10 @@ impl QuantumSpacetimeUniverse {
 
     /// Varios pasos por frame en una sola llamada JS → wasm.
     pub fn step_n(&mut self, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let n = n.min(100_000);
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
         let defer = self.sw.active && !self.autocorr.active;
         self.sw.defer_mirror = defer;
@@ -518,6 +535,8 @@ impl QuantumSpacetimeUniverse {
         self.an = analog::Analog::new();
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
+        self.twd.out.clear();
+        self.sky.quant.clear();
     }
 
     // ------------------------------------------------------------------ parámetros
@@ -544,7 +563,7 @@ impl QuantumSpacetimeUniverse {
 
     pub fn set_e_max(&mut self, e_max: f32) {
         if e_max.is_finite() {
-            self.e_max = e_max.max(1e-6);
+            self.e_max = e_max.clamp(1e-6, 1e12);
         }
     }
 
@@ -566,7 +585,7 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Con SU(N) el tope está desactivado: ninguna corriente en los enlaces compensa el reparto (§2.5).");
             return;
         }
-        self.e_cap = e_cap.max(0.0);
+        self.e_cap = e_cap.clamp(0.0, 1e15);
         if self.e_cap > 0.0 {
             self.ensure_cap_shadow();
         }
@@ -618,6 +637,30 @@ impl QuantumSpacetimeUniverse {
     pub fn set_scenario(&mut self, scenario: u32) {
         self.message.clear();
         match scenario {
+            1 if self.dim != 2 => {
+                self.set_message("El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).");
+                return;
+            }
+            4 if self.dim != 2 => {
+                self.set_message("El escenario luz es solo 2D (§2.19).");
+                return;
+            }
+            6 if self.dim != 3 => {
+                self.set_message("El escenario del modelo estándar es 3D (§2.21).");
+                return;
+            }
+            7 if self.dim != 3 || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) || !self.d.is_multiple_of(2) => {
+                self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
+                return;
+            }
+            0..=10 => {}
+            _ => {
+                self.set_message(&format!("El escenario {scenario} aún no existe en esta versión."));
+                return;
+            }
+        }
+        self.conf_kind = 0;
+        match scenario {
             0 => {
                 self.scenario = 0;
                 self.nc = self.nc_max;
@@ -629,10 +672,6 @@ impl QuantumSpacetimeUniverse {
                 self.render_mode = 0;
             }
             1 => {
-                if self.dim != 2 {
-                    self.set_message("El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).");
-                    return;
-                }
                 self.scenario = 1;
                 self.nc = self.nc_max;
                 self.set_mass(0.5);
@@ -654,10 +693,6 @@ impl QuantumSpacetimeUniverse {
                 self.render_mode = 3;
             }
             4 => {
-                if self.dim != 2 {
-                    self.set_message("El escenario luz es solo 2D (§2.19).");
-                    return;
-                }
                 self.set_gravity(0, self.grav.gamma);
                 self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario = 4;
@@ -681,10 +716,6 @@ impl QuantumSpacetimeUniverse {
                 self.set_scenario_kaplan(l, m0, k[0] as f32, k[1] as f32, k[2] as f32, f);
             }
             7 => {
-                if self.dim != 3 || self.w % 2 != 0 || self.h % 2 != 0 || self.d % 2 != 0 {
-                    self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
-                    return;
-                }
                 self.set_gravity(0, self.grav.gamma);
                 self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario = 7;
@@ -706,10 +737,6 @@ impl QuantumSpacetimeUniverse {
                 self.render_mode = 0;
             }
             6 => {
-                if self.dim != 3 {
-                    self.set_message("El escenario del modelo estándar es 3D (§2.21).");
-                    return;
-                }
                 self.set_gravity(0, self.grav.gamma);
                 self.scenario = 6;
                 self.nc = 2;
@@ -741,10 +768,7 @@ impl QuantumSpacetimeUniverse {
                 self.e_cap = 0.0;
                 self.render_mode = 3;
             }
-            _ => {
-                self.set_message(&format!("El escenario {scenario} aún no existe en esta versión."));
-                return;
-            }
+            _ => unreachable!(),
         }
         // Cada escenario empieza sin color (U(1)) y sin Higgs; el color se elige después con
         // set_gauge_group (materia) o set_dirac_colour (Dirac).
@@ -771,9 +795,11 @@ impl QuantumSpacetimeUniverse {
         self.oq = open_quantum::OpenQuantum::new();
         self.autocorr = spectral::AutoCorr::new();
         self.modes = condensate::ModeCapture::new();
-        self.higgs.mode = 0;
-        self.dmass.active = false;
-        self.dmass.yukawa = 0;
+        self.higgs = higgs::HiggsField::new();
+        self.dmass = walls::DiracMass::new();
+        self.grav.has_ext = false;
+        self.grav.phi_ext.clear();
+        self.em.compact = false;
         self.conf_kind = 0;
         if self.ncol > 1 {
             self.resize_colour(1);
@@ -867,19 +893,22 @@ impl QuantumSpacetimeUniverse {
             self.light.tracking = false;
             self.light.rounds = 0;
         }
-        if self.scenario == 5 && !self.kap.psi.is_empty() {
+        if self.scenario == 5 {
             for v in self.kap.psi.iter_mut() {
                 *v = rustfft::num_complex::Complex::new(0.0, 0.0);
             }
+            self.kap.t = 0;
+            self.kap.psi0.clear();
+            self.kap.autocorr.clear();
         }
         if self.scenario == 8 && self.sky.active {
-            for chunk in self.sky.psi.chunks_exact_mut(4) {
-                chunk[0] = 1.0;
-                chunk[1] = 0.0;
-                chunk[2] = 0.0;
-                chunk[3] = 0.0;
+            let (chunks, _) = self.sky.psi.as_chunks_mut::<4>();
+            for chunk in chunks {
+                *chunk = [1.0, 0.0, 0.0, 0.0];
             }
             self.sky.dens.fill(0.0);
+            self.sky.lbfgs = None;
+            self.sky.energy = 0.0;
         }
         if self.scenario == 9 && self.flq.active {
             for v in self.flq.psi.iter_mut() {

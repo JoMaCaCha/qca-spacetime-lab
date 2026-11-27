@@ -121,8 +121,10 @@ impl QuantumSpacetimeUniverse {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for i in 0..self.n {
             let p = self.phi_total(i);
-            lo = lo.min(p);
-            hi = hi.max(p);
+            if p.is_finite() {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
         }
         self.grav.phi_min = if lo.is_finite() { lo } else { 0.0 };
         self.grav.phi_max = if hi.is_finite() { hi } else { 0.0 };
@@ -170,13 +172,13 @@ impl QuantumSpacetimeUniverse {
         }
         self.fft.inverse(&mut buf);
         if out_ext {
-            for i in 0..n {
-                self.grav.phi_ext[i] += buf[i].re;
+            for (dst, src) in self.grav.phi_ext.iter_mut().zip(buf.iter()).take(n) {
+                *dst += src.re;
             }
             self.grav.has_ext = true;
         } else {
-            for i in 0..n {
-                self.grav.phi[i] = buf[i].re;
+            for (dst, src) in self.grav.phi.iter_mut().zip(buf.iter()).take(n) {
+                *dst = src.re;
             }
         }
         self.grav.gbuf = buf;
@@ -258,15 +260,19 @@ impl QuantumSpacetimeUniverse {
     /// espectral): H = k²/(2m\*) + V − g·f(ρ) − γ·Φ, con Φ de Poisson (si la gravedad está activa).
     /// Parte del campo actual (proyectado sobre el espinor simétrico) y conserva su norma.
     pub(crate) fn imaginary_time_relax(&mut self, iterations: u32, dtau: f64) {
-        if !dtau.is_finite() || dtau <= 0.0 {
+        if self.scenario >= 2 || self.n == 0 || !dtau.is_finite() || dtau <= 0.0 {
             return;
         }
+        let dtau = crate::util::clamp_finite(dtau, 1e-5, 2.0, 0.05);
         let iterations = iterations.min(10_000);
         let n = self.n;
         let namp = self.namp();
         let stride = self.stride();
+        if namp == 0 || self.buffer_read.len() < n * stride {
+            return;
+        }
         let m_star = self.band_mass().max(1e-6);
-        let inv_sqrt = 1.0 / (namp.max(1) as f64).sqrt();
+        let inv_sqrt = 1.0 / (namp as f64).sqrt();
         // φ = Σψ/√(n_c·N) en un búfer complejo f64 propio (solo se usa aquí, fuera de step)
         let mut phi: Vec<Complex<f64>> = (0..n)
             .map(|i| {
@@ -278,7 +284,11 @@ impl QuantumSpacetimeUniverse {
         if norm0 <= 0.0 || !norm0.is_finite() {
             return;
         }
-        let mut fft = crate::fftn::FftN::<f64>::new(self.w, self.h, self.d);
+        let use_grav = self.grav.mode != 0 || self.grav.has_ext;
+        if use_grav {
+            self.ensure_gravity_buffers();
+        }
+        let mut fft = self.em_fft();
         let mut kin = vec![0.0f64; n];
         for (i, k) in kin.iter_mut().enumerate() {
             let (x, y, z) = self.coords(i);
@@ -288,51 +298,51 @@ impl QuantumSpacetimeUniverse {
             *k = (-dtau * (kx * kx + ky * ky + kz * kz) / (2.0 * m_star)).exp();
         }
         let gamma = self.grav.gamma_eff() as f64;
-        let use_grav = self.grav.mode != 0 || self.grav.has_ext;
-        if use_grav {
-            self.ensure_gravity_buffers();
-        }
-        let mut pot = vec![0.0f64; n];
+        let mut exp_half = vec![1.0f64; n];
         let mut rho = vec![Complex::new(0.0, 0.0); n];
+        let mut prev_phi = phi.clone();
         let g = self.g as f64;
         let emax = self.e_max as f64;
         for _ in 0..iterations {
+            prev_phi.copy_from_slice(&phi);
             // potencial V − g f(ρ) − γΦ
             let mean = norm0 / n as f64;
             if use_grav && self.grav.mode != 0 {
-                for i in 0..n {
-                    rho[i] = Complex::new(phi[i].norm_sqr() - mean, 0.0);
+                for (dst, src) in rho.iter_mut().zip(&phi) {
+                    *dst = Complex::new(src.norm_sqr() - mean, 0.0);
                 }
                 fft.forward(&mut rho);
-                for i in 0..n {
-                    rho[i] *= self.grav.poisson_kernel[i] as f64;
+                for (r, &k) in rho.iter_mut().zip(&self.grav.poisson_kernel) {
+                    *r *= k as f64;
                 }
                 fft.inverse(&mut rho);
             }
             for i in 0..n {
                 let r = phi[i].norm_sqr();
-                let f = r / (1.0 + r / emax);
+                let f = if emax > 0.0 { r / (1.0 + r / emax) } else { 0.0 };
                 let mut p = self.potential[i] as f64 - g * f;
                 if use_grav {
                     let ph = if self.grav.mode != 0 { rho[i].re } else { 0.0 } + if self.grav.has_ext { self.grav.phi_ext[i] as f64 } else { 0.0 };
                     p -= gamma * ph;
                 }
-                pot[i] = p;
-                phi[i] *= (-0.5 * dtau * p).exp();
+                let eh = if p.is_finite() { (-0.5 * dtau * p).clamp(-40.0, 40.0).exp() } else { 1.0 };
+                exp_half[i] = eh;
+                phi[i] *= eh;
             }
             fft.forward(&mut phi);
-            for i in 0..n {
-                phi[i] *= kin[i];
+            for (v, &k) in phi.iter_mut().zip(&kin) {
+                *v *= k;
             }
             fft.inverse(&mut phi);
             for i in 0..n {
-                phi[i] *= (-0.5 * dtau * pot[i]).exp();
+                phi[i] *= exp_half[i];
                 if self.has_walls && self.wall[i] != 0 {
                     phi[i] = Complex::new(0.0, 0.0);
                 }
             }
             let nn: f64 = phi.iter().map(|v| v.norm_sqr()).sum();
             if !nn.is_finite() || nn <= 0.0 {
+                phi.copy_from_slice(&prev_phi);
                 break;
             }
             let s = (norm0 / nn).sqrt();
@@ -340,16 +350,23 @@ impl QuantumSpacetimeUniverse {
                 *v *= s;
             }
         }
-        for i in 0..n {
+        self.em.fft = Some(fft);
+        if !phi.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
+            return;
+        }
+        for (i, v) in phi.iter().enumerate() {
             let b = i * stride;
-            let (re, im) = ((phi[i].re * inv_sqrt) as f32, (phi[i].im * inv_sqrt) as f32);
+            let (re, im) = ((v.re * inv_sqrt) as f32, (v.im * inv_sqrt) as f32);
             for k in 0..namp {
                 self.buffer_read[b + 2 * k] = re;
                 self.buffer_read[b + 2 * k + 1] = im;
             }
         }
-        if self.grav.mode == 1 {
+        if self.grav.mode == 1 || self.grav.mode == 2 {
             self.poisson_solve(PoissonSource::Matter, false);
+            if self.grav.mode == 2 {
+                self.grav.phi_prev.copy_from_slice(&self.grav.phi);
+            }
             self.update_phi_minmax();
         }
     }
@@ -432,15 +449,17 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         if self.grav.mode == 0 {
-            if self.grav.phi_ext.len() < self.n {
+            if self.grav.phi_ext.len() < self.n || self.n == 0 {
                 return 0.0;
             }
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for i in 0..self.n {
-                lo = lo.min(self.grav.phi_ext[i]);
-                hi = hi.max(self.grav.phi_ext[i]);
+            for &p in &self.grav.phi_ext[..self.n] {
+                if p.is_finite() {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
             }
-            return hi - lo;
+            return if lo.is_finite() && hi.is_finite() { hi - lo } else { 0.0 };
         }
         self.grav.phi_max - self.grav.phi_min
     }
@@ -529,9 +548,9 @@ impl QuantumSpacetimeUniverse {
         }
         self.ensure_gravity_buffers();
         let w = self.w as f64;
-        for i in 0..self.n {
+        for (i, dst) in self.grav.phi_ext.iter_mut().enumerate().take(self.n) {
             let x = (i % self.w) as f64;
-            self.grav.phi_ext[i] = (amplitude as f64 * (2.0 * PI * x / w).sin()) as f32;
+            *dst = (amplitude as f64 * (2.0 * PI * x / w).sin()) as f32;
         }
         self.grav.has_ext = true;
         self.update_phi_minmax();

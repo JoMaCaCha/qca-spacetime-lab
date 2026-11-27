@@ -55,12 +55,22 @@ pub struct Floquet {
     pub psi: Vec<C>,
     pub tmp: Vec<C>,
     pub disorder: Vec<f64>,
+    pub disorder_phase: Vec<C>,
     pub periods: u32,
 }
 
 impl Floquet {
     pub fn new() -> Self {
-        Floquet { active: false, l: 0, mask: Vec::new(), psi: Vec::new(), tmp: Vec::new(), disorder: Vec::new(), periods: 0 }
+        Floquet {
+            active: false,
+            l: 0,
+            mask: Vec::new(),
+            psi: Vec::new(),
+            tmp: Vec::new(),
+            disorder: Vec::new(),
+            disorder_phase: Vec::new(),
+            periods: 0,
+        }
     }
 
     /// Un período: los cuatro pasos de transferencia (A en r con B en r + b_j, b = +x, +y, −x, −y) y,
@@ -94,28 +104,28 @@ impl Floquet {
             }
             std::mem::swap(&mut self.psi, &mut self.tmp);
         }
-        if !self.disorder.is_empty() {
-            for (z, ph) in self.psi.iter_mut().zip(&self.disorder) {
-                *z *= C::from_polar(1.0, *ph);
+        if !self.disorder_phase.is_empty() {
+            for (z, &ph) in self.psi.iter_mut().zip(&self.disorder_phase) {
+                *z *= ph;
             }
         }
         self.periods += 1;
     }
 }
 
-/// Matriz D (N×N, fila mayor) del fermión ingenuo H = Σ (−i/2)·σ_a·e^{iθ}·t_l·ψ†_{x+a}ψ_x + h.c. en la
-/// base de quiralidad (σ_z): H = [[0, D], [D†, 0]]. Flujo uniforme por el gauge de Landau θ_y = B·x con
-/// B = 2π·N_φ/L²; `jitter` multiplica cada salto por 1 + jitter·u con u ∈ [−1, 1].
-pub fn naive_d(l: usize, mask: &[bool], flux: u32, jitter: f64, seed: u64) -> (Vec<C>, usize) {
+/// Construcción dispersa de D (≤ 4 entradas no nulas por fila y por columna) para `chiral_counts`.
+#[allow(clippy::type_complexity)]
+fn naive_d_sparse(l: usize, mask: &[bool], flux: u32, jitter: f64, seed: u64) -> (Vec<Vec<(usize, C)>>, Vec<Vec<(usize, C)>>, usize) {
     let sites: Vec<usize> = (0..l * l).filter(|&i| mask[i]).collect();
     let mut id = vec![usize::MAX; l * l];
     for (k, &i) in sites.iter().enumerate() {
         id[i] = k;
     }
     let n = sites.len();
-    let b = 2.0 * PI * flux as f64 / (l * l) as f64;
+    let b = 2.0 * PI * flux as f64 / (l * l).max(1) as f64;
     let mut rng = SplitMix64::new(seed);
-    let mut d = vec![Complex::new(0.0, 0.0); n * n];
+    let mut rows: Vec<Vec<(usize, C)>> = vec![Vec::with_capacity(4); n];
+    let mut cols: Vec<Vec<(usize, C)>> = vec![Vec::with_capacity(4); n];
     for &i in &sites {
         let (x, y) = (i % l, i / l);
         for a in 0..2 {
@@ -131,38 +141,51 @@ pub fn naive_d(l: usize, mask: &[bool], flux: u32, jitter: f64, seed: u64) -> (V
             let th = if a == 1 { b * x as f64 } else { 0.0 };
             let e = C::from_polar(t, th);
             let (ki, kj) = (id[i], id[j]);
-            // bloque (σ_z = +, σ_z = −): σ_x → 1, σ_y → −i; ⟨x+a|H|x⟩ = (−i/2)σ_a·e^{iθ}
             let (fwd, back) = if a == 0 { (Complex::new(0.0, -0.5), Complex::new(0.0, 0.5)) } else { (Complex::new(-0.5, 0.0), Complex::new(0.5, 0.0)) };
-            d[kj * n + ki] += fwd * e;
-            d[ki * n + kj] += back * e.conj();
+            let v1 = fwd * e;
+            let v2 = back * e.conj();
+            rows[kj].push((ki, v1));
+            cols[ki].push((kj, v1));
+            rows[ki].push((kj, v2));
+            cols[kj].push((ki, v2));
         }
     }
-    (d, n)
+    (rows, cols, n)
 }
 
 /// Recuento de modos casi nulos (|E| < eps) por quiralidad: [n₊, n₋, n₊ − n₋, total]. n₊ son los
 /// autovalores de D†D por debajo de eps² y n₋ los de DD†: los pares ±E se compensan y la diferencia es
-/// el índice.
+/// el índice. Aprovecha la dispersión de D (≤ 4 entradas no nulas por fila/columna) en O(N).
 pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, eps: f64) -> [f64; 4] {
+    if !jitter.is_finite() || !eps.is_finite() || eps <= 0.0 {
+        return [f64::NAN; 4];
+    }
     let (l, mask) = lattice_mask(lattice, size_or_level);
-    let (d, n) = naive_d(l, &mask, flux, jitter, 0xC417);
+    let (rows, cols, n) = naive_d_sparse(l, &mask, flux, jitter, 0xC417);
+    if n == 0 {
+        return [0.0; 4];
+    }
     let mut dd = vec![Complex::new(0.0, 0.0); n * n];
     let mut ddt = vec![Complex::new(0.0, 0.0); n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let (mut s1, mut s2) = (Complex::new(0.0, 0.0), Complex::new(0.0, 0.0));
-            for k in 0..n {
-                s1 += d[k * n + i].conj() * d[k * n + j];
-                s2 += d[i * n + k] * d[j * n + k].conj();
+    for row in &rows {
+        for &(i, vi) in row {
+            for &(j, vj) in row {
+                dd[i * n + j] += vi.conj() * vj;
             }
-            dd[i * n + j] = s1;
-            ddt[i * n + j] = s2;
+        }
+    }
+    for col in &cols {
+        for &(i, vi) in col {
+            for &(j, vj) in col {
+                ddt[i * n + j] += vi * vj.conj();
+            }
         }
     }
     let e1 = hermitian_eigvals(dd, n);
     let e2 = hermitian_eigvals(ddt, n);
-    let np = e1.iter().filter(|v| **v < eps * eps).count() as f64;
-    let nm = e2.iter().filter(|v| **v < eps * eps).count() as f64;
+    let thr = eps * eps;
+    let np = e1.iter().filter(|&&v| v < thr).count() as f64;
+    let nm = e2.iter().filter(|&&v| v < thr).count() as f64;
     [np, nm, np - nm, np + nm]
 }
 
@@ -177,9 +200,11 @@ impl QuantumSpacetimeUniverse {
         f.mask = mask;
         f.psi = vec![Complex::new(0.0, 0.0); l * l];
         f.tmp = f.psi.clone();
-        if disorder > 0.0 {
+        let dis = crate::util::clamp_finite(disorder as f64, 0.0, 1.0, 0.0);
+        if dis > 0.0 {
             let mut rng = SplitMix64::new(0xD150);
-            f.disorder = (0..l * l).map(|_| PI * disorder as f64 * (2.0 * rng.next_f64() - 1.0)).collect();
+            f.disorder = (0..l * l).map(|_| PI * dis * (2.0 * rng.next_f64() - 1.0)).collect();
+            f.disorder_phase = f.disorder.iter().map(|&ph| C::from_polar(1.0, ph)).collect();
         }
         f.active = true;
         self.flq = f;
@@ -241,11 +266,17 @@ impl QuantumSpacetimeUniverse {
     /// Suma de las quiralidades de los modos casi nulos (|E| < 0,05) del fermión ingenuo con
     /// `flux_quanta` cuantos: 0 = red cuadrada 27×27, 1 = alfombra de nivel 3; `jitter`, saltos aleatorios.
     pub fn chiral_index(&self, lattice: u32, flux_quanta: u32, jitter: f32) -> f64 {
+        if !jitter.is_finite() {
+            return f64::NAN;
+        }
         chiral_counts(lattice, if lattice == 0 { 27 } else { 3 }, flux_quanta, jitter as f64, 0.05)[2]
     }
 
     /// [modos casi nulos de quiralidad +, de quiralidad −, suma de quiralidades, total].
     pub fn chiral_mode_counts(&self, lattice: u32, flux_quanta: u32, jitter: f32) -> Vec<f64> {
+        if !jitter.is_finite() {
+            return vec![f64::NAN; 4];
+        }
         chiral_counts(lattice, if lattice == 0 { 27 } else { 3 }, flux_quanta, jitter as f64, 0.05).to_vec()
     }
 }

@@ -27,6 +27,27 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 
+def check(cond: bool, msg: str) -> None:
+    """Runtime verification check that cannot be stripped by `python -O`."""
+    if not cond:
+        raise AssertionError(msg)
+
+
+def exact_peschel_free_entropy(n_rungs: int) -> float:
+    """Exact Peschel von Neumann half-chain entropy for 2 decoupled free-fermion open chains (J=0, half-filling)."""
+    half = n_rungs // 2
+    sites = np.arange(1, half + 1, dtype=np.float64)[:, None]
+    modes = np.arange(1, half + 1, dtype=np.float64)[None, :]
+    psi = math.sqrt(2.0 / (n_rungs + 1.0)) * np.sin(math.pi * sites * modes / (n_rungs + 1.0))
+    corr = psi @ psi.T
+    evals = np.clip(np.linalg.eigvalsh(corr), 0.0, 1.0)
+    ent = 0.0
+    for ev in evals:
+        if 1e-15 < ev < 1.0 - 1e-15:
+            ent -= float(ev * math.log(ev) + (1.0 - ev) * math.log(1.0 - ev))
+    return 2.0 * ent
+
+
 def build_sector_states(n_rungs: int) -> tuple[list[int], dict[int, int]]:
     if n_rungs < 2 or n_rungs % 2 != 0:
         raise ValueError(f"n_rungs must be an even integer >= 2, got {n_rungs}")
@@ -217,7 +238,22 @@ def main() -> int:
         checked_count += 1
         cmp_msg = f"  | Rust diff: d_vA={err_a:.2e}, d_vB={err_b:.2e}"
         print(f"  N_r={nr:2d} (dim={H.shape[0]:5d}), J={jg:.6f}: E0={e0:+.6f}, vA_IR={va_ir:.6f}, vB_IR={vb_ir:.6f}, mis={mis:.2e}{cmp_msg}")
-    assert checked_count == 2, f"Expected 2 Rust continuum trajectory checks, ran {checked_count}"
+    check(checked_count == 2, f"Expected 2 Rust continuum trajectory checks, ran {checked_count}")
+
+    # 1b. Independent exact Peschel free-fermion entanglement cross-check against via_c_cft_scaling.csv
+    csv_cft = data_dir / "via_c_cft_scaling.csv"
+    if csv_cft.exists():
+        print("\n[1b] Exact Peschel free-fermion half-chain entropy S(J=0) vs via_c_cft_scaling.csv:")
+        max_peschel_err = 0.0
+        with csv_cft.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                nr_cft = int(float(row["N_r"]))
+                s_rust = float(row["S_J0_exact"])
+                s_py = exact_peschel_free_entropy(nr_cft)
+                err_s = abs(s_py - s_rust)
+                max_peschel_err = max(max_peschel_err, err_s)
+                print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
+        check(max_peschel_err < 1e-5, f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}")
 
     # 2. Full J sweep at N_r = 8 (dim = 4,900) verifying J = 0 -> J = 1.0 synchronization and E_0
     print("\n[2] Exact J-sweep at N_r = 8 (dim = 4,900, U(1)_A x U(1)_B exact):")
@@ -236,18 +272,18 @@ def main() -> int:
         mis = abs(va_ir - vb_ir) / v_mean
         print(f"  J={jg:4.2f}: E0={e0:+.6f}, vA_IR={va_ir:.6f}, vB_IR={vb_ir:.6f}, mis={mis:.5f}, omega_ch={om_sym:.4f}")
         if jg == 0.0:
-            assert abs(va_ir - v_a) < 1e-6 and abs(vb_ir - v_b) < 1e-6
+            check(abs(va_ir - v_a) < 1e-6 and abs(vb_ir - v_b) < 1e-6, f"Free-limit speed mismatch: vA={va_ir}, vB={vb_ir}")
         else:
-            assert mis < 1e-3, f"Expected velocity synchronization at J={jg}, got mis={mis}"
+            check(mis < 1e-3, f"Expected velocity synchronization at J={jg}, got mis={mis}")
 
     # 3. Independent verification of Schrieffer-Wolff effective XXZ anisotropy Delta_eff = (vA^2+vB^2)/(2 vA vB)
     print("\n[3] Exact Schrieffer-Wolff strong-coupling anisotropy Delta_eff = (v_A^2 + v_B^2)/(2 v_A v_B):")
     for vb_test in (1.00, 0.45, 0.25):
         d_num, d_ex, d_err = verify_schrieffer_wolff_xxz(1.0, vb_test, j_large=200.0)
         print(f"  v_B/v_A = {vb_test:.2f}: Delta_eff(exact 4x4, J=200) = {d_num:.6f} vs analytical {d_ex:.6f} (err = {d_err:.2e})")
-        assert d_err < 1e-4
+        check(d_err < 1e-4, f"Schrieffer-Wolff anisotropy mismatch: {d_err}")
 
-    assert max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}"
+    check(max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
     print(f"\nALL PATHWAY C INDEPENDENT VERIFICATIONS PASSED (max Rust/Python abs diff = {max_abs_err:.2e})!")
     return 0
 

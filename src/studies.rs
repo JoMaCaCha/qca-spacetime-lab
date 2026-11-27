@@ -27,8 +27,9 @@
 //!    campos escalares cuánticos sobre el diagrama de fases de Surya (CQG 2012).
 
 use crate::dmrg::{run_dmrg, SparseMpo};
+use crate::linalg::jacobi_symmetric;
 use crate::rng::SplitMix64;
-use crate::util::{fibonacci_sphere, mm_dim_2d};
+use crate::util::{fibonacci_sphere, mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -56,9 +57,9 @@ impl LadderSector {
         let full = 1usize << l;
         let mut states = Vec::new();
         let mut idx_map = vec![-1i32; full];
-        for s in 0..full {
+        for (s, slot) in idx_map.iter_mut().enumerate() {
             if (s as u32).count_ones() as usize == n_up {
-                idx_map[s] = states.len() as i32;
+                *slot = states.len() as i32;
                 states.push(s as u32);
             }
         }
@@ -162,69 +163,34 @@ impl LadderSector {
     }
 }
 
-/// Diagonalización simétrica de Jacobi para matrices tridiagonales pequeñas (m × m).
-fn jacobi_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<f64>) {
+/// Diagonalización simétrica de matrices tridiagonales pequeñas (m × m) mediante `linalg::jacobi_symmetric`.
+/// Devuelve `(autovalores ascendentes, autovectores como columnas)`.
+fn diag_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
     let m = alphas.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut tmat = vec![0.0; m * m];
-    let mut vecs = vec![0.0; m * m];
     for i in 0..m {
         tmat[i * m + i] = alphas[i];
-        vecs[i * m + i] = 1.0;
-        if i + 1 < m {
+        if i + 1 < m && i < betas.len() {
             tmat[i * m + i + 1] = betas[i];
             tmat[(i + 1) * m + i] = betas[i];
         }
     }
-    for _ in 0..90 {
-        let mut mx = 0.0;
-        for p in 0..m {
-            for q in (p + 1)..m {
-                let apq = tmat[p * m + q];
-                if apq.abs() > mx {
-                    mx = apq.abs();
-                }
-                if apq.abs() < 1e-15 {
-                    continue;
-                }
-                let tau = (tmat[q * m + q] - tmat[p * m + p]) / (2.0 * apq);
-                let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                tmat[p * m + p] -= t * apq;
-                tmat[q * m + q] += t * apq;
-                tmat[p * m + q] = 0.0;
-                tmat[q * m + p] = 0.0;
-                for r in 0..m {
-                    if r != p && r != q {
-                        let rp = tmat[r * m + p];
-                        let rq = tmat[r * m + q];
-                        tmat[r * m + p] = c * rp - s * rq;
-                        tmat[p * m + r] = tmat[r * m + p];
-                        tmat[r * m + q] = s * rp + c * rq;
-                        tmat[q * m + r] = tmat[r * m + q];
-                    }
-                    let vp = vecs[r * m + p];
-                    let vq = vecs[r * m + q];
-                    vecs[r * m + p] = c * vp - s * vq;
-                    vecs[r * m + q] = s * vp + c * vq;
-                }
-            }
-        }
-        if mx < 1e-14 {
-            break;
-        }
-    }
-    let evals: Vec<f64> = (0..m).map(|i| tmat[i * m + i]).collect();
-    (evals, vecs)
+    jacobi_symmetric(&tmat, m)
 }
 
 /// Estado fundamental exacto por Lanczos (precisión < 10⁻¹³) en un sector U(1) de la escalera.
 fn exact_sector_ground(sec: &LadderSector, v_a: f64, v_b: f64, delta: f64, g_xy: f64, g_z: f64) -> (f64, Vec<f64>) {
     let dim = sec.states.len();
+    if dim == 0 {
+        return (0.0, Vec::new());
+    }
     let kmax = if dim <= 1500 { 95usize.min(dim) } else { 65usize.min(dim) };
     let mut rng = SplitMix64::new(0x1701_5E00 ^ dim as u64);
     let mut v0: Vec<f64> = (0..dim).map(|_| rng.next_f64() - 0.5).collect();
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
     for x in v0.iter_mut() {
         *x /= n0;
     }
@@ -238,19 +204,19 @@ fn exact_sector_ground(sec: &LadderSector, v_a: f64, v_b: f64, delta: f64, g_xy:
         sec.matvec_real(&vs[j], &mut w, v_a, v_b, delta, g_xy, g_z);
         let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x * y).sum();
         alphas.push(a);
-        for i in 0..dim {
-            w[i] -= a * vs[j][i];
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= a * vi;
         }
         if j > 0 {
             let bp = betas[j - 1];
-            for i in 0..dim {
-                w[i] -= bp * vs[j - 1][i];
+            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                *wi -= bp * vi;
             }
         }
         for vk in &vs {
             let d: f64 = vk.iter().zip(&w).map(|(x, y)| x * y).sum();
-            for i in 0..dim {
-                w[i] -= d * vk[i];
+            for (wi, &vki) in w.iter_mut().zip(vk) {
+                *wi -= d * vki;
             }
         }
         let b = w.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -262,20 +228,15 @@ fn exact_sector_ground(sec: &LadderSector, v_a: f64, v_b: f64, delta: f64, g_xy:
         vs.push(w.iter().map(|x| x * inv).collect());
     }
 
-    let m = alphas.len();
-    let (evals, vecs) = jacobi_sym_tridiag(&alphas, &betas);
-    let mut best = 0;
-    for i in 1..m {
-        if evals[i] < evals[best] {
-            best = i;
-        }
+    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
+    if evals.is_empty() || vecs.is_empty() {
+        return (0.0, vec![0.0; dim]);
     }
-    let e0 = evals[best];
+    let e0 = evals[0];
     let mut psi = vec![0.0; dim];
-    for k in 0..m {
-        let yk = vecs[k * m + best];
-        for i in 0..dim {
-            psi[i] += yk * vs[k][i];
+    for (&yk, vk) in vecs[0].iter().zip(&vs) {
+        for (pi, &vi) in psi.iter_mut().zip(vk) {
+            *pi += yk * vi;
         }
     }
     let nrm = psi.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
@@ -302,8 +263,16 @@ fn exact_ir_structure_velocity(
 ) -> f64 {
     let nr = sec0.n_rungs;
     let dim = sec0.states.len();
+    if nr == 0 || dim == 0 {
+        return 0.0;
+    }
     let q = 2.0 * PI / nr as f64;
-    let phases: Vec<C> = (0..nr).map(|r| cx((q * r as f64).cos(), (q * r as f64).sin())).collect();
+    let phases: Vec<C> = (0..nr)
+        .map(|r| {
+            let (sn, cs) = (q * r as f64).sin_cos();
+            cx(cs, sn)
+        })
+        .collect();
     let mut v0 = vec![cx(0.0, 0.0); dim];
     let mut n2 = 0.0;
     for (i, &st) in sec0.states.iter().enumerate() {
@@ -312,9 +281,9 @@ fn exact_ir_structure_velocity(
             continue;
         }
         let mut s = cx(0.0, 0.0);
-        for r in 0..nr {
+        for (r, &ph) in phases.iter().enumerate() {
             let sz = if ((st >> (2 * r + leg)) & 1) != 0 { 0.5 } else { -0.5 };
-            s += phases[r] * sz;
+            s += ph * sz;
         }
         let z = s * g;
         n2 += z.norm_sqr();
@@ -336,22 +305,22 @@ fn exact_ir_structure_velocity(
         sec0.matvec_complex(&vs[j], &mut w, v_a, v_b, delta, g_xy, g_z);
         let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x.re * y.re + x.im * y.im).sum();
         alphas.push(a);
-        for i in 0..dim {
-            w[i] -= vs[j][i] * a;
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= vi * a;
         }
         if j > 0 {
             let bp = betas[j - 1];
-            for i in 0..dim {
-                w[i] -= vs[j - 1][i] * bp;
+            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                *wi -= vi * bp;
             }
         }
         for vk in &vs {
             let mut d = cx(0.0, 0.0);
-            for i in 0..dim {
-                d += vk[i].conj() * w[i];
+            for (&vki, &wi) in vk.iter().zip(&w) {
+                d += vki.conj() * wi;
             }
-            for i in 0..dim {
-                w[i] -= vk[i] * d;
+            for (wi, &vki) in w.iter_mut().zip(vk) {
+                *wi -= vki * d;
             }
         }
         let b = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
@@ -363,11 +332,14 @@ fn exact_ir_structure_velocity(
         vs.push(w.iter().map(|&z| z * inv).collect());
     }
 
-    let m = alphas.len();
-    let (evals, vecs) = jacobi_sym_tridiag(&alphas, &betas);
+    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
+    let m = evals.len().min(vecs.len());
     // Recopilamos polos físicos (ω_n = E_n − E_0 > 10⁻⁴, peso p_n = |y_{0,n}|²)
     let mut poles: Vec<(f64, f64)> = (0..m)
-        .map(|k| (evals[k] - e0, vecs[k] * vecs[k]))
+        .filter_map(|k| {
+            let y0 = *vecs[k].first()?;
+            Some((evals[k] - e0, y0 * y0))
+        })
         .filter(|&(w_ex, p)| w_ex > 1e-4 && p > 1e-4)
         .collect();
     poles.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -484,6 +456,10 @@ fn exact_flavor_transfer(
 ///   2: Canal 1B intercambio isótropo de Heisenberg (g_xy = 1,40, g_z = 1,40; abre hueco de masa!)
 ///   3: Canal 1C mezcla de sabor sin hueco (g_xy = 0,75, g_z = 0,0; iguala velocidades a la media armónica!)
 pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let chi_dmrg = chi_dmrg.clamp(14, 24);
+    #[cfg(not(target_arch = "wasm32"))]
+    let chi_dmrg = chi_dmrg.clamp(14, 36);
     let v_a = 1.0f64;
     let v_b = 0.45f64;
     let delta = 0.25f64;
@@ -535,18 +511,13 @@ pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) ->
         [gap_inf, s8, s16, v_a_ir, v_b_ir, mismatch, tr_ab, s16 - s8]
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let res: Vec<[f64; 8]> = std::thread::scope(|sc| {
-        let handles: Vec<_> = regimes
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|item| sc.spawn(move || eval_regime(item)))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let res: Vec<[f64; 8]> = regimes.iter().copied().enumerate().map(eval_regime).collect();
+    let items: [(usize, (f64, f64)); 4] = [
+        (0, regimes[0]),
+        (1, regimes[1]),
+        (2, regimes[2]),
+        (3, regimes[3]),
+    ];
+    let res: Vec<[f64; 8]> = par_map(&items, |&item| eval_regime(item));
 
     // Predicción analítica exacta de la media armónica en el canal 1C (libre de Δ):
     // v_harm = (2 v_A v_B / (v_A + v_B)) √(1 − g_xy² / (4 v_A v_B))  (con ancho de banda v_A, v_B)
@@ -686,6 +657,9 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
 ///   (iii) anisotropía direccional A₂(n̂) en O(k²Δx²) < 10⁻⁴.
 /// Devuelve [8_familias, ...8 × [cpt_asym, doubler_gap, a2_spread, a2_mean, a4_max, pass_all3]].
 pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let ng = grid_n.clamp(14, 20);
+    #[cfg(not(target_arch = "wasm32"))]
     let ng = grid_n.clamp(14, 28);
     let ndirs = 400usize;
     let dirs = fibonacci_sphere(ndirs);
@@ -766,13 +740,8 @@ pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
         [asym, eps_min, a2_spread, a2_mean, a4_max, pass]
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let res: Vec<[f64; 6]> = std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..8).map(|f| sc.spawn(move || eval_fam(f))).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let res: Vec<[f64; 6]> = (0..8).map(eval_fam).collect();
+    let fams: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let res: Vec<[f64; 6]> = par_map(&fams, |&f| eval_fam(f));
 
     let mut out = vec![8.0];
     for r in res {
@@ -785,6 +754,9 @@ pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
 
 /// Función de Bessel J₀(x) exacta por serie de potencias (precisión < 10⁻¹⁵ para |x| ≤ 15).
 fn bessel_j0(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
     let x2 = -0.25 * x * x;
     let mut term = 1.0;
     let mut sum = 1.0;
@@ -800,9 +772,15 @@ fn bessel_j0(x: f64) -> f64 {
 
 /// Resuelve el propagador retardado exacto de Johnston (PRL 103, 180401, 2009) en 1+1D:
 ///   (I + (m²/2) C) G_R = ½ C   (C estrictamente triangular superior: C[i, j] = 1 si i ≺ j)
-/// por sustitución hacia atrás exacta en O(N³/6).
-fn johnston_retarded_2d(prec: &[bool], n: usize, m: f64) -> Vec<f64> {
-    let mut gr = vec![0.0; n * n];
+/// por sustitución hacia atrás exacta en O(N³/6), reutilizando el búfer `gr`.
+fn johnston_retarded_2d_into(prec: &[bool], n: usize, m: f64, gr: &mut [f64]) {
+    let Some(nn) = n.checked_mul(n) else {
+        return;
+    };
+    if !m.is_finite() || prec.len() < nn || gr.len() < nn {
+        return;
+    }
+    gr[..nn].fill(0.0);
     let c_mass = 0.5 * m * m;
     for j in 1..n {
         for i in (0..j).rev() {
@@ -818,18 +796,40 @@ fn johnston_retarded_2d(prec: &[bool], n: usize, m: f64) -> Vec<f64> {
             gr[i * n + j] = val;
         }
     }
-    gr
+}
+
+/// Búferes reutilizables para `eval_2order_bd_and_matter`, evitando millones de asignaciones en MC.
+struct Causal2OrderScratch {
+    gr: Vec<f64>,
+    mat: Vec<f64>,
+}
+
+impl Causal2OrderScratch {
+    fn new(n: usize) -> Self {
+        let nn = n.saturating_mul(n);
+        Causal2OrderScratch {
+            gr: vec![0.0; nn],
+            mat: vec![0.0; nn],
+        }
+    }
 }
 
 /// Acción espectral cuántica a 1 lazo de Sorkin–Johnston sobre un 2-orden causal `perm`:
 ///   S_mat[C] = ½ ln det(I + Δ^T Δ),   Δ = G_R − G_R^T (conmutador de Pauli–Jordan)
 /// calculada exactamente vía factorización de Cholesky L·L^T = I + Δ^T Δ ⇒ S_mat = Σ ln L_{ii}.
-fn eval_2order_bd_and_matter(perm: &[usize], m: f64, need_matter: bool) -> (f64, f64, usize) {
+/// Usa máscaras de bits `u64` y búferes `scratch` reutilizables (cero asignaciones por llamada).
+fn eval_2order_bd_and_matter(
+    perm: &[usize],
+    m: f64,
+    need_matter: bool,
+    scratch: &mut Causal2OrderScratch,
+) -> (f64, f64, usize) {
     let n = perm.len();
-    assert!(n <= 64, "eval_2order_bd_and_matter requiere N <= 64 (recibido {n})");
+    if n == 0 || n > 64 || !m.is_finite() {
+        return (0.0, 0.0, 0);
+    }
     let mut fut = [0u64; 64];
     let mut past = [0u64; 64];
-    let mut prec = if need_matter { vec![false; n * n] } else { Vec::new() };
     let mut n_rel = 0usize;
     for i in 0..n {
         let pi = perm[i];
@@ -838,9 +838,6 @@ fn eval_2order_bd_and_matter(perm: &[usize], m: f64, need_matter: bool) -> (f64,
             if pi < perm[j] {
                 fi |= 1u64 << j;
                 past[j] |= 1u64 << i;
-                if need_matter {
-                    prec[i * n + j] = true;
-                }
                 n_rel += 1;
             }
         }
@@ -848,12 +845,12 @@ fn eval_2order_bd_and_matter(perm: &[usize], m: f64, need_matter: bool) -> (f64,
     }
     // 1. Acción de Benincasa–Dowker S_BD = N − 2 N₁ + 4 N₂ − 2 N₃
     let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-    for i in 0..n {
-        let mut mask = fut[i];
+    for &fi in &fut[..n] {
+        let mut mask = fi;
         while mask != 0 {
             let j = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            match (fut[i] & past[j]).count_ones() {
+            match (fi & past[j]).count_ones() {
                 0 => n1 += 1,
                 1 => n2 += 1,
                 2 => n3 += 1,
@@ -866,32 +863,52 @@ fn eval_2order_bd_and_matter(perm: &[usize], m: f64, need_matter: bool) -> (f64,
         return (s_bd, 0.0, n_rel);
     }
 
-    // 2. Propagador retardado de Johnston G_R y acción de 1 lazo S_mat = ½ ln det(I + Δ^T Δ)
-    let gr = johnston_retarded_2d(&prec, n, m);
-    // Δ_{ij} = G_R[i, j] − G_R[j, i]; (Δ^T Δ)_{ij} = Σ_k Δ_{ki} Δ_{kj}
-    let mut mat = vec![0.0; n * n];
+    // 2. Propagador retardado de Johnston G_R usando máscaras (fut[i] & past[j]) en búfer scratch
+    let nn = n * n;
+    if scratch.gr.len() < nn {
+        scratch.gr.resize(nn, 0.0);
+    }
+    if scratch.mat.len() < nn {
+        scratch.mat.resize(nn, 0.0);
+    }
+    let gr = &mut scratch.gr[..nn];
+    gr.fill(0.0);
+    let c_mass = 0.5 * m * m;
+    for j in 1..n {
+        let pj = past[j];
+        for i in (0..j).rev() {
+            if ((pj >> i) & 1) == 0 {
+                continue;
+            }
+            let mut val = 0.5;
+            let mut mask = fut[i] & pj;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                val -= c_mass * gr[k * n + j];
+            }
+            gr[i * n + j] = val;
+        }
+    }
+
+    // Δ_{ij} = G_R[i, j] − G_R[j, i]; (Δ^T Δ)_{ij} = Σ_k Δ_{ki} Δ_{kj} sobre k ∈ rel[i] ∩ rel[j]
+    let mut rel = [0u64; 64];
+    for (r, (&p, &f)) in rel[..n].iter_mut().zip(past[..n].iter().zip(&fut[..n])) {
+        *r = p | f;
+    }
+    let mat = &mut scratch.mat[..nn];
+    mat.fill(0.0);
     for i in 0..n {
         mat[i * n + i] = 1.0;
+        let ri = rel[i];
         for j in 0..=i {
             let mut sum = 0.0;
-            for k in 0..n {
-                let d_ki = if k < i {
-                    gr[k * n + i]
-                } else if k > i {
-                    -gr[i * n + k]
-                } else {
-                    0.0
-                };
-                if d_ki == 0.0 {
-                    continue;
-                }
-                let d_kj = if k < j {
-                    gr[k * n + j]
-                } else if k > j {
-                    -gr[j * n + k]
-                } else {
-                    0.0
-                };
+            let mut mask = ri & rel[j];
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let d_ki = if k < i { gr[k * n + i] } else { -gr[i * n + k] };
+                let d_kj = if k < j { gr[k * n + j] } else { -gr[j * n + k] };
                 sum += d_ki * d_kj;
             }
             mat[i * n + j] += sum;
@@ -935,18 +952,20 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
     let mut bin_sum = vec![0.0; n_bins];
     let mut bin_sum2 = vec![0.0; n_bins];
     let mut bin_cnt = vec![0usize; n_bins];
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(n_spr);
+    let mut prec = vec![false; n_spr * n_spr];
+    let mut gr = vec![0.0; n_spr * n_spr];
 
     for tr in 0..10usize {
         let mut rng = SplitMix64::new(0x1045_7009u64 ^ (tr as u64 * 7919));
-        let mut pts: Vec<(f64, f64)> = (0..n_spr)
-            .map(|_| {
-                let u = rng.next_f64() * s_side;
-                let v = rng.next_f64() * s_side;
-                ((u + v) * inv_s2, (u - v) * inv_s2)
-            })
-            .collect();
+        pts.clear();
+        for _ in 0..n_spr {
+            let u = rng.next_f64() * s_side;
+            let v = rng.next_f64() * s_side;
+            pts.push(((u + v) * inv_s2, (u - v) * inv_s2));
+        }
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut prec = vec![false; n_spr * n_spr];
+        prec.fill(false);
         for i in 0..n_spr {
             for j in (i + 1)..n_spr {
                 if pts[j].0 - pts[i].0 > (pts[j].1 - pts[i].1).abs() {
@@ -954,7 +973,7 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                 }
             }
         }
-        let gr = johnston_retarded_2d(&prec, n_spr, m_scalar);
+        johnston_retarded_2d_into(&prec, n_spr, m_scalar, &mut gr);
         for i in 0..n_spr {
             for j in (i + 1)..n_spr {
                 if !prec[i * n_spr + j] {
@@ -991,10 +1010,11 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
     let sigma_bulk = gr_curve[n_bins - 1].3;
 
     // --- Parte B: Monte Carlo dinámico con retroacción de N_f = 0, 1, 2 campos escalares cuánticos ---
-    let n = n_mc.clamp(14, 24);
-    let n_sw = sweeps.clamp(150, 1200);
+    #[cfg(target_arch = "wasm32")]
+    let (n, n_sw, seeds) = (n_mc.clamp(14, 18), sweeps.clamp(150, 400), n_seeds.clamp(3, 4));
+    #[cfg(not(target_arch = "wasm32"))]
+    let (n, n_sw, seeds) = (n_mc.clamp(14, 24), sweeps.clamp(150, 1200), n_seeds.clamp(3, 8));
     let therm = n_sw / 3;
-    let seeds = n_seeds.clamp(3, 8);
     let betas = [-0.25f64, 0.0, 0.45, 0.90, 1.40, 1.90];
     let nfs = [0.0f64, 1.0, 2.0];
     let pairs_tot = (n * (n - 1)) as f64;
@@ -1005,15 +1025,19 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
         let mut s_vals = Vec::with_capacity(seeds);
         let mut d_vals = Vec::with_capacity(seeds);
         let mut m_vals = Vec::with_capacity(seeds);
+        let mut scratch = Causal2OrderScratch::new(n);
+        let mut perm: Vec<usize> = vec![0; n];
         for sd in 0..seeds {
             let mut rng = SplitMix64::new(0x1703_CA05u64 ^ ((nf_idx * 100 + b_idx * 10 + sd) as u64 * 2654435761));
-            let mut perm: Vec<usize> = (0..n).collect();
+            for (i, slot) in perm.iter_mut().enumerate() {
+                *slot = i;
+            }
             for i in (1..n).rev() {
                 let j = (rng.next_u64() as usize) % (i + 1);
                 perm.swap(i, j);
             }
             let need_mat = nf > 0.0;
-            let (mut s_cur, mut m_cur, mut rel_cur) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat);
+            let (mut s_cur, mut m_cur, mut rel_cur) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat, &mut scratch);
             let mut s_acc = 0.0;
             let mut m_acc = 0.0;
             let mut r_acc = 0.0;
@@ -1026,7 +1050,7 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                         b += 1;
                     }
                     perm.swap(a, b);
-                    let (s_new, m_new, rel_new) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat);
+                    let (s_new, m_new, rel_new) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat, &mut scratch);
                     // Peso exp(+β S_BD − N_f S_mat)
                     let dw = beta * (s_new - s_cur) - nf * (m_new - m_cur);
                     if dw >= 0.0 || rng.next_f64() < dw.exp() {
@@ -1037,7 +1061,7 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                         perm.swap(a, b);
                     }
                 }
-                if sw >= therm && (sw - therm) % 2 == 0 {
+                if sw >= therm && (sw - therm).is_multiple_of(2) {
                     s_acc += s_cur / n as f64;
                     m_acc += m_cur / n as f64;
                     r_acc += 2.0 * rel_cur as f64 / pairs_tot;
@@ -1060,23 +1084,17 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
         (sm, ss, dm, ds, mm)
     };
 
-    let mut tasks = Vec::new();
+    let mut tasks = Vec::with_capacity(nfs.len() * betas.len());
     for nf_i in 0..nfs.len() {
         for b_i in 0..betas.len() {
             tasks.push((nf_i, b_i));
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let mc_res: Vec<(f64, f64, f64, f64, f64)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = tasks.into_iter().map(|t| sc.spawn(move || run_point(t))).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let mc_res: Vec<(f64, f64, f64, f64, f64)> = tasks.into_iter().map(run_point).collect();
+    let mc_res: Vec<(f64, f64, f64, f64, f64)> = par_map(&tasks, |&t| run_point(t));
 
     // Índices destacados: β = 0 es b_idx = 1; β = 1,90 es b_idx = 5; β = −0,25 es b_idx = 0
     let nb = betas.len();
-    let get = |nf_i: usize, b_i: usize| mc_res[nf_i * nb + b_i];
+    let get = |nf_i: usize, b_i: usize| mc_res.get(nf_i * nb + b_i).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
     let p_nf0_b0 = get(0, 1);
     let p_nf2_b0 = get(2, 1);
     let p_nf0_bhi = get(0, 5);

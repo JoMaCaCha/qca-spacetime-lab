@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       full_test_suite:
-        description: "Run complete 195-test Rust library suite (otherwise runs fast Clippy + Phases 18-20)"
+        description: "Run complete Rust library test suite (all phases + audit suite)"
         required: false
         default: true
         type: boolean
@@ -26,90 +26,110 @@ jobs:
       pages: ${{ steps.filter.outputs.pages }}
       full_rust: ${{ steps.filter.outputs.full_rust }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - name: Classify modified paths
         id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FULL_SUITE: ${{ inputs.full_test_suite }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
             echo "pages=true" >> "$GITHUB_OUTPUT"
-            if [ "${{ inputs.full_test_suite }}" = "true" ]; then
+            if [ "$INPUT_FULL_SUITE" = "true" ]; then
               echo "full_rust=true" >> "$GITHUB_OUTPUT"
             else
               echo "full_rust=false" >> "$GITHUB_OUTPUT"
             fi
-            echo "Mode: workflow_dispatch (full_test_suite=${{ inputs.full_test_suite }})"
+            echo "Mode: workflow_dispatch (full_test_suite=$INPUT_FULL_SUITE)"
             exit 0
           fi
 
-          echo "full_rust=false" >> "$GITHUB_OUTPUT"
-
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE"
+            HEAD="$PR_HEAD"
           else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
+            BASE="$PUSH_BEFORE"
+            HEAD="$PUSH_HEAD"
           fi
 
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            echo "No valid base commit ($BASE); enabling all fast jobs."
+            echo "No valid base commit ($BASE); enabling all jobs including full Rust suite."
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
             echo "pages=true" >> "$GITHUB_OUTPUT"
+            echo "full_rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "$BASE...$HEAD")
+          else
+            CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          fi
           echo "Changed files:"
           printf '%s\n' "$CHANGED"
 
           RUST=false
           PYTHON=false
           PAGES=false
+          FULL_RUST=false
 
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|\.github/workflows/ci\.yml$)'; then
             RUST=true
+            # Run full Rust test suite whenever core engine, physics, or toolchain changes
+            FULL_RUST=true
           fi
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(scripts/|requirements-ci\.txt$|src/|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(scripts/|requirements-ci\.txt$|datos_investigacion/|src/|\.github/workflows/ci\.yml$)'; then
             PYTHON=true
           fi
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|Cargo\.(toml|lock)$|index\.html$|styles/|js/|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|index\.html$|styles/|js/|\.github/workflows/ci\.yml$)'; then
             PAGES=true
           fi
 
           echo "rust=$RUST" >> "$GITHUB_OUTPUT"
           echo "python=$PYTHON" >> "$GITHUB_OUTPUT"
           echo "pages=$PAGES" >> "$GITHUB_OUTPUT"
-          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=false"
+          echo "full_rust=$FULL_RUST" >> "$GITHUB_OUTPUT"
+          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=$FULL_RUST"
 
   rust-tests:
-    name: Rust Clippy, CLI Check & Research Tests
+    name: Rust Clippy, Security Audit & Test Suite
     needs: detect-changes
     if: needs.detect-changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned via rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # cargo-audit
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Lint all Rust targets with clippy
-        run: cargo clippy --locked --all-targets
+          tool: cargo-audit
+      - name: Security advisory check (cargo audit)
+        run: cargo audit
+      - name: Lint all native Rust targets with clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
+      - name: Lint wasm32 SIMD target with clippy (-D warnings)
+        run: cargo clippy --target wasm32-unknown-unknown --locked --lib -- -D warnings -W clippy::undocumented_unsafe_blocks
       - name: Check native CLI binary (qsu_cli)
         run: cargo check --locked --bin qsu_cli
-      - name: Run fast Rust research suites (Phases 18-20)
+      - name: Run fast Rust research & audit suites
         if: needs.detect-changes.outputs.full_rust != 'true'
         run: |
           cargo test --release --locked --lib tests::phase18 -- --nocapture
           cargo test --release --locked --lib tests::phase19 -- --nocapture
           cargo test --release --locked --lib tests::phase20 -- --nocapture
-      - name: Run full Rust library test suite (195 tests)
+          cargo test --release --locked --lib tests::phase21 -- --nocapture
+      - name: Run full Rust library test suite
         if: needs.detect-changes.outputs.full_rust == 'true'
         run: cargo test --release --locked --lib
 
@@ -119,18 +139,23 @@ jobs:
     if: needs.detect-changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
-      - name: Install pinned Python dependencies
-        run: pip install -r requirements-ci.txt
-      - name: Verify Pathway A (Mlodinow-Brun 6x6, SO(3) chi^2, Yee-4 S4)
-        run: python scripts/verify_via_a_mlodinow_brun.py
-      - name: Verify Pathway C (2-Flavor Schwinger sparse eigsh & Schrieffer-Wolff)
-        run: python scripts/verify_via_c_schwinger_exact.py
+      - name: Install hash-verified Python dependencies
+        run: python -m pip install --require-hashes --no-deps -r requirements-ci.txt
+      - name: Verify Pathway A (Mlodinow-Brun 6x6, SO(3) chi^2, Yee-4 S4) under -O
+        run: python -O scripts/verify_via_a_mlodinow_brun.py
+      - name: Verify Pathway C (2-Flavor Schwinger sparse eigsh, Peschel & Schrieffer-Wolff) under -O
+        run: python -O scripts/verify_via_c_schwinger_exact.py
       - name: Regenerate publication figures & LaTeX tables
-        run: python scripts/generate_publication_assets.py
+        run: python -O scripts/generate_publication_assets.py
+      - name: Regenerate PRD Comment figure (if present)
+        run: |
+          if [ -f scripts/generate_comment_figure.py ]; then
+            python -O scripts/generate_comment_figure.py
+          fi
 
   wasm-build-and-pages:
     name: Build WASM SIMD & Prepare Interactive Lab
@@ -144,20 +169,23 @@ jobs:
       (needs.rust-tests.result == 'success' || needs.rust-tests.result == 'skipped') &&
       (needs.python-independent-verification.result == 'success' || needs.python-independent-verification.result == 'skipped')
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned via rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # wasm-pack
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@wasm-pack
-      - uses: actions/setup-node@v7
+          tool: wasm-pack@0.15.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
-      - name: Build WASM SIMD package
-        run: wasm-pack build --target web --release
-      - name: Syntax check frontend & generated JS modules
-        run: node --check js/app.js && node --check js/worker.js && node --check pkg/qca_spacetime_lab.js
-      - name: Node/WASM runtime smoke test
+      - name: Build WASM SIMD package (--locked)
+        run: wasm-pack build --target web --release -- --locked
+      - name: Syntax check all frontend & generated JS modules
+        run: |
+          for f in js/*.js pkg/qca_spacetime_lab.js; do
+            node --check "$f"
+          done
+      - name: Node/WASM runtime smoke & regression test
         run: |
           node --input-type=module -e "
             import { readFileSync } from 'node:fs';
@@ -166,9 +194,13 @@ jobs:
             const u = new QuantumSpacetimeUniverse(16, 16, 1, 0.25, 0.2, 1.0);
             u.step();
             const n = u.total_norm();
+            const r = u.w_condensate_rates(0, 1);
             u.free();
             if (!Number.isFinite(n)) {
               throw new Error('Non-finite norm from WASM smoke test: ' + n);
+            }
+            if (r.length !== 2) {
+              throw new Error('Unexpected w_condensate_rates length: ' + r.length);
             }
             console.log('WASM runtime smoke test OK (total_norm=' + n + ')');
           "
@@ -182,7 +214,7 @@ jobs:
           cp pkg/qca_spacetime_lab.js pkg/qca_spacetime_lab_bg.wasm _site/pkg/
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: _site
 
@@ -208,4 +240,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

@@ -5,8 +5,7 @@ use crate::QuantumSpacetimeUniverse as U;
 const NAMES: [&str; 11] = ["φ", "−i∂φ", "∂²φ", "i∂³φ", "∂⁴φ", "ρφ", "ρ²φ", "ρ³φ", "(∂²ρ)φ", "iρφ", "i∂²φ"];
 
 fn discover(u: &mut U, m: f32, g: f32, alpha: f32, seed: u32) -> Vec<f64> {
-    let p = u.discover_envelope_equation(m, g, alpha, seed);
-    unsafe { std::slice::from_raw_parts(p, 14) }.to_vec()
+    u.discover_envelope_equation(m, g, alpha, seed)
 }
 
 /// Test 162: la regresión dispersa recupera m*, g y E_max de la caminata, descarta la deriva y la

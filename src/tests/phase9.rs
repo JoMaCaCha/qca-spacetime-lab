@@ -79,7 +79,7 @@ fn t134_schwinger_one_species() {
 #[test]
 fn t135_string_breaking() {
     let mut u = lab();
-    let obs = |u: &U| -> Vec<f64> { unsafe { std::slice::from_raw_parts(u.pairs.out.as_ptr(), 5).to_vec() } };
+    let obs = |u: &U| -> Vec<f64> { u.pairs.out[..5].to_vec() };
     u.string_breaking_start(128, 0.3, 0.5, 0.4, 48);
     let (mut emax, mut gauss) = (0.0f64, 0.0f64);
     let mut qp = Vec::new();
@@ -138,7 +138,9 @@ fn t136_z_decay() {
             assert!(r > 0.97 && r < 1.05);
         }
     }
-    let b = unsafe { std::slice::from_raw_parts(u.z_branching_ptr(0.2312), 4).to_vec() };
+    let p = u.z_branching_ptr(0.2312);
+    // SAFETY: `z_branching_ptr` writes 4 initialized `f64` branching fractions into `u`'s output buffer and returns its valid pointer.
+    let b = unsafe { std::slice::from_raw_parts(p, 4).to_vec() };
     println!("fracciones del Z: {b:?}");
     for (x, y) in b.iter().zip([0.2054, 0.6913, 0.1033]) {
         assert!((x - y).abs() < 1e-3);
@@ -166,6 +168,7 @@ fn t137_colour_schwinger() {
 
 fn sea_run(u: &mut U, m: f32, theta: f32, q: f32, e0: f32, back: bool, steps: u32) -> (Vec<f64>, Vec<f64>) {
     let p = u.homogeneous_sea_run(m, theta, q, e0, back, steps);
+    // SAFETY: `homogeneous_sea_run` writes `2 * steps` initialized `f64` values into `u`'s output buffer and returns its valid pointer.
     let v = unsafe { std::slice::from_raw_parts(p, 2 * steps as usize).to_vec() };
     (v[..steps as usize].to_vec(), v[steps as usize..].to_vec())
 }

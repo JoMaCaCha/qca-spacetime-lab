@@ -111,7 +111,10 @@ pub(crate) fn track_band(m: f64, dim: u32, path: &[f64]) -> Vec<(Vec<C>, C)> {
 
 /// Espinor unitario y autovalor de la banda focalizante en k_x.
 pub(crate) fn focusing_band(m: f64, dim: u32, kx: f64) -> (Vec<C>, C) {
-    track_band(m, dim, &[kx]).pop().unwrap()
+    let nc = if dim == 3 { 6 } else { 4 };
+    track_band(m, dim, &[kx])
+        .pop()
+        .unwrap_or_else(|| (vec![C::new(1.0 / (nc as f64).sqrt(), 0.0); nc], cis(-m)))
 }
 
 /// Velocidad de grupo ∂ω/∂k de la banda focalizante en k_x (diferencia centrada).
@@ -185,6 +188,13 @@ pub(crate) fn parametric_rate_grid(m: f64, g: f64, rho: f64, emax: f64, dim: u32
     let u: Vec<C> = u1.iter().map(|c| c * rho.sqrt()).collect();
     let w0 = -lam.arg();
     let th = g / (1.0 + rho / emax).powi(2);
+    #[cfg(target_arch = "wasm32")]
+    let nq = match dim {
+        1 => nq.clamp(2, 16_384),
+        2 => nq.clamp(2, 256),
+        _ => nq.clamp(2, 48),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let nq = match dim {
         1 => nq.clamp(2, 65_536),
         2 => nq.clamp(2, 2048),
@@ -357,13 +367,19 @@ impl Strip {
         1.0 / (1.0 + self.rho / self.emax).powi(2)
     }
 
-    /// c_s = √(ρ̄·|g|·f′/m\*).
+    /// c_s = √(ρ̄·|g|·f′/m\*) para interacciones repulsivas (g < 0).
     pub fn sound(&self, g: f64) -> f64 {
-        (self.rho * g.abs() * self.fprime() / self.m_star).sqrt()
+        if !g.is_finite() || g >= 0.0 || !self.m_star.is_finite() || self.m_star <= 0.0 {
+            return 0.0;
+        }
+        (self.rho * (-g) * self.fprime() / self.m_star).sqrt()
     }
 
     pub fn xi(&self, g: f64) -> f64 {
-        1.0 / (2.0 * self.m_star * self.rho * g.abs() * self.fprime()).sqrt()
+        if !g.is_finite() || g >= 0.0 || !self.m_star.is_finite() || self.m_star <= 0.0 {
+            return f64::INFINITY;
+        }
+        1.0 / (2.0 * self.m_star * self.rho * (-g) * self.fprime()).sqrt()
     }
 
     /// Fondo ψ₀(x) = u·e^{ik₀x}.
@@ -393,7 +409,7 @@ impl Strip {
             self.psi[x] = [self.phi[x][0], self.phi[x][1], self.phi[xp][2], self.phi[xm][3]];
         }
         self.t += 1;
-        if self.hist_rows > 0 && self.t % self.hist_every as u64 == 0 {
+        if self.hist_rows > 0 && self.t.is_multiple_of(self.hist_every as u64) {
             // desplaza la cascada una fila y añade la densidad relativa actual al final
             let w = self.w;
             self.hist.copy_within(w.., 0);
@@ -531,7 +547,7 @@ impl Strip {
             inv.process(&mut a);
             inv.process(&mut b);
             since += 1;
-            if s % 100 == 0 || s == steps {
+            if s.is_multiple_of(100) || s == steps {
                 let nn = (a.iter().chain(b.iter()).map(|c| c.norm_sqr()).sum::<f64>()).sqrt();
                 if !(nn > 1e-300 && nn.is_finite()) {
                     return 0.0;
@@ -553,6 +569,9 @@ impl Strip {
         }
     }
 }
+
+/// Presupuesto estricto de memoria para los arreglos `cre` y `cim` de `HawkingJob` (64 MiB).
+const MAX_HAWKING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cálculo por lotes de G(x, x′) = ⟨δn(x)·δn(x′)⟩ en el paso t (§2.28): las filas del funcional δn
 /// se propagan hacia atrás con la jacobiana exacta del paso (marco rotante del fondo) y se combinan
@@ -602,7 +621,7 @@ impl HawkingJob {
         let th_base = vec![st.g_sub * fp; w];
         let th_delta: Vec<f64> = st.g.iter().map(|g| (g - st.g_sub) * fp).collect();
         let n = st.n_flow as usize % w;
-        let rows: Vec<usize> = (0..w).step_by(row_stride.max(1)).collect();
+        let mut rows: Vec<usize> = (0..w).step_by(row_stride.max(1)).collect();
         let (mut mode_q, mut mode_a, mut mode_b) = (Vec::new(), Vec::new(), Vec::new());
         let mut tr_sigma = 0.0;
         let nch;
@@ -685,6 +704,11 @@ impl HawkingJob {
             }
         }
         let nm = mode_q.len();
+        if nm > 0 && rows.len().saturating_mul(nm).saturating_mul(16) > MAX_HAWKING_BYTES {
+            let max_rows = (MAX_HAWKING_BYTES / (nm.saturating_mul(16))).max(1);
+            let safe_stride = w.div_ceil(max_rows).max(1);
+            rows = (0..w).step_by(safe_stride).collect();
+        }
         let m = st.mass;
         let ka: Vec<C> = (0..w).map(|j| cis(-(st.band[(n + j) % w] - st.band[n]))).collect();
         HawkingJob {
@@ -713,7 +737,7 @@ impl HawkingJob {
             fwd,
             inv,
             xi: st.xi(st.g_sub),
-            tr_sigma: tr_sigma / (8.0 * w as f64),
+            tr_sigma: tr_sigma / (2.0 * (nch * w) as f64),
             n_modes: nm,
         }
     }
@@ -784,8 +808,8 @@ impl HawkingJob {
         for n in (0..self.t as usize).rev() {
             let sr = self.ramp_s[n];
             self.inv.process(&mut a);
-            for j in 0..w {
-                a[j] *= self.ka[j] * inv_w;
+            for (aj, &kaj) in a.iter_mut().zip(self.ka.iter()) {
+                *aj *= kaj * inv_w;
             }
             self.fwd.process(&mut a);
             for x in 0..w {
@@ -860,31 +884,43 @@ impl HawkingJob {
 }
 
 /// Gram–Schmidt con el producto simpléctico ⟨z, z′⟩ = a†a′ − b†b′ (definido positivo en los modos
-/// de norma positiva): ortonormaliza los modos de un bloque (casi degenerados incluidos).
-fn eta_gram_schmidt(modes: &mut [Vec<C>], nch: usize) {
+/// de norma positiva): ortonormaliza los modos de un bloque (doble pasada DGKS) y descarta modos
+/// cuya norma simpléctica residual sea ≤ 10⁻¹² para evitar divergencias numéricas.
+fn eta_gram_schmidt(modes: &mut Vec<Vec<C>>, nch: usize) {
     let ip = |x: &[C], y: &[C]| -> C {
         let mut s = cz();
-        for i in 0..nch {
-            s += x[i].conj() * y[i];
+        for (xi, yi) in x[..nch].iter().zip(&y[..nch]) {
+            s += xi.conj() * *yi;
         }
-        for i in nch..2 * nch {
-            s -= x[i].conj() * y[i];
+        for (xi, yi) in x[nch..2 * nch].iter().zip(&y[nch..2 * nch]) {
+            s -= xi.conj() * *yi;
         }
         s
     };
-    for i in 0..modes.len() {
-        for j in 0..i {
-            let (head, tail) = modes.split_at_mut(i);
-            let p = ip(&head[j], &tail[0]);
-            for k in 0..2 * nch {
-                tail[0][k] -= head[j][k] * p;
+    let mut kept: Vec<Vec<C>> = Vec::with_capacity(modes.len());
+    for mut v in modes.drain(..) {
+        if v.len() < 2 * nch {
+            continue;
+        }
+        for _ in 0..2 {
+            for q in &kept {
+                let p = ip(q, &v);
+                for (vk, &qk) in v.iter_mut().take(2 * nch).zip(q.iter()) {
+                    *vk -= qk * p;
+                }
             }
         }
-        let nn = ip(&modes[i], &modes[i]).re.max(1e-300).sqrt();
-        for c in modes[i].iter_mut() {
+        let nrm2 = ip(&v, &v).re;
+        if !nrm2.is_finite() || nrm2 <= 1e-12 {
+            continue;
+        }
+        let nn = nrm2.sqrt();
+        for c in &mut v {
             *c /= nn;
         }
+        kept.push(v);
     }
+    *modes = kept;
 }
 
 /// Estado del escenario 10 (gravedad análoga).
@@ -902,6 +938,8 @@ pub struct Analog {
     /// Puntos de las líneas de vórtice (x, y, z, componente) del último análisis.
     pub line_pts: Vec<f32>,
     pub line_info: Vec<f64>,
+    /// Caché de perfiles de Thomas–Fermi / GP radial para `unruh.rs`: (clave de 5 f64 bits, resumen, perfiles).
+    pub(crate) tf_cache: Option<([u64; 5], Vec<f64>, Vec<f64>)>,
 }
 
 impl Analog {
@@ -916,6 +954,7 @@ impl Analog {
             disk: None,
             line_pts: Vec::new(),
             line_info: vec![0.0; 4],
+            tf_cache: None,
         }
     }
 }
@@ -959,8 +998,8 @@ impl QuantumSpacetimeUniverse {
     pub fn acoustic_strip_init(&mut self, width: u32, n_flow: u32, g_sub: f32, g_super: f32, length: f32, mass: f32) {
         let w = (width as usize).clamp(16, 16_384);
         let mass = clamp_finite(mass as f64, 0.05, 1.55, 1.4) as f32;
-        let g_sub_f = clamp_finite(g_sub as f64, -10.0, 10.0, -0.02);
-        let g_super_f = clamp_finite(g_super as f64, -10.0, 10.0, -0.0025);
+        let g_sub_f = clamp_finite(g_sub as f64, -10.0, -1e-6, -0.02);
+        let g_super_f = clamp_finite(g_super as f64, -10.0, -1e-6, -0.0025);
         let len_f = clamp_finite(length as f64, 0.0, w as f64, 0.0);
         let emax = clamp_finite(self.e_max as f64, 1e-6, 1e12, 1.0);
         let st = Strip::new(w, n_flow % w as u32, g_sub_f, g_super_f, len_f, mass as f64, emax);
@@ -1003,7 +1042,8 @@ impl QuantumSpacetimeUniverse {
     /// Activa la cascada espacio-tiempo de la tira: `rows` filas, una cada `every` pasos.
     pub fn strip_history(&mut self, rows: u32, every: u32) {
         if let Some(st) = self.an.strip.as_mut() {
-            let max_rows = (8_388_608 / st.w.max(1)).min(4096);
+            // Tope de 4 MiB (1M f32) preservando el orden por filas que lee `render.rs`.
+            let max_rows = (1_048_576 / st.w.max(1)).min(1024);
             st.hist_rows = (rows as usize).min(max_rows);
             st.hist_every = every.max(1);
             st.hist = vec![0.0; st.hist_rows * st.w];
@@ -1335,33 +1375,54 @@ impl QuantumSpacetimeUniverse {
         let r = clamp_finite(r_sq as f64, 0.0, 8.0, 0.5);
         let et = clamp_finite(eta as f64, 1e-6, 1.0, 1.0);
         let nt = clamp_finite(n_th as f64, 0.0, 1e6, 0.0);
-        let ch = (2.0 * r).cosh();
-        let sh = (2.0 * r).sinh();
-        let a = 0.5 * et * ch + (1.0 - et) * (nt + 0.5);
-        let c = 0.5 * et * sh;
-        let mut s = [0.0f64; 16];
-        s[0] = a;
-        s[5] = a;
-        s[10] = a;
-        s[15] = a;
-        s[2] = c;
-        s[8] = c;
-        s[7] = -c;
-        s[13] = -c;
-        let (pur, reff, nu_m, nut_m, en) = gaussian_invariants(&s);
+        // Forma cerrada sin cancelación catastrófica (evita cosh(2r) − sinh(2r) y det4 para r grande):
+        // los autovalores exactos de Σ son {a+c, a+c, a−c, a−c} con términos estrictamente positivos.
+        let noise = (1.0 - et) * (nt + 0.5);
+        let a_plus_c = 0.5 * et * (2.0 * r).exp() + noise;
+        let a_minus_c = 0.5 * et * (-2.0 * r).exp() + noise;
+        let prod = (a_plus_c * a_minus_c).max(0.25);
+        let pur = (1.0 / (4.0 * prod)).min(1.0);
+        let reff = 0.25 * (a_plus_c / a_minus_c.max(1e-300)).ln().max(0.0);
+        let nu_m = prod.sqrt();
+        let nut_m = a_minus_c;
+        let en = if nut_m < 0.5 { -(2.0 * nut_m).log2() } else { 0.0 };
         vec![pur, reff, nu_m, nut_m, en]
     }
 }
 
-/// Determinante 4 × 4 (fila mayor).
+/// Determinante 4 × 4 mediante eliminación gaussiana con pivoteo parcial (evita cancelación de cofactores).
 fn det4(m: &[f64; 16]) -> f64 {
-    let at = |r: usize, c: usize| m[r * 4 + c];
-    let det3 = |r0: usize, r1: usize, r2: usize, c0: usize, c1: usize, c2: usize| -> f64 {
-        at(r0, c0) * (at(r1, c1) * at(r2, c2) - at(r1, c2) * at(r2, c1))
-            - at(r0, c1) * (at(r1, c0) * at(r2, c2) - at(r1, c2) * at(r2, c0))
-            + at(r0, c2) * (at(r1, c0) * at(r2, c1) - at(r1, c1) * at(r2, c0))
-    };
-    at(0, 0) * det3(1, 2, 3, 1, 2, 3) - at(0, 1) * det3(1, 2, 3, 0, 2, 3) + at(0, 2) * det3(1, 2, 3, 0, 1, 3) - at(0, 3) * det3(1, 2, 3, 0, 1, 2)
+    let mut u = *m;
+    let mut det = 1.0f64;
+    for k in 0..4 {
+        let mut piv = k;
+        let mut best = u[k * 4 + k].abs();
+        for r in (k + 1)..4 {
+            let v = u[r * 4 + k].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if !best.is_finite() || best < 1e-300 {
+            return 0.0;
+        }
+        if piv != k {
+            for c in k..4 {
+                u.swap(k * 4 + c, piv * 4 + c);
+            }
+            det = -det;
+        }
+        let diag = u[k * 4 + k];
+        det *= diag;
+        for r in (k + 1)..4 {
+            let f = u[r * 4 + k] / diag;
+            for c in (k + 1)..4 {
+                u[r * 4 + c] -= f * u[k * 4 + c];
+            }
+        }
+    }
+    det
 }
 
 /// Autovalores de una matriz simétrica 4 × 4 mediante Jacobi.
@@ -1405,16 +1466,28 @@ fn gaussian_invariants(sig: &[f64; 16]) -> (f64, f64, f64, f64, f64) {
     let det_a = sig[0] * sig[5] - sig[1] * sig[4];
     let det_b = sig[10] * sig[15] - sig[11] * sig[14];
     let det_c = sig[2] * sig[7] - sig[3] * sig[6];
-    let i4 = det4(sig).max(1e-30);
+    let ev = sym4_eigvals(*sig);
+    let i4_ev = ev[0].max(0.0) * ev[1].max(0.0) * ev[2].max(0.0) * ev[3].max(0.0);
+    let i4 = i4_ev.max(det4(sig)).max(1e-30);
     let purity = (1.0 / (4.0 * i4.sqrt())).min(1.0);
     let delta = det_a + det_b + 2.0 * det_c;
     let disc = (delta * delta - 4.0 * i4).max(0.0).sqrt();
-    let nu_minus = (0.5 * (delta - disc).max(0.0)).sqrt();
+    // Forma racionalizada 2·I₄ / (Δ + √(Δ² − 4I₄)) para evitar cancelación catastrófica
+    let nu_m2 = if delta > 0.0 {
+        (2.0 * i4 / (delta + disc).max(1e-300)).max(0.0)
+    } else {
+        (0.5 * (delta - disc)).max(0.0)
+    };
+    let nu_minus = nu_m2.sqrt();
     let t_delta = det_a + det_b - 2.0 * det_c;
     let t_disc = (t_delta * t_delta - 4.0 * i4).max(0.0).sqrt();
-    let nu_tilde = (0.5 * (t_delta - t_disc).max(0.0)).sqrt();
-    let log_neg = if nu_tilde < 0.5 { -(2.0 * nu_tilde).log2() } else { 0.0 };
-    let ev = sym4_eigvals(*sig);
+    let nut_m2 = if t_delta > 0.0 {
+        (2.0 * i4 / (t_delta + t_disc).max(1e-300)).max(0.0)
+    } else {
+        (0.5 * (t_delta - t_disc)).max(0.0)
+    };
+    let nu_tilde = nut_m2.sqrt();
+    let log_neg = if nu_tilde > 0.0 && nu_tilde < 0.5 { -(2.0 * nu_tilde).log2() } else { 0.0 };
     let r_eff = 0.25 * (ev[3].max(1e-15) / ev[0].max(1e-15)).ln().max(0.0);
     (purity, r_eff, nu_minus, nu_tilde, log_neg)
 }
@@ -1452,6 +1525,37 @@ fn gaussian_two_mode_matrices(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th:
     (a, d)
 }
 
+fn gaussian_rk4_step(sig: &mut [f64; 16], a: &[f64; 16], d: &[f64; 16], dt: f64, n_sub: usize) {
+    let h = dt / n_sub as f64;
+    for _ in 0..n_sub {
+        let k1 = gaussian_lyapunov_rhs(sig, a, d);
+        let mut t2 = [0.0; 16];
+        for i in 0..16 {
+            t2[i] = sig[i] + 0.5 * h * k1[i];
+        }
+        let k2 = gaussian_lyapunov_rhs(&t2, a, d);
+        let mut t3 = [0.0; 16];
+        for i in 0..16 {
+            t3[i] = sig[i] + 0.5 * h * k2[i];
+        }
+        let k3 = gaussian_lyapunov_rhs(&t3, a, d);
+        let mut t4 = [0.0; 16];
+        for i in 0..16 {
+            t4[i] = sig[i] + h * k3[i];
+        }
+        let k4 = gaussian_lyapunov_rhs(&t4, a, d);
+        for i in 0..16 {
+            sig[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+    }
+}
+
+fn gaussian_lyapunov_substeps(omega: f64, lambda_sq: f64, gamma_damp: f64, dt: f64) -> usize {
+    // Radio espectral del operador dΣ/dt = AΣ + ΣAᵀ acotado por 2·(0.5·γ + |ω| + |λ|)
+    let l_norm = 2.0 * (0.5 * gamma_damp.abs() + omega.abs() + lambda_sq.abs());
+    ((l_norm * dt) / 1.5).ceil().clamp(1.0, 4096.0) as usize
+}
+
 fn gaussian_two_mode_final(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t_max: f64, steps: usize) -> [f64; 16] {
     let (a, d) = gaussian_two_mode_matrices(omega, lambda_sq, gamma_damp, n_th, gamma_diff);
     let mut sig = [0.0f64; 16];
@@ -1460,20 +1564,9 @@ fn gaussian_two_mode_final(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f6
     sig[10] = 0.5;
     sig[15] = 0.5;
     let dt = t_max / steps as f64;
+    let n_sub = gaussian_lyapunov_substeps(omega, lambda_sq, gamma_damp, dt);
     for _ in 0..steps {
-        let k1 = gaussian_lyapunov_rhs(&sig, &a, &d);
-        let mut t2 = [0.0; 16];
-        for i in 0..16 { t2[i] = sig[i] + 0.5 * dt * k1[i]; }
-        let k2 = gaussian_lyapunov_rhs(&t2, &a, &d);
-        let mut t3 = [0.0; 16];
-        for i in 0..16 { t3[i] = sig[i] + 0.5 * dt * k2[i]; }
-        let k3 = gaussian_lyapunov_rhs(&t3, &a, &d);
-        let mut t4 = [0.0; 16];
-        for i in 0..16 { t4[i] = sig[i] + dt * k3[i]; }
-        let k4 = gaussian_lyapunov_rhs(&t4, &a, &d);
-        for i in 0..16 {
-            sig[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-        }
+        gaussian_rk4_step(&mut sig, &a, &d, dt, n_sub);
     }
     sig
 }
@@ -1486,24 +1579,13 @@ fn gaussian_two_mode_evolve(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f
     sig[10] = 0.5;
     sig[15] = 0.5;
     let dt = t_max / steps as f64;
+    let n_sub = gaussian_lyapunov_substeps(omega, lambda_sq, gamma_damp, dt);
     let sample_every = (steps / 60).max(1);
     let mut series = Vec::new();
     let i0 = gaussian_invariants(&sig);
     series.extend_from_slice(&[0.0, i0.0, i0.1, i0.4]);
     for step in 1..=steps {
-        let k1 = gaussian_lyapunov_rhs(&sig, &a, &d);
-        let mut t2 = [0.0; 16];
-        for i in 0..16 { t2[i] = sig[i] + 0.5 * dt * k1[i]; }
-        let k2 = gaussian_lyapunov_rhs(&t2, &a, &d);
-        let mut t3 = [0.0; 16];
-        for i in 0..16 { t3[i] = sig[i] + 0.5 * dt * k2[i]; }
-        let k3 = gaussian_lyapunov_rhs(&t3, &a, &d);
-        let mut t4 = [0.0; 16];
-        for i in 0..16 { t4[i] = sig[i] + dt * k3[i]; }
-        let k4 = gaussian_lyapunov_rhs(&t4, &a, &d);
-        for i in 0..16 {
-            sig[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-        }
+        gaussian_rk4_step(&mut sig, &a, &d, dt, n_sub);
         if step % sample_every == 0 || step == steps {
             let inv = gaussian_invariants(&sig);
             series.extend_from_slice(&[step as f64 * dt, inv.0, inv.1, inv.4]);

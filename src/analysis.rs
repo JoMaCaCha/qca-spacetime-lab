@@ -24,6 +24,7 @@ pub struct SolitonAnalyzer {
     lin: Vec<[f64; 3]>,
     rg2: Vec<f64>,
     cur_phase: Vec<f64>,
+    cur_id: Vec<u32>,
     // análisis anterior
     prev_count: usize,
     prev_center: Vec<[f64; 3]>,
@@ -36,6 +37,8 @@ pub struct SolitonAnalyzer {
     used: Vec<bool>,
     taken: Vec<bool>,
     pairs: Vec<(f64, u16, u16)>,
+    bucket_head: Vec<i32>,
+    bucket_next: Vec<i32>,
     next_id: u32,
 }
 
@@ -51,6 +54,7 @@ impl SolitonAnalyzer {
             lin: Vec::new(),
             rg2: Vec::new(),
             cur_phase: Vec::new(),
+            cur_id: Vec::new(),
             prev_count: 0,
             prev_center: Vec::new(),
             prev_rg: Vec::new(),
@@ -62,6 +66,8 @@ impl SolitonAnalyzer {
             used: Vec::new(),
             taken: Vec::new(),
             pairs: Vec::new(),
+            bucket_head: Vec::new(),
+            bucket_next: Vec::new(),
             next_id: 1,
         }
     }
@@ -78,6 +84,7 @@ impl SolitonAnalyzer {
             self.lin = vec![[0.0; 3]; MAX_SOLITONS];
             self.rg2 = vec![0.0; MAX_SOLITONS];
             self.cur_phase = vec![0.0; MAX_SOLITONS];
+            self.cur_id = vec![0; MAX_SOLITONS];
             self.prev_center = vec![[0.0; 3]; MAX_SOLITONS];
             self.prev_rg = vec![0.0; MAX_SOLITONS];
             self.prev_id = vec![0; MAX_SOLITONS];
@@ -85,6 +92,7 @@ impl SolitonAnalyzer {
             self.prev_phase = vec![0.0; MAX_SOLITONS];
             self.used = vec![false; MAX_SOLITONS];
             self.taken = vec![false; MAX_SOLITONS];
+            self.bucket_next = vec![-1; MAX_SOLITONS];
         }
     }
 
@@ -92,6 +100,7 @@ impl SolitonAnalyzer {
         self.count = 0;
         self.prev_count = 0;
         self.prev_valid = false;
+        self.next_id = 1;
         self.labels.iter_mut().for_each(|v| *v = -1);
     }
 }
@@ -129,64 +138,163 @@ impl QuantumSpacetimeUniverse {
         nb
     }
 
+    /// Recorre las celdas dentro de la esfera toroidal de radio `radius` alrededor de `p`,
+    /// restringiendo la búsqueda a la caja acotada `[-ceil(r)..=ceil(r)]` (sin duplicados si `2*rc+1 >= L`).
+    fn for_sphere_cells<F: FnMut(usize, [usize; 3], [f64; 3])>(&self, p: [f64; 3], radius: f64, mut f: F) {
+        if !radius.is_finite() || radius < 0.0 || !p[..self.dim].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let dims = [self.w as f64, self.h as f64, self.d as f64];
+        let pw = [
+            p[0].rem_euclid(dims[0]),
+            p[1].rem_euclid(dims[1]),
+            if self.dim == 3 { p[2].rem_euclid(dims[2]) } else { 0.0 },
+        ];
+        let rc = radius.ceil().min(self.w.max(self.h).max(self.d) as f64) as i32;
+        let r2_max = radius * radius;
+        let x0 = pw[0].round() as i32;
+        let y0 = pw[1].round() as i32;
+        let z0 = if self.dim == 3 { pw[2].round() as i32 } else { 0 };
+        let (x_lo, x_hi) = if 2 * rc + 1 >= self.w as i32 { (0, self.w as i32 - 1) } else { (x0 - rc, x0 + rc) };
+        let (y_lo, y_hi) = if 2 * rc + 1 >= self.h as i32 { (0, self.h as i32 - 1) } else { (y0 - rc, y0 + rc) };
+        let (z_lo, z_hi) = if self.dim != 3 {
+            (0, 0)
+        } else if 2 * rc + 1 >= self.d as i32 {
+            (0, self.d as i32 - 1)
+        } else {
+            (z0 - rc, z0 + rc)
+        };
+        for zi in z_lo..=z_hi {
+            let zz = if self.dim == 3 { crate::util::wrap_i(zi, self.d) } else { 0 };
+            let dz = if self.dim == 3 { min_image(zz as f64 - pw[2], dims[2]) } else { 0.0 };
+            let dz2 = dz * dz;
+            if dz2 > r2_max {
+                continue;
+            }
+            for yi in y_lo..=y_hi {
+                let yy = crate::util::wrap_i(yi, self.h);
+                let dy = min_image(yy as f64 - pw[1], dims[1]);
+                let dyz2 = dz2 + dy * dy;
+                if dyz2 > r2_max {
+                    continue;
+                }
+                let row = (zz * self.h + yy) * self.w;
+                for xi in x_lo..=x_hi {
+                    let xx = crate::util::wrap_i(xi, self.w);
+                    let dx = min_image(xx as f64 - pw[0], dims[0]);
+                    if dyz2 + dx * dx <= r2_max {
+                        f(row + xx, [xx, yy, zz], [dx, dy, dz]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Centro de E^p a lo largo de un eje: la media circular hace de ancla y, sobre ella, se
     /// promedian linealmente los desplazamientos de imagen mínima (no se rompe en el borde).
-    /// Con `window = Some((centro, radio))` solo cuentan las celdas a menos de ese radio.
+    /// Con `window = Some((centro, radio))` solo cuentan las celdas a menos de ese radio (en una sola
+    /// pasada sobre la caja acotada cuando `radio < 0.49·L`, normalizando `e / emax` para evitar overflow).
     pub(crate) fn centroid_axis(&self, axis: usize, weight_pow: i32, window: Option<([f64; 3], f64)>) -> f64 {
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let l = dims[axis];
-        let weight = |e: f64| -> f64 {
-            match weight_pow {
-                1 => e,
-                2 => e * e,
-                p => e.powi(p),
+        let p = weight_pow.clamp(1, 16);
+        let pow_unit = |u: f64| -> f64 {
+            match p {
+                1 => u,
+                2 => u * u,
+                k => u.powi(k),
             }
         };
-        let inside = |c: [usize; 3]| -> bool {
-            match window {
-                None => true,
-                Some((p, r)) => {
-                    let mut r2 = 0.0;
-                    for a in 0..self.dim {
-                        let dd = min_image(c[a] as f64 - p[a], dims[a]);
-                        r2 += dd * dd;
+        if let Some((center, radius)) = window.filter(|&(_, r)| r < 0.49 * l) {
+            let mut emax = 0.0f64;
+            let mut sw = 0.0f64;
+            let mut s1 = 0.0f64;
+            self.for_sphere_cells(center, radius, |i, _, d| {
+                let e = self.density(i) as f64;
+                if !e.is_finite() || e <= 0.0 {
+                    return;
+                }
+                let w = if e > emax {
+                    if emax > 0.0 {
+                        let scale = pow_unit(emax / e);
+                        sw *= scale;
+                        s1 *= scale;
                     }
-                    r2 <= r * r
+                    emax = e;
+                    1.0
+                } else {
+                    pow_unit(e / emax)
+                };
+                sw += w;
+                s1 += w * d[axis];
+            });
+            if sw <= 0.0 {
+                return 0.0;
+            }
+            return (center[axis] + s1 / sw).rem_euclid(l);
+        }
+        let mut emax = 0.0f64;
+        let (mut sc, mut ss, mut sw) = (0.0f64, 0.0f64, 0.0f64);
+        let mut acc_circ = |i: usize, c: [usize; 3]| {
+            let e = self.density(i) as f64;
+            if !e.is_finite() || e <= 0.0 {
+                return;
+            }
+            let w = if e > emax {
+                if emax > 0.0 {
+                    let scale = pow_unit(emax / e);
+                    sc *= scale;
+                    ss *= scale;
+                    sw *= scale;
+                }
+                emax = e;
+                1.0
+            } else {
+                pow_unit(e / emax)
+            };
+            let th = 2.0 * PI * c[axis] as f64 / l;
+            sc += w * th.cos();
+            ss += w * th.sin();
+            sw += w;
+        };
+        match window {
+            Some((center, radius)) => self.for_sphere_cells(center, radius, |i, c, _| acc_circ(i, c)),
+            None => {
+                for i in 0..self.n {
+                    let (x, y, z) = self.coords(i);
+                    acc_circ(i, [x, y, z]);
                 }
             }
-        };
-        let (mut sc, mut ss, mut sw) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            if !inside([x, y, z]) {
-                continue;
-            }
-            let e = weight(self.density(i) as f64);
-            if e == 0.0 {
-                continue;
-            }
-            let th = 2.0 * PI * [x, y, z][axis] as f64 / l;
-            sc += e * th.cos();
-            ss += e * th.sin();
-            sw += e;
         }
-        if sw <= 0.0 {
+        if sw <= 0.0 || emax <= 0.0 {
             return 0.0;
         }
         let c0 = (ss.atan2(sc) / (2.0 * PI) * l).rem_euclid(l);
         let mut s1 = 0.0f64;
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            if !inside([x, y, z]) {
-                continue;
+        let mut sw2 = 0.0f64;
+        let mut acc_lin = |i: usize, c: [usize; 3]| {
+            let e = self.density(i) as f64;
+            if !e.is_finite() || e <= 0.0 {
+                return;
             }
-            let e = weight(self.density(i) as f64);
-            if e == 0.0 {
-                continue;
+            let w = pow_unit(e / emax);
+            sw2 += w;
+            s1 += w * min_image(c[axis] as f64 - c0, l);
+        };
+        match window {
+            Some((center, radius)) => self.for_sphere_cells(center, radius, |i, c, _| acc_lin(i, c)),
+            None => {
+                for i in 0..self.n {
+                    let (x, y, z) = self.coords(i);
+                    acc_lin(i, [x, y, z]);
+                }
             }
-            s1 += e * min_image([x, y, z][axis] as f64 - c0, l);
         }
-        (c0 + s1 / sw).rem_euclid(l)
+        if sw2 <= 0.0 {
+            0.0
+        } else {
+            (c0 + s1 / sw2).rem_euclid(l)
+        }
     }
 
     /// Detecta las componentes conexas toroidales con E > 8·⟨E⟩ (≥ 5 celdas), las mide y las
@@ -273,8 +381,7 @@ impl QuantumSpacetimeUniverse {
             self.sol.rg2[s] = 0.0;
         }
         // refinamiento lineal del centro y radio de giro
-        for i in 0..n {
-            let l = labels[i];
+        for (i, &l) in labels.iter().enumerate().take(n) {
             if l < 0 {
                 continue;
             }
@@ -293,11 +400,15 @@ impl QuantumSpacetimeUniverse {
             let base = s * SOLITON_FIELDS;
             let norm = self.sol.acc[s][0];
             let mut shift2 = 0.0;
-            for a in 0..self.dim {
-                let c0 = self.sol.stats[base + 2 + a] as f64;
-                let sh = self.sol.lin[s][a] / norm;
+            for ((stat, &lin), &dim_a) in self.sol.stats[base + 2..base + 2 + self.dim]
+                .iter_mut()
+                .zip(self.sol.lin[s].iter())
+                .zip(dims.iter())
+            {
+                let c0 = *stat as f64;
+                let sh = lin / norm;
                 shift2 += sh * sh;
-                self.sol.stats[base + 2 + a] = (c0 + sh).rem_euclid(dims[a]) as f32;
+                *stat = (c0 + sh).rem_euclid(dim_a) as f32;
             }
             self.sol.stats[base + 1] = norm as f32;
             self.sol.stats[base + 8] = ((self.sol.rg2[s] / norm - shift2).max(0.0)).sqrt() as f32;
@@ -312,7 +423,8 @@ impl QuantumSpacetimeUniverse {
         count
     }
 
-    /// Empareja con el análisis anterior: centro más cercano dentro de 2× el radio de giro.
+    /// Empareja con el análisis anterior: centro más cercano dentro de 2× el radio de giro,
+    /// acelerado con cubetas espaciales en la red toroidal (sin O(M²) ni retención de memoria).
     fn match_solitons(&mut self) {
         let count = self.sol.count;
         let dims = [self.w as f64, self.h as f64, self.d as f64];
@@ -320,28 +432,93 @@ impl QuantumSpacetimeUniverse {
         let prev_n = if self.sol.prev_valid { self.sol.prev_count } else { 0 };
         let mut pairs = std::mem::take(&mut self.sol.pairs);
         pairs.clear();
-        for s in 0..count {
-            let base = s * SOLITON_FIELDS;
-            let c = [self.sol.stats[base + 2] as f64, self.sol.stats[base + 3] as f64, self.sol.stats[base + 4] as f64];
-            let rg = self.sol.stats[base + 8] as f64;
-            for p in 0..prev_n {
-                let pc = self.sol.prev_center[p];
-                let mut r2 = 0.0;
-                for a in 0..self.dim {
-                    let dd = min_image(c[a] - pc[a], dims[a]);
-                    r2 += dd * dd;
-                }
-                let lim = 2.0 * rg.max(self.sol.prev_rg[p]) + 1.0;
-                if r2 <= lim * lim {
-                    pairs.push((r2, s as u16, p as u16));
+        if count > 0 && prev_n > 0 {
+            let max_prev_rg = self.sol.prev_rg[..prev_n].iter().copied().fold(0.0f64, f64::max);
+            let cell_size = (2.0 * max_prev_rg + 1.0).clamp(8.0, 64.0);
+            let nx = ((dims[0] / cell_size).floor() as usize).clamp(1, 64);
+            let ny = ((dims[1] / cell_size).floor() as usize).clamp(1, 64);
+            let nz = if self.dim == 3 { ((dims[2] / cell_size).floor() as usize).clamp(1, 16) } else { 1 };
+            let nb = [nx, ny, nz];
+            let bw = [dims[0] / nx as f64, dims[1] / ny as f64, dims[2] / nz as f64];
+            let nb_total = nx * ny * nz;
+            let mut bucket_head = std::mem::take(&mut self.sol.bucket_head);
+            let mut bucket_next = std::mem::take(&mut self.sol.bucket_next);
+            if bucket_head.len() < nb_total {
+                bucket_head.resize(nb_total, -1);
+            }
+            bucket_head[..nb_total].fill(-1);
+            if bucket_next.len() < prev_n {
+                bucket_next.resize(prev_n, -1);
+            }
+            let bucket_axis = |pos: f64, a: usize| -> usize {
+                let f = (pos.rem_euclid(dims[a]) / bw[a]).floor() as isize;
+                f.rem_euclid(nb[a] as isize) as usize
+            };
+            for (p, (&pc, next_slot)) in self.sol.prev_center.iter().zip(bucket_next.iter_mut()).enumerate().take(prev_n) {
+                let bx = bucket_axis(pc[0], 0);
+                let by = bucket_axis(pc[1], 1);
+                let bz = if self.dim == 3 { bucket_axis(pc[2], 2) } else { 0 };
+                let bi = (bz * ny + by) * nx + bx;
+                *next_slot = bucket_head[bi];
+                bucket_head[bi] = p as i32;
+            }
+            for s in 0..count {
+                let base = s * SOLITON_FIELDS;
+                let c = [self.sol.stats[base + 2] as f64, self.sol.stats[base + 3] as f64, self.sol.stats[base + 4] as f64];
+                let rg = self.sol.stats[base + 8] as f64;
+                let max_r = 2.0 * rg.max(max_prev_rg) + 1.0;
+                let sb = [
+                    bucket_axis(c[0], 0) as i32,
+                    bucket_axis(c[1], 1) as i32,
+                    if self.dim == 3 { bucket_axis(c[2], 2) as i32 } else { 0 },
+                ];
+                let range_axis = |a: usize| -> (i32, i32) {
+                    if a >= self.dim || nb[a] <= 1 {
+                        return (0, 0);
+                    }
+                    let dr = (max_r / bw[a]).floor() as i32 + 1;
+                    if 2 * dr + 1 >= nb[a] as i32 {
+                        (0, nb[a] as i32 - 1)
+                    } else {
+                        (sb[a] - dr, sb[a] + dr)
+                    }
+                };
+                let (x_lo, x_hi) = range_axis(0);
+                let (y_lo, y_hi) = range_axis(1);
+                let (z_lo, z_hi) = range_axis(2);
+                for bz_i in z_lo..=z_hi {
+                    let bz = if self.dim == 3 { crate::util::wrap_i(bz_i, nz) } else { 0 };
+                    for by_i in y_lo..=y_hi {
+                        let by = crate::util::wrap_i(by_i, ny);
+                        let b_row = (bz * ny + by) * nx;
+                        for bx_i in x_lo..=x_hi {
+                            let bx = crate::util::wrap_i(bx_i, nx);
+                            let mut pi = bucket_head[b_row + bx];
+                            while pi >= 0 {
+                                let p = pi as usize;
+                                let pc = self.sol.prev_center[p];
+                                let mut r2 = 0.0;
+                                for a in 0..self.dim {
+                                    let dd = min_image(c[a] - pc[a], dims[a]);
+                                    r2 += dd * dd;
+                                }
+                                let lim = 2.0 * rg.max(self.sol.prev_rg[p]) + 1.0;
+                                if r2 <= lim * lim {
+                                    pairs.push((r2, s as u16, p as u16));
+                                }
+                                pi = bucket_next[p];
+                            }
+                        }
+                    }
                 }
             }
+            self.sol.bucket_head = bucket_head;
+            self.sol.bucket_next = bucket_next;
         }
         pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        for p in 0..MAX_SOLITONS.min(prev_n.max(count) + 1) {
-            self.sol.used[p] = false;
-            self.sol.taken[p] = false;
-        }
+        let lim_flags = MAX_SOLITONS.min(prev_n.max(count) + 1);
+        self.sol.used[..lim_flags].fill(false);
+        self.sol.taken[..lim_flags].fill(false);
         for &(_, s, p) in pairs.iter() {
             let (s, p) = (s as usize, p as usize);
             if self.sol.used[p] || self.sol.taken[s] {
@@ -350,7 +527,9 @@ impl QuantumSpacetimeUniverse {
             self.sol.used[p] = true;
             self.sol.taken[s] = true;
             let base = s * SOLITON_FIELDS;
-            self.sol.stats[base] = self.sol.prev_id[p] as f32;
+            let id = self.sol.prev_id[p];
+            self.sol.cur_id[s] = id;
+            self.sol.stats[base] = id as f32;
             let pc = self.sol.prev_center[p];
             let mut speed2 = 0.0;
             for a in 0..3 {
@@ -372,14 +551,20 @@ impl QuantumSpacetimeUniverse {
                 0.0
             };
         }
+        pairs.clear();
+        if pairs.capacity() > 4096 {
+            pairs.shrink_to(4096);
+        }
         self.sol.pairs = pairs;
         for s in 0..count {
             if self.sol.taken[s] {
                 continue;
             }
             let base = s * SOLITON_FIELDS;
-            self.sol.stats[base] = self.sol.next_id as f32;
-            self.sol.next_id += 1;
+            let id = self.sol.next_id;
+            self.sol.cur_id[s] = id;
+            self.sol.stats[base] = id as f32;
+            self.sol.next_id = self.sol.next_id.wrapping_add(1);
             for a in 0..3 {
                 self.sol.stats[base + 5 + a] = 0.0;
             }
@@ -390,7 +575,7 @@ impl QuantumSpacetimeUniverse {
             let base = s * SOLITON_FIELDS;
             self.sol.prev_center[s] = [self.sol.stats[base + 2] as f64, self.sol.stats[base + 3] as f64, self.sol.stats[base + 4] as f64];
             self.sol.prev_rg[s] = self.sol.stats[base + 8] as f64;
-            self.sol.prev_id[s] = self.sol.stats[base] as u32;
+            self.sol.prev_id[s] = self.sol.cur_id[s];
             self.sol.prev_peak[s] = self.sol.stats[base + 9];
             self.sol.prev_phase[s] = self.sol.cur_phase[s];
         }
@@ -455,7 +640,7 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let a = (axis as usize).min(self.dim - 1);
-        self.centroid_axis(a, power.max(1), Some(([cx as f64, cy as f64, cz as f64], half as f64)))
+        self.centroid_axis(a, power.clamp(1, 16), Some(([cx as f64, cy as f64, cz as f64], half as f64)))
     }
 
     /// P = Σ_canales Σ_k k·|ψ̂(k)|² / N_celdas, con k ∈ [−π, π) (FFT).
@@ -464,23 +649,51 @@ impl QuantumSpacetimeUniverse {
         let stride = self.stride();
         let mut total = 0.0f64;
         let (w, h, d) = (self.w, self.h, self.d);
-        for k in 0..self.nc * self.ncol {
-            for i in 0..self.n {
-                self.cbuf[i] = Complex::new(self.buffer_read[i * stride + 2 * k], self.buffer_read[i * stride + 2 * k + 1]);
-            }
-            let mut buf = std::mem::take(&mut self.cbuf);
-            self.fft.forward(&mut buf);
-            for i in 0..self.n {
-                let (x, y, z) = (i % w, (i / w) % h, i / (w * h));
-                let kk = match a {
-                    0 => wavenumber(x, w),
-                    1 => wavenumber(y, h),
-                    _ => wavenumber(z, d),
-                };
-                total += kk * buf[i].norm_sqr() as f64;
-            }
-            self.cbuf = buf;
+        if self.cbuf.len() != self.n {
+            self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
         }
+        let k_len = match a {
+            0 => w,
+            1 => h,
+            _ => d,
+        };
+        let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
+        let mut buf = std::mem::take(&mut self.cbuf);
+        for k in 0..self.nc * self.ncol {
+            for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
+                *slot = Complex::new(self.buffer_read[i * stride + 2 * k], self.buffer_read[i * stride + 2 * k + 1]);
+            }
+            self.fft.forward(&mut buf);
+            for z in 0..d {
+                for y in 0..h {
+                    let row = (z * h + y) * w;
+                    match a {
+                        0 => {
+                            for (x, &kk) in k_tab.iter().enumerate() {
+                                total += kk * buf[row + x].norm_sqr() as f64;
+                            }
+                        }
+                        1 => {
+                            let kk = k_tab[y];
+                            let mut row_s = 0.0f64;
+                            for v in &buf[row..row + w] {
+                                row_s += v.norm_sqr() as f64;
+                            }
+                            total += kk * row_s;
+                        }
+                        _ => {
+                            let kk = k_tab[z];
+                            let mut row_s = 0.0f64;
+                            for v in &buf[row..row + w] {
+                                row_s += v.norm_sqr() as f64;
+                            }
+                            total += kk * row_s;
+                        }
+                    }
+                }
+            }
+        }
+        self.cbuf = buf;
         total / self.n as f64
     }
 
@@ -517,36 +730,52 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// P(k) radial de δ = E/⟨E⟩ − 1, en bins de ancho Δk = 2π/L (L = lado menor) desde k = 0.
+    /// P(k) radial de δ = E/⟨E⟩ − 1, en bins de ancho Δk = 2π/L (L = lado menor no degenerado) desde k = 0.
     pub fn compute_power_spectrum(&mut self) {
+        self.spectrum.fill(0.0);
+        self.spectrum_count.fill(0);
         let mean = self.mean_density();
-        let inv = if mean > 0.0 { 1.0 / mean } else { 0.0 };
-        for i in 0..self.n {
-            self.cbuf[i] = Complex::new((self.density(i) as f64 * inv - 1.0) as f32, 0.0);
+        if !mean.is_finite() || mean <= 0.0 {
+            return;
+        }
+        let inv = 1.0 / mean;
+        if self.cbuf.len() != self.n {
+            self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
         }
         let mut buf = std::mem::take(&mut self.cbuf);
+        for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
+            *slot = Complex::new((self.density(i) as f64 * inv - 1.0) as f32, 0.0);
+        }
         self.fft.forward(&mut buf);
-        let l_min = if self.dim == 3 { self.w.min(self.h).min(self.d) } else { self.w.min(self.h) };
+        let l_min = self.spectrum_l_min();
         let dk = 2.0 * PI / l_min as f64;
-        self.spectrum.iter_mut().for_each(|v| *v = 0.0);
-        self.spectrum_count.iter_mut().for_each(|v| *v = 0);
         let (w, h, d) = (self.w, self.h, self.d);
+        let kx_tab: Vec<f64> = (0..w).map(|x| wavenumber(x, w)).collect();
+        let ky_tab: Vec<f64> = (0..h).map(|y| wavenumber(y, h)).collect();
+        let kz_tab: Vec<f64> = if self.dim == 3 {
+            (0..d).map(|z| wavenumber(z, d)).collect()
+        } else {
+            vec![0.0; d]
+        };
         let norm = 1.0 / self.n as f64;
-        for i in 0..self.n {
-            let (x, y, z) = (i % w, (i / w) % h, i / (w * h));
-            let kx = wavenumber(x, w);
-            let ky = wavenumber(y, h);
-            let kz = if self.dim == 3 { wavenumber(z, d) } else { 0.0 };
-            let kk = (kx * kx + ky * ky + kz * kz).sqrt();
-            let bin = (kk / dk).round() as usize;
-            if bin < self.spectrum_len {
-                self.spectrum[bin] += (buf[i].norm_sqr() as f64 * norm) as f32;
-                self.spectrum_count[bin] += 1;
+        for (z, &kz) in kz_tab.iter().enumerate() {
+            let kz2 = kz * kz;
+            for (y, &ky) in ky_tab.iter().enumerate() {
+                let kyz2 = kz2 + ky * ky;
+                let row = (z * h + y) * w;
+                for (x, &kx) in kx_tab.iter().enumerate() {
+                    let kk = (kyz2 + kx * kx).sqrt();
+                    let bin = (kk / dk).round() as usize;
+                    if bin < self.spectrum_len {
+                        self.spectrum[bin] += (buf[row + x].norm_sqr() as f64 * norm) as f32;
+                        self.spectrum_count[bin] += 1;
+                    }
+                }
             }
         }
-        for b in 0..self.spectrum_len {
-            if self.spectrum_count[b] > 0 {
-                self.spectrum[b] /= self.spectrum_count[b] as f32;
+        for (sp, &cnt) in self.spectrum.iter_mut().zip(&self.spectrum_count).take(self.spectrum_len) {
+            if cnt > 0 {
+                *sp /= cnt as f32;
             }
         }
         self.cbuf = buf;
@@ -562,7 +791,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Ancho de bin del espectro, Δk = 2π/L.
     pub fn spectrum_dk(&self) -> f64 {
-        let l_min = if self.dim == 3 { self.w.min(self.h).min(self.d) } else { self.w.min(self.h) };
+        let l_min = self.spectrum_l_min();
         2.0 * PI / l_min as f64
     }
 
@@ -615,21 +844,10 @@ impl QuantumSpacetimeUniverse {
         if !(cx.is_finite() && cy.is_finite() && cz.is_finite() && radius.is_finite()) || radius < 0.0 {
             return 0.0;
         }
-        let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let p = [cx as f64, cy as f64, cz as f64];
         let mut m = 0.0f32;
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            let c = [x as f64, y as f64, z as f64];
-            let mut r2 = 0.0;
-            for a in 0..self.dim {
-                let dd = min_image(c[a] - p[a], dims[a]);
-                r2 += dd * dd;
-            }
-            if r2 <= (radius as f64) * (radius as f64) {
-                m = m.max(self.density(i));
-            }
-        }
+        self.for_sphere_cells([cx as f64, cy as f64, cz as f64], radius as f64, |i, _, _| {
+            m = m.max(self.density(i));
+        });
         m
     }
 
@@ -638,21 +856,10 @@ impl QuantumSpacetimeUniverse {
         if !(cx.is_finite() && cy.is_finite() && cz.is_finite() && radius.is_finite()) || radius < 0.0 {
             return 0.0;
         }
-        let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let p = [cx as f64, cy as f64, cz as f64];
-        let mut s = 0.0;
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            let c = [x as f64, y as f64, z as f64];
-            let mut r2 = 0.0;
-            for a in 0..self.dim {
-                let dd = min_image(c[a] - p[a], dims[a]);
-                r2 += dd * dd;
-            }
-            if r2 <= (radius as f64) * (radius as f64) {
-                s += self.density(i) as f64;
-            }
-        }
+        let mut s = 0.0f64;
+        self.for_sphere_cells([cx as f64, cy as f64, cz as f64], radius as f64, |i, _, _| {
+            s += self.density(i) as f64;
+        });
         s
     }
 }
@@ -666,28 +873,18 @@ impl QuantumSpacetimeUniverse {
         if ![cx, cy, cz, radius, kx, ky, kz].iter().all(|v| v.is_finite()) || radius < 0.0 {
             return 0.0;
         }
-        let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let c = [cx as f64, cy as f64, cz as f64];
         let k = [kx as f64, ky as f64, kz as f64];
         let (mut re, mut im) = (0.0f64, 0.0f64);
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            let p = [x as f64, y as f64, z as f64];
-            let mut r2 = 0.0;
+        self.for_sphere_cells([cx as f64, cy as f64, cz as f64], radius as f64, |i, _, d| {
             let mut th = 0.0;
-            for a in 0..self.dim {
-                let dd = min_image(p[a] - c[a], dims[a]);
-                r2 += dd * dd;
-                th -= k[a] * dd;
-            }
-            if r2 > (radius as f64).powi(2) {
-                continue;
+            for (&ka, &da) in k.iter().zip(&d).take(self.dim) {
+                th -= ka * da;
             }
             let (sr, si) = self.sum_psi_at(i);
-            let (cs, sn) = (th.cos(), th.sin());
+            let (sn, cs) = th.sin_cos();
             re += sr as f64 * cs - si as f64 * sn;
             im += sr as f64 * sn + si as f64 * cs;
-        }
+        });
         im.atan2(re)
     }
 
@@ -700,20 +897,25 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let mut sum_e = 0.0f64;
         let mut sum_e2 = 0.0f64;
+        let mut peak_e = 0.0f32;
         for i in 0..n {
-            let e = self.density(i) as f64;
+            let ef = self.density(i);
+            peak_e = peak_e.max(ef);
+            let e = ef as f64;
             sum_e += e;
             sum_e2 += e * e;
         }
-        let ipr = if sum_e > 1e-12 { (n as f64) * sum_e2 / (sum_e * sum_e) } else { 0.0 };
-        let thr = (4.0 * sum_e / n.max(1) as f64) as f32;
-        if thr <= 1e-6 {
+        let ipr = if sum_e > 0.0 && sum_e.is_finite() { (n as f64) * sum_e2 / (sum_e * sum_e) } else { 0.0 };
+        if !peak_e.is_finite() || peak_e <= 1e-12 {
             return vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ipr];
         }
+        let mean = sum_e / n.max(1) as f64;
+        let thr = ((4.0 * mean) as f32).max(peak_e * 1e-4);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let mut visited = vec![false; n];
         let mut stack: Vec<usize> = Vec::with_capacity(256);
         let mut comp_cells: Vec<usize> = Vec::with_capacity(256);
+        let mut comp_radial: Vec<(f64, f64)> = Vec::with_capacity(256);
         let mut multi_count = 0usize;
         let mut small_count = 0usize;
         let mut sum_ai = 0.0f64;
@@ -752,43 +954,68 @@ impl QuantumSpacetimeUniverse {
                 continue;
             }
             multi_count += 1;
+            // Centroide energético anclado en el pico (invariante ante traslación y rotación)
             let (px, py, pz) = self.coords(peak_idx);
             let pc = [px as f64, py as f64, pz as f64];
-            let mut r2_sum = 0.0;
-            // Perfil radial en 4 coronas (r² ∈ {0, 1..2, 3..5, 6..12}) relativo al pico
-            let mut ring_e = [0.0f64; 4];
-            let mut ring_c = [0usize; 4];
-            let mut qseq: Vec<u8> = Vec::with_capacity(nc.min(64));
+            let (mut ox, mut oy, mut oz) = (0.0f64, 0.0f64, 0.0f64);
             for &ci in &comp_cells {
                 let e = self.density(ci) as f64;
                 let (cx, cy, cz) = self.coords(ci);
-                let dx = min_image(cx as f64 - pc[0], dims[0]);
-                let dy = min_image(cy as f64 - pc[1], dims[1]);
-                let dz = if self.dim == 3 { min_image(cz as f64 - pc[2], dims[2]) } else { 0.0 };
+                ox += e * min_image(cx as f64 - pc[0], dims[0]);
+                oy += e * min_image(cy as f64 - pc[1], dims[1]);
+                if self.dim == 3 {
+                    oz += e * min_image(cz as f64 - pc[2], dims[2]);
+                }
+            }
+            let inv_norm = 1.0 / norm.max(1e-300);
+            let cen = [
+                (pc[0] + ox * inv_norm).rem_euclid(dims[0]),
+                (pc[1] + oy * inv_norm).rem_euclid(dims[1]),
+                if self.dim == 3 { (pc[2] + oz * inv_norm).rem_euclid(dims[2]) } else { 0.0 },
+            ];
+            comp_radial.clear();
+            for &ci in &comp_cells {
+                let e = self.density(ci) as f64;
+                let (cx, cy, cz) = self.coords(ci);
+                let dx = min_image(cx as f64 - cen[0], dims[0]);
+                let dy = min_image(cy as f64 - cen[1], dims[1]);
+                let dz = if self.dim == 3 { min_image(cz as f64 - cen[2], dims[2]) } else { 0.0 };
                 let r2 = dx * dx + dy * dy + dz * dz;
+                comp_radial.push((r2, e));
+            }
+            // Orden radial por distancia al centroide (desempate por energía descendente): LZ76 invariante
+            comp_radial.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+            let mut r2_sum = 0.0;
+            // Perfil radial en 4 coronas (r² ∈ {0, 1..2, 3..5, 6..12}) relativo al centroide
+            let mut ring_e = [0.0f64; 4];
+            let mut ring_c = [0usize; 4];
+            let mut qseq = [0u8; 64];
+            let mut qlen = 0usize;
+            for &(r2, e) in &comp_radial {
                 r2_sum += e * r2;
                 let rel = (e / (peak_val as f64).max(1e-12)).clamp(0.0, 1.0);
                 let q = if rel > 0.72 { 3 } else if rel > 0.42 { 2 } else if rel > 0.18 { 1 } else { 0 };
-                if qseq.len() < 64 {
-                    qseq.push(q);
+                if qlen < 64 {
+                    qseq[qlen] = q;
+                    qlen += 1;
                 }
                 let rb = if r2 < 0.5 { 0 } else if r2 <= 2.5 { 1 } else if r2 <= 6.5 { 2 } else { 3 };
                 ring_e[rb] += rel;
                 ring_c[rb] += 1;
             }
-            let rg = (r2_sum / norm.max(1e-12)).sqrt();
+            let rg = (r2_sum * inv_norm).sqrt();
             // Complejidad morfológica LZ76 aproximada (pasos mínimos de construcción no triviales
             // de la secuencia de niveles y coronas ocupadas de la estructura)
             let mut shells_used = 0usize;
             let mut profile = [0u8; 4];
-            for r in 0..4 {
-                if ring_c[r] > 0 {
+            for ((&cnt, &re_sum), dst) in ring_c.iter().zip(&ring_e).zip(&mut profile) {
+                if cnt > 0 {
                     shells_used += 1;
-                    let avg = ring_e[r] / ring_c[r] as f64;
-                    profile[r] = ((avg * 3.0).round() as u8).min(3);
+                    let avg = re_sum / cnt as f64;
+                    *dst = ((avg * 3.0).round() as u8).min(3);
                 }
             }
-            let lz = lz76_steps(&qseq);
+            let lz = lz76_steps(&qseq[..qlen]);
             let ai = ((shells_used.saturating_sub(1) as f64) + (lz as f64).ln_1p() + ((nc as f64) / 4.0).ln().max(0.0)).min(8.0);
             sum_ai += ai;
             let size_bin = ((nc as f64).log2().floor() as u8).min(10);

@@ -6,6 +6,7 @@
 //! (Higashikawa et al.), que no es un subespacio local.
 
 use crate::fftn::wavenumber;
+use crate::linalg::{m2_dag, m2_id, m2_mul, m2_trace, orthonormalize_columns, M2};
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, M4};
 use crate::sun::C;
@@ -15,38 +16,58 @@ use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
-type M2 = [[C; 2]; 2];
-
+#[inline(always)]
 fn m2_of(m: &M4) -> M2 {
-    [[m[0][0], m[0][1]], [m[1][0], m[1][1]]]
-}
-
-fn m2_mul(a: &M2, b: &M2) -> M2 {
-    let mut r = [[cx(0.0, 0.0); 2]; 2];
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
-        }
-    }
-    r
-}
-
-fn m2_dag(a: &M2) -> M2 {
-    [[a[0][0].conj(), a[1][0].conj()], [a[0][1].conj(), a[1][1].conj()]]
+    [m[0][0], m[0][1], m[1][0], m[1][1]]
 }
 
 impl QuantumSpacetimeUniverse {
+    /// Un paso de la caminata de Weyl en 2×2 (`crate::linalg::M2`) sin multiplicar matrices 4×4.
+    #[inline]
+    fn weyl_step_m2(&self, parity: usize, k: [f64; 3]) -> M2 {
+        let mut u = m2_id();
+        for (s, sub) in self.sw.seq[parity].iter().enumerate() {
+            u = m2_mul(&m2_of(&self.sw.mat_in[parity][s]), &u);
+            let (sn, cs) = k[sub.axis].sin_cos();
+            let ep = cx(cs, -sn);
+            let em = cx(cs, sn);
+            let phase = |sg: i8| match sg {
+                1 => ep,
+                -1 => em,
+                _ => cx(1.0, 0.0),
+            };
+            let d0 = phase(sub.sign[0]);
+            let d1 = phase(sub.sign[1]);
+            u[0] *= d0;
+            u[1] *= d0;
+            u[2] *= d1;
+            u[3] *= d1;
+        }
+        m2_mul(&m2_of(&self.sw.mat_out[parity]), &u)
+    }
+
     /// F(k) del período de la caminata de Weyl (1 paso con el orden fijo y los bombeos; 2 con el
-    /// orden alternado).
+    /// orden alternado), calculado directamente en 2×2.
     pub(crate) fn weyl_f(&self, k: [f64; 3]) -> M2 {
-        m2_of(&self.sw_period_matrix(0, k))
+        if self.sw.alternating() {
+            let a = self.weyl_step_m2(0, k);
+            let b = self.weyl_step_m2(1, k);
+            m2_mul(&b, &a)
+        } else {
+            self.weyl_step_m2(0, k)
+        }
     }
 
     /// (a₀, a₁, a₂, a₃) de F = a₀ − i·a·σ.
     pub(crate) fn weyl_a(&self, k: [f64; 3]) -> [f64; 4] {
         let f = self.weyl_f(k);
         // F = [[a₀ − ia₃, −a₂ − ia₁], [a₂ − ia₁, a₀ + ia₃]]
-        [0.5 * (f[0][0].re + f[1][1].re), -0.5 * (f[1][0].im + f[0][1].im), 0.5 * (f[1][0].re - f[0][1].re), 0.5 * (f[1][1].im - f[0][0].im)]
+        [
+            0.5 * (f[0].re + f[3].re),
+            -0.5 * (f[2].im + f[1].im),
+            0.5 * (f[2].re - f[1].re),
+            0.5 * (f[3].im - f[0].im),
+        ]
     }
 
     /// det(∂a/∂k) por diferencias centradas.
@@ -71,6 +92,7 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn weyl_w3(&self, n: usize, half: bool) -> f64 {
         let dk = 2.0 * PI / n as f64;
         let h = 1e-5;
+        let inv2h = 0.5 / h;
         let nz = if half { n / 2 } else { n };
         let z0 = if half { -0.5 * PI } else { -PI };
         let mut acc = 0.0;
@@ -80,24 +102,23 @@ impl QuantumSpacetimeUniverse {
                     let k = [-PI + (ix as f64 + 0.5) * dk, -PI + (iy as f64 + 0.5) * dk, z0 + (iz as f64 + 0.5) * dk];
                     let f = self.weyl_f(k);
                     let fd = m2_dag(&f);
-                    let mut r = [[[cx(0.0, 0.0); 2]; 2]; 3];
-                    for c in 0..3 {
+                    let mut r = [[cx(0.0, 0.0); 4]; 3];
+                    for (c, rc) in r.iter_mut().enumerate() {
                         let mut kp = k;
                         kp[c] += h;
                         let mut km = k;
                         km[c] -= h;
                         let (fp, fm) = (self.weyl_f(kp), self.weyl_f(km));
-                        let mut d = [[cx(0.0, 0.0); 2]; 2];
-                        for i in 0..2 {
-                            for j in 0..2 {
-                                d[i][j] = (fp[i][j] - fm[i][j]) / (2.0 * h);
-                            }
-                        }
-                        r[c] = m2_mul(&fd, &d);
+                        let d: M2 = [
+                            (fp[0] - fm[0]) * inv2h,
+                            (fp[1] - fm[1]) * inv2h,
+                            (fp[2] - fm[2]) * inv2h,
+                            (fp[3] - fm[3]) * inv2h,
+                        ];
+                        *rc = m2_mul(&fd, &d);
                     }
-                    let tr = |a: &M2| a[0][0] + a[1][1];
-                    let xyz = tr(&m2_mul(&r[0], &m2_mul(&r[1], &r[2])));
-                    let xzy = tr(&m2_mul(&r[0], &m2_mul(&r[2], &r[1])));
+                    let xyz = m2_trace(&m2_mul(&r[0], &m2_mul(&r[1], &r[2])));
+                    let xzy = m2_trace(&m2_mul(&r[0], &m2_mul(&r[2], &r[1])));
                     acc += 3.0 * (xyz - xzy).re;
                 }
             }
@@ -158,9 +179,9 @@ impl QuantumSpacetimeUniverse {
         for p in 0..plane {
             for c in 0..namp {
                 let line = &mut spec[p * namp + c];
-                for z in 0..d {
+                for (z, slot) in line.iter_mut().enumerate() {
                     let i = z * plane + p;
-                    line[z] = cx(raw[i * 2 * namp + 2 * c], raw[i * 2 * namp + 2 * c + 1]);
+                    *slot = cx(raw[i * 2 * namp + 2 * c], raw[i * 2 * namp + 2 * c + 1]);
                 }
                 fwd.process(line);
             }
@@ -187,32 +208,43 @@ impl QuantumSpacetimeUniverse {
                 s * 0.5 * (1.0 + (PI * t as f64 / (t_max as f64 + 1.0)).cos())
             })
             .collect();
-        let mut tmp = vec![0.0f64; plane * 2 * namp];
-        for j in 0..d {
-            let kz = wavenumber(j, d);
+        let buf_len = plane * 2 * namp;
+        let mut tmp = vec![0.0f64; buf_len];
+        let mut psi = vec![0.0f64; buf_len];
+        let mut acc = vec![0.0f64; buf_len];
+        let mut f = vec![0.0f64; buf_len];
+        for (j, kz) in (0..d).map(|j| wavenumber(j, d)).enumerate() {
             let eps_c = chirality as f64 * wrap_angle(kz - knode[2]);
             aux.sw.kz = kz;
-            let mut psi = vec![0.0f64; plane * 2 * namp];
+            let mut nonzero = false;
             for p in 0..plane {
                 for c in 0..namp {
                     let v = spec[p * namp + c][j];
-                    psi[p * 2 * namp + 2 * c] = v.re;
-                    psi[p * 2 * namp + 2 * c + 1] = v.im;
+                    let re = v.re;
+                    let im = v.im;
+                    psi[p * 2 * namp + 2 * c] = re;
+                    psi[p * 2 * namp + 2 * c + 1] = im;
+                    if re.abs() >= 1e-300 || im.abs() >= 1e-300 {
+                        nonzero = true;
+                    }
                 }
             }
-            if psi.iter().all(|v| v.abs() < 1e-300) {
+            if !nonzero {
                 continue;
             }
-            let mut acc: Vec<f64> = psi.iter().map(|v| v * ht[0]).collect();
+            let h0 = ht[0];
+            for (dst, &src) in acc.iter_mut().zip(&psi) {
+                *dst = src * h0;
+            }
             for dir in [1i32, -1] {
-                let mut f = psi.clone();
-                for t in 1..=t_max {
+                f.copy_from_slice(&psi);
+                for (t, &ht_t) in ht.iter().enumerate().skip(1) {
                     if dir > 0 {
                         aux.sw_step_buffer(&mut f, &mut tmp, 0);
                     } else {
                         aux.sw_step_back_buffer(&mut f, &mut tmp, 0);
                     }
-                    let ph = Complex::from_polar(ht[t], eps_c * dir as f64 * t as f64);
+                    let ph = Complex::from_polar(ht_t, eps_c * dir as f64 * t as f64);
                     for q in 0..plane * namp {
                         let v = cx(f[2 * q], f[2 * q + 1]) * ph;
                         acc[2 * q] += v.re;
@@ -231,10 +263,10 @@ impl QuantumSpacetimeUniverse {
             for c in 0..namp {
                 let line = &mut spec[p * namp + c];
                 inv.process(line);
-                for z in 0..d {
+                for (z, val) in line.iter().enumerate() {
                     let i = z * plane + p;
-                    out[i * 2 * namp + 2 * c] = line[z].re;
-                    out[i * 2 * namp + 2 * c + 1] = line[z].im;
+                    out[i * 2 * namp + 2 * c] = val.re;
+                    out[i * 2 * namp + 2 * c + 1] = val.im;
                 }
             }
         }
@@ -300,6 +332,7 @@ impl QuantumSpacetimeUniverse {
     /// anchura σ con portadora en el nodo (k_x, k_y, k_z), filtrado sobre la rama quiral de
     /// quiralidad χ (ventana |ε − ε_c| < half_width, T = steps pasos a cada lado). Usa el espín de
     /// `set_packet_spin` y la norma de `set_packet_norm`.
+    #[allow(clippy::too_many_arguments)]
     pub fn inject_weyl_chiral_packet(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, chirality: i32, half_width: f32, steps: u32) {
         self.message.clear();
         if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 {
@@ -309,13 +342,19 @@ impl QuantumSpacetimeUniverse {
         if ![x, y, z, sigma, kx, ky, kz, half_width].iter().all(|v| v.is_finite()) || sigma <= 0.0 || half_width <= 0.0 {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        let max_steps: u32 = 20_000;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps: u32 = 200_000;
+        let chir = if chirality < 0 { -1 } else { 1 };
         let c0 = [x as f64, y as f64, z as f64];
-        let (b, _) = self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chirality.signum(), half_width as f64, steps.clamp(8, 200_000) as usize);
+        let (b, _) = self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize);
         self.sw_add_buffer(b, c0);
     }
 
     /// Fracción de la norma de un gaussiano (sin proyectar, con el espín de `set_packet_spin`) que
     /// se lleva la rama quiral del nodo dado, con el mismo filtro que `inject_weyl_chiral_packet`.
+    #[allow(clippy::too_many_arguments)]
     pub fn weyl_chiral_fraction(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, chirality: i32, half_width: f32, steps: u32) -> f64 {
         if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 {
             return f64::NAN;
@@ -323,8 +362,13 @@ impl QuantumSpacetimeUniverse {
         if ![x, y, z, sigma, kx, ky, kz, half_width].iter().all(|v| v.is_finite()) || sigma <= 0.0 || half_width <= 0.0 {
             return f64::NAN;
         }
+        #[cfg(target_arch = "wasm32")]
+        let max_steps: u32 = 20_000;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps: u32 = 200_000;
+        let chir = if chirality < 0 { -1 } else { 1 };
         let c0 = [x as f64, y as f64, z as f64];
-        self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chirality.signum(), half_width as f64, steps.clamp(8, 200_000) as usize).1
+        self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize).1
     }
 
     /// Rama adiabática exacta del escenario Weyl en 2D (k_z fijo, con el campo estático actual): se
@@ -367,22 +411,13 @@ impl QuantumSpacetimeUniverse {
         // proyección de p sobre el grupo degenerado del autovalor i: (vector normalizado, |proyección|)
         let project = |e: &crate::linalg::Eigen, i: usize, p: &[C]| -> (Vec<C>, f64) {
             let li = e.values[i];
-            let mut basis: Vec<Vec<C>> = Vec::new();
-            for j in 0..e.values.len() {
-                if (e.values[j] - li).norm() > 1e-6 {
-                    continue;
-                }
-                let mut v = e.vectors[j].clone();
-                for b in &basis {
-                    let ov: C = b.iter().zip(v.iter()).map(|(x, y)| x.conj() * y).sum();
-                    for (vv, bb) in v.iter_mut().zip(b.iter()) {
-                        *vv -= ov * bb;
-                    }
-                }
-                let nn: f64 = v.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-                if nn > 1e-8 {
-                    basis.push(v.iter().map(|c| c / nn).collect());
-                }
+            let raw: Vec<Vec<C>> = (0..e.values.len())
+                .filter(|&j| (e.values[j] - li).norm() <= 1e-6)
+                .map(|j| e.vectors[j].clone())
+                .collect();
+            let basis = orthonormalize_columns(&raw, 1e-8);
+            if basis.is_empty() {
+                return (p.to_vec(), 0.0);
             }
             let mut proj = vec![cx(0.0, 0.0); p.len()];
             for b in &basis {
@@ -392,14 +427,22 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             let nn: f64 = proj.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-            (proj.iter().map(|c| c / nn.max(1e-300)).collect(), nn)
+            if nn <= 1e-300 || !nn.is_finite() {
+                return (p.to_vec(), 0.0);
+            }
+            (proj.iter().map(|c| c / nn).collect(), nn)
         };
         let mut out = Vec::new();
         let (k0, k1) = (kz0 as f64, kz1 as f64);
         let e = spectrum(self, k0);
-        let i0 = (0..n2)
-            .min_by(|&i, &j| (-e.values[i].arg() - eps0 as f64).abs().total_cmp(&(-e.values[j].arg() - eps0 as f64).abs()))
-            .unwrap();
+        let Some(i0) = (0..n2).min_by(|&i, &j| {
+            wrap_angle(-e.values[i].arg() - eps0 as f64)
+                .abs()
+                .total_cmp(&wrap_angle(-e.values[j].arg() - eps0 as f64).abs())
+        }) else {
+            self.sw.kz = saved;
+            return out;
+        };
         let mut prev = e.vectors[i0].clone();
         out.extend([k0, -e.values[i0].arg(), 1.0]);
         let (dk, dir) = ((dk as f64).abs().max(1e-4), if k1 >= k0 { 1.0 } else { -1.0 });
@@ -445,9 +488,11 @@ impl QuantumSpacetimeUniverse {
         let Some(n2) = self.n.checked_mul(2) else {
             return Vec::new();
         };
-        if n2 == 0 || n2 > 1024 || n2.checked_mul(n2).is_none() {
+        if n2 == 0 || n2 > 1024 || n2.checked_mul(n2).is_none() || self.sw.psi.len() < 2 * n2 {
             return Vec::new();
         }
+        let saved_kz = self.sw.kz;
+        let saved_track = self.sw.track_flux;
         let steps = steps.min(200_000);
         if self.em.mode != 0 {
             self.sw_refresh_phases();
@@ -464,19 +509,26 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let e = crate::linalg::eig(a, n2);
-        let i0 = (0..n2)
-            .min_by(|&i, &j| (-e.values[i].arg() - kz0 as f64).abs().total_cmp(&(-e.values[j].arg() - kz0 as f64).abs()))
-            .unwrap();
+        let Some(i0) = (0..n2).min_by(|&i, &j| {
+            wrap_angle(-e.values[i].arg() - kz0 as f64)
+                .abs()
+                .total_cmp(&wrap_angle(-e.values[j].arg() - kz0 as f64).abs())
+        }) else {
+            self.sw.kz = saved_kz;
+            self.sw.track_flux = saved_track;
+            return Vec::new();
+        };
         for (k, c) in e.vectors[i0].iter().enumerate() {
             self.sw.psi[2 * k] = c.re;
             self.sw.psi[2 * k + 1] = c.im;
         }
+        self.sw.flux = [0.0; 3];
         self.sw.track_flux = true;
         let mut out = Vec::new();
         let ev = every.max(1);
         for t in 0..=steps {
             self.sw.kz = kz0 as f64 + rate as f64 * t as f64;
-            if t % ev == 0 {
+            if t.is_multiple_of(ev) {
                 let eps = self.spinor_matter_energy();
                 out.extend([self.sw.kz, eps, self.sw.flux[2]]);
             }
@@ -484,6 +536,8 @@ impl QuantumSpacetimeUniverse {
                 self.step();
             }
         }
+        self.sw.kz = saved_kz;
+        self.sw.track_flux = saved_track;
         self.sw_mirror();
         out
     }
@@ -495,27 +549,27 @@ impl QuantumSpacetimeUniverse {
         }
         let a = (axis as usize).min(2);
         let l = [self.w as f64, self.h as f64, self.d as f64][a];
-        let st = 2 * self.sw_namp();
-        let dens: Vec<f64> = (0..self.n).map(|i| self.sw.psi[i * st..(i + 1) * st].iter().map(|v| v * v).sum()).collect();
+        let dens: Vec<f64> = (0..self.n).map(|i| self.sw_density(i)).collect();
         let pos = |i: usize| -> f64 {
             let (x, y, z) = self.coords(i);
             [x as f64, y as f64, z as f64][a]
         };
         let (mut cs, mut sn, mut tot) = (0.0, 0.0, 0.0);
-        for i in 0..self.n {
+        for (i, &di) in dens.iter().enumerate() {
             let th = 2.0 * PI * pos(i) / l;
-            cs += dens[i] * th.cos();
-            sn += dens[i] * th.sin();
-            tot += dens[i];
+            let (s_th, c_th) = th.sin_cos();
+            cs += di * c_th;
+            sn += di * s_th;
+            tot += di;
         }
         if tot <= 0.0 {
             return 0.0;
         }
         let c = sn.atan2(cs) * l / (2.0 * PI);
         let mut acc = 0.0;
-        for i in 0..self.n {
+        for (i, &di) in dens.iter().enumerate() {
             let dx = crate::util::min_image(pos(i) - c, l);
-            acc += dens[i] * dx * dx;
+            acc += di * dx * dx;
         }
         (acc / tot).sqrt()
     }

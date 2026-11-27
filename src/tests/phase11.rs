@@ -100,6 +100,7 @@ fn t155_spontaneous_hawking() {
     println!("v = {:.5}, c_sub = {:.5}, c_super = {:.5}, ξ_sub = {:.3}, horizontes en {xh:.2} y {x2:.2}", info[1], info[2], info[3], info[6]);
     let map = |u: &mut U, engine: u32, t: u32| -> Vec<f64> {
         let p = u.hawking_correlations(engine, 6000, t);
+        // SAFETY: `hawking_correlations` writes a 512×512 `f64` correlation matrix into `u`'s output buffer and returns its valid pointer.
         unsafe { std::slice::from_raw_parts(p, 512 * 512) }.to_vec()
     };
     for t in [12000u32, 16000] {
@@ -131,10 +132,18 @@ fn t155_spontaneous_hawking() {
 #[test]
 fn t156_ergoregion_windows() {
     let mut u = analog(64, 64, 1);
-    let a = unsafe { std::slice::from_raw_parts(u.vortex_radial_bdg(2, 9.5, 2), 2) }.to_vec();
-    let b = unsafe { std::slice::from_raw_parts(u.vortex_radial_bdg(1, 12.1, 2), 2) }.to_vec();
-    let c = unsafe { std::slice::from_raw_parts(u.vortex_radial_bdg(2, 12.1, 2), 2) }.to_vec();
-    let d = unsafe { std::slice::from_raw_parts(u.vortex_radial_bdg(3, 14.5, 2), 2) }.to_vec();
+    let pa = u.vortex_radial_bdg(2, 9.5, 2);
+    // SAFETY: `vortex_radial_bdg` writes 2 initialized `f64` values `[r_e, rate]` into `u`'s output buffer and returns its valid pointer.
+    let a = unsafe { std::slice::from_raw_parts(pa, 2) }.to_vec();
+    let pb = u.vortex_radial_bdg(1, 12.1, 2);
+    // SAFETY: `vortex_radial_bdg` writes 2 initialized `f64` values `[r_e, rate]` into `u`'s output buffer and returns its valid pointer.
+    let b = unsafe { std::slice::from_raw_parts(pb, 2) }.to_vec();
+    let pc = u.vortex_radial_bdg(2, 12.1, 2);
+    // SAFETY: `vortex_radial_bdg` writes 2 initialized `f64` values `[r_e, rate]` into `u`'s output buffer and returns its valid pointer.
+    let c = unsafe { std::slice::from_raw_parts(pc, 2) }.to_vec();
+    let pd = u.vortex_radial_bdg(3, 14.5, 2);
+    // SAFETY: `vortex_radial_bdg` writes 2 initialized `f64` values `[r_e, rate]` into `u`'s output buffer and returns its valid pointer.
+    let d = unsafe { std::slice::from_raw_parts(pd, 2) }.to_vec();
     println!("κ = 2, R = 9,5ξ: r_e = {:.4} (3,17), tasa = {:.5} (0,0413)", a[0], a[1]);
     println!("κ = 1, R = 12,1ξ: r_e = {:.4} (1,60), tasa = {:.5}", b[0], b[1]);
     println!("κ = 2, R = 12,1ξ: tasa = {:.5} (< 1e-3)", c[1]);
@@ -229,14 +238,18 @@ fn t158_ring_reconnection() {
 #[test]
 fn t159_unruh() {
     let mut u = analog(16, 16, 1);
-    let lv = unsafe { std::slice::from_raw_parts(u.unruh_occupations(100, 0.0), 20) }.to_vec();
+    let p0 = u.unruh_occupations(100, 0.0);
+    // SAFETY: `unruh_occupations` writes 20 initialized `f64` values (10 `(omega/T, n)` pairs) into `u`'s output buffer and returns its valid pointer.
+    let lv = unsafe { std::slice::from_raw_parts(p0, 20) }.to_vec();
     for k in 0..10 {
         let (x, n) = (lv[2 * k], lv[2 * k + 1]);
         let t = x / ((1.0 - n) / n).ln();
         println!("nivel {k}: ω/T = {x:.4}, n = {n:.5}, T/(1/2π) = {t:.5}");
         assert!((t - 1.0).abs() < 0.005);
     }
-    let lv = unsafe { std::slice::from_raw_parts(u.unruh_occupations(100, 0.5), 20) }.to_vec();
+    let p1 = u.unruh_occupations(100, 0.5);
+    // SAFETY: `unruh_occupations` writes 20 initialized `f64` values (10 `(omega/T, n)` pairs) into `u`'s output buffer and returns its valid pointer.
+    let lv = unsafe { std::slice::from_raw_parts(p1, 20) }.to_vec();
     for k in 0..8 {
         let (x, n) = (lv[2 * k], lv[2 * k + 1]);
         let t = x / ((1.0 - n) / n).ln();
@@ -250,7 +263,9 @@ fn t159_unruh() {
 fn t160_thomas_fermi_radial() {
     let mut u = analog(16, 16, 1);
     for (rho0, n_ref, ratio_ref) in [(0.15f32, 4087.0, 1.019), (0.3, 6732.0, 1.037), (0.6, 9727.0, 1.083)] {
-        let r = unsafe { std::slice::from_raw_parts(u.thomas_fermi_radial(-0.0074, 6.5e-6, 42.3043, rho0), 5) }.to_vec();
+        let p = u.thomas_fermi_radial(-0.0074, 6.5e-6, 42.3043, rho0);
+        // SAFETY: `thomas_fermi_radial` writes 5 initialized summary `f64` values into `u`'s output buffer and returns its valid pointer.
+        let r = unsafe { std::slice::from_raw_parts(p, 5) }.to_vec();
         let ratio = r[3] / r[2];
         println!("ρ₀ = {rho0}: N = {:.1} ({n_ref}), borde = {:.2}, R½ TF = {:.3}, R½ GP = {:.3}, cociente = {ratio:.4} ({ratio_ref}), ρ₀ GP = {:.4}", r[0], r[1], r[2], r[3], r[4]);
         assert!((r[0] / n_ref - 1.0).abs() < 0.01);

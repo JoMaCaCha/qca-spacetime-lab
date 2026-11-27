@@ -12,8 +12,8 @@ use crate::QuantumSpacetimeUniverse;
 fn t177_dmrg_cft_scaling_and_lorentz_rg() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. DMRG variacional en cadena crítica interactuante XXZ (Δ = 1/2, K = 3/4): L = 16, 24, 32, 48
-    let p = u.dmrg_xxz_cft_scaling(32, 5);
-    let r = unsafe { std::slice::from_raw_parts(p, 10) }.to_vec();
+    let _ = u.dmrg_xxz_cft_scaling(32, 5);
+    let r = u.open_quantum_out_slice()[..10].to_vec();
     println!(
         "t177 DMRG XXZ(Δ=0,5): e_inf={:.6} (Bethe {:.6}, err={:.2e}), c_CFT={:.4} (exacto 1), S_mid={:.4}, e(L)=[{:.5}, {:.5}, {:.5}, {:.5}]",
         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]
@@ -23,8 +23,8 @@ fn t177_dmrg_cft_scaling_and_lorentz_rg() {
     assert!(r[8] < r[5], "la energía por sitio debe bajar monótonamente con L: {} vs {}", r[8], r[5]);
 
     // 2. Dos especies acopladas en DMRG + flujo RG exacto de Chadha–Nielsen (M_P → m_e)
-    let p2 = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
-    let rg = unsafe { std::slice::from_raw_parts(p2, 10) }.to_vec();
+    let _ = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
+    let rg = u.open_quantum_out_slice()[..10].to_vec();
     println!(
         "t177 2-species RG: dE_bind={:.4}, zz_free={:.4} → zz_coup={:.4}, S_free={:.3} → S_coup={:.3}; QED ratio={:.4} (exact {:.4}); strong IR dc={:.2e}; gamma_min={:.3}",
         rg[0], rg[1], rg[2], rg[3], rg[4], rg[5], rg[6], rg[7], rg[8]
@@ -42,9 +42,8 @@ fn t177_dmrg_cft_scaling_and_lorentz_rg() {
 #[test]
 fn t178_dynamical_causal_set_bd_phase_transition() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.causal_set_bd_mc(28, 1200, 16);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.causal_set_bd_mc(28, 1200, 16);
+    let out = u.open_quantum_out_slice().to_vec();
     println!(
         "t178 Causal Set BD MC: β=0 (S/N={:.3}, d_MM={:.3}, R={:.3}) | β=2,0 (S/N={:.3}, d_MM={:.3}, R={:.3}) | β=-0,25 (S/N={:.3}, N1/N={:.2})",
         out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
@@ -63,9 +62,8 @@ fn t178_dynamical_causal_set_bd_phase_transition() {
 #[test]
 fn t179_lattice_su2_3p1d_quantum_confinement() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.lattice_su2_4d_mc(4, 30, 50, 16);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.lattice_su2_4d_mc(4, 30, 50, 16);
+    let out = u.open_quantum_out_slice().to_vec();
     println!(
         "t179 4D SU(2) MC (4⁴): β=1,0 P={:.4} (fuerte {:.4}); β=3,0 P={:.4} (débil {:.4}); χ(2,2) β=1,5: {:.3}, β=2,0: {:.3}",
         out[0], out[1], out[2], out[3], out[4], out[5]
@@ -111,8 +109,8 @@ fn t181_noncubic_lattices_and_real_catalog_likelihood() {
     assert!(m[4] < 1e-5, "esténcil isotrópico SC+FCC debe cancelar la anisotropía direccional en k²: {}", m[4]);
 
     // 2. Motor de verosimilitud de perfil χ² sobre catálogos reales
-    let p = u.real_catalog_lv_likelihood(600);
-    let r = unsafe { std::slice::from_raw_parts(p, 10) }.to_vec();
+    let _ = u.real_catalog_lv_likelihood(600);
+    let r = u.open_quantum_out_slice()[..10].to_vec();
     println!(
         "t181 catalog χ²: MB polarim 95%CL < {:.3e}·ℓ_P, 5σ < {:.3e}·ℓ_P (med 95% {:.3e}); KM3NeT cons(110 PeV) < {:.3e}·ℓ_P; K1(221009A)={:.3e} s",
         r[0], r[1], r[2], r[3], r[7]
@@ -128,8 +126,8 @@ fn t181_noncubic_lattices_and_real_catalog_likelihood() {
 #[test]
 fn t182_kaplan_sen_boundary_chiral_and_4comp_qca() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.chiral_4comp_kaplan_sen_test(14, 0.45);
-    let r = unsafe { std::slice::from_raw_parts(p, 11) }.to_vec();
+    let _ = u.chiral_4comp_kaplan_sen_test(14, 0.45);
+    let r = u.open_quantum_out_slice()[..11].to_vec();
     println!(
         "t182 Kaplan–Sen (L=14, m=0,45): ω_edge={:.5} (sin kx={:.5}), χ_L={:.4}, χ_R={:.4}, suma={:.2e}, decay={:.4} (pred {:.4}), gap_dbl={:.3}, QCA4(r=0/1)=({:.2}/{:.2})",
         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]

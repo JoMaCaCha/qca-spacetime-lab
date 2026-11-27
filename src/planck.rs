@@ -10,6 +10,7 @@
 
 use crate::analog::{coin_matrix, shift_phases};
 use crate::linalg::{self, C};
+use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, fibonacci_sphere, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
@@ -23,13 +24,16 @@ const E_QG2: f64 = 6.9e11;
 type M2 = [[C; 2]; 2];
 
 fn m2_mul(a: &M2, b: &M2) -> M2 {
-    let mut r = [[C::new(0.0, 0.0); 2]; 2];
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
-        }
-    }
-    r
+    [
+        [
+            a[0][0] * b[0][0] + a[0][1] * b[1][0],
+            a[0][0] * b[0][1] + a[0][1] * b[1][1],
+        ],
+        [
+            a[1][0] * b[0][0] + a[1][1] * b[1][0],
+            a[1][0] * b[0][1] + a[1][1] * b[1][1],
+        ],
+    ]
 }
 
 /// exp(−iσ_a k) = cos k − i·sin k·σ_a.
@@ -78,9 +82,9 @@ fn pump(a: usize, plus: bool, k: f64) -> M2 {
     let (pm, other) = if plus { (proj(a, 1.0), proj(a, -1.0)) } else { (proj(a, -1.0), proj(a, 1.0)) };
     let ph = if plus { C::new(k.cos(), -k.sin()) } else { C::new(k.cos(), k.sin()) };
     let mut r = other;
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] += pm[i][j] * ph;
+    for (r_row, pm_row) in r.iter_mut().zip(&pm) {
+        for (rij, &pmij) in r_row.iter_mut().zip(pm_row) {
+            *rij += pmij * ph;
         }
     }
     r
@@ -88,6 +92,9 @@ fn pump(a: usize, plus: bool, k: f64) -> M2 {
 
 /// Cuasi-energía por paso de la banda positiva de cada caminata (k en unidades de 1/Δx).
 pub(crate) fn walk_omega(walk: u32, k: [f64; 3]) -> f64 {
+    if !k.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
     match walk {
         0 => su2_omega(&m2_mul(&t_axis(2, k[2]), &m2_mul(&t_axis(1, k[1]), &t_axis(0, k[0])))),
         1 => {
@@ -108,7 +115,7 @@ pub(crate) fn walk_omega(walk: u32, k: [f64; 3]) -> f64 {
             // fotón de red: salto de rana con κ = 1 y s = 2 subpasos
             let kk: f64 = k.iter().map(|q| 4.0 * (0.5 * q).sin().powi(2)).sum::<f64>().sqrt();
             let tau = 0.5;
-            (2.0 / tau) * (0.5 * tau * kk).asin()
+            (2.0 / tau) * (0.5 * tau * kk).clamp(-1.0, 1.0).asin()
         }
         4 => {
             let s2: f64 = k.iter().map(|q| q.sin().powi(2)).sum();
@@ -126,26 +133,26 @@ pub(crate) fn walk_omega(walk: u32, k: [f64; 3]) -> f64 {
 
 fn speed(walk: u32, k: [f64; 3]) -> f64 {
     let h = 1e-6;
-    let mut g = [0.0; 3];
-    for a in 0..3 {
+    let g = [0usize, 1, 2].map(|a| {
         let (mut kp, mut km) = (k, k);
         kp[a] += h;
         km[a] -= h;
-        g[a] = (walk_omega(walk, kp) - walk_omega(walk, km)) / (2.0 * h);
-    }
+        (walk_omega(walk, kp) - walk_omega(walk, km)) / (2.0 * h)
+    });
     (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
 }
 
 /// [n, A_n mín, A_n máx, A_n rms, ω(k) − ω(−k), Δx/ℓ_P con el rms, Δx/ℓ_P en la peor dirección].
 pub(crate) fn lorentz_coefficients(walk: u32, ndirs: usize) -> Vec<f64> {
+    let ndirs = ndirs.clamp(16, 10_000);
     let ks = [0.01, 0.02, 0.03, 0.04];
     // mínimos cuadrados de y = A₁k + A₂k² + A₃k³ (ecuaciones normales 3 × 3, fijas)
     let mut g = [[0.0f64; 3]; 3];
     for &k in &ks {
         let v = [k, k * k, k * k * k];
-        for i in 0..3 {
-            for j in 0..3 {
-                g[i][j] += v[i] * v[j];
+        for (g_row, &vi) in g.iter_mut().zip(&v) {
+            for (gij, &vj) in g_row.iter_mut().zip(&v) {
+                *gij += vi * vj;
             }
         }
     }
@@ -156,8 +163,8 @@ pub(crate) fn lorentz_coefficients(walk: u32, ndirs: usize) -> Vec<f64> {
         for &k in &ks {
             let y = speed(walk, [k * d[0], k * d[1], k * d[2]]) - 1.0;
             let v = [k, k * k, k * k * k];
-            for i in 0..3 {
-                h[i] += v[i] * y;
+            for (hi, &vi) in h.iter_mut().zip(&v) {
+                *hi += vi * y;
             }
         }
         let x = crate::util::solve_n::<3>(g, h);
@@ -165,8 +172,8 @@ pub(crate) fn lorentz_coefficients(walk: u32, ndirs: usize) -> Vec<f64> {
         a2.push(x[1]);
     }
     let stats = |a: &[f64]| -> (f64, f64, f64) {
-        let mn = a.iter().cloned().fold(f64::INFINITY, f64::min);
-        let mx = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mn = a.iter().copied().fold(f64::INFINITY, f64::min);
+        let mx = a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let rms = (a.iter().map(|v| v * v).sum::<f64>() / a.len().max(1) as f64).sqrt();
         (mn, mx, rms)
     };
@@ -253,15 +260,11 @@ fn random_rotation(u: [f64; 3]) -> [[f64; 3]; 3] {
 /// cada una de las 16 cotas de Kislat y Krawczynski. Devuelve [Δx/ℓ_P mediana, Δx/ℓ_P en la peor orientación,
 /// norma (Σ_jm |k_jm|²)^½ por unidad de Δx].
 fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 3] {
+    if dirs.is_empty() {
+        return [f64::INFINITY, f64::INFINITY, 0.0];
+    }
     let wq = 4.0 * PI / dirs.len() as f64;
-    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut uni = || {
-        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    };
+    let mut rng = SplitMix64::from_state(0x9E37_79B9_7F4A_7C15);
     let project = |rot: &[[f64; 3]; 3]| -> [C; 10] {
         let mut kjm = [C::new(0.0, 0.0); 10];
         for (d, &a) in dirs.iter().zip(a1) {
@@ -282,7 +285,7 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
     }
     let mut bounds = Vec::with_capacity(norients);
     for _ in 0..norients {
-        let rot = random_rotation([uni(), uni(), uni()]);
+        let rot = random_rotation([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
         let kjm = project(&rot);
         let mut best = f64::INFINITY;
         for &(j, m, re, lim) in KK_LIMITS.iter() {
@@ -315,9 +318,9 @@ fn rot3(a: usize, t: f64) -> M3 {
 
 fn m3_mul(a: &M3, b: &M3) -> M3 {
     let mut r = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            r[i][j] = (0..3).map(|l| a[i][l] * b[l][j]).sum();
+    for (r_row, a_row) in r.iter_mut().zip(a) {
+        for (j, rij) in r_row.iter_mut().enumerate() {
+            *rij = (0..3).map(|l| a_row[l] * b[l][j]).sum();
         }
     }
     r
@@ -333,6 +336,12 @@ fn mb_rotation(k: [f64; 3]) -> M3 {
 /// lineal y transversal. Devuelve [ritmo de rotación de la polarización lineal medido (rad/paso),
 /// (ω(k) − ω(−k))/2, helicidad k̂·J del modo de frecuencia ω(k), helicidad del modo de frecuencia ω(−k)].
 pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
+    let k = [
+        clamp_finite(k[0], -PI, PI, 0.1),
+        clamp_finite(k[1], -PI, PI, 0.1),
+        clamp_finite(k[2], -PI, PI, 0.1),
+    ];
+    let steps = steps.clamp(100, 100_000);
     let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt().max(1e-12);
     let kh = [k[0] / kn, k[1] / kn, k[2] / kn];
     let mk = [-k[0], -k[1], -k[2]];
@@ -342,9 +351,15 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
     // autovector de R con autovalor más cercano a `target`
     let pick = |r: &M3, target: C| -> Vec<C> {
         let e = linalg::eig(to_c(r), 3);
+        if e.values.len() < 3 || e.vectors.len() < 3 {
+            return vec![C::new(0.0, 0.0); 3];
+        }
         let mut best = 0;
-        for j in 1..3 {
-            if (e.values[j] - target).norm() < (e.values[best] - target).norm() {
+        let mut best_d = (e.values[0] - target).norm();
+        for (j, &val) in e.values.iter().enumerate().take(3).skip(1) {
+            let d = (val - target).norm();
+            if d < best_d {
+                best_d = d;
                 best = j;
             }
         }
@@ -383,7 +398,7 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
     let (mut ts, mut angs) = (Vec::new(), Vec::new());
     let mut prev = 0.0f64;
     for t in 0..=steps {
-        if t % 10 == 0 {
+        if t.is_multiple_of(10) {
             let fmc: Vec<C> = fm.iter().map(|c| c.conj()).collect();
             let (p1, p2) = (proj(&up, &fk), proj(&um, &fmc));
             let fpos: Vec<C> = p1.iter().zip(&p2).map(|(a, b)| *a + *b).collect();
@@ -408,6 +423,13 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
 /// se sigue la banda desde k = 0 (espinor simétrico) por solapamiento de autovectores.
 pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 {
     let dim = if dim == 3 { 3 } else { 2 };
+    let m = clamp_finite(m, 1e-6, 1.5, 0.1);
+    let k_over_m = clamp_finite(k_over_m, 0.01, 1e4, 1.0);
+    let n = [
+        clamp_finite(n[0], -1e6, 1e6, 1.0),
+        clamp_finite(n[1], -1e6, 1e6, 0.0),
+        clamp_finite(n[2], -1e6, 1e6, 0.0),
+    ];
     let nc = 2 * dim as usize;
     let coin = coin_matrix(m, nc);
     let norm = (n[0] * n[0] + n[1] * n[1] + if dim == 3 { n[2] * n[2] } else { 0.0 }).sqrt().max(1e-300);
@@ -422,18 +444,23 @@ pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 
         let kk = s as f64 * dk;
         let ph = shift_phases([kk * nh[0], kk * nh[1], kk * nh[2]], dim);
         let mut u = coin.clone();
-        for i in 0..nc {
+        for (i, &phi) in ph.iter().enumerate().take(nc) {
             for j in 0..nc {
-                u[i * nc + j] *= ph[i];
+                u[i * nc + j] *= phi;
             }
         }
         let e = linalg::eig(u, nc);
+        if e.vectors.is_empty() || e.values.is_empty() {
+            omegas.push(om_prev);
+            continue;
+        }
         let mut best = 0;
         let mut bo = -1.0;
         for (j, vec) in e.vectors.iter().enumerate() {
             let o: C = vec.iter().zip(&v).map(|(a, b)| a.conj() * b).sum();
-            if o.norm() > bo {
-                bo = o.norm();
+            let on = o.norm();
+            if on > bo {
+                bo = on;
                 best = j;
             }
         }

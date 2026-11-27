@@ -87,6 +87,12 @@ impl QuantumSpacetimeUniverse {
             let yp = if y + 1 == h { 0 } else { y + 1 };
             for x in 0..w {
                 let xp = if x + 1 == w { 0 } else { x + 1 };
+                if self.has_walls {
+                    let c = [self.idx(x, y, 0), self.idx(xp, y, 0), self.idx(xp, yp, 0), self.idx(x, yp, 0)];
+                    if c.iter().any(|&i| self.wall[i] != 0) {
+                        continue;
+                    }
+                }
                 let p00 = self.cell_phase(self.idx(x, y, 0));
                 let p10 = self.cell_phase(self.idx(xp, y, 0));
                 let p11 = self.cell_phase(self.idx(xp, yp, 0));
@@ -152,25 +158,33 @@ impl QuantumSpacetimeUniverse {
         let xi = if xi_raw.is_finite() && xi_raw > 0.0 { xi_raw } else { 1.0 };
         let stride = self.stride();
         let namp = self.namp();
-        for i in 0..self.n {
-            let (cx, cy, _) = self.coords(i);
-            let (px, py) = (cx as f64, cy as f64);
-            let mut th = 0.0f64;
-            for jy in -4..=4 {
-                for ix in -4..=4 {
-                    th += (py - y as f64 - jy as f64 * h).atan2(px - x as f64 - ix as f64 * w);
-                }
-            }
-            let dx = min_image(px - x as f64, w);
+        // Calcula el plano 2D de fase periódica (81 imágenes) y perfil una sola vez y reutiliza en z.
+        for cy in 0..self.h {
+            let py = cy as f64;
             let dy = min_image(py - y as f64, h);
-            let r = (dx * dx + dy * dy).sqrt();
-            let prof = r / (r * r + xi * xi).sqrt();
-            let (c, s) = ((q * th).cos() * prof, (q * th).sin() * prof);
-            for k in 0..namp {
-                let re = self.buffer_read[i * stride + 2 * k] as f64;
-                let im = self.buffer_read[i * stride + 2 * k + 1] as f64;
-                self.buffer_read[i * stride + 2 * k] = (re * c - im * s) as f32;
-                self.buffer_read[i * stride + 2 * k + 1] = (re * s + im * c) as f32;
+            for cx in 0..self.w {
+                let px = cx as f64;
+                let mut th = 0.0f64;
+                for jy in -4..=4 {
+                    let yj = py - y as f64 - jy as f64 * h;
+                    for ix in -4..=4 {
+                        th += yj.atan2(px - x as f64 - ix as f64 * w);
+                    }
+                }
+                let dx = min_image(px - x as f64, w);
+                let r = (dx * dx + dy * dy).sqrt();
+                let prof = r / (r * r + xi * xi).sqrt();
+                let (sn, cs) = (q * th).sin_cos();
+                let (c, s) = (cs * prof, sn * prof);
+                for cz in 0..self.d {
+                    let i = self.idx(cx, cy, cz);
+                    for k in 0..namp {
+                        let re = self.buffer_read[i * stride + 2 * k] as f64;
+                        let im = self.buffer_read[i * stride + 2 * k + 1] as f64;
+                        self.buffer_read[i * stride + 2 * k] = (re * c - im * s) as f32;
+                        self.buffer_read[i * stride + 2 * k + 1] = (re * s + im * c) as f32;
+                    }
+                }
             }
         }
         self.vort.imprinted += q_clamped.unsigned_abs() as usize;

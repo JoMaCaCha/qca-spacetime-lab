@@ -8,13 +8,13 @@
 //! - Higgs desde un condensado de W¹ uniforme (resonancia en ω_k = M_W).
 //! - Gluones cargados desde un campo de color uniforme (Nielsen–Olesen) y W desde un campo
 //!   electromagnético uniforme (Ambjørn–Olesen), con el flujo cuantizado B·L² = 4πm.
+//!
 //! Convenios de la red: Ẽ^c = g·E^c (SU(2)) y E_B físico (U(1)_Y, la carga del Higgs es g′/2). La
 //! componente neutra del Higgs ve la fase −(θ³ + g′·A)/2, así que el Z es (g·W³ + g′·B)/√(g² + g′²)
 //! y el fotón (g′·W³ − g·B)/√(g² + g′²). Como el enlace de SU(2) avanza con θ̇ = +Ẽ y el de U(1)
 //! con Ȧ = −E, en campos eléctricos E_Z = (Ẽ³ − g′·E_B)/√(g² + g′²) y E_γ = (g′·Ẽ³/g + g·E_B)/√(g² + g′²):
 //! un fotón puro tiene E_B = Ẽ³/g′ y un Z puro, E_B = −g′·Ẽ³/g² (§3.22).
 
-use crate::fftn::FftN;
 use crate::rng::SplitMix64;
 use crate::sun::Algebra;
 use crate::util::clamp_finite;
@@ -187,16 +187,24 @@ impl QuantumSpacetimeUniverse {
 
     fn bos_radial_amplitude(&self, k_index: usize) -> f64 {
         let n = self.n;
-        let k = 2.0 * PI * k_index as f64 / self.w as f64;
-        let mods: Vec<f64> = (0..n).map(|i| self.higgs.phi[4 * i..4 * i + 4].iter().map(|v| v * v).sum::<f64>().sqrt()).collect();
-        let mean = mods.iter().sum::<f64>() / n as f64;
-        let (mut c, mut s) = (0.0, 0.0);
-        for i in 0..n {
-            let (x, _, _) = self.coords(i);
-            let d = mods[i] - mean;
-            c += d * (k * x as f64).cos();
-            s += d * (k * x as f64).sin();
+        if n == 0 || self.w == 0 {
+            return 0.0;
         }
+        let k = 2.0 * PI * k_index as f64 / self.w as f64;
+        let (mut sum_r, mut sum_cos, mut sum_sin, mut c_raw, mut s_raw) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let r = self.higgs.phi[4 * i..4 * i + 4].iter().map(|v| v * v).sum::<f64>().sqrt();
+            let (x, _, _) = self.coords(i);
+            let (sn, cs) = (k * x as f64).sin_cos();
+            sum_r += r;
+            sum_cos += cs;
+            sum_sin += sn;
+            c_raw += r * cs;
+            s_raw += r * sn;
+        }
+        let mean = sum_r / n as f64;
+        let c = c_raw - mean * sum_cos;
+        let s = s_raw - mean * sum_sin;
         2.0 * c.hypot(s) / n as f64
     }
 
@@ -258,7 +266,7 @@ impl QuantumSpacetimeUniverse {
             return self.bos.shell.as_ptr();
         }
         let (w, h, d, n, dim) = (self.w, self.h, self.d, self.n, self.dim);
-        let mut fft = FftN::<f64>::new(w, h, d);
+        let mut fft = self.em_fft();
         let mut acc: BTreeMap<i64, [f64; 4]> = BTreeMap::new();
         let khat2: Vec<f64> = (0..n)
             .map(|i| {
@@ -270,19 +278,20 @@ impl QuantumSpacetimeUniverse {
         let mut buf = vec![Complex::new(0.0, 0.0); n];
         for (col, species) in [(1usize, 0u32), (1, 4), (2, 1), (3, 2)] {
             for a in 0..dim {
-                for i in 0..n {
+                for (i, slot) in buf.iter_mut().enumerate() {
                     let l = a * n + i;
                     let v = if species == 4 { self.ym.e[3 * l + 1] / self.higgs.g } else { self.bos_species_e(l, species) };
-                    buf[i] = Complex::new(v, 0.0);
+                    *slot = Complex::new(v, 0.0);
                 }
                 fft.forward(&mut buf);
-                for i in 0..n {
-                    let key = (khat2[i] * 1e8).round() as i64;
-                    let e = acc.entry(key).or_insert([khat2[i], 0.0, 0.0, 0.0]);
-                    e[col] += 0.5 * buf[i].norm_sqr() / n as f64;
+                for (b, &kh) in buf.iter().zip(&khat2) {
+                    let key = (kh * 1e8).round() as i64;
+                    let e = acc.entry(key).or_insert([kh, 0.0, 0.0, 0.0]);
+                    e[col] += 0.5 * b.norm_sqr() / n as f64;
                 }
             }
         }
+        self.em.fft = Some(fft);
         let mut out = vec![acc.len() as f64];
         for (_, v) in acc {
             out.extend_from_slice(&v);
@@ -355,11 +364,17 @@ impl QuantumSpacetimeUniverse {
         let mut t = 0.0;
         let mut iters = 0usize;
         while maxima.len() < 12 && t < 1e5 && iters < 500_000 {
+            if !phi.is_finite() || !pi.is_finite() || (pi == 0.0 && (phi * phi - v * v).abs() * phi.abs() < 1e-15) {
+                break;
+            }
             iters += 1;
             let pold = pi;
             pi += dt * (-2.0 * lam * (phi * phi - v * v) * phi);
             phi += dt * pi;
             t += dt;
+            if !phi.is_finite() || !pi.is_finite() {
+                break;
+            }
             if pold > 0.0 && pi <= 0.0 {
                 maxima.push(t - dt * pi / (pi - pold));
             }
@@ -380,8 +395,7 @@ impl QuantumSpacetimeUniverse {
         let nsteps = ((best.1 as f64 * period).round() as usize).clamp(1, max_nsteps);
         // monodromía de (W, E): E ← E − dt·(κk̂² + M²(φ))·W, W ← W + dt·E, con φ en el mismo salto de rana
         let mut m = [[1.0f64, 0.0], [0.0, 1.0]];
-        for col in 0..2 {
-            let (mut w, mut e) = if col == 0 { (1.0, 0.0) } else { (0.0, 1.0) };
+        for (col, (mut w, mut e)) in [(1.0, 0.0), (0.0, 1.0)].into_iter().enumerate() {
             let (mut phi, mut pi) = (phi0, 0.0f64);
             for _ in 0..nsteps * s {
                 let om2 = kap * khat2 as f64 + m2(phi);
@@ -389,12 +403,18 @@ impl QuantumSpacetimeUniverse {
                 e -= dt * om2 * w;
                 phi += dt * pi;
                 w += dt * e;
+                if !(phi.is_finite() && pi.is_finite() && w.is_finite() && e.is_finite()) {
+                    return 0.0;
+                }
             }
             m[0][col] = w;
             m[1][col] = e;
         }
         let tr = m[0][0] + m[1][1];
         let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+        if !tr.is_finite() || !det.is_finite() {
+            return 0.0;
+        }
         let disc = tr * tr / 4.0 - det;
         let rho = if disc > 0.0 { (tr.abs() / 2.0 + disc.sqrt()).max(1.0) } else { det.abs().sqrt().max(1.0) };
         rho.ln() / nsteps as f64
@@ -501,6 +521,9 @@ impl QuantumSpacetimeUniverse {
     /// la de la integración lineal con la serie θ(t), φ(t) de la red (pasos + 1), cos(θ/2) por paso].
     /// La ecuación lineal es ḧ = −[κk̂² + 2λ(3φ² − v²) + 2κ(1 − cos(θ/2))]·h, con el mismo salto de rana.
     pub fn w_condensate_series(&self) -> Vec<f64> {
+        if self.bos.rec_amp.is_empty() || self.w == 0 {
+            return vec![0.0];
+        }
         let s = self.em.substeps.max(1) as usize;
         let dt = 1.0 / s as f64;
         let steps = self.bos.rec_amp.len().saturating_sub(1);
@@ -513,7 +536,7 @@ impl QuantumSpacetimeUniverse {
         for t in 0..steps {
             for j in 0..s {
                 let idx = t * s + j;
-                if idx >= self.bos.rec_phi.len() {
+                if idx >= self.bos.rec_phi.len() || idx >= self.bos.rec_chalf.len() {
                     break;
                 }
                 let (c, f) = (self.bos.rec_chalf[idx], self.bos.rec_phi[idx]);
@@ -534,7 +557,14 @@ impl QuantumSpacetimeUniverse {
     /// Tasas de la envolvente entre los pasos t0 y t1: [en la red, en la integración lineal].
     pub fn w_condensate_rates(&self, t0: u32, t1: u32) -> Vec<f64> {
         let s = self.w_condensate_series();
+        if s.is_empty() || !s[0].is_finite() || s[0] < 0.0 {
+            return vec![f64::NAN, f64::NAN];
+        }
         let steps = s[0] as usize;
+        let need = 2usize.saturating_mul(steps).saturating_add(3);
+        if s.len() < need {
+            return vec![f64::NAN, f64::NAN];
+        }
         let lat = &s[1..steps + 2];
         let lin = &s[steps + 2..2 * steps + 3];
         vec![envelope_rate(lat, t0 as usize, t1 as usize), envelope_rate(lin, t0 as usize, t1 as usize)]

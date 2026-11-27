@@ -11,7 +11,7 @@
 //!    estados puros gaussianos, régimen de TWA), el crecimiento de $\mathcal{N}_W > 0$ con no
 //!    gaussianidad y la supresión exponencial de la coherencia por decoherencia térmica.
 
-use crate::linalg::jacobi_symmetric;
+use crate::linalg::{expm_c64, jacobi_symmetric};
 use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -32,6 +32,12 @@ pub struct OpenQuantum {
     pub wigner_lim: f64,
 }
 
+impl Default for OpenQuantum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OpenQuantum {
     pub fn new() -> Self {
         OpenQuantum { out: Vec::new(), wigner: Vec::new(), wigner_n: 0, wigner_lim: 4.0 }
@@ -40,33 +46,41 @@ impl OpenQuantum {
 
 /// Producto de matrices cuadradas complejas m × m (fila mayor) escribiendo en `out`.
 fn mat_mul_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
-    let n2 = m * m;
+    let Some(n2) = m.checked_mul(m) else {
+        return;
+    };
     assert!(a.len() >= n2 && b.len() >= n2 && out.len() >= n2);
     out[..n2].fill(cx(0.0, 0.0));
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        for i in 0..m {
-            let out_row = out.as_mut_ptr().add(i * m);
-            for k in 0..m {
-                let aik = *a.get_unchecked(i * m + k);
-                if aik.re == 0.0 && aik.im == 0.0 {
-                    continue;
-                }
-                let a_re = f64x2_splat(aik.re);
-                let a_im = f64x2(-aik.im, aik.im);
-                let b_row = b.as_ptr().add(k * m);
-                for j in 0..m {
-                    let bj = v128_load(b_row.add(j) as *const v128);
-                    let bj_sw = i64x2_shuffle::<1, 0>(bj, bj);
-                    let dst = out_row.add(j) as *mut v128;
-                    let acc = v128_load(dst);
-                    let prod = f64x2_add(f64x2_mul(a_re, bj), f64x2_mul(a_im, bj_sw));
-                    v128_store(dst, f64x2_add(acc, prod));
+    {
+        // SAFETY: `n2 = m * m` no desborda (comprobado con `checked_mul`) y la aserción previa
+        // garantiza `a.len() >= n2`, `b.len() >= n2` y `out.len() >= n2`. Los índices `i, k, j`
+        // recorren `0..m`, por lo que todos los desplazamientos están estrictamente dentro de `0..n2`.
+        // `Complex<f64>` es `#[repr(C)]` de 2 `f64` contiguos (16 bytes), `out` es `&mut [C]` sin
+        // solapamiento con `a`/`b`, y en `wasm32 + simd128` `v128_load`/`v128_store` admiten alineación de 1 byte.
+        unsafe {
+            use core::arch::wasm32::*;
+            for i in 0..m {
+                let out_row = out.as_mut_ptr().add(i * m);
+                for k in 0..m {
+                    let aik = *a.get_unchecked(i * m + k);
+                    if aik.re == 0.0 && aik.im == 0.0 {
+                        continue;
+                    }
+                    let a_re = f64x2_splat(aik.re);
+                    let a_im = f64x2(-aik.im, aik.im);
+                    let b_row = b.as_ptr().add(k * m);
+                    for j in 0..m {
+                        let bj = v128_load(b_row.add(j) as *const v128);
+                        let bj_sw = i64x2_shuffle::<1, 0>(bj, bj);
+                        let dst = out_row.add(j) as *mut v128;
+                        let acc = v128_load(dst);
+                        let prod = f64x2_add(f64x2_mul(a_re, bj), f64x2_mul(a_im, bj_sw));
+                        v128_store(dst, f64x2_add(acc, prod));
+                    }
                 }
             }
         }
-        return;
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -82,6 +96,24 @@ fn mat_mul_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
             }
         }
     }
+}
+
+/// Cota superior rigurosa de la norma espectral `‖A‖₂ ≤ ‖A‖_∞ = máx_i Σ_j |A_{ij}|`
+/// para una matriz compleja hermítica `m × m` (teorema de los círculos de Gershgorin).
+fn hermitian_op_norm_bound(a: &[C], m: usize) -> f64 {
+    let mut max_row = 0.0f64;
+    for i in 0..m {
+        let mut row_sum = 0.0f64;
+        for j in 0..m {
+            let z = a[i * m + j];
+            row_sum += z.re.hypot(z.im);
+        }
+        if !row_sum.is_finite() {
+            return f64::INFINITY;
+        }
+        max_row = max_row.max(row_sum);
+    }
+    max_row
 }
 
 /// Producto de matrices cuadradas complejas m × m (fila mayor).
@@ -135,27 +167,32 @@ fn add_lindblad_term(
     let n2 = m * m;
     mat_mul_into(l, rho, m, &mut sc.t1);
     mat_mul_into(&sc.t1, ldag, m, &mut sc.t2);
-    for k in 0..n2 {
-        drho[k] += sc.t2[k] * rate;
+    for (d, &t) in drho[..n2].iter_mut().zip(&sc.t2[..n2]) {
+        *d += t * rate;
     }
     mat_mul_into(ldag_l, rho, m, &mut sc.t1);
     mat_mul_into(rho, ldag_l, m, &mut sc.t2);
     let half_rate = 0.5 * rate;
-    for k in 0..n2 {
-        drho[k] -= (sc.t1[k] + sc.t2[k]) * half_rate;
+    for ((d, &t1), &t2) in drho[..n2].iter_mut().zip(&sc.t1[..n2]).zip(&sc.t2[..n2]) {
+        *d -= (t1 + t2) * half_rate;
     }
 }
 
 /// Busca el máximo de barrera y los dos mínimos de V(φ) = λ(φ² − v²)² − ε·φ.
 fn double_well_extrema(lambda: f64, v: f64, eps: f64) -> (f64, f64, f64) {
+    let bound = (2.4 * v).max(2.5);
     let newton = |mut x: f64| -> f64 {
         for _ in 0..30 {
             let f = 4.0 * lambda * x * (x * x - v * v) - eps;
             let fp = 4.0 * lambda * (3.0 * x * x - v * v);
-            if fp.abs() < 1e-12 {
+            if !f.is_finite() || !fp.is_finite() || fp.abs() < 1e-12 {
                 break;
             }
-            x -= f / fp;
+            let next = x - f / fp;
+            if !next.is_finite() {
+                break;
+            }
+            x = next.clamp(-bound, bound);
         }
         x
     };
@@ -173,6 +210,7 @@ fn double_well_v(phi: f64, lambda: f64, v: f64, eps: f64) -> f64 {
 
 /// Integrador clásico RK4 en el pozo doble con energía inicial `e0` (en el falso vacío).
 /// Devuelve 1.0 si la trayectoria llega a cruzar la barrera `phi_b`, 0.0 si queda atrapada.
+#[allow(clippy::too_many_arguments)]
 fn classical_double_well_crosses(lambda: f64, v: f64, eps: f64, phi_f: f64, phi_b: f64, e_init: f64, t_max: f64, steps: usize) -> f64 {
     let vf = double_well_v(phi_f, lambda, v, eps);
     let p0 = (2.0 * (e_init - vf).max(0.0)).sqrt();
@@ -200,9 +238,17 @@ fn classical_double_well_crosses(lambda: f64, v: f64, eps: f64, phi_f: f64, phi_
 }
 
 /// Evolución Lindblad del pozo doble asimétrico en la base truncada de M autoestados de H.
-/// `monitor_kind`: 0 = desfase en posición L = √(2γ)·φ; 1 = monitor de pozo L = √(2γ)·tanh(φ/(0,5v)).
+/// `monitor_kind`: 0 = desfase en posición L = √(2γ)·φ; 1 = monitor frío proyectado por debajo de la barrera.
 #[allow(clippy::too_many_arguments)]
 pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma_dec: f64, monitor_kind: u32, t_max: f64, steps: usize) -> Vec<f64> {
+    let lambda = clamp_finite(lambda, 0.05, 5.0, 0.5);
+    let v = clamp_finite(v, 0.5, 3.0, 1.0);
+    let eps = clamp_finite(eps, -1.0, 1.0, 0.0);
+    let hbar = clamp_finite(hbar, 0.1, 2.0, 0.5);
+    let gamma_dec = clamp_finite(gamma_dec, 0.0, 50.0, 0.0);
+    let t_max = clamp_finite(t_max, 0.5, 100.0, 10.0);
+    let steps = steps.clamp(50, 8000);
+
     let n_grid = 64usize;
     let m_trunc = 20usize;
     let l_box = (2.4 * v).max(2.5);
@@ -225,7 +271,7 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
     let m = m_trunc.min(n_grid);
 
     // Estado inicial: estado fundamental del pozo falso aislado (φ <= φ_B)
-    let n_left = xs.iter().take_while(|&&x| x <= phi_b).count().max(4);
+    let n_left = xs.iter().take_while(|&&x| x <= phi_b).count().clamp(4, n_grid);
     let mut h_left = vec![0.0f64; n_left * n_left];
     for i in 0..n_left {
         h_left[i * n_left + i] = 2.0 * kin + double_well_v(xs[i], lambda, v, eps);
@@ -240,12 +286,9 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
     // Proyección sobre los M primeros autoestados globales
     let mut c0 = vec![0.0f64; m];
     let mut norm2 = 0.0;
-    for a in 0..m {
-        let mut s = 0.0;
-        for i in 0..n_left {
-            s += evecs[a][i] * psi0_grid[i];
-        }
-        c0[a] = s;
+    for (c0_a, ev_a) in c0.iter_mut().zip(evecs.iter().take(m)) {
+        let s: f64 = ev_a.iter().take(n_left).zip(psi0_grid.iter()).map(|(x, y)| x * y).sum();
+        *c0_a = s;
         norm2 += s * s;
     }
     let inv_n = 1.0 / norm2.sqrt().max(1e-30);
@@ -255,13 +298,14 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
     let e_init: f64 = (0..m).map(|a| c0[a] * c0[a] * evals[a]).sum();
     let cl_cross = classical_double_well_crosses(lambda, v, eps, phi_f, phi_b, e_init, t_max, steps.max(400));
 
-    // Operadores en la base truncada M × M: proyector de vacío verdadero P_true y operador de salto L.
+    // Operadores en la base truncada M × M: proyector de vacío verdadero P_true y operador de salto L
+    // (real simétrico en esta base).
     // monitor_kind = 0: baño de ruido blanco sin corte (L = φ, incluye calentamiento a γ muy alto).
     // monitor_kind = 1: entorno cosmológico frío con corte IR (L = Π_sub·φ·Π_sub proyectado sobre
     //                   los autoestados por debajo de la barrera V_B, sin inyección de energía por
     //                   encima de la barrera: régimen puro de bloqueo de Zenón de Christie et al. 2026).
     let mut p_true = vec![0.0f64; m * m];
-    let mut l_mat = vec![cx(0.0, 0.0); m * m];
+    let mut l_sym = vec![0.0f64; m * m];
     for a in 0..m {
         for b in 0..m {
             let mut sp = 0.0;
@@ -275,11 +319,23 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
             }
             p_true[a * m + b] = sp;
             let keep = monitor_kind != 1 || (evals[a] < v_barrier && evals[b] < v_barrier);
-            l_mat[a * m + b] = if keep { cx(sl, 0.0) } else { cx(0.0, 0.0) };
+            l_sym[a * m + b] = if keep { sl } else { 0.0 };
         }
     }
-    let ldag = mat_dag(&l_mat, m);
-    let ldag_l = mat_mul(&ldag, &l_mat, m);
+
+    // Diagonalización exacta del operador hermítico L = V diag(ℓ) V^T:
+    // en la base propia de L, el disipador D[L](ρ) = rate·(LρL − ½{L², ρ}) tiene propagador
+    // analítico exacto CPTP: (V^T e^{dt D} ρ V)_{ab} = exp(−½ rate (ℓ_a − ℓ_b)² dt) (V^T ρ V)_{ab},
+    // incondicionalmente estable (sin explosión RK4 ni pérdida de traza/positividad para cualquier γ).
+    let (l_evals, l_evecs) = jacobi_symmetric(&l_sym, m);
+    let l_spread = if m > 0 && l_evals[0].is_finite() && l_evals[m - 1].is_finite() {
+        (l_evals[m - 1] - l_evals[0]).abs()
+    } else {
+        0.0
+    };
+    let rate_eff = 2.0 * gamma_dec;
+    // Norma espectral exacta del disipador: ‖L_D‖₂ = ½ rate · (ℓ_máx − ℓ_mín)²
+    let diss_norm = (0.5 * rate_eff * l_spread * l_spread).max(0.0);
 
     // Matriz densidad inicial ρ(0) = |ψ₀⟩⟨ψ₀|
     let mut rho = vec![cx(0.0, 0.0); m * m];
@@ -289,11 +345,13 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
         }
     }
 
-    // Estabilidad: paso de Strang exacto para la evolución unitaria (H es diagonal)
-    // y RK4 solo para el disipador de Lindblad cuando γ_dec > 0.
-    let l_norm2 = if monitor_kind == 1 { 1.0 } else { l_box * l_box };
-    let rate_eff = 2.0 * gamma_dec.max(0.0);
-    let min_steps = ((t_max * (4.0 * rate_eff * l_norm2 + 2.0)).ceil() as usize).max(steps).clamp(100, 12000);
+    // Paso de Strang exacto: e^{(dt/2) L_H} · e^{dt L_D} · e^{(dt/2) L_H}, dimensionando los pasos
+    // con la norma real del disipador para resolver la física de Zenón (y estable incluso en regímenes rígidos).
+    let min_steps = if rate_eff > 0.0 {
+        ((t_max * (2.0 * diss_norm + 2.0)).ceil() as usize).max(steps).clamp(100, 12000)
+    } else {
+        steps.max(100)
+    };
     let dt = t_max / min_steps as f64;
     let half_phase: Vec<C> = (0..(m * m))
         .map(|k| {
@@ -303,11 +361,25 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
         })
         .collect();
 
+    let mut v_mat = vec![cx(0.0, 0.0); m * m];
+    let mut vt_mat = vec![cx(0.0, 0.0); m * m];
+    let mut damp = vec![1.0f64; m * m];
+    if rate_eff > 0.0 {
+        for (col, ev) in l_evecs.iter().enumerate().take(m) {
+            for (row, &val) in ev.iter().enumerate().take(m) {
+                v_mat[row * m + col] = cx(val, 0.0);
+                vt_mat[col * m + row] = cx(val, 0.0);
+            }
+        }
+        for a in 0..m {
+            for b in 0..m {
+                let diff = l_evals[a] - l_evals[b];
+                damp[a * m + b] = (-0.5 * rate_eff * diff * diff * dt).exp();
+            }
+        }
+    }
+
     let mut sc = LindbladScratch::new(m);
-    let mut k1 = vec![cx(0.0, 0.0); m * m];
-    let mut k2 = vec![cx(0.0, 0.0); m * m];
-    let mut k3 = vec![cx(0.0, 0.0); m * m];
-    let mut k4 = vec![cx(0.0, 0.0); m * m];
 
     let measure = |r: &[C]| -> (f64, f64, f64) {
         let mut pt = 0.0;
@@ -332,35 +404,23 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
     let mut pt_int = 0.0;
     let mut max_tr_err = 0.0f64;
 
-    let mut tmp = vec![cx(0.0, 0.0); m * m];
+    let mut prev_rho = rho.clone();
     for step in 1..=min_steps {
-        for k in 0..(m * m) {
-            rho[k] *= half_phase[k];
+        prev_rho.copy_from_slice(&rho);
+        for (r, &hp) in rho.iter_mut().zip(&half_phase) {
+            *r *= hp;
         }
         if rate_eff > 0.0 {
-            k1.fill(cx(0.0, 0.0));
-            add_lindblad_term(&rho, &l_mat, &ldag, &ldag_l, rate_eff, m, &mut k1, &mut sc);
-            for k in 0..(m * m) {
-                tmp[k] = rho[k] + k1[k] * (0.5 * dt);
+            mat_mul_into(&vt_mat, &rho, m, &mut sc.t1);
+            mat_mul_into(&sc.t1, &v_mat, m, &mut sc.t2);
+            for (z, &d) in sc.t2.iter_mut().zip(&damp) {
+                *z *= d;
             }
-            k2.fill(cx(0.0, 0.0));
-            add_lindblad_term(&tmp, &l_mat, &ldag, &ldag_l, rate_eff, m, &mut k2, &mut sc);
-            for k in 0..(m * m) {
-                tmp[k] = rho[k] + k2[k] * (0.5 * dt);
-            }
-            k3.fill(cx(0.0, 0.0));
-            add_lindblad_term(&tmp, &l_mat, &ldag, &ldag_l, rate_eff, m, &mut k3, &mut sc);
-            for k in 0..(m * m) {
-                tmp[k] = rho[k] + k3[k] * dt;
-            }
-            k4.fill(cx(0.0, 0.0));
-            add_lindblad_term(&tmp, &l_mat, &ldag, &ldag_l, rate_eff, m, &mut k4, &mut sc);
-            for k in 0..(m * m) {
-                rho[k] += (k1[k] + k2[k] * 2.0 + k3[k] * 2.0 + k4[k]) * (dt / 6.0);
-            }
+            mat_mul_into(&v_mat, &sc.t2, m, &mut sc.t1);
+            mat_mul_into(&sc.t1, &vt_mat, m, &mut rho);
         }
-        for k in 0..(m * m) {
-            rho[k] *= half_phase[k];
+        for (r, &hp) in rho.iter_mut().zip(&half_phase) {
+            *r *= hp;
         }
         // Simetrización hermítica para eliminar deriva numérica de redondeo
         for a in 0..m {
@@ -371,11 +431,15 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
                 rho[b * m + a] = avg.conj();
             }
         }
+        if !rho.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            rho.copy_from_slice(&prev_rho);
+            break;
+        }
         let (pt, pur, terr) = measure(&rho);
         pt_max = pt_max.max(pt);
         pt_int += pt * dt;
         max_tr_err = max_tr_err.max(terr);
-        if step % sample_every == 0 || step == min_steps {
+        if step.is_multiple_of(sample_every) || step == min_steps {
             series.extend_from_slice(&[step as f64 * dt, pt, pur]);
         }
     }
@@ -502,18 +566,32 @@ pub fn run_wigner_open_oscillator(
     grid_n: usize,
     lim: f64,
 ) -> (Vec<f64>, Vec<f64>) {
+    let omega = clamp_finite(omega, 0.0, 20.0, 1.0);
+    let xi = clamp_finite(xi, -5.0, 5.0, 0.0);
+    let g3 = clamp_finite(g3, -2.0, 2.0, 0.0);
+    let g4 = clamp_finite(g4, -2.0, 2.0, 0.0);
+    let gamma_phi = clamp_finite(gamma_phi, 0.0, 20.0, 0.0);
+    let gamma_th = clamp_finite(gamma_th, 0.0, 20.0, 0.0);
+    let n_th = clamp_finite(n_th, 0.0, 20.0, 0.0);
+    let alpha0 = clamp_finite(alpha0, -4.0, 4.0, 0.0);
+    let t_max = clamp_finite(t_max, 0.0, 40.0, 1.0);
+    let steps = steps.clamp(1, 4000);
+    let grid_n = grid_n.clamp(16, 96);
+    let lim = clamp_finite(lim, 2.0, 8.0, 4.0);
+
     let nf = 24usize;
+    let nf2 = nf * nf;
     let inv_s2 = 1.0 / 2.0f64.sqrt();
-    let mut a_op = vec![cx(0.0, 0.0); nf * nf];
+    let mut a_op = vec![cx(0.0, 0.0); nf2];
     for n in 0..(nf - 1) {
         a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
     }
     let adag_op = mat_dag(&a_op, nf);
-    let mut q_op = vec![cx(0.0, 0.0); nf * nf];
-    let mut p_op = vec![cx(0.0, 0.0); nf * nf];
-    for k in 0..(nf * nf) {
-        q_op[k] = (a_op[k] + adag_op[k]) * inv_s2;
-        p_op[k] = cx(0.0, inv_s2) * (adag_op[k] - a_op[k]);
+    let mut q_op = vec![cx(0.0, 0.0); nf2];
+    let mut p_op = vec![cx(0.0, 0.0); nf2];
+    for (((q, p), &a), &ad) in q_op.iter_mut().zip(&mut p_op).zip(&a_op).zip(&adag_op) {
+        *q = (a + ad) * inv_s2;
+        *p = cx(0.0, inv_s2) * (ad - a);
     }
     let q2 = mat_mul(&q_op, &q_op, nf);
     let q3 = mat_mul(&q2, &q_op, nf);
@@ -525,12 +603,12 @@ pub fn run_wigner_open_oscillator(
     let a_adag = mat_mul(&a_op, &adag_op, nf);
 
     // Hamiltoniano hermítico H = ω a†a + (iξ/2)(a†² − a²) + g₃ q³ + g₄ q⁴
-    let mut h_op = vec![cx(0.0, 0.0); nf * nf];
+    let mut h_op = vec![cx(0.0, 0.0); nf2];
     for n in 0..nf {
         h_op[n * nf + n] += cx(omega * n as f64, 0.0);
     }
-    for k in 0..(nf * nf) {
-        h_op[k] += cx(0.0, 0.5 * xi) * (adag2[k] - a2[k]) + q3[k] * g3 + q4[k] * g4;
+    for ((((h, &ad2), &a2_v), &q3_v), &q4_v) in h_op.iter_mut().zip(&adag2).zip(&a2).zip(&q3).zip(&q4) {
+        *h += cx(0.0, 0.5 * xi) * (ad2 - a2_v) + q3_v * g3 + q4_v * g4;
     }
 
     // Estado inicial |ψ₀⟩ en base de Fock
@@ -540,19 +618,19 @@ pub fn run_wigner_open_oscillator(
             // Coherente |α₀⟩
             let mut coef = (-0.5 * alpha0 * alpha0).exp();
             psi0[0] = cx(coef, 0.0);
-            for n in 1..nf {
+            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
                 coef *= alpha0 / (n as f64).sqrt();
-                psi0[n] = cx(coef, 0.0);
+                *slot = cx(coef, 0.0);
             }
         }
         2 => {
             // Gato par (|α₀⟩ + |−α₀⟩)/√N: solo Fock pares
             let mut coef = (-0.5 * alpha0 * alpha0).exp();
             psi0[0] = cx(2.0 * coef, 0.0);
-            for n in 1..nf {
+            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
                 coef *= alpha0 / (n as f64).sqrt();
-                if n % 2 == 0 {
-                    psi0[n] = cx(2.0 * coef, 0.0);
+                if n.is_multiple_of(2) {
+                    *slot = cx(2.0 * coef, 0.0);
                 }
             }
         }
@@ -564,64 +642,165 @@ pub fn run_wigner_open_oscillator(
     for z in psi0.iter_mut() {
         *z /= nrm;
     }
-    let mut rho = vec![cx(0.0, 0.0); nf * nf];
+    let mut rho = vec![cx(0.0, 0.0); nf2];
     for i in 0..nf {
         for j in 0..nf {
             rho[i * nf + j] = psi0[i] * psi0[j].conj();
         }
     }
 
-    // Estimación conservadora de escala espectral para estabilidad de RK4
-    let h_diag_max = (0..nf).map(|n| h_op[n * nf + n].re.abs()).fold(0.0f64, f64::max);
-    let rate_scale = h_diag_max + 2.0 * (nf as f64) * (xi.abs() + gamma_phi.abs() + gamma_th.abs() * (2.0 * n_th.abs() + 1.0)) + 1.0;
-    let n_steps = if t_max <= 0.0 {
-        0
-    } else {
-        ((t_max * rate_scale * 0.8).ceil() as usize).max(steps).clamp(40, 8000)
-    };
-    let dt = if n_steps > 0 { t_max / n_steps as f64 } else { 0.0 };
+    // Cota superior rigurosa de la norma del Liouvilliano completo:
+    //   ‖L‖ ≤ 2‖H‖_∞ + 2 γ_φ ‖q²‖_∞ + 2 γ_th (n_th + 1) ‖a†a‖_∞ + 2 γ_th n_th ‖aa†‖_∞
+    // incluyendo todos los términos anarmónicos g₃ q³ + g₄ q⁴ y todos los disipadores.
+    let h_norm = hermitian_op_norm_bound(&h_op, nf);
+    let d_phi_norm = 2.0 * gamma_phi * hermitian_op_norm_bound(&q2, nf);
+    let d_down_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf);
+    let d_up_norm = 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
+    let l_norm = 2.0 * h_norm + d_phi_norm + d_down_norm + d_up_norm;
 
-    let mut sc = LindbladScratch::new(nf);
-    let mut k1 = vec![cx(0.0, 0.0); nf * nf];
-    let mut k2 = vec![cx(0.0, 0.0); nf * nf];
-    let mut k3 = vec![cx(0.0, 0.0); nf * nf];
-    let mut k4 = vec![cx(0.0, 0.0); nf * nf];
-    let mut rhs_into = |r: &[C], dr: &mut [C]| {
-        mat_mul_into(&h_op, r, nf, &mut sc.t1);
-        mat_mul_into(r, &h_op, nf, &mut sc.t2);
-        for k in 0..(nf * nf) {
-            let comm = sc.t1[k] - sc.t2[k];
-            dr[k] = cx(comm.im, -comm.re);
+    let mut evolved_exact = false;
+    if t_max > 0.0 && gamma_phi == 0.0 && gamma_th == 0.0 {
+        // Evolución unitaria pura exacta: |ψ(t)⟩ = exp(−i H t_max) |ψ₀⟩, incondicionalmente estable
+        // incluso para términos cuárticos rígidos g₄ q⁴.
+        let minus_i_h_t: Vec<C> = h_op.iter().map(|&z| cx(0.0, -t_max) * z).collect();
+        let u_mat = expm_c64(&minus_i_h_t, nf);
+        if u_mat.len() == nf2 && u_mat.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            let mut psi_t = vec![cx(0.0, 0.0); nf];
+            for (i, slot) in psi_t.iter_mut().enumerate() {
+                let mut acc = cx(0.0, 0.0);
+                for (j, &p0) in psi0.iter().enumerate() {
+                    acc += u_mat[i * nf + j] * p0;
+                }
+                *slot = acc;
+            }
+            let norm2_t: f64 = psi_t.iter().map(|z| z.norm_sqr()).sum();
+            if norm2_t.is_finite() && (norm2_t - 1.0).abs() < 1e-6 {
+                for i in 0..nf {
+                    for j in 0..nf {
+                        rho[i * nf + j] = psi_t[i] * psi_t[j].conj();
+                    }
+                }
+                evolved_exact = true;
+            }
         }
-        add_lindblad_term(r, &q_op, &q_op, &q2, gamma_phi, nf, dr, &mut sc);
-        add_lindblad_term(r, &a_op, &adag_op, &n_op, gamma_th * (n_th + 1.0), nf, dr, &mut sc);
-        add_lindblad_term(r, &adag_op, &a_op, &a_adag, gamma_th * n_th, nf, dr, &mut sc);
-    };
+    }
 
-    let mut tmp = vec![cx(0.0, 0.0); nf * nf];
-    for _ in 0..n_steps {
-        rhs_into(&rho, &mut k1);
-        for k in 0..(nf * nf) {
-            tmp[k] = rho[k] + k1[k] * (0.5 * dt);
-        }
-        rhs_into(&tmp, &mut k2);
-        for k in 0..(nf * nf) {
-            tmp[k] = rho[k] + k2[k] * (0.5 * dt);
-        }
-        rhs_into(&tmp, &mut k3);
-        for k in 0..(nf * nf) {
-            tmp[k] = rho[k] + k3[k] * dt;
-        }
-        rhs_into(&tmp, &mut k4);
-        for k in 0..(nf * nf) {
-            rho[k] += (k1[k] + k2[k] * 2.0 + k3[k] * 2.0 + k4[k]) * (dt / 6.0);
-        }
-        for i in 0..nf {
-            rho[i * nf + i].im = 0.0;
-            for j in (i + 1)..nf {
-                let avg = (rho[i * nf + j] + rho[j * nf + i].conj()) * 0.5;
-                rho[i * nf + j] = avg;
-                rho[j * nf + i] = avg.conj();
+    if t_max > 0.0 && !evolved_exact {
+        let n_outer = steps.max(1);
+        let dt_outer = t_max / n_outer as f64;
+        // Condición rigurosa de estabilidad RK4: dt_sub · ‖L‖ ≤ 1.2 (margen > 2× respecto a 2.785)
+        // sin recortar silenciosamente por debajo del umbral de estabilidad.
+        let n_sub_init = if l_norm > 0.0 && l_norm.is_finite() {
+            ((dt_outer * l_norm) / 1.2).ceil().max(1.0) as usize
+        } else {
+            1usize
+        };
+        #[cfg(target_arch = "wasm32")]
+        const MAX_TOTAL_SUBSTEPS: usize = 120_000;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_TOTAL_SUBSTEPS: usize = 500_000;
+
+        let mut sc = LindbladScratch::new(nf);
+        let mut k1 = vec![cx(0.0, 0.0); nf2];
+        let mut k2 = vec![cx(0.0, 0.0); nf2];
+        let mut k3 = vec![cx(0.0, 0.0); nf2];
+        let mut k4 = vec![cx(0.0, 0.0); nf2];
+        let mut rhs_into = |r: &[C], dr: &mut [C]| {
+            mat_mul_into(&h_op, r, nf, &mut sc.t1);
+            mat_mul_into(r, &h_op, nf, &mut sc.t2);
+            for ((d, &t1), &t2) in dr.iter_mut().zip(&sc.t1).zip(&sc.t2) {
+                let comm = t1 - t2;
+                *d = cx(comm.im, -comm.re);
+            }
+            add_lindblad_term(r, &q_op, &q_op, &q2, gamma_phi, nf, dr, &mut sc);
+            add_lindblad_term(r, &a_op, &adag_op, &n_op, gamma_th * (n_th + 1.0), nf, dr, &mut sc);
+            add_lindblad_term(r, &adag_op, &a_op, &a_adag, gamma_th * n_th, nf, dr, &mut sc);
+        };
+
+        let mut tmp = vec![cx(0.0, 0.0); nf2];
+        let mut cand = vec![cx(0.0, 0.0); nf2];
+        let mut total_substeps = 0usize;
+        let mut h = dt_outer / n_sub_init as f64;
+        let mut stop_integration = false;
+
+        for outer in 0..n_outer {
+            if stop_integration {
+                break;
+            }
+            let mut t_in = 0.0f64;
+            let mut halvings = 0usize;
+            while t_in + 1e-14 * dt_outer < dt_outer {
+                if total_substeps >= MAX_TOTAL_SUBSTEPS {
+                    stop_integration = true;
+                    break;
+                }
+                let step_h = h.min(dt_outer - t_in);
+                rhs_into(&rho, &mut k1);
+                let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
+                if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
+                    stop_integration = true;
+                    break;
+                }
+
+                for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
+                    *t = r + k1v * (0.5 * step_h);
+                }
+                rhs_into(&tmp, &mut k2);
+                for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
+                    *t = r + k2v * (0.5 * step_h);
+                }
+                rhs_into(&tmp, &mut k3);
+                for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
+                    *t = r + k3v * step_h;
+                }
+                rhs_into(&tmp, &mut k4);
+                let h6 = step_h / 6.0;
+                for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
+                    .iter_mut()
+                    .zip(&rho)
+                    .zip(&k1)
+                    .zip(&k2)
+                    .zip(&k3)
+                    .zip(&k4)
+                {
+                    *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+                }
+                for i in 0..nf {
+                    cand[i * nf + i].im = 0.0;
+                    for j in (i + 1)..nf {
+                        let avg = (cand[i * nf + j] + cand[j * nf + i].conj()) * 0.5;
+                        cand[i * nf + j] = avg;
+                        cand[j * nf + i] = avg.conj();
+                    }
+                }
+                let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                let step_ok = if all_finite {
+                    let mut tr_c = 0.0;
+                    let mut min_diag = f64::INFINITY;
+                    for i in 0..nf {
+                        let d = cand[i * nf + i].re;
+                        tr_c += d;
+                        min_diag = min_diag.min(d);
+                    }
+                    let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
+                    (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-3 && min_diag >= -1e-2
+                } else {
+                    false
+                };
+                if step_ok {
+                    rho.copy_from_slice(&cand);
+                    t_in += step_h;
+                    halvings = 0;
+                    total_substeps += 1;
+                } else {
+                    halvings += 1;
+                    if halvings > 12 {
+                        stop_integration = true;
+                        break;
+                    }
+                    h *= 0.5;
+                }
             }
         }
     }

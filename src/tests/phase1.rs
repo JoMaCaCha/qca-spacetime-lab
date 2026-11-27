@@ -41,12 +41,11 @@ fn t02_free_transport() {
     let (w, h) = (16usize, 12usize);
     // canal → (dx, dy) por paso
     let moves2 = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)];
-    for ch in 0..4 {
+    for (ch, &(dx, dy)) in moves2.iter().enumerate() {
         let mut u = U::new(w, h, 1, 0.0, 0.0, 1.0);
         u.set_capacity(0.0);
         set_amp(&mut u, 5, 7, 0, ch, 1.0);
         u.step();
-        let (dx, dy) = moves2[ch];
         let x1 = (5 + dx).rem_euclid(w as i32) as usize;
         let y1 = (7 + dy).rem_euclid(h as i32) as usize;
         assert_eq!(amp(&u, x1, y1, 0, ch), 1.0, "canal {ch} tras 1 paso");
@@ -59,12 +58,11 @@ fn t02_free_transport() {
     // 3D
     let (w, h, d) = (8usize, 6usize, 10usize);
     let moves3 = [(0i32, -1i32, 0i32), (0, 1, 0), (-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1)];
-    for ch in 0..6 {
+    for (ch, &(dx, dy, dz)) in moves3.iter().enumerate() {
         let mut u = U::new(w, h, d, 0.0, 0.0, 1.0);
         u.set_capacity(0.0);
         set_amp(&mut u, 3, 2, 4, ch, 1.0);
         u.step();
-        let (dx, dy, dz) = moves3[ch];
         let x1 = (3 + dx).rem_euclid(w as i32) as usize;
         let y1 = (2 + dy).rem_euclid(h as i32) as usize;
         let z1 = (4 + dz).rem_euclid(d as i32) as usize;

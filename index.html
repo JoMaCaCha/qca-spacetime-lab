@@ -5,7 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>QCA Spacetime Lab</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./styles/main.css">
@@ -17,13 +18,20 @@
       <div class="brand">
         <h1>QCA Spacetime Lab</h1>
         <div class="badges">
-          <a class="pill" href="https://github.com/JoMaCaCha/qca-spacetime-lab" target="_blank" rel="noopener noreferrer">GitHub</a>
-          <a class="pill" href="https://doi.org/10.5281/zenodo.24450503" target="_blank" rel="noopener noreferrer">DOI 10.5281/zenodo.24450503</a>
-          <button class="pill cta" id="btn-jump-research" type="button" data-i18n="cta_research">Experimentos de investigación (Vías A–C)</button>
+          <a class="pill" href="https://github.com/JoMaCaCha/qca-spacetime-lab" target="_blank"
+            rel="noopener noreferrer">GitHub</a>
+          <a class="pill" href="https://doi.org/10.5281/zenodo.24450503" target="_blank" rel="noopener noreferrer">DOI
+            10.5281/zenodo.24450503</a>
+          <button class="pill cta" id="btn-jump-research" type="button" data-i18n="cta_research">Experimentos de
+            investigación (Vías A–C)</button>
         </div>
       </div>
-      <span class="seg" id="lang-seg" title="Language / Idioma"><button type="button" data-lang="en">EN</button><button type="button" data-lang="es">ES</button></span>
-      <p id="header-subtitle">Laboratorio computacional en <b>Rust + WebAssembly SIMD</b> para autómatas celulares cuánticos (3+1D),
+      <span class="seg" id="lang-seg" title="Language / Idioma">
+        <button type="button" data-lang="en" aria-pressed="false">EN</button>
+        <button type="button" data-lang="es" aria-pressed="true">ES</button>
+      </span>
+      <p id="header-subtitle">Laboratorio computacional en <b>Rust + WebAssembly SIMD</b> para autómatas celulares
+        cuánticos (3+1D),
         fenomenología de Lorentz, conjuntos causales 2D con materia cuántica y QFT en red 1+1D (DMRG/TDVP). El modo base
         interactivo es una <b>onda clásica de campo medio</b> (caminata cuántica discreta con Kerr saturable, sin
         entrelazamiento), distinta de los QCA unitarios entrelazados (Arrighi y Grattage, 2010; Bleh et al., 2012).</p>
@@ -38,9 +46,11 @@
       </div>
       <div id="fatal-banner" class="fatal-banner" role="alert" hidden></div>
       <div id="warnings" role="status" aria-live="polite"></div>
-      <div id="hud" role="status" aria-live="polite">Cargando WebAssembly…</div>
-      <canvas id="diag" role="img" aria-label="Gráficas de diagnóstico: IPR(t), número de solitones y espectro de potencias P(k)"></canvas>
-      <div class="hint" data-i18n="diag_hint">Izquierda: IPR(t) (azul) y número de solitones (naranja). Derecha: espectro de potencias de
+      <div id="hud" role="region" aria-label="Telemetría de simulación">Cargando WebAssembly…</div>
+      <canvas id="diag" role="img"
+        aria-label="Gráficas de diagnóstico: IPR(t), número de solitones y espectro de potencias P(k)"></canvas>
+      <div class="hint" data-i18n="diag_hint">Izquierda: IPR(t) (azul) y número de solitones (naranja). Derecha:
+        espectro de potencias de
         densidad P(k), en escala logarítmica, con la marca de la escala de condensación prevista k*.</div>
     </section>
 
@@ -48,9 +58,9 @@
       <details open>
         <summary data-i18n="sum_sim">Simulación</summary>
         <div class="body">
-          <div class="row" style="flex-wrap:nowrap">
-            <label for="scenario" style="min-width:64px" data-i18n="lbl_scenario">Escenario</label>
-            <select id="scenario" style="flex:1;min-width:0">
+          <div class="row row-nowrap">
+            <label for="scenario" class="lbl-w" data-i18n="lbl_scenario">Escenario</label>
+            <select id="scenario" class="flex-1">
               <option value="0" data-i18n="sc_0">Materia</option>
               <option value="1" data-i18n="sc_1">Vórtices: cargas cuantizadas (2D)</option>
               <option value="2" data-i18n="sc_2">Dirac: espín ½ (2D y 3D)</option>
@@ -64,9 +74,9 @@
               <option value="10" data-i18n="sc_10">Gravedad análoga</option>
             </select>
           </div>
-          <div class="row" style="flex-wrap:nowrap">
-            <label for="grid" style="min-width:64px" data-i18n="lbl_grid">Malla</label>
-            <select id="grid" style="flex:1;min-width:0">
+          <div class="row row-nowrap">
+            <label for="grid" class="lbl-w" data-i18n="lbl_grid">Malla</label>
+            <select id="grid" class="flex-1">
               <optgroup label="2D">
                 <option value="2d-128">128²</option>
                 <option value="2d-160">160² (disco)</option>
@@ -85,7 +95,8 @@
             </select>
           </div>
           <div class="row">
-            <button type="button" id="btn-soup" class="primary" title="Ruido suavizado en la banda focalizante (§3, punto 2)" data-i18n="btn_soup">Sopa
+            <button type="button" id="btn-soup" class="primary"
+              title="Ruido suavizado en la banda focalizante (§3, punto 2)" data-i18n="btn_soup">Sopa
               primordial</button>
             <label for="seed" data-i18n="lbl_seed">semilla</label>
             <input id="seed" type="text" size="10" placeholder="aleatoria">
@@ -111,10 +122,16 @@
         <div class="body">
           <div class="hint">Clic: vórtice +1; Mayús + clic: antivórtice −1. La carga total en el toro es siempre 0, así
             que se añade a la vez la carga opuesta en el punto antípoda.</div>
-          <div class="slider"><label for="s-vd">distancia del par d</label><input id="s-vd" type="range" min="6"
-              max="96" step="1" value="40"><output id="o-vd"></output></div>
-          <div class="row"><button type="button" id="btn-vpair">Par a distancia d</button><button type="button"
-              id="btn-vquad">Cuadrupolo</button><button type="button" id="btn-vbg">Fondo nuevo</button></div>
+          <div class="slider">
+            <label for="s-vd">distancia del par d</label>
+            <input id="s-vd" type="range" min="6" max="96" step="1" value="40">
+            <output id="o-vd"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-vpair">Par a distancia d</button>
+            <button type="button" id="btn-vquad">Cuadrupolo</button>
+            <button type="button" id="btn-vbg">Fondo nuevo</button>
+          </div>
           <div class="hint">Superfluido con g &lt; 0 (m = 0,5, g = −0,03, ρ̄ = 0,5). Los vórtices se comportan como
             cargas cuantizadas con interacción logarítmica (la electrostática 2D) y el sonido de Bogoliubov como
             "fotones". Un par no cae uno sobre otro: deriva perpendicular a su separación, como una deriva E×B (dualidad
@@ -126,15 +143,19 @@
       <details open id="p-dirac" hidden>
         <summary>Dirac: espín ½ (§2.8)</summary>
         <div class="body">
-          <div class="row"><label for="dirac-band">Clic inyecta un paquete de la banda</label>
+          <div class="row">
+            <label for="dirac-band">Clic inyecta un paquete de la banda</label>
             <select id="dirac-band">
               <option value="1">+1 (energía positiva)</option>
               <option value="-1">−1 (energía negativa)</option>
               <option value="0">↑ puro (mezcla: Zitterbewegung)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-dsig">σ del paquete</label><input id="s-dsig" type="range" min="3" max="60"
-              step="1" value="12"><output id="o-dsig"></output></div>
+          <div class="slider">
+            <label for="s-dsig">σ del paquete</label>
+            <input id="s-dsig" type="range" min="3" max="60" step="1" value="12">
+            <output id="o-dsig"></output>
+          </div>
           <div class="hint">Mayús + arrastre: le da un momento k (|k| ≤ 0,6). Es el espín ½ de una sola partícula
             (función de onda de Dirac, D'Ariano y Perinotti): la banda negativa solo se convierte en antipartículas al
             cuantizar el campo. Paso ψ ← M(m)·T_y·T_x·ψ con c = 1 celda/paso. Color: orientación del espín (tono =
@@ -145,11 +166,15 @@
       <details open id="p-dirac3d" hidden>
         <summary>Dirac 3D (§2.16) y cuerda de Higgs (§2.18)</summary>
         <div class="body">
-          <div class="row"><label>Orden de los subpasos</label>
-            <span class="seg" id="order-seg"><button type="button" data-order="0" class="on">Alternado</button><button type="button"
-                data-order="1">Fijo (x, y, z)</button></span>
+          <div class="row">
+            <label>Orden de los subpasos</label>
+            <span class="seg" id="order-seg">
+              <button type="button" data-order="0" class="on" aria-pressed="true">Alternado</button>
+              <button type="button" data-order="1" aria-pressed="false">Fijo (x, y, z)</button>
+            </span>
           </div>
-          <div class="row"><label for="pk-spin">Espín del paquete</label>
+          <div class="row">
+            <label for="pk-spin">Espín del paquete</label>
             <select id="pk-spin">
               <option value="z">+z</option>
               <option value="-z">−z</option>
@@ -162,19 +187,30 @@
             orden fijo, el error de la descomposición actúa como un acoplamiento espín-órbita ficticio (velocidad de
             grupo hasta 1,22 en las diagonales). El clic inyecta un paquete proyectado sobre su banda a la profundidad
             visible; Mayús + arrastre le da un k. Con SU(N) (quarks en 3D) la malla se limita a 32³.</div>
-          <div class="row"><label for="str-n">Cuerda: devanado</label><select id="str-n">
+          <div class="row">
+            <label for="str-n">Cuerda: devanado</label>
+            <select id="str-n">
               <option value="1">1</option>
               <option value="2">2</option>
               <option value="-1">−1</option>
             </select>
-            <button type="button" id="btn-string">Crear cuerda</button><button type="button" id="btn-nostring">Quitar</button>
+            <button type="button" id="btn-string">Crear cuerda</button>
+            <button type="button" id="btn-nostring">Quitar</button>
           </div>
-          <div class="slider"><label for="s-sm0">m₀ (masa lejos)</label><input id="s-sm0" type="range" min="0.1" max="1"
-              step="0.05" value="0.6"><output id="o-sm0"></output></div>
-          <div class="slider"><label for="s-sxi">ξ (núcleo)</label><input id="s-sxi" type="range" min="0.5" max="4"
-              step="0.1" value="1.5"><output id="o-sxi"></output></div>
-          <div class="row"><button type="button" id="btn-spk0">Paquete en el vórtice</button><button type="button" id="btn-spk1">Paquete en el
-              antivórtice</button></div>
+          <div class="slider">
+            <label for="s-sm0">m₀ (masa lejos)</label>
+            <input id="s-sm0" type="range" min="0.1" max="1" step="0.05" value="0.6">
+            <output id="o-sm0"></output>
+          </div>
+          <div class="slider">
+            <label for="s-sxi">ξ (núcleo)</label>
+            <input id="s-sxi" type="range" min="0.5" max="4" step="0.1" value="1.5">
+            <output id="o-sxi"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-spk0">Paquete en el vórtice</button>
+            <button type="button" id="btn-spk1">Paquete en el antivórtice</button>
+          </div>
           <div class="hint">Masa compleja M = m₀·f(r)·(cos θ·β + sin θ·B₂) con un par vórtice-antivórtice a lo largo de
             z: cada núcleo atrapa |n| modos que viajan en un solo sentido (Jackiw y Rossi; Callan y Harvey). Hace falta
             el orden fijo: con el alternado, las ramas de los dos sentidos se hibridan con un hueco y la cuerda deja de
@@ -186,17 +222,23 @@
       <details open id="p-weyl" hidden>
         <summary>Weyl: quiralidad (§2.17)</summary>
         <div class="body">
-          <div class="row"><label for="weyl-var">Variante</label>
+          <div class="row">
+            <label for="weyl-var">Variante</label>
             <select id="weyl-var">
               <option value="0">Orden fijo T_z·T_y·T_x</option>
               <option value="1">Orden alternado</option>
               <option value="2">Bombeos selectivos de espín (Higashikawa et al.)</option>
             </select>
           </div>
-          <div class="slider" id="row-kz"><label for="s-kz">k_z (solo en 2D)</label><input id="s-kz" type="range"
-              min="-3.1416" max="3.1416" step="0.01" value="0.1"><output id="o-kz"></output></div>
-          <div class="row"><button type="button" id="btn-wb">B uniforme (2 cuantos)</button><button type="button" id="btn-wspec">Espectro por
-              autocorrelación</button></div>
+          <div class="slider" id="row-kz">
+            <label for="s-kz">k_z (solo en 2D)</label>
+            <input id="s-kz" type="range" min="-3.1416" max="3.1416" step="0.01" value="0.1">
+            <output id="o-kz"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-wb">B uniforme (2 cuantos)</button>
+            <button type="button" id="btn-wspec">Espectro por autocorrelación</button>
+          </div>
           <div class="hint">Un fermión de Weyl de 2 componentes (h = σ·k cerca de k = 0). Con "B uniforme" y el espectro
             se ve la rama quiral: el pico cercano a 0 se mueve con k_z, con pendiente +1 junto a un nodo dextrógiro (+2
             con los bombeos, que en z dan medio paso) y la opuesta junto a su doblador.</div>
@@ -207,19 +249,23 @@
       <details open id="p-nord" hidden>
         <summary>Gravedad de Nordström (§2.15)</summary>
         <div class="body">
-          <div class="row"><label for="nord-kind">Potencial</label>
+          <div class="row">
+            <label for="nord-kind">Potencial</label>
             <select id="nord-kind">
               <option value="0">Nada</option>
               <option value="1">Pozo periódico Φ = A·cos(2πx/W)</option>
               <option value="2">Pozo gaussiano en el centro (σ = W/8)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-nord">amplitud A (|Φ| ≤ 0,1)</label><input id="s-nord" type="range"
-              min="-0.1" max="0.1" step="0.005" value="-0.05"><output id="o-nord"></output></div>
+          <div class="slider">
+            <label for="s-nord">amplitud A (|Φ| ≤ 0,1)</label>
+            <input id="s-nord" type="range" min="-0.1" max="0.1" step="0.005" value="-0.05">
+            <output id="o-nord"></output>
+          </div>
           <div class="hint">La masa de la caminata pasa a ser m₀·(1 + Φ): Dirac en la métrica conformemente plana g = (1
             + Φ)²·η. Una partícula en reposo cae con a = −∇Φ sin depender de su masa y sus relojes van más lentos en el
             pozo; la luz (m₀ = 0) no siente Φ.</div>
-          <div class="w-warn" style="margin-top:4px">Gravedad escalar de Nordström: la luz no se desvía; descartada por
+          <div class="w-warn mt-4">Gravedad escalar de Nordström: la luz no se desvía; descartada por
             la observación (eclipse de 1919).</div>
         </div>
       </details>
@@ -227,17 +273,34 @@
       <details open id="p-light" hidden>
         <summary>Luz: velocidad de la luz local (§2.19)</summary>
         <div class="body">
-          <div class="slider"><label for="s-lgm">GM de la masa</label><input id="s-lgm" type="range" min="0" max="4"
-              step="0.1" value="2"><output id="o-lgm"></output></div>
-          <div class="row"><button type="button" id="btn-lmass">Masa en (250, 130)</button><button type="button" id="btn-lunif">Medio
-              uniforme</button></div>
-          <div class="slider"><label for="s-lq">q de la portadora (π/2 + q)</label><input id="s-lq" type="range"
-              min="0.1" max="0.5" step="0.01" value="0.4"><output id="o-lq"></output></div>
-          <div class="row"><button type="button" id="btn-lpx">Paquete en x</button><button type="button" id="btn-lpy">Paquete en y</button></div>
-          <div class="row"><button type="button" id="btn-lexp">Expansión: a de 1 a 2 en 200 rondas</button></div>
-          <div class="row"><button type="button" id="btn-lgw">Onda gravitacional</button><label for="lgw-h">h₀</label><input
-              id="lgw-h" type="number" value="0.05" step="0.01" style="width:58px"><label
-              for="lgw-p">período</label><input id="lgw-p" type="number" value="120" step="10" style="width:58px"></div>
+          <div class="slider">
+            <label for="s-lgm">GM de la masa</label>
+            <input id="s-lgm" type="range" min="0" max="4" step="0.1" value="2">
+            <output id="o-lgm"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-lmass">Masa en (250, 130)</button>
+            <button type="button" id="btn-lunif">Medio uniforme</button>
+          </div>
+          <div class="slider">
+            <label for="s-lq">q de la portadora (π/2 + q)</label>
+            <input id="s-lq" type="range" min="0.1" max="0.5" step="0.01" value="0.4">
+            <output id="o-lq"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-lpx">Paquete en x</button>
+            <button type="button" id="btn-lpy">Paquete en y</button>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-lexp">Expansión: a de 1 a 2 en 200 rondas</button>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-lgw">Onda gravitacional</button>
+            <label for="lgw-h">h₀</label>
+            <input id="lgw-h" type="number" value="0.05" step="0.01" class="w-58">
+            <label for="lgw-p">período</label>
+            <input id="lgw-p" type="number" value="120" step="10" class="w-58">
+          </div>
           <div class="hint">Un fermión sin masa con c(r) = cos θ(r)/2 celdas por paso: la métrica óptica ds² = dt² −
             n²·dx², que no es conformemente plana. Con n = 1 + 2GM/r (Schwarzschild débil en coordenadas isótropas) la
             luz se desvía hacia la masa, el doble que en Newton; Nordström no la desvía. El clic inyecta un paquete. Un
@@ -250,17 +313,24 @@
       <details open id="p-kaplan" hidden>
         <summary>Kaplan 4+1D (§2.20)</summary>
         <div class="body">
-          <div class="row"><label for="kap-l">L_s</label><input id="kap-l" type="number" value="64" min="16" max="256"
-              step="4" style="width:58px"><label for="kap-m">m₀</label><input id="kap-m" type="number" value="0.3"
-              min="0.05" max="1.2" step="0.05" style="width:58px">
+          <div class="row">
+            <label for="kap-l">L_s</label>
+            <input id="kap-l" type="number" value="64" min="16" max="256" step="4" class="w-58">
+            <label for="kap-m">m₀</label>
+            <input id="kap-m" type="number" value="0.3" min="0.05" max="1.2" step="0.05" class="w-58">
             <label><input type="checkbox" id="kap-fixed" checked> orden fijo</label>
           </div>
-          <div class="row"><label>k físico</label><input id="kap-k1" type="number" value="0.1" step="0.02"
-              style="width:58px" aria-label="Momento físico kx"><input id="kap-k2" type="number" value="0" step="0.02" style="width:58px" aria-label="Momento físico ky"><input
-              id="kap-k3" type="number" value="0" step="0.02" style="width:58px" aria-label="Momento físico kz"><button type="button" id="btn-kap">Aplicar</button>
+          <div class="row">
+            <label>k físico</label>
+            <input id="kap-k1" type="number" value="0.1" step="0.02" class="w-58" aria-label="Momento físico kx">
+            <input id="kap-k2" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico ky">
+            <input id="kap-k3" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico kz">
+            <button type="button" id="btn-kap">Aplicar</button>
           </div>
-          <div class="row"><button type="button" id="btn-kpa">Paquete en la pared A</button><button type="button" id="btn-kpb">Paquete en la pared
-              B</button></div>
+          <div class="row">
+            <button type="button" id="btn-kpa">Paquete en la pared A</button>
+            <button type="button" id="btn-kpb">Paquete en la pared B</button>
+          </div>
           <div class="hint">Un fermión de Dirac en 4+1D con dos paredes de masa en la quinta dirección s, a momento
             físico k fijo: cada pared atrapa un Weyl de 3+1D, levógiro en una y dextrógiro en la otra, con velocidad cos
             m₀. El doblador que exige Nielsen–Ninomiya está en la otra pared. Imagen: |ψ(s)|² a lo largo de la tira, en
@@ -272,14 +342,27 @@
       <details open id="p-twd" hidden>
         <summary>Dirac 3D sin dobladores (§2.25)</summary>
         <div class="body">
-          <div class="slider"><label for="s-twm">m</label><input id="s-twm" type="range" min="0" max="0.5" step="0.01"
-              value="0.1"><output id="o-twm"></output></div>
-          <div class="slider"><label for="s-twdt">dt (≤ 0,5)</label><input id="s-twdt" type="range" min="0.05" max="0.5"
-              step="0.05" value="0.3"><output id="o-twdt"></output></div>
-          <div class="slider"><label for="s-twq">q</label><input id="s-twq" type="range" min="0" max="1" step="0.05"
-              value="0.5"><output id="o-twq"></output></div>
-          <div class="row"><label><input type="checkbox" id="twd-dyn" checked> U(1) dinámico (Maxwell, c =
-              1)</label><button type="button" id="btn-twd">Aplicar</button></div>
+          <div class="slider">
+            <label for="s-twm">m</label>
+            <input id="s-twm" type="range" min="0" max="0.5" step="0.01" value="0.1">
+            <output id="o-twm"></output>
+          </div>
+          <div class="slider">
+            <label for="s-twdt">dt (≤ 0,5)</label>
+            <input id="s-twdt" type="range" min="0.05" max="0.5" step="0.05" value="0.3">
+            <output id="o-twdt"></output>
+          </div>
+          <div class="slider">
+            <label for="s-twq">q</label>
+            <input id="s-twq" type="range" min="0" max="1" step="0.05" value="0.5">
+            <output id="o-twq"></output>
+          </div>
+          <div class="row">
+            <label>
+              <input type="checkbox" id="twd-dyn" checked> U(1) dinámico (Maxwell, c = 1)
+            </label>
+            <button type="button" id="btn-twd">Aplicar</button>
+          </div>
           <div class="hint">Trotter simétrico (Strang) del hamiltoniano de Wilson–Dirac en compuertas exactas de dos
             sitios: un solo Dirac, sin dobladores (las esquinas de la zona reciben la masa de Wilson) ni
             pseudo-dobladores (con dt·E_máx &lt; π las cuasi-energías no llegan a ±π). El precio es la velocidad: el
@@ -292,15 +375,21 @@
       <details open id="p-sky" hidden>
         <summary>Skyrmiones (§2.26)</summary>
         <div class="body">
-          <div class="row"><label for="sky-h">h</label><select id="sky-h">
+          <div class="row">
+            <label for="sky-h">h</label>
+            <select id="sky-h">
               <option value="0.2">0,2</option>
               <option value="0.15">0,15 (lento)</option>
             </select>
             <label><input type="checkbox" id="sky-cen"> derivada centrada</label>
           </div>
-          <div class="row"><button type="button" id="btn-sky1">Un barión (B = 1)</button><button type="button" id="btn-sky2">Dos bariones (B =
-              2)</button></div>
-          <div class="row"><button type="button" id="btn-anw">Cuantización de Adkins, Nappi y Witten</button></div>
+          <div class="row">
+            <button type="button" id="btn-sky1">Un barión (B = 1)</button>
+            <button type="button" id="btn-sky2">Dos bariones (B = 2)</button>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-anw">Cuantización de Adkins, Nappi y Witten</button>
+          </div>
           <div class="hint" id="anw-out"></div>
           <div class="hint">El campo de piones U(x) ∈ SU(2) del modelo de Skyrme (1962): los bariones son solitones
             topológicos y su número es la carga B. Cada paso es una iteración de L-BFGS de la energía (media de
@@ -315,14 +404,20 @@
       <details open id="p-flq" hidden>
         <summary>Floquet anómalo (§2.27)</summary>
         <div class="body">
-          <div class="row"><label for="flq-lat">Red</label><select id="flq-lat">
+          <div class="row">
+            <label for="flq-lat">Red</label>
+            <select id="flq-lat">
               <option value="0">cuadrada 20×20</option>
               <option value="1">alfombra de Sierpinski (nivel 3)</option>
             </select>
-            <label><input type="checkbox" id="flq-dis"> desorden (fases en cada sitio)</label><button type="button"
-              id="btn-flq">Aplicar</button>
+            <label>
+              <input type="checkbox" id="flq-dis"> desorden (fases en cada sitio)
+            </label>
+            <button type="button" id="btn-flq">Aplicar</button>
           </div>
-          <div class="row"><button type="button" id="btn-chidx">Índice en un flujo (3 cuantos)</button></div>
+          <div class="row">
+            <button type="button" id="btn-chidx">Índice en un flujo (3 cuantos)</button>
+          </div>
           <div class="hint" id="chidx-out"></div>
           <div class="hint">Cuatro pasos de transferencia completa por los enlaces +x, +y, −x y −y devuelven cada
             partícula del interior a su sitio; en un borde falta un enlace y la partícula avanza en un solo sentido
@@ -335,42 +430,68 @@
       <details open id="p-analog" hidden>
         <summary>Gravedad análoga (§2.28)</summary>
         <div class="body">
-          <div class="row"><label for="an-setup">Montaje</label><select id="an-setup">
+          <div class="row">
+            <label for="an-setup">Montaje</label>
+            <select id="an-setup">
               <option value="0">Láser de agujero negro (tira)</option>
               <option value="1">Hawking espontáneo (por lotes)</option>
               <option value="2">Vórtice de carga 2 en un disco (2D)</option>
               <option value="3">Reconexión de anillos (96³)</option>
               <option value="4">Unruh de fermiones</option>
-            </select><button type="button" id="btn-an-setup" class="primary">Cargar</button></div>
-          <div class="row an-s0"><label for="an-noise">Ruido</label><select id="an-noise">
+            </select>
+            <button type="button" id="btn-an-setup" class="primary">Cargar</button>
+          </div>
+          <div class="row an-s0">
+            <label for="an-noise">Ruido</label>
+            <select id="an-noise">
               <option value="1e-7">10⁻⁷</option>
               <option value="1e-5">10⁻⁵</option>
               <option value="0">sin ruido</option>
-            </select><button type="button" id="btn-an-noise">Reiniciar</button><button type="button" id="btn-an-bdg">Tasa del BdG del
-              continuo</button></div>
-          <div class="row an-s1"><label for="an-eng">Motor</label><select id="an-eng">
+            </select>
+            <button type="button" id="btn-an-noise">Reiniciar</button>
+            <button type="button" id="btn-an-bdg">Tasa del BdG del continuo</button>
+          </div>
+          <div class="row an-s1">
+            <label for="an-eng">Motor</label>
+            <select id="an-eng">
               <option value="0">caminata</option>
               <option value="1">continuo (BdG)</option>
-            </select><label for="an-t">paso</label><select id="an-t">
+            </select>
+            <label for="an-t">paso</label>
+            <select id="an-t">
               <option value="8000">8000</option>
               <option value="12000">12 000</option>
               <option value="16000" selected>16 000</option>
-            </select><label><input type="checkbox" id="an-ramp" checked> rampa (τ = 6000)</label></div>
-          <div class="row an-s1"><label for="an-stride">Filas</label><select id="an-stride">
+            </select>
+            <label><input type="checkbox" id="an-ramp" checked> rampa (τ = 6000)</label>
+          </div>
+          <div class="row an-s1">
+            <label for="an-stride">Filas</label>
+            <select id="an-stride">
               <option value="1">todas (lento)</option>
               <option value="2" selected>una de cada 2</option>
               <option value="4">una de cada 4</option>
-            </select><button type="button" id="btn-an-hawk" class="primary">Calcular el mapa</button></div>
-          <div class="row an-s2"><button type="button" id="btn-an-bdgr">BdG radial: ergorregión y ventanas</button></div>
-          <div class="row an-s4"><label for="an-ell">ℓ</label><input id="an-ell" type="number" value="100" min="10"
-              max="300" style="width:60px"><label for="an-dt">dt</label><select id="an-dt">
+            </select>
+            <button type="button" id="btn-an-hawk" class="primary">Calcular el mapa</button>
+          </div>
+          <div class="row an-s2">
+            <button type="button" id="btn-an-bdgr">BdG radial: ergorregión y ventanas</button>
+          </div>
+          <div class="row an-s4">
+            <label for="an-ell">ℓ</label>
+            <input id="an-ell" type="number" value="100" min="10" max="300" class="w-60">
+            <label for="an-dt">dt</label>
+            <select id="an-dt">
               <option value="0">0 (hamiltoniano)</option>
               <option value="0.1">0,1</option>
               <option value="0.25">0,25</option>
               <option value="0.5">0,5</option>
-            </select><button type="button" id="btn-an-unruh" class="primary">Calcular</button></div>
+            </select>
+            <button type="button" id="btn-an-unruh" class="primary">Calcular</button>
+          </div>
           <div class="hint" id="an-out"></div>
-          <canvas id="an-canvas" class="plot an-s4" role="img" aria-label="Gráfica de ocupaciones de Unruh frente a Fermi–Dirac"></canvas>
+          <canvas id="an-canvas" class="plot an-s4" role="img"
+            aria-label="Gráfica de ocupaciones de Unruh frente a Fermi–Dirac"></canvas>
           <div class="hint" id="an-help"></div>
           <div class="w-warn">Es gravedad análoga: la cinemática de campos en una métrica efectiva, como en los
             experimentos con átomos fríos. La métrica la fija el flujo, no las ecuaciones de Einstein; los horizontes no
@@ -383,7 +504,9 @@
       <details id="p-pairs">
         <summary data-i18n="sum_pairs">Laboratorio de pares (§2.23)</summary>
         <div class="body">
-          <div class="row"><label for="pl-proc">Proceso</label><select id="pl-proc">
+          <div class="row">
+            <label for="pl-proc">Proceso</label>
+            <select id="pl-proc">
               <option value="sch">Schwinger 1D</option>
               <option value="col">Quarks en un campo de color (1D)</option>
               <option value="hig">Higgs → f f̄ (3D)</option>
@@ -391,34 +514,71 @@
               <option value="z">Z → f f̄ (3D)</option>
               <option value="str">Rotura de la cuerda (1D)</option>
               <option value="unr">Unruh de fermiones (1D)</option>
-            </select></div>
-          <div class="row" id="pl-node-row"><label for="pl-node">Nodo</label><select id="pl-node"></select><label><input
-                type="checkbox" id="pl-right"> R (Z)</label></div>
-          <div class="row" id="pl-walk-row"><label>Caminata</label><span class="seg" id="pl-walk"><button type="button"
-                data-w="0">Convencional</button><button type="button" data-w="1" class="on">Gupta y Short</button></span></div>
-          <div class="slider pl-1d"><label for="s-plth">θ (Gupta y Short)</label><input id="s-plth" type="range"
-              min="0.05" max="1" step="0.05" value="0.3"><output id="o-plth"></output></div>
-          <div class="slider pl-1d"><label for="s-plm">m</label><input id="s-plm" type="range" min="0" max="0.5"
-              step="0.01" value="0.1"><output id="o-plm"></output></div>
-          <div class="slider pl-sch"><label for="s-plqe">q·E (o g·E)</label><input id="s-plqe" type="range" min="0.002"
-              max="0.08" step="0.001" value="0.02"><output id="o-plqe"></output></div>
-          <div class="row pl-col"><label for="pl-cdir">Dirección de color</label><select id="pl-cdir">
+            </select>
+          </div>
+          <div class="row" id="pl-node-row">
+            <label for="pl-node">Nodo</label>
+            <select id="pl-node"></select>
+            <label><input type="checkbox" id="pl-right"> R (Z)</label>
+          </div>
+          <div class="row" id="pl-walk-row">
+            <label>Caminata</label>
+            <span class="seg" id="pl-walk">
+              <button type="button" data-w="0" aria-pressed="false">Convencional</button>
+              <button type="button" data-w="1" class="on" aria-pressed="true">Gupta y Short</button>
+            </span>
+          </div>
+          <div class="slider pl-1d">
+            <label for="s-plth">θ (Gupta y Short)</label>
+            <input id="s-plth" type="range" min="0.05" max="1" step="0.05" value="0.3">
+            <output id="o-plth"></output>
+          </div>
+          <div class="slider pl-1d">
+            <label for="s-plm">m</label>
+            <input id="s-plm" type="range" min="0" max="0.5" step="0.01" value="0.1">
+            <output id="o-plm"></output>
+          </div>
+          <div class="slider pl-sch">
+            <label for="s-plqe">q·E (o g·E)</label>
+            <input id="s-plqe" type="range" min="0.002" max="0.08" step="0.001" value="0.02">
+            <output id="o-plqe"></output>
+          </div>
+          <div class="row pl-col">
+            <label for="pl-cdir">Dirección de color</label>
+            <select id="pl-cdir">
               <option value="3">T³</option>
               <option value="8">T⁸</option>
               <option value="r">aleatoria</option>
-            </select></div>
-          <div class="slider pl-3d"><label for="s-plmf">m_f</label><input id="s-plmf" type="range" min="0" max="0.09"
-              step="0.005" value="0.05"><output id="o-plmf"></output></div>
-          <div class="slider pl-3d"><label for="s-plmb">m_H o M</label><input id="s-plmb" type="range" min="0.1"
-              max="0.4" step="0.01" value="0.2"><output id="o-plmb"></output></div>
-          <div class="slider pl-z"><label for="s-pls2">s² = sen²θ_W</label><input id="s-pls2" type="range" min="0"
-              max="0.5" step="0.0004" value="0.2312"><output id="o-pls2"></output></div>
-          <div class="row pl-str"><label for="pl-q">q</label><input id="pl-q" type="number" value="0.4" step="0.05"
-              style="width:56px"><label for="pl-d">d</label><input id="pl-d" type="number" value="48" min="2" max="100"
-              style="width:56px"></div>
-          <div class="row"><button type="button" id="btn-pl" class="primary">Calcular</button><button type="button" id="btn-pl-stop" class="danger" hidden data-i18n="btn_cancel">Detener</button><span class="hint"
-              id="pl-status"></span></div>
-          <canvas id="pl-canvas" class="plot" role="img" aria-label="Gráfica de resultados del laboratorio de pares"></canvas>
+            </select>
+          </div>
+          <div class="slider pl-3d">
+            <label for="s-plmf">m_f</label>
+            <input id="s-plmf" type="range" min="0" max="0.09" step="0.005" value="0.05">
+            <output id="o-plmf"></output>
+          </div>
+          <div class="slider pl-3d">
+            <label for="s-plmb">m_H o M</label>
+            <input id="s-plmb" type="range" min="0.1" max="0.4" step="0.01" value="0.2">
+            <output id="o-plmb"></output>
+          </div>
+          <div class="slider pl-z">
+            <label for="s-pls2">s² = sen²θ_W</label>
+            <input id="s-pls2" type="range" min="0" max="0.5" step="0.0004" value="0.2312">
+            <output id="o-pls2"></output>
+          </div>
+          <div class="row pl-str">
+            <label for="pl-q">q</label>
+            <input id="pl-q" type="number" value="0.4" step="0.05" class="w-56">
+            <label for="pl-d">d</label>
+            <input id="pl-d" type="number" value="48" min="2" max="100" class="w-56">
+          </div>
+          <div class="row">
+            <button type="button" id="btn-pl" class="primary">Calcular</button>
+            <button type="button" id="btn-pl-stop" class="danger" hidden data-i18n="btn_cancel">Detener</button>
+            <span class="hint" id="pl-status"></span>
+          </div>
+          <canvas id="pl-canvas" class="plot" role="img"
+            aria-label="Gráfica de resultados del laboratorio de pares"></canvas>
           <div class="w-warn">Cuantiza solo fermiones libres en campos clásicos dados (con reacción en campo medio solo
             en la rotura de la cuerda, en 1D): un estado de Slater sigue siendo de Slater bajo la caminata lineal, así
             que basta evolucionar cada modo del mar. La caminata convencional multiplica cada especie por sus
@@ -431,29 +591,54 @@
       <details open id="p-sm" hidden>
         <summary>Modelo estándar clásico (§2.21–§2.22)</summary>
         <div class="body">
-          <div class="row"><label for="sm-gen">Generaciones</label><select id="sm-gen">
+          <div class="row">
+            <label for="sm-gen">Generaciones</label>
+            <select id="sm-gen">
               <option value="1">1</option>
               <option value="3">3 (hasta 24³)</option>
             </select>
-            <label><input type="checkbox" id="sm-quarks" checked> quarks</label><label><input type="checkbox"
-                id="sm-colour" checked> color dinámico</label>
+            <label><input type="checkbox" id="sm-quarks" checked> quarks</label>
+            <label><input type="checkbox" id="sm-colour" checked> color dinámico</label>
           </div>
-          <div class="slider"><label for="s-smg">g (SU(2))</label><input id="s-smg" type="range" min="0.1" max="1.2"
-              step="0.05" value="0.6"><output id="o-smg"></output></div>
-          <div class="slider"><label for="s-smgp">g′ (U(1)_Y)</label><input id="s-smgp" type="range" min="0.1" max="1.0"
-              step="0.05" value="0.4"><output id="o-smgp"></output></div>
-          <div class="slider"><label for="s-smgs">g_s (SU(3))</label><input id="s-smgs" type="range" min="0.1" max="1.5"
-              step="0.05" value="0.8"><output id="o-smgs"></output></div>
-          <div class="row"><button type="button" id="btn-sm-apply" class="primary">Aplicar (reinicia el estado)</button></div>
-          <div class="slider sm-y1"><label for="s-sye">y_e</label><input id="s-sye" type="range" min="0" max="1"
-              step="0.01" value="0.4"><output id="o-sye"></output></div>
-          <div class="slider sm-y1"><label for="s-syd">y_d</label><input id="s-syd" type="range" min="0" max="1"
-              step="0.01" value="0.3"><output id="o-syd"></output></div>
-          <div class="slider sm-y1"><label for="s-syu">y_u</label><input id="s-syu" type="range" min="0" max="1"
-              step="0.01" value="0.5"><output id="o-syu"></output></div>
-          <div class="row" id="sm-y3" hidden><button type="button" id="btn-sm-rand">Yukawa aleatorios</button><button type="button"
-              id="btn-sm-real">Hacerlos reales (J = 0)</button></div>
-          <div class="row"><label for="sm-species">El clic inyecta</label>
+          <div class="slider">
+            <label for="s-smg">g (SU(2))</label>
+            <input id="s-smg" type="range" min="0.1" max="1.2" step="0.05" value="0.6">
+            <output id="o-smg"></output>
+          </div>
+          <div class="slider">
+            <label for="s-smgp">g′ (U(1)_Y)</label>
+            <input id="s-smgp" type="range" min="0.1" max="1.0" step="0.05" value="0.4">
+            <output id="o-smgp"></output>
+          </div>
+          <div class="slider">
+            <label for="s-smgs">g_s (SU(3))</label>
+            <input id="s-smgs" type="range" min="0.1" max="1.5" step="0.05" value="0.8">
+            <output id="o-smgs"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-sm-apply" class="primary">Aplicar (reinicia el estado)</button>
+          </div>
+          <div class="slider sm-y1">
+            <label for="s-sye">y_e</label>
+            <input id="s-sye" type="range" min="0" max="1" step="0.01" value="0.4">
+            <output id="o-sye"></output>
+          </div>
+          <div class="slider sm-y1">
+            <label for="s-syd">y_d</label>
+            <input id="s-syd" type="range" min="0" max="1" step="0.01" value="0.3">
+            <output id="o-syd"></output>
+          </div>
+          <div class="slider sm-y1">
+            <label for="s-syu">y_u</label>
+            <input id="s-syu" type="range" min="0" max="1" step="0.01" value="0.5">
+            <output id="o-syu"></output>
+          </div>
+          <div class="row" id="sm-y3" hidden>
+            <button type="button" id="btn-sm-rand">Yukawa aleatorios</button>
+            <button type="button" id="btn-sm-real">Hacerlos reales (J = 0)</button>
+          </div>
+          <div class="row">
+            <label for="sm-species">El clic inyecta</label>
             <select id="sm-species">
               <option value="0">ν_L</option>
               <option value="1">e_L</option>
@@ -469,8 +654,10 @@
               <option value="2">azul</option>
             </select>
           </div>
-          <div class="row"><button type="button" id="btn-sm-higgs">Perturbar el Higgs</button><button type="button" id="btn-sm-noise">Fermiones
-              aleatorios</button></div>
+          <div class="row">
+            <button type="button" id="btn-sm-higgs">Perturbar el Higgs</button>
+            <button type="button" id="btn-sm-noise">Fermiones aleatorios</button>
+          </div>
           <div class="hint">Una generación (o tres) del modelo estándar como teoría clásica de campos: el Dirac 3D en la
             base de quiralidad, donde los saltos nunca mezclan L y R, así que los W solo se acoplan a los levógiros;
             SU(3)×SU(2)×U(1)_Y en los enlaces y el doblete de Higgs de §2.12. Las cargas eléctricas salen de Q = T³ + Y
@@ -485,22 +672,33 @@
       <details open id="p-flavour" hidden>
         <summary>Sabores y mezcla (§2.22)</summary>
         <div class="body">
-          <div class="row"><label for="fl-n">Sabores</label><select id="fl-n">
+          <div class="row">
+            <label for="fl-n">Sabores</label>
+            <select id="fl-n">
               <option value="0">1 (sin mezcla)</option>
               <option value="2">2</option>
               <option value="3">3</option>
             </select>
-            <label for="fl-m">masas</label><input id="fl-m" type="text" value="0.10, 0.16" style="width:110px">
+            <label for="fl-m">masas</label>
+            <input id="fl-m" type="text" value="0.10, 0.16" class="w-110">
           </div>
-          <div class="row"><label for="fl-a">ángulos</label><input id="fl-a" type="text" value="0.6"
-              style="width:110px"><label for="fl-d">δ</label><input id="fl-d" type="number" value="1.5708" step="0.1"
-              style="width:70px"><button type="button" id="btn-fl">Aplicar</button></div>
-          <div class="row"><label for="fl-f">El clic crea el sabor</label><select id="fl-f">
+          <div class="row">
+            <label for="fl-a">ángulos</label>
+            <input id="fl-a" type="text" value="0.6" class="w-110">
+            <label for="fl-d">δ</label>
+            <input id="fl-d" type="number" value="1.5708" step="0.1" class="w-70">
+            <button type="button" id="btn-fl">Aplicar</button>
+          </div>
+          <div class="row">
+            <label for="fl-f">El clic crea el sabor</label>
+            <select id="fl-f">
               <option value="0">e</option>
               <option value="1">μ</option>
               <option value="2">τ</option>
-            </select><label for="fl-k">k₀</label><input id="fl-k" type="number" value="0.5" step="0.05"
-              style="width:58px"></div>
+            </select>
+            <label for="fl-k">k₀</label>
+            <input id="fl-k" type="number" value="0.5" step="0.05" class="w-58">
+          </div>
           <div class="hint">Un índice de sabor y la matriz de masas M = U·diag(m)·U† en el paso de masa, sobre el Dirac
             2D con paquetes uniformes en y (equivale a la tira 1D del experimento 84). Un paquete creado en un sabor es
             una superposición de estados de masa con frecuencias distintas: su sabor oscila. Con tres sabores y δ ≠ 0,
@@ -512,45 +710,81 @@
       <details open>
         <summary data-i18n="sum_params">Parámetros (en vivo)</summary>
         <div class="body">
-          <div class="slider"><label for="s-g" data-i18n="lbl_g">g (&gt; 0 atrae)</label><input id="s-g" type="range" min="-0.2" max="0.5"
-              step="0.005" value="0.1"><output id="o-g"></output></div>
-          <div class="slider"><label for="s-emax" data-i18n="lbl_emax">E_max (saturación)</label><input id="s-emax" type="range" min="0.1"
-              max="4" step="0.05" value="1"><output id="o-emax"></output></div>
-          <div class="slider"><label for="s-m" data-i18n="lbl_m">m (masa de la moneda)</label><input id="s-m" type="range" min="0"
-              max="1.5" step="0.01" value="0.5"><output id="o-m"></output></div>
-          <div class="slider"><label for="s-alpha" data-i18n="lbl_alpha">α (vecinos)</label><input id="s-alpha" type="range" min="0" max="1"
-              step="0.05" value="0.5"><output id="o-alpha"></output></div>
-          <div class="slider"><label for="s-cap">E_cap/E_max</label><input id="s-cap" type="range" min="0" max="60"
-              step="1" value="20"><output id="o-cap"></output></div>
-          <div class="slider"><label for="s-spf" data-i18n="lbl_spf">pasos por frame</label><input id="s-spf" type="range" min="1" max="64"
-              step="1" value="4"><output id="o-spf"></output></div>
-          <div class="slider"><label for="s-br" data-i18n="lbl_br">radio del pincel</label><input id="s-br" type="range" min="2" max="20"
-              step="1" value="6"><output id="o-br"></output></div>
-          <div class="slider"><label for="s-ba" data-i18n="lbl_ba">cantidad del pincel</label><input id="s-ba" type="range" min="1"
-              max="200" step="1" value="20"><output id="o-ba"></output></div>
-          <div class="hint" data-i18n="hint_cap">E_cap/E_max = 0 desactiva el tope. Valores por debajo de 10 se saltan a 10 (§2.5).</div>
+          <div class="slider">
+            <label for="s-g" data-i18n="lbl_g">g (&gt; 0 atrae)</label>
+            <input id="s-g" type="range" min="-0.2" max="0.5" step="0.005" value="0.1">
+            <output id="o-g"></output>
+          </div>
+          <div class="slider">
+            <label for="s-emax" data-i18n="lbl_emax">E_max (saturación)</label>
+            <input id="s-emax" type="range" min="0.1" max="4" step="0.05" value="1">
+            <output id="o-emax"></output>
+          </div>
+          <div class="slider">
+            <label for="s-m" data-i18n="lbl_m">m (masa de la moneda)</label>
+            <input id="s-m" type="range" min="0" max="1.5" step="0.01" value="0.5">
+            <output id="o-m"></output>
+          </div>
+          <div class="slider">
+            <label for="s-alpha" data-i18n="lbl_alpha">α (vecinos)</label>
+            <input id="s-alpha" type="range" min="0" max="1" step="0.05" value="0.5">
+            <output id="o-alpha"></output>
+          </div>
+          <div class="slider">
+            <label for="s-cap">E_cap/E_max</label>
+            <input id="s-cap" type="range" min="0" max="60" step="1" value="20">
+            <output id="o-cap"></output>
+          </div>
+          <div class="slider">
+            <label for="s-spf" data-i18n="lbl_spf">pasos por frame</label>
+            <input id="s-spf" type="range" min="1" max="64" step="1" value="4">
+            <output id="o-spf"></output>
+          </div>
+          <div class="slider">
+            <label for="s-br" data-i18n="lbl_br">radio del pincel</label>
+            <input id="s-br" type="range" min="2" max="20" step="1" value="6">
+            <output id="o-br"></output>
+          </div>
+          <div class="slider">
+            <label for="s-ba" data-i18n="lbl_ba">cantidad del pincel</label>
+            <input id="s-ba" type="range" min="1" max="200" step="1" value="20">
+            <output id="o-ba"></output>
+          </div>
+          <div class="hint" data-i18n="hint_cap">E_cap/E_max = 0 desactiva el tope. Valores por debajo de 10 se saltan a
+            10 (§2.5).</div>
         </div>
       </details>
 
       <details open>
         <summary data-i18n="sum_tools">Herramientas y vista</summary>
         <div class="body">
-          <div class="row"><label data-i18n="lbl_lclick">Botón izquierdo</label>
-            <span class="seg" id="tool-seg"><button type="button" data-tool="inject" class="on" data-i18n="btn_inject">Inyectar</button><button type="button"
-                data-tool="inspect" data-i18n="btn_inspect">Inspeccionar</button></span>
+          <div class="row">
+            <label data-i18n="lbl_lclick">Botón izquierdo</label>
+            <span class="seg" id="tool-seg">
+              <button type="button" data-tool="inject" class="on" aria-pressed="true"
+                data-i18n="btn_inject">Inyectar</button>
+              <button type="button" data-tool="inspect" aria-pressed="false"
+                data-i18n="btn_inspect">Inspeccionar</button>
+            </span>
           </div>
-          <div class="row"><label for="bar-type" data-i18n="lbl_rclick">Clic derecho</label>
+          <div class="row">
+            <label for="bar-type" data-i18n="lbl_rclick">Clic derecho</label>
             <select id="bar-type">
               <option value="wall" data-i18n="opt_wall">Muro (reflexión)</option>
               <option value="pot" data-i18n="opt_pot">Potencial V</option>
               <option value="mass" data-i18n="opt_mass">Masa −m (pared, Dirac)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-v" data-i18n="lbl_v">v del potencial</label><input id="s-v" type="range" min="-1" max="1"
-              step="0.05" value="0.5"><output id="o-v"></output></div>
-          <div class="hint" data-i18n="hint_mouse">Mayús + arrastre izquierdo: al soltar, un paquete con k proporcional al arrastre (|k| ≤
+          <div class="slider">
+            <label for="s-v" data-i18n="lbl_v">v del potencial</label>
+            <input id="s-v" type="range" min="-1" max="1" step="0.05" value="0.5">
+            <output id="o-v"></output>
+          </div>
+          <div class="hint" data-i18n="hint_mouse">Mayús + arrastre izquierdo: al soltar, un paquete con k proporcional
+            al arrastre (|k| ≤
             0,6). Clic derecho + arrastre: pinta barreras.</div>
-          <div class="row"><label for="color-mode" data-i18n="lbl_color">Color</label>
+          <div class="row">
+            <label for="color-mode" data-i18n="lbl_color">Color</label>
             <select id="color-mode">
               <option value="0" data-i18n="col_0">Fase (tono) y coherencia</option>
               <option value="1" data-i18n="col_1">Dirección del flujo</option>
@@ -563,16 +797,24 @@
           </div>
           <div class="row" id="view3d" hidden>
             <label data-i18n="lbl_view3d">Vista 3D</label>
-            <span class="seg" id="view-seg"><button type="button" data-view="0" class="on">MIP</button><button type="button"
-                data-view="1" data-i18n="btn_slice">Corte</button></span>
-            <label for="s-slice">z</label><input id="s-slice" type="range" min="0" max="47" step="1" value="24"><output
-              id="o-slice"></output>
+            <span class="seg" id="view-seg">
+              <button type="button" data-view="0" class="on" aria-pressed="true">MIP</button>
+              <button type="button" data-view="1" aria-pressed="false" data-i18n="btn_slice">Corte</button>
+            </span>
+            <label for="s-slice">z</label>
+            <input id="s-slice" type="range" min="0" max="47" step="1" value="24">
+            <output id="o-slice"></output>
           </div>
-          <div class="slider"><label for="s-gamma" data-i18n="lbl_gamma">exponente del brillo γ</label><input id="s-gamma" type="range"
-              min="0.25" max="3" step="0.05" value="0.5"><output id="o-gamma"></output></div>
-          <div class="hint" data-i18n="hint_gamma">b = (E_eff/E_max)^γ. La especificación usa γ = 0,5; en la vista MIP 3D se sube a 2, porque
+          <div class="slider">
+            <label for="s-gamma" data-i18n="lbl_gamma">exponente del brillo γ</label>
+            <input id="s-gamma" type="range" min="0.25" max="3" step="0.05" value="0.5">
+            <output id="o-gamma"></output>
+          </div>
+          <div class="hint" data-i18n="hint_gamma">b = (E_eff/E_max)^γ. La especificación usa γ = 0,5; en la vista MIP
+            3D se sube a 2, porque
             el máximo de cada columna de fondo ya está cerca de E_max y con 0,5 todo sale brillante.</div>
-          <div class="row"><label for="units" data-i18n="lbl_units">Unidades</label>
+          <div class="row">
+            <label for="units" data-i18n="lbl_units">Unidades</label>
             <select id="units">
               <option value="lattice" data-i18n="u_lat">Red</option>
               <option value="planck">Planck</option>
@@ -586,64 +828,108 @@
       <details id="p-em">
         <summary data-i18n="sum_em">Electromagnetismo U(1) (§2.9–§2.10)</summary>
         <div class="body">
-          <div class="row"><label for="em-mode">Campo</label>
+          <div class="row">
+            <label for="em-mode">Campo</label>
             <select id="em-mode">
               <option value="0">Desactivado</option>
               <option value="1">Estático (A fijo)</option>
               <option value="2">Dinámico (Maxwell)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-q">carga q</label><input id="s-q" type="range" min="0" max="0.01"
-              step="0.0005" value="0.004"><output id="o-q"></output></div>
-          <div class="slider"><label for="s-cgam">velocidad del fotón √κ</label><input id="s-cgam" type="range"
-              min="0.1" max="0.707" step="0.01" value="0.5"><output id="o-cgam"></output></div>
-          <div class="slider"><label for="s-subs">subpasos s</label><input id="s-subs" type="range" min="1" max="4"
-              step="1" value="1"><output id="o-subs"></output></div>
-          <div class="row"><button type="button" id="btn-tube">Tubo de flujo (clic)</button><label for="s-phi">Φ</label><input
-              id="s-phi" type="range" min="0" max="6.2832" step="0.0436" value="3.1416" style="width:110px"><output
-              id="o-phi"></output></div>
-          <div class="row"><button type="button" id="btn-bfield">B uniforme</button><label for="nflux">cuantos</label><input
-              id="nflux" type="number" value="16" min="-64" max="64" style="width:64px"></div>
-          <div class="row"><button type="button" id="btn-efield">E uniforme</button><label for="s-qe">q·E</label><input id="s-qe"
-              type="range" min="0" max="0.04" step="0.0005" value="0.005" style="width:110px"><output
-              id="o-qe"></output></div>
-          <div class="row"><button type="button" id="btn-charge">Carga estática (clic)</button><label for="chg">valor</label><input
-              id="chg" type="number" value="10" step="1" style="width:64px"></div>
-          <div class="row"><button type="button" id="btn-clear-em">Quitar campos</button></div>
-          <div class="row" id="row-group"><label for="gauge-group">Grupo gauge</label>
+          <div class="slider">
+            <label for="s-q">carga q</label>
+            <input id="s-q" type="range" min="0" max="0.01" step="0.0005" value="0.004">
+            <output id="o-q"></output>
+          </div>
+          <div class="slider">
+            <label for="s-cgam">velocidad del fotón √κ</label>
+            <input id="s-cgam" type="range" min="0.1" max="0.707" step="0.01" value="0.5">
+            <output id="o-cgam"></output>
+          </div>
+          <div class="slider">
+            <label for="s-subs">subpasos s</label>
+            <input id="s-subs" type="range" min="1" max="4" step="1" value="1">
+            <output id="o-subs"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-tube">Tubo de flujo (clic)</button>
+            <label for="s-phi">Φ</label>
+            <input id="s-phi" type="range" min="0" max="6.2832" step="0.0436" value="3.1416" class="w-110">
+            <output id="o-phi"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-bfield">B uniforme</button>
+            <label for="nflux">cuantos</label>
+            <input id="nflux" type="number" value="16" min="-64" max="64" class="w-64">
+          </div>
+          <div class="row">
+            <button type="button" id="btn-efield">E uniforme</button>
+            <label for="s-qe">q·E</label>
+            <input id="s-qe" type="range" min="0" max="0.04" step="0.0005" value="0.005" class="w-110">
+            <output id="o-qe"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-charge">Carga estática (clic)</button>
+            <label for="chg">valor</label>
+            <input id="chg" type="number" value="10" step="1" class="w-64">
+          </div>
+          <div class="row">
+            <button type="button" id="btn-clear-em">Quitar campos</button>
+          </div>
+          <div class="row" id="row-group">
+            <label for="gauge-group">Grupo gauge</label>
             <select id="gauge-group">
               <option value="1">U(1)</option>
               <option value="2">SU(2)</option>
               <option value="3">SU(3)</option>
             </select>
-            <label for="inj-colour">color</label><select id="inj-colour"></select>
+            <label for="inj-colour">color</label>
+            <select id="inj-colour"></select>
           </div>
           <div id="sun-tools" hidden>
-            <div class="row"><button type="button" id="btn-quark">Quark estático (clic)</button><label for="qamt">valor</label><input
-                id="qamt" type="number" value="600" style="width:70px"></div>
-            <div class="row"><button type="button" id="btn-gpulse">Pulso de gluones</button><label for="gcomp">T^</label><input
-                id="gcomp" type="number" value="1" min="1" max="8" style="width:48px"><label
-                for="gamp">amplitud</label><input id="gamp" type="number" value="0.5" step="0.05" style="width:64px">
+            <div class="row">
+              <button type="button" id="btn-quark">Quark estático (clic)</button>
+              <label for="qamt">valor</label>
+              <input id="qamt" type="number" value="600" class="w-70">
             </div>
-            <div class="row"><button type="button" id="btn-gbath">Baño de gluones</button><label for="bamp">amplitud</label><input
-                id="bamp" type="number" value="0.3" step="0.05" style="width:64px"></div>
-            <div class="row"><button type="button" id="btn-cmb">Campo cromomagnético uniforme (3D)</button><label
-                for="cmbq">cuantos</label><input id="cmbq" type="number" value="1" min="1" max="8" style="width:50px">
+            <div class="row">
+              <button type="button" id="btn-gpulse">Pulso de gluones</button>
+              <label for="gcomp">T^</label>
+              <input id="gcomp" type="number" value="1" min="1" max="8" class="w-48">
+              <label for="gamp">amplitud</label>
+              <input id="gamp" type="number" value="0.5" step="0.05" class="w-64">
+            </div>
+            <div class="row">
+              <button type="button" id="btn-gbath">Baño de gluones</button>
+              <label for="bamp">amplitud</label>
+              <input id="bamp" type="number" value="0.3" step="0.05" class="w-64">
+            </div>
+            <div class="row">
+              <button type="button" id="btn-cmb">Campo cromomagnético uniforme (3D)</button>
+              <label for="cmbq">cuantos</label>
+              <input id="cmbq" type="number" value="1" min="1" max="8" class="w-50">
             </div>
             <div class="hint">Yang–Mills clásico SU(N): invariancia gauge y ley de Gauss no abeliana exactas; los
               gluones tienen color e interactúan entre sí; la dinámica es caótica. <b>No confina</b>: el confinamiento y
               el salto de masa son efectos cuánticos. Con SU(N) el tope se desactiva (§2.5).</div>
           </div>
           <div id="dirac-colour-tools" hidden>
-            <div class="row"><label for="dirac-colour">Quarks: color</label><select id="dirac-colour">
+            <div class="row">
+              <label for="dirac-colour">Quarks: color</label>
+              <select id="dirac-colour">
                 <option value="1">sin color (U(1))</option>
                 <option value="2">SU(2)</option>
                 <option value="3">SU(3)</option>
-              </select></div>
-            <div class="row"><button type="button" id="btn-ctube">Tubo de color (clic)</button><label for="s-ctheta">θ</label><input
-                id="s-ctheta" type="range" min="0" max="12.566" step="0.0873" value="6.2832" style="width:100px"><output
-                id="o-ctheta"></output><label for="cgen">T^</label><input id="cgen" type="number" value="3" min="1"
-                max="8" style="width:44px"></div>
+              </select>
+            </div>
+            <div class="row">
+              <button type="button" id="btn-ctube">Tubo de color (clic)</button>
+              <label for="s-ctheta">θ</label>
+              <input id="s-ctheta" type="range" min="0" max="12.566" step="0.0873" value="6.2832" class="w-100">
+              <output id="o-ctheta"></output>
+              <label for="cgen">T^</label>
+              <input id="cgen" type="number" value="3" min="1" max="8" class="w-44">
+            </div>
             <div class="hint">Un quark de Dirac clásico (espín ½ y color). No es QCD: una sola onda clásica, sin
               estadística de Fermi ni pares del mar ni confinamiento. El tubo de color con θ = 2π en T³ es h = −1, el
               centro de SU(2): actúa como una fase π igual para todos los colores.</div>
@@ -657,7 +943,8 @@
       <details id="p-higgs">
         <summary data-i18n="sum_higgs">Mecanismo de Higgs (§2.12)</summary>
         <div class="body">
-          <div class="row"><label for="higgs-mode">Higgs</label>
+          <div class="row">
+            <label for="higgs-mode">Higgs</label>
             <select id="higgs-mode">
               <option value="0">Desactivado</option>
               <option value="1">Abeliano U(1)</option>
@@ -665,30 +952,64 @@
               <option value="3">Adjunto SU(2): monopolo (3D)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-hv">v</label><input id="s-hv" type="range" min="0" max="2" step="0.05"
-              value="1"><output id="o-hv"></output></div>
-          <div class="slider"><label for="s-hl">λ</label><input id="s-hl" type="range" min="0" max="0.06" step="0.00005"
-              value="0.00125"><output id="o-hl"></output></div>
-          <div class="slider" id="row-hq"><label for="s-hq">carga q</label><input id="s-hq" type="range" min="0"
-              max="0.4" step="0.005" value="0.1"><output id="o-hq"></output></div>
-          <div class="slider" id="row-hg" hidden><label for="s-hg">g (SU(2))</label><input id="s-hg" type="range"
-              min="0.05" max="1" step="0.01" value="0.3"><output id="o-hg"></output></div>
-          <div class="slider" id="row-hgp" hidden><label for="s-hgp">g′ (U(1)_Y)</label><input id="s-hgp" type="range"
-              min="0" max="0.6" step="0.01" value="0.18"><output id="o-hgp"></output></div>
-          <div class="row"><label><input type="checkbox" id="chk-compact"> Energía magnética compacta (necesaria para
-              flujo neto)</label></div>
-          <div class="row"><button type="button" id="btn-hflux">Flujo uniforme</button><label for="hnflux">cuantos</label><input
-              id="hnflux" type="number" value="1" min="-32" max="32" style="width:58px"></div>
-          <div class="row"><button type="button" id="btn-mpair">Par de monopolos (3D)</button><label for="mpd">d</label><input
-              id="mpd" type="number" value="16" min="2" max="40" style="width:58px"></div>
-          <div class="row"><button type="button" id="btn-hedgehog">Erizo de 't Hooft–Polyakov (3D)</button></div>
+          <div class="slider">
+            <label for="s-hv">v</label>
+            <input id="s-hv" type="range" min="0" max="2" step="0.05" value="1">
+            <output id="o-hv"></output>
+          </div>
+          <div class="slider">
+            <label for="s-hl">λ</label>
+            <input id="s-hl" type="range" min="0" max="0.06" step="0.00005" value="0.00125">
+            <output id="o-hl"></output>
+          </div>
+          <div class="slider" id="row-hq">
+            <label for="s-hq">carga q</label>
+            <input id="s-hq" type="range" min="0" max="0.4" step="0.005" value="0.1">
+            <output id="o-hq"></output>
+          </div>
+          <div class="slider" id="row-hg" hidden>
+            <label for="s-hg">g (SU(2))</label>
+            <input id="s-hg" type="range" min="0.05" max="1" step="0.01" value="0.3">
+            <output id="o-hg"></output>
+          </div>
+          <div class="slider" id="row-hgp" hidden>
+            <label for="s-hgp">g′ (U(1)_Y)</label>
+            <input id="s-hgp" type="range" min="0" max="0.6" step="0.01" value="0.18">
+            <output id="o-hgp"></output>
+          </div>
+          <div class="row">
+            <label>
+              <input type="checkbox" id="chk-compact"> Energía magnética compacta (necesaria para flujo neto)
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-hflux">Flujo uniforme</button>
+            <label for="hnflux">cuantos</label>
+            <input id="hnflux" type="number" value="1" min="-32" max="32" class="w-58">
+          </div>
+          <div class="row">
+            <button type="button" id="btn-mpair">Par de monopolos (3D)</button>
+            <label for="mpd">d</label>
+            <input id="mpd" type="number" value="16" min="2" max="40" class="w-58">
+          </div>
+          <div class="row">
+            <button type="button" id="btn-hedgehog">Erizo de 't Hooft–Polyakov (3D)</button>
+          </div>
           <div id="ew-boson-tools" hidden>
-            <div class="slider"><label for="s-hd0">δ₀ (Higgs oscilante)</label><input id="s-hd0" type="range" min="0.05"
-                max="0.5" step="0.01" value="0.2"><output id="o-hd0"></output></div>
-            <div class="row"><button type="button" id="btn-hosc">Higgs oscilante</button><label for="hbar">ħ_ef</label><input
-                id="hbar" type="text" value="1e-8" style="width:64px"></div>
-            <div class="row"><button type="button" id="btn-emb">Campo magnético uniforme</button><label
-                for="embq">cuantos</label><input id="embq" type="number" value="1" min="1" max="8" style="width:50px">
+            <div class="slider">
+              <label for="s-hd0">δ₀ (Higgs oscilante)</label>
+              <input id="s-hd0" type="range" min="0.05" max="0.5" step="0.01" value="0.2">
+              <output id="o-hd0"></output>
+            </div>
+            <div class="row">
+              <button type="button" id="btn-hosc">Higgs oscilante</button>
+              <label for="hbar">ħ_ef</label>
+              <input id="hbar" type="text" value="1e-8" class="w-64">
+            </div>
+            <div class="row">
+              <button type="button" id="btn-emb">Campo magnético uniforme</button>
+              <label for="embq">cuantos</label>
+              <input id="embq" type="number" value="1" min="1" max="8" class="w-50">
             </div>
             <div class="hint">Producción clásica de bosones (§2.24): un Higgs homogéneo que oscila produce W y Z por
               resonancia paramétrica (la versión clásica y estimulada de H → WW y H → ZZ, solo si m_H &gt; 2M), con una
@@ -697,8 +1018,11 @@
               magnético uniforme (con la energía compacta) hace crecer el W de Ambjørn–Olesen si κB &gt; M_W².
               Ocupaciones grandes: no es la desintegración de un Higgs aislado.</div>
           </div>
-          <div class="row"><button type="button" id="btn-relax">Relajar</button><label for="relaxn">pasos</label><input id="relaxn"
-              type="number" value="3000" min="100" step="100" style="width:70px"><span class="hint">(η = 0,02)</span>
+          <div class="row">
+            <button type="button" id="btn-relax">Relajar</button>
+            <label for="relaxn">pasos</label>
+            <input id="relaxn" type="number" value="3000" min="100" step="100" class="w-70">
+            <span class="hint">(η = 0,02)</span>
           </div>
           <div class="hint">El campo de Higgs es un escalar aparte, como en el modelo estándar, con su ley de Gauss
             exacta: el fotón (o W y Z) adquiere masa, el flujo se cuantiza en vórtices (Meissner) y hay cota de
@@ -712,26 +1036,44 @@
       <details id="p-walls" hidden>
         <summary>Paredes de dominio y Yukawa (§2.13)</summary>
         <div class="body">
-          <div class="row"><label for="mass-mode">Masa</label>
+          <div class="row">
+            <label for="mass-mode">Masa</label>
             <select id="mass-mode">
               <option value="0">Fija</option>
               <option value="1">Yukawa (Higgs estático)</option>
               <option value="2">Yukawa (Higgs dinámico)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-wm">m de las paredes</label><input id="s-wm" type="range" min="0.05"
-              max="0.8" step="0.01" value="0.3"><output id="o-wm"></output></div>
-          <div class="slider"><label for="s-yy">y (Yukawa)</label><input id="s-yy" type="range" min="0.05" max="0.8"
-              step="0.01" value="0.3"><output id="o-yy"></output></div>
-          <div class="slider"><label for="s-yv">v</label><input id="s-yv" type="range" min="0.2" max="2" step="0.05"
-              value="1"><output id="o-yv"></output></div>
-          <div class="slider"><label for="s-ymh">m_H</label><input id="s-ymh" type="range" min="0.05" max="1"
-              step="0.01" value="0.3"><output id="o-ymh"></output></div>
-          <div class="row"><button type="button" id="btn-walls">Paredes de dominio</button><button type="button" id="btn-wpacket">Paquete en la
-              pared</button></div>
-          <div class="row"><button type="button" id="btn-kinks">Kinks de Higgs</button><label for="s-kv">velocidad del
-              antikink</label><input id="s-kv" type="range" min="0" max="0.6" step="0.01" value="0"
-              style="width:90px"><output id="o-kv"></output></div>
+          <div class="slider">
+            <label for="s-wm">m de las paredes</label>
+            <input id="s-wm" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
+            <output id="o-wm"></output>
+          </div>
+          <div class="slider">
+            <label for="s-yy">y (Yukawa)</label>
+            <input id="s-yy" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
+            <output id="o-yy"></output>
+          </div>
+          <div class="slider">
+            <label for="s-yv">v</label>
+            <input id="s-yv" type="range" min="0.2" max="2" step="0.05" value="1">
+            <output id="o-yv"></output>
+          </div>
+          <div class="slider">
+            <label for="s-ymh">m_H</label>
+            <input id="s-ymh" type="range" min="0.05" max="1" step="0.01" value="0.3">
+            <output id="o-ymh"></output>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-walls">Paredes de dominio</button>
+            <button type="button" id="btn-wpacket">Paquete en la pared</button>
+          </div>
+          <div class="row">
+            <button type="button" id="btn-kinks">Kinks de Higgs</button>
+            <label for="s-kv">velocidad del antikink</label>
+            <input id="s-kv" type="range" min="0" max="0.6" step="0.01" value="0" class="w-90">
+            <output id="o-kv"></output>
+          </div>
           <div class="hint">Donde la masa de Dirac cambia de signo, la pared atrapa un único modo que solo va en un
             sentido (Jackiw–Rebbi): un obstáculo no puede reflejarlo. La quiralidad opuesta vive en la otra pared, así
             que no contradice a Nielsen–Ninomiya. Con Yukawa, m = y·φ sale de un Higgs real, y su kink es una pared que
@@ -743,21 +1085,30 @@
       <details id="p-grav">
         <summary data-i18n="sum_grav">Gravedad (§2.6)</summary>
         <div class="body">
-          <div class="row"><label for="grav-mode">Modo</label>
+          <div class="row">
+            <label for="grav-mode">Modo</label>
             <select id="grav-mode">
               <option value="0">Desactivada</option>
               <option value="1">Estática (FFT)</option>
               <option value="2">Onda (local y causal)</option>
             </select>
           </div>
-          <div class="slider"><label for="s-gamma-g">γ</label><input id="s-gamma-g" type="range" min="0" max="5e-6"
-              step="1e-7" value="1e-6"><output id="o-gamma-g"></output></div>
-          <div class="slider"><label for="s-cg">c_g (velocidad)</label><input id="s-cg" type="range" min="0.1"
-              max="0.707" step="0.01" value="0.5"><output id="o-cg"></output></div>
-          <div class="row"><label><input type="checkbox" id="chk-exp"> Expansión de Einstein–de Sitter (solo
-              estática)</label>
-            <label for="amax">a máx</label><input id="amax" type="number" value="10" min="1.5" max="100" step="0.5"
-              style="width:70px">
+          <div class="slider">
+            <label for="s-gamma-g">γ</label>
+            <input id="s-gamma-g" type="range" min="0" max="5e-6" step="1e-7" value="1e-6">
+            <output id="o-gamma-g"></output>
+          </div>
+          <div class="slider">
+            <label for="s-cg">c_g (velocidad)</label>
+            <input id="s-cg" type="range" min="0.1" max="0.707" step="0.01" value="0.5">
+            <output id="o-cg"></output>
+          </div>
+          <div class="row">
+            <label>
+              <input type="checkbox" id="chk-exp"> Expansión de Einstein–de Sitter (solo estática)
+            </label>
+            <label for="amax">a máx</label>
+            <input id="amax" type="number" value="10" min="1.5" max="100" step="0.5" class="w-70">
           </div>
           <div class="hint">Un análogo <b>newtoniano escalar</b> (el sistema Newton–Schrödinger), no la relatividad
             general: la fuente es la energía (universalidad puesta a mano) y la ley de distancias la da la ley de Gauss.
@@ -795,7 +1146,8 @@
         <div class="lab-grid">
           <div class="card" id="inspector">
             <h3 data-i18n="h_insp">Solitón inspeccionado</h3>
-            <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic sobre un solitón.</div>
+            <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic sobre
+              un solitón.</div>
           </div>
           <div class="card">
             <h3><span data-i18n="h_pop">Población</span> <span class="hint" id="pop-count"></span></h3>
@@ -805,24 +1157,36 @@
                 <tbody></tbody>
               </table>
             </div>
-            <canvas class="plot" id="hist" role="img" aria-label="Histograma de masas N de la población de solitones"></canvas>
-            <div class="hint" data-i18n="hist_hint">Histograma de masas N: muestra si surgen "especies" con masas típicas. Detección:
+            <canvas class="plot" id="hist" role="img"
+              aria-label="Histograma de masas N de la población de solitones"></canvas>
+            <div class="hint" data-i18n="hist_hint">Histograma de masas N: muestra si surgen "especies" con masas
+              típicas. Detección:
               componentes conexas con E &gt; 8·⟨E⟩ y al menos 5 celdas (umbrales orientativos).</div>
           </div>
         </div>
-        <div class="hint" data-i18n="exp_intro">Los experimentos se ejecutan con α = 0 y sin tope, como en §3.3, y dejan esos valores en los
+        <div class="hint" data-i18n="exp_intro">Los experimentos se ejecutan con α = 0 y sin tope, como en §3.3, y dejan
+          esos valores en los
           controles. Cada uno muestra la predicción, la medida y el veredicto con la tolerancia de §5.</div>
         <div class="exp-toolbar" id="exp-toolbar">
-          <button type="button" class="filter-btn on" data-filter="all" data-i18n="flt_all">Todos</button>
-          <button type="button" class="filter-btn" data-filter="research" data-i18n="flt_research">Investigación: Vías A, B y C (128–139)</button>
-          <button type="button" class="filter-btn" data-filter="lorentz" data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
-          <button type="button" class="filter-btn" data-filter="gravity" data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
-          <button type="button" class="filter-btn" data-filter="qft" data-i18n="flt_qft">QFT, Gauge &amp; Tensor Networks</button>
+          <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
+            data-i18n="flt_all">Todos</button>
+          <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
+            data-i18n="flt_research">Investigación: Vías A, B y C (128–139)</button>
+          <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
+            data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
+          <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
+            data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
+          <button type="button" class="filter-btn" data-filter="qft" aria-pressed="false" data-i18n="flt_qft">QFT, Gauge
+            &amp; Tensor Networks</button>
           <button type="button" id="btn-exp-cancel" class="danger" hidden data-i18n="btn_cancel">Detener</button>
           <span class="hint" id="exp-count"></span>
-          <input type="search" id="exp-search" placeholder="Buscar por número o tema…" aria-label="Buscar experimentos por número o tema">
+          <input type="search" id="exp-search" placeholder="Buscar por número o tema…"
+            aria-label="Buscar experimentos por número o tema">
         </div>
-        <div class="hint" id="en-legacy-note" hidden>Research experiments 128–139 (Pathways A, B, and C) include English titles and descriptions below; foundational interactive experiments 1–127 remain in Spanish. See <a href="https://github.com/JoMaCaCha/qca-spacetime-lab/blob/main/RESEARCH_SUMMARY.md" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">RESEARCH_SUMMARY.md</a> for full English documentation.</div>
+        <div class="hint" id="en-legacy-note" hidden>Research experiments 128–139 (Pathways A, B, and C) include English
+          titles and descriptions below; foundational interactive experiments 1–127 remain in Spanish. See <a
+            href="https://github.com/JoMaCaCha/qca-spacetime-lab/blob/main/RESEARCH_SUMMARY.md" target="_blank"
+            rel="noopener noreferrer" class="link-accent">RESEARCH_SUMMARY.md</a> for full English documentation.</div>
         <div class="exps" id="exps"></div>
       </div>
     </details>

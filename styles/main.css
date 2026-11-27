@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0d1016;
   --panel: #151a22;
   --panel2: #1b212b;
@@ -416,10 +417,25 @@ td {
 th {
   color: var(--muted);
   font-family: inherit;
-  cursor: pointer;
   position: sticky;
   top: 0;
   background: var(--panel2);
+}
+
+th button.sort-btn {
+  background: none;
+  border: none;
+  border-radius: 0;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  width: 100%;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+th button.sort-btn:hover {
+  color: var(--text);
 }
 
 td:first-child,
@@ -468,24 +484,39 @@ th:first-child {
   color: var(--muted);
 }
 
-.progress {
+progress.progress {
+  display: block;
+  width: 100%;
   height: 4px;
-  background: var(--line);
-  border-radius: 2px;
-  overflow: hidden;
   margin: 4px 0;
+  border: none;
+  border-radius: 2px;
+  background: var(--line);
+  color: var(--accent);
+  overflow: hidden;
+  appearance: none;
+  -webkit-appearance: none;
 }
 
-.progress>div {
-  height: 100%;
-  width: 0%;
+progress.progress::-webkit-progress-bar {
+  background: var(--line);
+  border-radius: 2px;
+}
+
+progress.progress::-webkit-progress-value {
   background: var(--accent);
-  transition: width .1s;
+  border-radius: 2px;
+  transition: width 0.1s;
+}
+
+progress.progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 2px;
 }
 
 .exps {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
   gap: 10px;
 }
 
@@ -520,4 +551,140 @@ canvas.plot {
 
 .kv div:nth-child(even) {
   font-family: var(--mono);
+}
+
+/* Layout & input width utilities (replaces inline styles for strict CSP) */
+.row-nowrap {
+  flex-wrap: nowrap;
+}
+
+.lbl-w {
+  min-width: 64px;
+}
+
+.flex-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.mt-4 {
+  margin-top: 4px;
+}
+
+.link-accent {
+  color: var(--accent);
+}
+
+.w-44 {
+  width: 44px;
+}
+
+.w-48 {
+  width: 48px;
+}
+
+.w-50 {
+  width: 50px;
+}
+
+.w-56 {
+  width: 56px;
+}
+
+.w-58 {
+  width: 58px;
+}
+
+.w-60 {
+  width: 60px;
+}
+
+.w-64 {
+  width: 64px;
+}
+
+.w-70 {
+  width: 70px;
+}
+
+.w-90 {
+  width: 90px;
+}
+
+.w-100 {
+  width: 100px;
+}
+
+.w-110 {
+  width: 110px;
+}
+
+/* Canvas container aspect-ratio classes (replaces inline style.aspectRatio) */
+#canvas-wrap.ar-1-1 {
+  aspect-ratio: 1 / 1;
+}
+
+#canvas-wrap.ar-7-4 {
+  aspect-ratio: 7 / 4;
+}
+
+#canvas-wrap.ar-1-2 {
+  aspect-ratio: 1 / 2;
+}
+
+#canvas-wrap.ar-2-1 {
+  aspect-ratio: 2 / 1;
+}
+
+#canvas-wrap.ar-4-1 {
+  aspect-ratio: 4 / 1;
+}
+
+#canvas-wrap.ar-8-1 {
+  aspect-ratio: 8 / 1;
+}
+
+#canvas-wrap.ar-16-1 {
+  aspect-ratio: 16 / 1;
+}
+
+#canvas-wrap.ar-strip {
+  aspect-ratio: 16 / 1;
+}
+
+/* Boot error screen */
+.boot-err {
+  padding: 24px;
+  max-width: 760px;
+  margin: 0 auto;
+  color: #e6edf3;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+
+.boot-err-en {
+  color: var(--muted);
+}
+
+.boot-err-pre {
+  color: var(--bad);
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--panel);
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }

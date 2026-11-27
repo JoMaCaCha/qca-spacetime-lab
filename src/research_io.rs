@@ -2,12 +2,12 @@
 //! - Estadística rigurosa de series temporales de Monte Carlo: tiempo de autocorrelación integrado
 //!   (ventana automática de Madras–Sokal), *block bootstrap* móvil, susceptibilidad / calor específico
 //!   y cumulante de Binder.
-//! - Exportación reproducible (solo destino nativo) a CSV y JSON en `datos_investigacion/` con
-//!   metadatos de versión, parámetros y semilla exacta, más soporte de *checkpoints* reanudables.
+//! - Exportación reproducible y atómica (solo destino nativo) a CSV y JSON en `datos_investigacion/`
+//!   con protección contra *path traversal*, enlaces simbólicos y nombres reservados de Windows.
 
 use crate::rng::SplitMix64;
 
-/// Media y error estándar ingenuo (sin corregir autocorrelación).
+/// Media y desviación estándar muestral (con denominador `n - 1`).
 pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     if xs.is_empty() {
         return (0.0, 0.0);
@@ -19,7 +19,7 @@ pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
 }
 
 /// Tiempo de autocorrelación integrado τ_int = ½ + Σ_{t=1}^W ρ(t) mediante ventana automática
-/// de Madras–Sokal (corta cuando t ≥ 6·τ_int o ρ(t) ≤ 0).
+/// de Madras–Sokal (corta cuando t ≥ 6·τ_int o ρ(t) ≤ 0, hasta `n / 3`).
 pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     let n = xs.len();
     if n < 8 {
@@ -27,10 +27,10 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     }
     let mu = xs.iter().sum::<f64>() / n as f64;
     let c0: f64 = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n as f64;
-    if c0 <= 1e-30 {
+    if !c0.is_finite() || c0 <= 1e-30 {
         return 0.5;
     }
-    let max_lag = (n / 3).min(200);
+    let max_lag = n / 3;
     let mut tau = 0.5;
     for lag in 1..=max_lag {
         let mut num = 0.0;
@@ -39,7 +39,7 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
             num += (xs[i] - mu) * (xs[i + lag] - mu);
         }
         let rho = (num / cnt as f64) / c0;
-        if rho <= 0.0 {
+        if !rho.is_finite() || rho <= 0.0 {
             break;
         }
         tau += rho;
@@ -58,6 +58,10 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
         return (m, s / (n.max(1) as f64).sqrt());
     }
     let mu = xs.iter().sum::<f64>() / n as f64;
+    if n_boot < 2 {
+        let (_, s) = mean_and_std(xs);
+        return (mu, s / (n as f64).sqrt());
+    }
     let b = block_len.clamp(1, (n / 2).max(1));
     let n_blocks = n.div_ceil(b);
     let max_start = n - b + 1;
@@ -116,9 +120,9 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     let mut syy = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
+    for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
+        let dx = x - mx;
+        let dy = y - my;
         sxx += dx * dx;
         sxy += dx * dy;
         syy += dy * dy;
@@ -135,22 +139,103 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     (a, b, r2.clamp(0.0, 1.0))
 }
 
+/// Formatea un `f64` en punto fijo para JSON válido según RFC 8259 (`null` si no es finito).
+pub fn format_json_f64(v: f64, decimals: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.decimals$}")
+    } else {
+        "null".to_string()
+    }
+}
+
+/// Formatea un `f64` en notación científica para JSON válido según RFC 8259 (`null` si no es finito).
+pub fn format_json_exp(v: f64, decimals: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.decimals$e}")
+    } else {
+        "null".to_string()
+    }
+}
+
+/// Escapa una cadena como literal JSON seguro según RFC 8259.
+pub fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_if_symlink(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink in research path '{}'", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Resuelve y valida una ruta relativa estrictamente contenida en `datos_investigacion/`
-/// (rechaza rutas absolutas, prefijos de unidad y componentes `..`).
+/// (rechaza rutas absolutas, `..`, `"."` sin nombre de archivo, enlaces simbólicos y nombres reservados de Windows).
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
     use std::path::{Component, Path, PathBuf};
     let rel = Path::new(rel_path);
-    if rel_path.is_empty() || rel.is_absolute() {
+    if rel_path.is_empty() || rel_path.contains('\0') || rel.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "research path must be a non-empty relative path",
         ));
     }
-    let mut clean = PathBuf::from("datos_investigacion");
+    let base = PathBuf::from("datos_investigacion");
+    reject_if_symlink(&base)?;
+    let mut clean = base.clone();
+    let mut normal_count = 0usize;
     for comp in rel.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 research path component")
+                })?;
+                if s.is_empty() || s.ends_with(' ') || s.ends_with('.') || is_windows_reserved_name(s) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsafe research filename segment '{s}'"),
+                    ));
+                }
+                clean.push(seg);
+                reject_if_symlink(&clean)?;
+                normal_count += 1;
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(std::io::Error::new(
@@ -160,36 +245,122 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
             }
         }
     }
+    if normal_count == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("research path '{rel_path}' must target a file inside datos_investigacion/"),
+        ));
+    }
     Ok(clean)
 }
 
-/// Exportación reproducible y atómica de tablas CSV y resumen JSON en `datos_investigacion/` (solo nativo).
+#[cfg(not(target_arch = "wasm32"))]
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Exportación reproducible, duradera (`sync_all`) y atómica en `datos_investigacion/` (solo nativo).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
     let p = safe_research_path(rel_path)?;
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = p.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "research path missing parent directory")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let canon_base = std::fs::canonicalize("datos_investigacion")?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(&canon_base) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolved research directory escapes datos_investigacion/",
+        ));
     }
-    let tmp = p.with_extension(format!(
-        "{}.tmp.{}",
-        p.extension().and_then(|e| e.to_str()).unwrap_or("dat"),
-        std::process::id()
-    ));
-    std::fs::write(&tmp, content)?;
-    if let Err(err) = std::fs::rename(&tmp, &p) {
-        // En Windows, rename sobre archivo existente puede fallar; fallback seguro:
-        let _ = std::fs::remove_file(&p);
-        if let Err(err2) = std::fs::rename(&tmp, &p) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(if err2.kind() == std::io::ErrorKind::NotFound { err } else { err2 });
+    reject_if_symlink(&p)?;
+    let fname = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid research file name"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, &p) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                }
+            }
         }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 /// Lectura de archivo o checkpoint en `datos_investigacion/` (solo nativo).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_research_file(rel_path: &str) -> Option<String> {
     let p = safe_research_path(rel_path).ok()?;
-    std::fs::read_to_string(p).ok()
+    let canon_base = std::fs::canonicalize("datos_investigacion").ok()?;
+    let canon_p = std::fs::canonicalize(&p).ok()?;
+    if !canon_p.starts_with(&canon_base) {
+        return None;
+    }
+    std::fs::read_to_string(canon_p).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_path_rejects_traversal_curdir_and_reserved() {
+        assert!(safe_research_path("").is_err());
+        assert!(safe_research_path(".").is_err());
+        assert!(safe_research_path("./.").is_err());
+        assert!(safe_research_path("../Cargo.toml").is_err());
+        assert!(safe_research_path("sub/../../Cargo.toml").is_err());
+        assert!(safe_research_path("/etc/passwd").is_err());
+        assert!(safe_research_path("CON").is_err());
+        assert!(safe_research_path("sub/nul.json").is_err());
+        assert!(safe_research_path("sub/ok_file.csv").is_ok());
+    }
+
+    #[test]
+    fn json_format_handles_non_finite_and_escapes() {
+        assert_eq!(format_json_f64(f64::NAN, 4), "null");
+        assert_eq!(format_json_f64(f64::INFINITY, 4), "null");
+        assert_eq!(format_json_exp(f64::NEG_INFINITY, 3), "null");
+        assert_eq!(format_json_f64(1.25, 2), "1.25");
+        assert_eq!(escape_json_str("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn autocorr_not_capped_at_200_and_stats_consistent() {
+        // Proceso AR(1) con phi = 0.992 -> tau_int teorico = 0.5 + phi / (1 - phi) ~= 124.5 (ventana 6*tau ~= 747 > 200)
+        let mut rng = SplitMix64::new(42);
+        let phi = 0.992f64;
+        let mut xs = Vec::with_capacity(6000);
+        let mut x = 0.0;
+        for _ in 0..6000 {
+            x = phi * x + rng.gauss();
+            xs.push(x);
+        }
+        let tau = integrated_autocorr_time(&xs);
+        assert!(tau > 60.0 && tau < 220.0, "tau_int inesperado: {tau}");
+
+        let (mu, err) = block_bootstrap_mean_err(&xs, 50, 100, 7);
+        assert!(mu.is_finite() && err > 0.0);
+
+        let (a, b, r2) = lin_fit_r2(&[0.0, 1.0, 2.0, 3.0], &[1.0, 3.0, 5.0, 7.0]);
+        assert!((a - 1.0).abs() < 1e-12 && (b - 2.0).abs() < 1e-12 && (r2 - 1.0).abs() < 1e-12);
+    }
 }

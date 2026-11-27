@@ -14,9 +14,8 @@ use crate::QuantumSpacetimeUniverse;
 #[test]
 fn t189_via_a_chiral_kaplan_sen_n4() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_a_chiral_kaplan_sen_n4(14, 0.55);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_a_chiral_kaplan_sen_n4(14, 0.55);
+    let out = u.open_quantum_out_slice().to_vec();
     let names = ["SC Kaplan–Sen (estándar)", "Iso-SC+FCC Kaplan–Sen", "Symanzik-4 Kaplan–Sen (n=4)"];
     println!("t189 Vía A — Extensión quiral 4+1D (losa abierta L_s = 14, m = 0,55):");
     for (i, nm) in names.iter().enumerate() {
@@ -45,9 +44,8 @@ fn t189_via_a_chiral_kaplan_sen_n4() {
 #[test]
 fn t190_via_b_adaptive_20rep_fss() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_b_adaptive_fss(380);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_b_adaptive_fss(380);
+    let out = u.open_quantum_out_slice().to_vec();
     let n_fits = out[0] as usize;
     let n_runs = out[1] as usize;
     println!("t190 Vía B — FSS adaptativo (20 réplicas Katzgraber–Trebst, N ∈ {{16, 22, 28}}):");
@@ -82,9 +80,8 @@ fn t190_via_b_adaptive_20rep_fss() {
 #[test]
 fn t191_via_c_continuum_cft_and_coulomb3d() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let p = u.via_c_continuum_and_scaling(false, 44);
-    let len = u.open_quantum_out_len() as usize;
-    let out = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+    let _ = u.via_c_continuum_and_scaling(false, 44);
+    let out = u.open_quantum_out_slice().to_vec();
     let v_geom = out[0];
     let n_sz = out[13] as usize;
     println!(
