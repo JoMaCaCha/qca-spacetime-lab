@@ -10,8 +10,16 @@
 //!    y cuárticos, desfase y baño térmico; verifica el teorema de Hudson ($\mathcal{N}_W = 0$ para
 //!    estados puros gaussianos, régimen de TWA), el crecimiento de $\mathcal{N}_W > 0$ con no
 //!    gaussianidad y la supresión exponencial de la coherencia por decoherencia térmica.
+//! 3. **Diagnósticos de *Reverse Physics* (Carcassi, Landini, Thrien y Aidala, 2026):**
+//!    - Límite clásico de alta entropía (*Physica Scripta*, arXiv:2411.00972): entropía exacta de
+//!      von Neumann $S_{\text{vN}}(\rho)$, supresión de $\mathcal{N}_W(S_{\text{vN}}) \to 0$ y
+//!      convergencia de la entropía clásica de espacio de fases $S_{\text{Wig}} \to S_{\text{vN}}$.
+//!    - Patología topológica de la norma $L^2$ de Hilbert frente a observables no acotados
+//!      ($\Delta\langle H\rangle$, distancia de Wasserstein $W_1^{(q)}$ y norma de grafo $H^1$).
+//!    - Medida proyectiva no selectiva (regla de Lüders con degeneración) como equilibración de
+//!      Lindblad frente al control unitario reversible de entropía constante.
 
-use crate::linalg::{expm_c64, jacobi_symmetric};
+use crate::linalg::{expm_c64, hermitian_eigvals, jacobi_symmetric};
 use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -457,9 +465,50 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
     out
 }
 
+/// Entropía exacta de von Neumann S_vN(ρ) = −Tr(ρ ln ρ) en nats de una matriz densidad
+/// hermítica `n × n` (fila mayor), diagonalizada con `hermitian_eigvals`.
+pub(crate) fn von_neumann_entropy_hermitian(rho: &[C], n: usize) -> f64 {
+    let Some(n2) = n.checked_mul(n) else {
+        return f64::NAN;
+    };
+    if n == 0 || rho.len() < n2 {
+        return f64::NAN;
+    }
+    let mut sym = vec![cx(0.0, 0.0); n2];
+    for i in 0..n {
+        let diag = rho[i * n + i].re;
+        if !diag.is_finite() {
+            return f64::NAN;
+        }
+        sym[i * n + i] = cx(diag, 0.0);
+        for j in (i + 1)..n {
+            let avg = (rho[i * n + j] + rho[j * n + i].conj()) * 0.5;
+            if !(avg.re.is_finite() && avg.im.is_finite()) {
+                return f64::NAN;
+            }
+            sym[i * n + j] = avg;
+            sym[j * n + i] = avg.conj();
+        }
+    }
+    let evals = hermitian_eigvals(sym, n);
+    if evals.len() != n || !evals.iter().all(|v| v.is_finite()) {
+        return f64::NAN;
+    }
+    let mut s = 0.0f64;
+    for &lam in &evals {
+        if lam > 1e-15 {
+            s -= lam * lam.ln();
+        }
+    }
+    s.max(0.0)
+}
+
 /// Evalúa la función de Wigner exacta W(q, p) de una matriz densidad ρ en base de Fock (n × n)
 /// mediante la recurrencia escalada sin desbordamiento de polinomios de Laguerre asociados.
-fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f64>, f64, f64, f64) {
+/// Devuelve `(grid, w_neg, w_min, int_w, s_wig_pos)` donde `s_wig_pos = −∬_{W>0} W ln(2π W) dq dp`
+/// coincide con la entropía diferencial clásica de espacio de fases (en celdas de Planck 2πħ)
+/// cuando W(q, p) ≥ 0.
+fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f64>, f64, f64, f64, f64) {
     let grid_n = grid_n.max(2);
     let mut log_fact = vec![0.0f64; n_fock + 1];
     for k in 1..=n_fock {
@@ -470,6 +519,8 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
     let mut w_min = f64::INFINITY;
     let mut int_w = 0.0;
     let mut int_abs = 0.0;
+    let mut s_wig_pos = 0.0;
+    let two_pi = 2.0 * PI;
     let mut cos_k = vec![0.0f64; n_fock];
     let mut sin_k = vec![0.0f64; n_fock];
 
@@ -541,10 +592,13 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
             let wt = wx * wy * dq * dq;
             int_w += wt * w_val;
             int_abs += wt * w_val.abs();
+            if w_val > 1e-15 {
+                s_wig_pos -= wt * w_val * (two_pi * w_val).ln();
+            }
         }
     }
     let neg = (int_abs - 1.0).max(0.0);
-    (grid, neg, w_min, int_w)
+    (grid, neg, w_min, int_w, s_wig_pos)
 }
 
 /// Evolución Lindblad en base de Fock (N_F = 24) con compresión ξ, no linealidad g₃ q³ + g₄ q⁴,
@@ -823,10 +877,489 @@ pub fn run_wigner_open_oscillator(
     let var_p = (expect_real(&p2) - mean_p * mean_p).max(0.0);
     let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
     let mean_n = expect_real(&n_op);
-    let (grid, w_neg, w_min, w_norm) = eval_wigner_grid(&rho, nf, grid_n, lim);
-    // [0] w_neg, [1] w_min, [2] purity, [3] var_q, [4] var_p, [5] w_norm, [6] trace_err, [7] edge_prob, [8] mean_n
-    let summary = vec![w_neg, w_min, purity, var_q, var_p, w_norm, (tr - 1.0).abs(), edge_prob, mean_n];
+    let (grid, w_neg, w_min, w_norm, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
+    let s_vn = von_neumann_entropy_hermitian(&rho, nf);
+    // [0] w_neg, [1] w_min, [2] purity, [3] var_q, [4] var_p, [5] w_norm,
+    // [6] trace_err, [7] edge_prob, [8] mean_n, [9] s_vn, [10] s_wig_pos
+    let summary = vec![w_neg, w_min, purity, var_q, var_p, w_norm, (tr - 1.0).abs(), edge_prob, mean_n, s_vn, s_wig_pos];
     (summary, grid)
+}
+
+/// Diagnóstico 1 de Reverse Physics (Carcassi, Landini y Aidala, Physica Scripta / arXiv:2411.00972):
+/// evalúa el límite clásico de alta entropía en 1 modo evolucionando un gato de Schrödinger
+/// (|α₀⟩ + |−α₀⟩)/√N en base de Fock (N_F = 28) acoplado a un baño térmico de Lindblad
+/// (γ_th, n_th) a lo largo de t ∈ {0, 0.10, 0.25, 0.50, 1.0, 2.0, 4.0}.
+/// Compara además contra el vacío puro |0⟩ (donde S_vN = 0 pero S_Wig − S_vN = 1 − ln 2 ≈ 0,3069).
+///
+/// Devuelve cabecera de 9 valores:
+/// `[vac_ent_gap, init_neg, final_neg, init_svn, final_svn, final_ent_gap, final_dqdp, max_trace_err, n_pts]`
+/// seguida de `n_pts` bloques de 9 valores:
+/// `[t, s_vn, s_wig_pos, ent_gap, w_neg, purity, dq_dp, mean_n, edge_prob]`.
+pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: f64) -> Vec<f64> {
+    let alpha0 = clamp_finite(alpha0, 0.5, 2.4, 1.6);
+    let gamma_th = clamp_finite(gamma_th, 0.05, 5.0, 0.5);
+    let n_th = clamp_finite(n_th, 0.2, 4.0, 2.0);
+
+    let nf = 28usize;
+    let nf2 = nf * nf;
+    let grid_n = 60usize;
+    let lim = 6.2f64;
+
+    let inv_s2 = 1.0 / 2.0f64.sqrt();
+    let mut a_op = vec![cx(0.0, 0.0); nf2];
+    for n in 0..(nf - 1) {
+        a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
+    }
+    let adag_op = mat_dag(&a_op, nf);
+    let mut q_op = vec![cx(0.0, 0.0); nf2];
+    let mut p_op = vec![cx(0.0, 0.0); nf2];
+    for (((q, p), &a), &ad) in q_op.iter_mut().zip(&mut p_op).zip(&a_op).zip(&adag_op) {
+        *q = (a + ad) * inv_s2;
+        *p = cx(0.0, inv_s2) * (ad - a);
+    }
+    let q2 = mat_mul(&q_op, &q_op, nf);
+    let p2 = mat_mul(&p_op, &p_op, nf);
+    let n_op = mat_mul(&adag_op, &a_op, nf);
+    let a_adag = mat_mul(&a_op, &adag_op, nf);
+
+    // Control de vacío puro |0⟩: S_vN = 0, S_Wig = 1 − ln 2 ≈ 0,3069
+    let mut rho_vac = vec![cx(0.0, 0.0); nf2];
+    rho_vac[0] = cx(1.0, 0.0);
+    let (_, _, _, _, s_wig_vac) = eval_wigner_grid(&rho_vac, nf, grid_n, lim);
+    let s_vn_vac = von_neumann_entropy_hermitian(&rho_vac, nf);
+    let vac_ent_gap = (s_wig_vac - s_vn_vac).abs();
+
+    // Estado inicial: gato par (|α₀⟩ + |−α₀⟩)/√N
+    let mut psi0 = vec![cx(0.0, 0.0); nf];
+    let mut coef = (-0.5 * alpha0 * alpha0).exp();
+    psi0[0] = cx(2.0 * coef, 0.0);
+    for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
+        coef *= alpha0 / (n as f64).sqrt();
+        if n.is_multiple_of(2) {
+            *slot = cx(2.0 * coef, 0.0);
+        }
+    }
+    let nrm: f64 = psi0.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+    for z in psi0.iter_mut() {
+        *z /= nrm;
+    }
+    let mut rho = vec![cx(0.0, 0.0); nf2];
+    for i in 0..nf {
+        for j in 0..nf {
+            rho[i * nf + j] = psi0[i] * psi0[j].conj();
+        }
+    }
+
+    let times = [0.0f64, 0.10, 0.25, 0.50, 1.0, 2.0, 4.0];
+    let l_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf)
+        + 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
+    let dt_base = if l_norm > 0.0 && l_norm.is_finite() {
+        (0.8 / l_norm).min(0.025)
+    } else {
+        0.01
+    };
+
+    let mut sc = LindbladScratch::new(nf);
+    let mut k1 = vec![cx(0.0, 0.0); nf2];
+    let mut k2 = vec![cx(0.0, 0.0); nf2];
+    let mut k3 = vec![cx(0.0, 0.0); nf2];
+    let mut k4 = vec![cx(0.0, 0.0); nf2];
+    let mut tmp = vec![cx(0.0, 0.0); nf2];
+
+    let mut rhs_into = |r: &[C], dr: &mut [C]| {
+        dr.fill(cx(0.0, 0.0));
+        add_lindblad_term(r, &a_op, &adag_op, &n_op, gamma_th * (n_th + 1.0), nf, dr, &mut sc);
+        add_lindblad_term(r, &adag_op, &a_op, &a_adag, gamma_th * n_th, nf, dr, &mut sc);
+    };
+
+    let mut records: Vec<[f64; 9]> = Vec::with_capacity(times.len());
+    let mut max_trace_err = 0.0f64;
+    let mut t_cur = 0.0f64;
+
+    for &t_target in &times {
+        let dt_seg = (t_target - t_cur).max(0.0);
+        if dt_seg > 0.0 {
+            let n_sub = ((dt_seg / dt_base).ceil() as usize).clamp(1, 20_000);
+            let h = dt_seg / n_sub as f64;
+            let h6 = h / 6.0;
+            for _ in 0..n_sub {
+                rhs_into(&rho, &mut k1);
+                for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
+                    *t = r + k1v * (0.5 * h);
+                }
+                rhs_into(&tmp, &mut k2);
+                for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
+                    *t = r + k2v * (0.5 * h);
+                }
+                rhs_into(&tmp, &mut k3);
+                for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
+                    *t = r + k3v * h;
+                }
+                rhs_into(&tmp, &mut k4);
+                for ((((r, &k1v), &k2v), &k3v), &k4v) in rho.iter_mut().zip(&k1).zip(&k2).zip(&k3).zip(&k4) {
+                    *r += (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+                }
+                for i in 0..nf {
+                    rho[i * nf + i].im = 0.0;
+                    for j in (i + 1)..nf {
+                        let avg = (rho[i * nf + j] + rho[j * nf + i].conj()) * 0.5;
+                        rho[i * nf + j] = avg;
+                        rho[j * nf + i] = avg.conj();
+                    }
+                }
+            }
+            t_cur = t_target;
+        }
+
+        let expect_real = |op: &[C]| -> f64 {
+            let mut s = 0.0;
+            for i in 0..nf {
+                for j in 0..nf {
+                    s += (op[i * nf + j] * rho[j * nf + i]).re;
+                }
+            }
+            s
+        };
+        let tr: f64 = (0..nf).map(|i| rho[i * nf + i].re).sum();
+        max_trace_err = max_trace_err.max((tr - 1.0).abs());
+        let purity: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
+        let mean_q = expect_real(&q_op);
+        let mean_p = expect_real(&p_op);
+        let var_q = (expect_real(&q2) - mean_q * mean_q).max(0.0);
+        let var_p = (expect_real(&p2) - mean_p * mean_p).max(0.0);
+        let dq_dp = (var_q * var_p).sqrt();
+        let mean_n = expect_real(&n_op);
+        let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
+        let s_vn = von_neumann_entropy_hermitian(&rho, nf);
+        let (_, w_neg, _, _, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
+        let ent_gap = (s_wig_pos - s_vn).abs();
+        records.push([t_cur, s_vn, s_wig_pos, ent_gap, w_neg, purity, dq_dp, mean_n, edge_prob]);
+    }
+
+    let first = records[0];
+    let last = *records.last().unwrap_or(&first);
+    let mut out = Vec::with_capacity(9 + 9 * records.len());
+    out.extend_from_slice(&[
+        vac_ent_gap,
+        first[4],
+        last[4],
+        first[1],
+        last[1],
+        last[3],
+        last[6],
+        max_trace_err,
+        records.len() as f64,
+    ]);
+    for rec in &records {
+        out.extend_from_slice(rec);
+    }
+    out
+}
+
+/// Diagnóstico 2 de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
+/// demuestra la patología topológica de la norma L² estándar del espacio de Hilbert frente a
+/// observables físicos no acotados sobre el oscilador armónico 1D (ħ = ω = m = 1).
+///
+/// Para |ψ_{ε,n}⟩ = √(1 − ε)|0⟩ + √ε|n⟩ (n ∈ {4, 16, 64, 256}), evalúa dos secuencias:
+/// - Secuencia A (ε = 0,005 fija): fidelidad F = 0,995 y d_L2 = 0,0707 constantes, mientras
+///   Δ⟨H⟩ = ε·n y la distancia de Wasserstein W_1^(q) de la densidad |ψ(q)|² crecen con n.
+/// - Secuencia B (ε_n = 0,2/√n → 0): d_L2 → 0 (convergencia en norma L² de Hilbert!), pero
+///   Δ⟨H⟩ = 0,2√n diverge, W_1^(q) no se anula y la norma de grafo H¹ ponderada por energía
+///   d_{H1} = √(‖δψ‖² + ⟨δψ|H|δψ⟩) detecta la divergencia física.
+///
+/// Devuelve `[n_a, n_b, max_quad_err]` seguido de 8 bloques de 7 valores:
+/// `[n, eps, d_l2, fidelity, delta_h, w1_q, d_h1]`.
+pub fn run_reverse_physics_hilbert_topology() -> Vec<f64> {
+    let ns = [4usize, 16, 64, 256];
+    let max_n = 256usize;
+    let n_q = 3000usize;
+    let q_lim = 30.0f64;
+    let dq = 2.0 * q_lim / n_q as f64;
+    let pi_m14 = PI.powf(-0.25);
+
+    // Evaluamos φ_0(q) y φ_n(q) para n ∈ {4, 16, 64, 256} mediante la recurrencia ortonormal
+    // estable de Hermite–Gauss (sin desbordamiento ni bajo flujo).
+    let mut phi0 = vec![0.0f64; n_q];
+    let mut phi_ns = vec![vec![0.0f64; n_q]; ns.len()];
+    for i in 0..n_q {
+        let q = -q_lim + (i as f64 + 0.5) * dq;
+        let p0 = pi_m14 * (-0.5 * q * q).exp();
+        phi0[i] = p0;
+        let mut prev2 = p0;
+        let mut prev1 = 2.0f64.sqrt() * q * p0;
+        for k in 1..max_n {
+            let kf = k as f64;
+            let next = ((2.0 / (kf + 1.0)).sqrt() * q * prev1) - (kf / (kf + 1.0)).sqrt() * prev2;
+            prev2 = prev1;
+            prev1 = next;
+            let n_cur = k + 1;
+            for (slot, &target_n) in ns.iter().enumerate() {
+                if n_cur == target_n {
+                    phi_ns[slot][i] = next;
+                }
+            }
+        }
+    }
+
+    // CDF del estado fundamental P_0(q) = |φ_0(q)|²
+    let mut cdf0 = vec![0.0f64; n_q];
+    let mut acc0 = 0.0;
+    for i in 0..n_q {
+        acc0 += phi0[i] * phi0[i] * dq;
+        cdf0[i] = acc0;
+    }
+
+    let mut max_quad_err = 0.0f64;
+    let mut eval_state = |slot: usize, eps: f64| -> [f64; 7] {
+        let n = ns[slot] as f64;
+        let a = (1.0 - eps).sqrt();
+        let b = eps.sqrt();
+        let d_l2 = (2.0 * (1.0 - a)).max(0.0).sqrt();
+        let fidelity = 1.0 - eps;
+        let delta_h = eps * n; // exacto: ⟨H⟩ − E_0 = ε·n (también W_1 en espectro de H)
+        // Norma de grafo H¹: ‖δψ‖² + ⟨δψ|H|δψ⟩ con δψ = (a − 1)|0⟩ + b|n⟩
+        let d0 = a - 1.0;
+        let d_h1 = (d0 * d0 * (1.0 + 0.5) + eps * (1.0 + n + 0.5)).sqrt();
+
+        // Integración numérica de la densidad espacial |ψ(q)|²: W_1^(q) y comprobación de Δ⟨q²⟩ = ε·n
+        let mut acc = 0.0;
+        let mut w1_q = 0.0;
+        let mut q2_mean = 0.0;
+        let pn = &phi_ns[slot];
+        for i in 0..n_q {
+            let q = -q_lim + (i as f64 + 0.5) * dq;
+            let psi = a * phi0[i] + b * pn[i];
+            let prob = psi * psi;
+            acc += prob * dq;
+            w1_q += (acc - cdf0[i]).abs() * dq;
+            q2_mean += q * q * prob * dq;
+        }
+        let dq2_err = ((q2_mean - 0.5) - eps * n).abs();
+        max_quad_err = max_quad_err.max(dq2_err);
+        [n, eps, d_l2, fidelity, delta_h, w1_q, d_h1]
+    };
+
+    let mut out = vec![ns.len() as f64, ns.len() as f64, 0.0];
+    // Secuencia A: ε fija = 0,005
+    for slot in 0..ns.len() {
+        out.extend_from_slice(&eval_state(slot, 0.005));
+    }
+    // Secuencia B: ε_n = 0,2 / √n → 0
+    for (slot, &n) in ns.iter().enumerate() {
+        let eps = 0.2 / (n as f64).sqrt();
+        out.extend_from_slice(&eval_state(slot, eps));
+    }
+    out[2] = max_quad_err;
+    out
+}
+
+/// Diagnóstico 3 de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
+/// verifica numéricamente que una medida proyectiva no selectiva (regla de Lüders general con
+/// subespacios degenerados) equivale a un proceso de equilibración de Lindblad con disipador
+/// hermítico L = √γ·Â, frente al control unitario reversible (γ = 0, H ≠ 0) que conserva S_vN = 0.
+///
+/// Sistema de M = 6 niveles con observable degenerado Â = U·diag(−1, −1, 0, 0, +1, +1)·Uᵀ en base
+/// rotada no diagonal:
+/// - Las coherencias entre subespacios distintos decaen exponencialmente hasta 0.
+/// - Las coherencias internas dentro de cada bloque degenerado se conservan (Lüders exacto).
+/// - Las probabilidades de Born p_k = Tr(P_k ρ) son invariantes exactos.
+/// - S_vN(ρ(t)) crece de forma monótona de 0 a H_Born = −Σ_k p_k ln p_k.
+///
+/// Devuelve cabecera de 10 valores:
+/// `[dist_luders_final, deg_coherence_err, born_prob_err, s_vn_init, s_vn_final, h_born_exact,
+/// s_monotone_violation, max_trace_err, s_unitary_max, n_pts]`
+/// seguida de `n_pts` cuaternas `[t, s_vn, dist_luders, purity]`.
+pub fn run_reverse_physics_lindblad_measurement(gamma: f64, t_max: f64) -> Vec<f64> {
+    let gamma = clamp_finite(gamma, 0.1, 20.0, 2.5);
+    let t_max = clamp_finite(t_max, 0.5, 40.0, 12.0);
+    let m = 6usize;
+    let m2 = m * m;
+
+    // Matriz ortogonal 6×6 no trivial U mediante producto de rotaciones de Givens
+    let mut u = vec![0.0f64; m2];
+    for i in 0..m {
+        u[i * m + i] = 1.0;
+    }
+    let givens = [
+        (0usize, 1usize, 0.53f64),
+        (2, 3, -0.71),
+        (4, 5, 0.42),
+        (1, 2, 0.88),
+        (3, 4, -0.64),
+        (0, 5, 0.37),
+        (1, 4, -0.49),
+    ];
+    for &(p, q, th) in &givens {
+        let (c, s) = (th.cos(), th.sin());
+        for row in 0..m {
+            let up = u[row * m + p];
+            let uq = u[row * m + q];
+            u[row * m + p] = c * up - s * uq;
+            u[row * m + q] = s * up + c * uq;
+        }
+    }
+
+    let eig_a = [-1.0f64, -1.0, 0.0, 0.0, 1.0, 1.0];
+    let mut a_op = vec![cx(0.0, 0.0); m2];
+    let mut projs = vec![vec![cx(0.0, 0.0); m2]; 3];
+    for i in 0..m {
+        for j in 0..m {
+            let mut sum_a = 0.0;
+            for k in 0..m {
+                let prod = u[i * m + k] * u[j * m + k];
+                sum_a += eig_a[k] * prod;
+                projs[k / 2][i * m + j] += cx(prod, 0.0);
+            }
+            a_op[i * m + j] = cx(sum_a, 0.0);
+        }
+    }
+    let a2_op = mat_mul(&a_op, &a_op, m);
+
+    // Estado puro inicial |ψ₀⟩ con fases complejas y coherencias en todos los bloques
+    let raw_psi = [
+        cx(0.42, 0.19),
+        cx(-0.27, 0.36),
+        cx(0.51, -0.14),
+        cx(0.22, 0.31),
+        cx(-0.18, -0.25),
+        cx(0.24, 0.12),
+    ];
+    let nrm = raw_psi.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    let psi0: Vec<C> = raw_psi.iter().map(|&z| z / nrm).collect();
+
+    let mut rho0 = vec![cx(0.0, 0.0); m2];
+    for i in 0..m {
+        for j in 0..m {
+            rho0[i * m + j] = psi0[i] * psi0[j].conj();
+        }
+    }
+
+    // Estado objetivo exacto de Lüders: ρ_Lüders = Σ_k P_k ρ(0) P_k y entropía de Born
+    let mut rho_luders = vec![cx(0.0, 0.0); m2];
+    let mut born_p = [0.0f64; 3];
+    for k in 0..3 {
+        let block = mat_mul(&mat_mul(&projs[k], &rho0, m), &projs[k], m);
+        let pk: f64 = (0..m).map(|i| block[i * m + i].re).sum();
+        born_p[k] = pk;
+        for (dst, &val) in rho_luders.iter_mut().zip(&block) {
+            *dst += val;
+        }
+    }
+    let h_born_exact: f64 = born_p.iter().filter(|&&p| p > 1e-15).map(|&p| -p * p.ln()).sum();
+
+    let frob_dist = |x: &[C], y: &[C]| -> f64 {
+        x.iter().zip(y).map(|(a, b)| (*a - *b).norm_sqr()).sum::<f64>().sqrt()
+    };
+
+    // Integración RK4 de Lindblad: dρ/dt = γ (Â ρ Â − ½ {Â², ρ})
+    let n_steps = ((t_max * gamma * 45.0).ceil() as usize).clamp(240, 12_000);
+    let dt = t_max / n_steps as f64;
+    let sample_every = (n_steps / 40).max(1);
+
+    let mut rho = rho0.clone();
+    let mut sc = LindbladScratch::new(m);
+    let mut k1 = vec![cx(0.0, 0.0); m2];
+    let mut k2 = vec![cx(0.0, 0.0); m2];
+    let mut k3 = vec![cx(0.0, 0.0); m2];
+    let mut k4 = vec![cx(0.0, 0.0); m2];
+    let mut tmp = vec![cx(0.0, 0.0); m2];
+
+    let mut rhs_into = |r: &[C], dr: &mut [C]| {
+        dr.fill(cx(0.0, 0.0));
+        add_lindblad_term(r, &a_op, &a_op, &a2_op, gamma, m, dr, &mut sc);
+    };
+
+    let s_vn_init = von_neumann_entropy_hermitian(&rho, m);
+    let mut s_prev = s_vn_init;
+    let mut s_monotone_violation = 0.0f64;
+    let mut max_trace_err = 0.0f64;
+    let mut series: Vec<[f64; 4]> = Vec::with_capacity(48);
+    let pur0: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
+    series.push([0.0, s_vn_init, frob_dist(&rho, &rho_luders), pur0]);
+
+    let h6 = dt / 6.0;
+    for step in 1..=n_steps {
+        rhs_into(&rho, &mut k1);
+        for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
+            *t = r + k1v * (0.5 * dt);
+        }
+        rhs_into(&tmp, &mut k2);
+        for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
+            *t = r + k2v * (0.5 * dt);
+        }
+        rhs_into(&tmp, &mut k3);
+        for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
+            *t = r + k3v * dt;
+        }
+        rhs_into(&tmp, &mut k4);
+        for ((((r, &k1v), &k2v), &k3v), &k4v) in rho.iter_mut().zip(&k1).zip(&k2).zip(&k3).zip(&k4) {
+            *r += (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+        }
+        for i in 0..m {
+            rho[i * m + i].im = 0.0;
+            for j in (i + 1)..m {
+                let avg = (rho[i * m + j] + rho[j * m + i].conj()) * 0.5;
+                rho[i * m + j] = avg;
+                rho[j * m + i] = avg.conj();
+            }
+        }
+        let tr: f64 = (0..m).map(|i| rho[i * m + i].re).sum();
+        max_trace_err = max_trace_err.max((tr - 1.0).abs());
+        if step.is_multiple_of(sample_every) || step == n_steps {
+            let s_cur = von_neumann_entropy_hermitian(&rho, m);
+            if s_cur < s_prev {
+                s_monotone_violation = s_monotone_violation.max(s_prev - s_cur);
+            }
+            s_prev = s_cur;
+            let pur: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
+            series.push([step as f64 * dt, s_cur, frob_dist(&rho, &rho_luders), pur]);
+        }
+    }
+
+    let dist_luders_final = frob_dist(&rho, &rho_luders);
+    let s_vn_final = von_neumann_entropy_hermitian(&rho, m);
+    let mut deg_coherence_err = 0.0f64;
+    let mut born_prob_err = 0.0f64;
+    for k in 0..3 {
+        let blk_f = mat_mul(&mat_mul(&projs[k], &rho, m), &projs[k], m);
+        let blk_0 = mat_mul(&mat_mul(&projs[k], &rho0, m), &projs[k], m);
+        deg_coherence_err = deg_coherence_err.max(frob_dist(&blk_f, &blk_0));
+        let pk_f: f64 = (0..m).map(|i| blk_f[i * m + i].re).sum();
+        born_prob_err = born_prob_err.max((pk_f - born_p[k]).abs());
+    }
+
+    // Control unitario reversible (γ = 0, H no conmuta con Â): entropía S_vN = 0 constante
+    let mut h_ctrl = a_op.clone();
+    for i in 0..(m - 1) {
+        h_ctrl[i * m + (i + 1)] += cx(0.35, 0.12);
+        h_ctrl[(i + 1) * m + i] += cx(0.35, -0.12);
+    }
+    let mut s_unitary_max = 0.0f64;
+    for frac in [0.25f64, 0.5, 0.75, 1.0] {
+        let m_iht: Vec<C> = h_ctrl.iter().map(|&z| cx(0.0, -frac * t_max) * z).collect();
+        let u_t = expm_c64(&m_iht, m);
+        let u_dag = mat_dag(&u_t, m);
+        let rho_u = mat_mul(&mat_mul(&u_t, &rho0, m), &u_dag, m);
+        s_unitary_max = s_unitary_max.max(von_neumann_entropy_hermitian(&rho_u, m));
+    }
+
+    let mut out = Vec::with_capacity(10 + 4 * series.len());
+    out.extend_from_slice(&[
+        dist_luders_final,
+        deg_coherence_err,
+        born_prob_err,
+        s_vn_init,
+        s_vn_final,
+        h_born_exact,
+        s_monotone_violation,
+        max_trace_err,
+        s_unitary_max,
+        series.len() as f64,
+    ]);
+    for pt in &series {
+        out.extend_from_slice(pt);
+    }
+    out
 }
 
 impl QuantumSpacetimeUniverse {
@@ -858,16 +1391,17 @@ impl QuantumSpacetimeUniverse {
         self.oq.out.as_ptr()
     }
 
-    /// Longitud del último vector devuelto por `false_vacuum_lockdown` o `wigner_open_oscillator`.
+    /// Longitud del último vector devuelto por `false_vacuum_lockdown`, `wigner_open_oscillator`
+    /// o los diagnósticos de Reverse Physics almacenados en `self.oq.out`.
     pub fn open_quantum_out_len(&self) -> u32 {
         self.oq.out.len() as u32
     }
 
-    /// Fase 14 (Ireland y Vennin, JCAP 2026; decoherencia térmica): oscilador abierto en base de
+    /// Fase 14 (Ireland y Vennin, JCAP 2026; Carcassi et al., 2026): oscilador abierto en base de
     /// Fock con compresión ξ, no gaussianidad g₃ q³ + g₄ q⁴, desfase γ_φ y baño térmico (γ_th, n_th).
     /// `init_kind`: 0 = vacío, 1 = coherente |α₀⟩, 2 = gato (|α₀⟩ + |−α₀⟩)/√N.
-    /// Devuelve puntero a [w_neg, w_min, purity, var_q, var_p, w_norm, trace_err, edge_prob, mean_n]
-    /// y guarda la rejilla 2D de W(q, p) en `wigner_grid_ptr`.
+    /// Devuelve puntero a `[w_neg, w_min, purity, var_q, var_p, w_norm, trace_err, edge_prob,
+    /// mean_n, s_vn, s_wig_pos]` y guarda la rejilla 2D de W(q, p) en `wigner_grid_ptr`.
     #[allow(clippy::too_many_arguments)]
     pub fn wigner_open_oscillator(
         &mut self,
@@ -906,6 +1440,29 @@ impl QuantumSpacetimeUniverse {
         self.oq.wigner = grid;
         self.oq.wigner_n = gn;
         self.oq.wigner_lim = lm;
+        self.oq.out.as_ptr()
+    }
+
+    /// Diagnóstico de Reverse Physics (Carcassi, Landini y Aidala, arXiv:2411.00972):
+    /// barrido del límite clásico de alta entropía sobre un gato de Schrödinger en baño térmico.
+    /// Devuelve puntero a `self.oq.out` (longitud dada por `open_quantum_out_len()`).
+    pub fn reverse_physics_high_entropy_limit(&mut self, alpha0: f32, gamma_th: f32, n_th: f32) -> *const f64 {
+        self.oq.out = run_reverse_physics_high_entropy_limit(alpha0 as f64, gamma_th as f64, n_th as f64);
+        self.oq.out.as_ptr()
+    }
+
+    /// Diagnóstico de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
+    /// patología topológica de la norma L² de Hilbert frente a Δ⟨H⟩, W_1^(q) y norma de grafo H¹.
+    pub fn reverse_physics_hilbert_topology(&self) -> Vec<f64> {
+        run_reverse_physics_hilbert_topology()
+    }
+
+    /// Diagnóstico de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
+    /// medida proyectiva no selectiva con degeneración (regla de Lüders) como equilibración de
+    /// Lindblad frente al control unitario reversible.
+    /// Devuelve puntero a `self.oq.out` (longitud dada por `open_quantum_out_len()`).
+    pub fn reverse_physics_lindblad_measurement(&mut self, gamma: f32, t_max: f32) -> *const f64 {
+        self.oq.out = run_reverse_physics_lindblad_measurement(gamma as f64, t_max as f64);
         self.oq.out.as_ptr()
     }
 

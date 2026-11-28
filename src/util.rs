@@ -396,8 +396,9 @@ pub fn fit_sinusoid(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64) 
             }
         }
         for i in 1..3 {
-            for j in 0..i {
-                m[i][j] = m[j][i];
+            let (top, bot) = m.split_at_mut(i);
+            for (j, top_row) in top.iter().enumerate() {
+                bot[0][j] = top_row[i];
             }
         }
         let p = solve3(m, r);
@@ -455,8 +456,9 @@ pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64,
             }
         }
         for i in 1..4 {
-            for j in 0..i {
-                m[i][j] = m[j][i];
+            let (top, bot) = m.split_at_mut(i);
+            for (j, top_row) in top.iter().enumerate() {
+                bot[0][j] = top_row[i];
             }
         }
         let p = solve_n::<4>(m, r);
@@ -521,10 +523,13 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
         if !d.is_finite() || d.abs() <= piv_tol {
             continue;
         }
-        for row in col + 1..N {
-            let f = m[row][col] / d;
-            for k in col..N {
-                m[row][k] -= f * m[col][k];
+        let (top, bot) = m.split_at_mut(col + 1);
+        let piv_row = &top[col];
+        for (off, row_slice) in bot.iter_mut().enumerate() {
+            let row = col + 1 + off;
+            let f = row_slice[col] / d;
+            for (dst, &pk) in row_slice[col..].iter_mut().zip(&piv_row[col..]) {
+                *dst -= f * pk;
             }
             r[row] -= f * r[col];
         }

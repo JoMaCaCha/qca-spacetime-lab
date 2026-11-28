@@ -161,7 +161,7 @@ fn t168_eft_compression_and_soup_assembly() {
     for k in 0..12 {
         let x = 5 + (k % 4) * 14;
         let y = 8 + (k / 4) * 18;
-        u_spikes.inject_energy_blob(x as i32, y as i32, 0, 0.4, 25.0);
+        u_spikes.inject_energy_blob(x, y, 0, 0.4, 25.0);
     }
     let c_spikes = u_spikes.analyze_soup_complexity();
 
@@ -169,7 +169,7 @@ fn t168_eft_compression_and_soup_assembly() {
     // Sembramos 9 solitones idénticos (misma clase estructural, múltiples copias n_c > 1)
     for ix in 0..3 {
         for iy in 0..3 {
-            u_soup.inject_energy_blob((12 + ix * 20) as i32, (12 + iy * 20) as i32, 0, 4.0, 160.0);
+            u_soup.inject_energy_blob(12 + ix * 20, 12 + iy * 20, 0, 4.0, 160.0);
         }
     }
     u_soup.step_n(120);
@@ -210,6 +210,8 @@ fn t169_vacuum_polarization_kramers_kronig_and_dark_photon() {
     let mut u_sea = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
     let kk_m10 = u_sea.kramers_kronig_vp_check(0.10, 0.3, 0.1);
     let p_sea = u_sea.homogeneous_sea_run(0.10, 0.3, 0.1, 1e-4, true, 2400);
+    // SAFETY: `homogeneous_sea_run(..., 2400)` escribe 2*2400 = 4800 valores `f64` en el búfer
+    // interno de `u_sea` y devuelve un puntero válido sin mutaciones intermedias.
     let sea_e = unsafe { std::slice::from_raw_parts(p_sea, 4800) }[2400..].to_vec();
     let e_mean = sea_e[400..2400].iter().sum::<f64>() / 2000.0 / 1e-4;
     let e_pred_kk = 1.0 / (1.0 + kk_m10[0]);
@@ -325,4 +327,94 @@ fn t170_sm_gim_and_zprime_fcnc() {
     assert!(zp_rates[0] > 0.0 && zp_rates[1] > 0.0, "tasas Z′ positivas: {:?}", zp_rates);
     assert!((zp_rates[2] / zp_rates[3] - 1.0).abs() < 0.02,
         "razón Γ(Z′→bs̄+sb̄)/Γ(Z′→μμ) = {} frente a 6·g_bs²/g_μ² = {}", zp_rates[2], zp_rates[3]);
+}
+
+#[test]
+fn t205_reverse_physics_entropy_hilbert_and_lindblad() {
+    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+
+    // 0. Comprobación de los nuevos índices [9] = S_vN y [10] = S_Wig^+ en wigner_open_oscillator
+    let _ = u.wigner_open_oscillator(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 10, 56, 5.5);
+    let vac_w = u.open_quantum_out_slice().to_vec();
+    assert_eq!(vac_w.len(), 11);
+    assert!(vac_w[9] < 1e-10, "vacío puro debe tener S_vN = 0: {}", vac_w[9]);
+    let expected_vac_wig = 1.0 - 2.0f64.ln();
+    assert!(
+        (vac_w[10] - expected_vac_wig).abs() < 2e-3,
+        "vacío S_Wig = {} frente a 1 − ln 2 = {expected_vac_wig}",
+        vac_w[10]
+    );
+
+    // 1. Límite clásico de alta entropía (Carcassi, Landini y Aidala, Physica Scripta / arXiv:2411.00972)
+    let _ = u.reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
+    let he = u.open_quantum_out_slice().to_vec();
+    assert!(he.len() >= 9 && he.iter().all(|v| v.is_finite()), "high_entropy no finito");
+    let (vac_gap, init_neg, final_neg, init_svn, final_svn, final_gap, final_dqdp, max_tr_err) =
+        (he[0], he[1], he[2], he[3], he[4], he[5], he[6], he[7]);
+    let n_pts = he[8] as usize;
+    assert_eq!(he.len(), 9 + 9 * n_pts);
+    println!(
+        "t205 [alta entropía]: vac_gap={vac_gap:.4}, N_W: {init_neg:.4} -> {final_neg:.4e}, S_vN: {init_svn:.2e} -> {final_svn:.4}, gap_fin={final_gap:.4}, ΔqΔp={final_dqdp:.3}, tr_err={max_tr_err:.2e}"
+    );
+    assert!((vac_gap - expected_vac_wig).abs() < 2e-3, "brecha cuántica de vacío = {vac_gap}");
+    assert!(max_tr_err < 1e-11, "deriva de traza alta entropía: {max_tr_err}");
+    assert!(init_svn < 1e-9 && init_neg > 0.25, "gato puro inicial: S={init_svn}, N_W={init_neg}");
+    assert!(final_svn > 1.70, "debe alcanzar alta entropía: S_fin={final_svn}");
+    assert!(final_neg < 2e-3, "la alta entropía debe borrar N_W: {final_neg}");
+    assert!(
+        final_gap < 0.05 && final_gap < 0.2 * vac_gap,
+        "S_Wig debe converger a S_vN en alta entropía: final_gap={final_gap} vs vac_gap={vac_gap}"
+    );
+    assert!(final_dqdp > 2.0, "producto de incertidumbre clásico ΔqΔp ≫ 1/2: {final_dqdp}");
+    // Matiz en 2 modos (Micheli et al., PRD 2026): igual pureza/entropía Rényi-2 no basta para fijar separabilidad
+    let cmp = u.gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
+    assert!((cmp[0] - cmp[4]).abs() < 1e-7 && cmp[3] > 0.2 && cmp[7] == 0.0);
+
+    // 2. Patología topológica de la norma L² de Hilbert (Carcassi, Thrien y Aidala, quant-ph 2026)
+    let ht = u.reverse_physics_hilbert_topology();
+    assert!(ht.iter().all(|v| v.is_finite()), "hilbert_topology no finito");
+    let na = ht[0] as usize;
+    let nb = ht[1] as usize;
+    let max_quad_err = ht[2];
+    assert_eq!(ht.len(), 3 + 7 * (na + nb));
+    assert!(max_quad_err < 2e-3, "cuadratura Hermite–Gauss Δ⟨q²⟩ exacta: err={max_quad_err}");
+    let rec_a = |i: usize| &ht[3 + 7 * i..3 + 7 * (i + 1)];
+    let rec_b = |i: usize| &ht[3 + 7 * (na + i)..3 + 7 * (na + i + 1)];
+    // Secuencia A (ε = 0,005 fija): d_L2 constante, pero Δ⟨H⟩ (64×), W_1^(q) (> 2×) y d_H1 (> 6×) crecen con n
+    let (a0, a_last) = (rec_a(0), rec_a(na - 1));
+    assert!((a0[2] - a_last[2]).abs() < 1e-12 && (a_last[3] - 0.995).abs() < 1e-12);
+    assert!(a_last[4] > 60.0 * a0[4] && a_last[5] > 2.0 * a0[5] && a_last[6] > 6.0 * a0[6]);
+    // Secuencia B (ε_n = 0,2/√n → 0): d_L2 → 0 mientras Δ⟨H⟩ diverge, W_1^(q) no se anula y d_H1 crece
+    let (b0, b_last) = (rec_b(0), rec_b(nb - 1));
+    println!(
+        "t205 [topología Hilbert B]: n={:.0}->{:.0}: d_L2={:.4}->{:.4}, Δ⟨H⟩={:.3}->{:.3}, W1_q={:.4}->{:.4}, d_H1={:.3}->{:.3}, quad_err={max_quad_err:.2e}",
+        b0[0], b_last[0], b0[2], b_last[2], b0[4], b_last[4], b0[5], b_last[5], b0[6], b_last[6]
+    );
+    assert!(b_last[2] < 0.4 * b0[2] && b_last[3] > 0.98, "d_L2 debe decaer hacia 0: {} -> {}", b0[2], b_last[2]);
+    assert!(b_last[4] > 7.5 * b0[4], "Δ⟨H⟩ debe divergir como √n: {} -> {}", b0[4], b_last[4]);
+    assert!(b_last[5] > 0.10, "W_1^(q) no debe anularse: {}", b_last[5]);
+    assert!(b_last[6] > 2.0 * b0[6], "norma de grafo H¹ debe detectar la divergencia: {} -> {}", b0[6], b_last[6]);
+
+    // 3. Medida proyectiva no selectiva (Lüders degenerada) como equilibración de Lindblad
+    let _ = u.reverse_physics_lindblad_measurement(2.5, 12.0);
+    let lm = u.open_quantum_out_slice().to_vec();
+    assert!(lm.len() >= 10 && lm.iter().all(|v| v.is_finite()), "lindblad_measurement no finito");
+    let (dist_f, deg_err, born_err, s0, sf, h_born, mono_viol, tr_err, s_uni_max) =
+        (lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], lm[6], lm[7], lm[8]);
+    println!(
+        "t205 [medida Lindblad]: dist_Lüders={dist_f:.2e}, deg_coh_err={deg_err:.2e}, born_err={born_err:.2e}, S_vN: {s0:.2e} -> {sf:.6} vs H_Born={h_born:.6}, mono_viol={mono_viol:.2e}, S_unit={s_uni_max:.2e}"
+    );
+    assert!(dist_f < 1e-5, "debe converger al estado exacto de Lüders: dist={dist_f}");
+    assert!(deg_err < 1e-11, "coherencia dentro de bloques degenerados debe conservarse: {deg_err}");
+    assert!(born_err < 1e-11, "probabilidades de Born invariantes: {born_err}");
+    assert!(s0 < 1e-10 && (sf - h_born).abs() < 1e-5 && h_born > 0.8, "S_vN → H_Born: {sf} vs {h_born}");
+    assert!(mono_viol < 1e-11, "crecimiento monótono de S_vN violado: {mono_viol}");
+    assert!(tr_err < 1e-11, "deriva de traza en medida Lindblad: {tr_err}");
+    assert!(s_uni_max < 1e-10, "control unitario reversible debe conservar S_vN = 0: {s_uni_max}");
+
+    // 4. Seguridad FFI ante NaN/Inf
+    let _ = u.reverse_physics_high_entropy_limit(f32::NAN, f32::INFINITY, -1.0);
+    assert!(u.open_quantum_out_slice().iter().all(|v| v.is_finite()));
+    let _ = u.reverse_physics_lindblad_measurement(f32::NAN, f32::INFINITY);
+    assert!(u.open_quantum_out_slice().iter().all(|v| v.is_finite()));
 }

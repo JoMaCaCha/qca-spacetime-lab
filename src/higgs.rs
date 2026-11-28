@@ -3,6 +3,7 @@
 //! - Abeliano: φ ∈ ℂ con carga q, D_aφ = e^{−iqA_a(r)}·φ(r+â) − φ(r).
 //! - Doblete SU(2)×U(1)_Y: Φ ∈ ℂ², D_aΦ = e^{−i(g′/2)A_a(r)}·U_a(r)†·Φ(r+â) − Φ(r).
 //! - Adjunto (3D, monopolo de 't Hooft–Polyakov): Φ = φ^c·T^c, D_aΦ = U_a(r)†·Φ(r+â)·U_a(r) − Φ(r).
+//!
 //! Leapfrog con Δt = 1/s: π ← π + Δt·F_φ; E ← E + Δt·(F_gauge − q·J); φ ← φ + Δt·π; A ← A − Δt·E
 //! (U ← U·exp(−iΔt·Ẽ·T)). Las leyes de Gauss (div E + 2q·Im(φ*π) y sus versiones no abelianas)
 //! se conservan exactamente. Es el Higgs clásico real, puesto a mano, como en el modelo estándar.
@@ -629,13 +630,11 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let ng = self.ym.ng;
         let mut tmp = [0.0f64; 8];
-        for c in 0..ng {
-            out[c] = 0.0;
-        }
+        out[..ng].fill(0.0);
         for a in 0..self.dim {
             let im = self.nb(i, a, -1);
-            for c in 0..ng {
-                out[c] += self.ym.e[(a * n + i) * ng + c];
+            for (c, o) in out.iter_mut().enumerate().take(ng) {
+                *o += self.ym.e[(a * n + i) * ng + c];
             }
             let u = self.ym.link(a * n + im);
             let x = self.ym.alg.combine(&self.ym.e[(a * n + im) * ng..(a * n + im + 1) * ng]);
@@ -674,8 +673,8 @@ impl QuantumSpacetimeUniverse {
         let mut worst = [0.0f64; 2];
         for i in 0..self.n {
             self.higgs_gauss_at(i, &mut tmp);
-            for c in 0..w {
-                let d = (tmp[c] - self.higgs.g_ref[i * w + c]).abs();
+            for (c, &tc) in tmp.iter().enumerate().take(w) {
+                let d = (tc - self.higgs.g_ref[i * w + c]).abs();
                 let k = if self.higgs.mode == 2 && c == 3 { 1 } else { 0 };
                 worst[k] = max_propagating_nan(worst[k], d);
             }
@@ -704,8 +703,8 @@ impl QuantumSpacetimeUniverse {
                 let w = u.apply_dag(&v);
                 let e = C::from_polar(1.0, -q * self.em.a[l]);
                 let mut s = 0.0;
-                for k in 0..2 {
-                    s += (w[k] * e - cx(self.higgs.phi[4 * i + 2 * k], self.higgs.phi[4 * i + 2 * k + 1])).norm_sqr();
+                for (k, &wk) in w.iter().enumerate().take(2) {
+                    s += (wk * e - cx(self.higgs.phi[4 * i + 2 * k], self.higgs.phi[4 * i + 2 * k + 1])).norm_sqr();
                 }
                 s
             }
@@ -734,7 +733,7 @@ impl QuantumSpacetimeUniverse {
         let mut dens = std::mem::take(&mut self.higgs.energy_density);
         dens.resize(n, 0.0);
         let mut total = 0.0;
-        for i in 0..n {
+        for (i, d_cell) in dens.iter_mut().enumerate().take(n) {
             let mut e = 0.0;
             let p2: f64 = self.higgs.pi[nf * i..nf * (i + 1)].iter().map(|v| v * v).sum();
             let f2: f64 = self.higgs.phi[nf * i..nf * (i + 1)].iter().map(|v| v * v).sum();
@@ -773,7 +772,7 @@ impl QuantumSpacetimeUniverse {
                 }
                 e += inv_g2 * eg;
             }
-            dens[i] = e as f32;
+            *d_cell = e as f32;
             total += e;
         }
         self.higgs.energy_density = dens;
@@ -1303,12 +1302,12 @@ impl QuantumSpacetimeUniverse {
             }
             // D_aφ centrada: [e^{−iqA_a(r)}φ(r+â) − e^{iqA_a(r−â)}φ(r−â)]/2
             let mut d = [cx(0.0, 0.0); 2];
-            for a in 0..2 {
+            for (a, da) in d.iter_mut().enumerate() {
                 let ip = self.nb(i, a, 1);
                 let im = self.nb(i, a, -1);
                 let fw = C::from_polar(1.0, -q * self.em.a[a * n + i]) * f(ip);
                 let bw = C::from_polar(1.0, q * self.em.a[a * n + im]) * f(im);
-                d[a] = (fw - bw) * 0.5;
+                *da = (fw - bw) * 0.5;
             }
             let p = -(d[0] * vx + d[1] * vy);
             self.higgs.pi[2 * i] = p.re;
@@ -1323,9 +1322,9 @@ impl QuantumSpacetimeUniverse {
         // restaura G = G_ref con un campo longitudinal
         let mut src = vec![0.0f64; n];
         let mut tmp = [0.0f64; 8];
-        for i in 0..n {
+        for (i, s_i) in src.iter_mut().enumerate().take(n) {
             self.higgs_gauss_at(i, &mut tmp);
-            src[i] = -(tmp[0] - self.higgs.g_ref[i]);
+            *s_i = -(tmp[0] - self.higgs.g_ref[i]);
         }
         self.em_add_gradient_field(&src);
     }
@@ -1396,8 +1395,8 @@ impl QuantumSpacetimeUniverse {
             let d = [px as f64 - c0[0], py as f64 - c0[1], pz as f64 - c0[2]];
             let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             let (h, _) = profiles(r);
-            for k in 0..3 {
-                self.higgs.phi[3 * i + k] = if r > 1e-9 { v * h * d[k] / r } else { 0.0 };
+            for (k, &dk) in d.iter().enumerate() {
+                self.higgs.phi[3 * i + k] = if r > 1e-9 { v * h * dk / r } else { 0.0 };
                 self.higgs.pi[3 * i + k] = 0.0;
             }
         }
@@ -1413,12 +1412,12 @@ impl QuantumSpacetimeUniverse {
                     let (_, k) = profiles(r);
                     let rh = [d[0] / r, d[1] / r, d[2] / r];
                     // A_a^c = ε_{c a j}·r̂_j·(1 − K)/(g·r); θ^c = −g·A_a^c (U = exp(+igA·T) = exp(−iθ·T))
-                    for cc in 0..3 {
+                    for (cc, th_c) in th.iter_mut().enumerate() {
                         let mut s = 0.0;
-                        for j in 0..3 {
-                            s += levi(cc, a, j) * rh[j];
+                        for (j, &rh_j) in rh.iter().enumerate() {
+                            s += levi(cc, a, j) * rh_j;
                         }
-                        th[cc] = -s * (1.0 - k) / r;
+                        *th_c = -s * (1.0 - k) / r;
                     }
                 }
                 let u = self.ym.alg.exp_minus_i(&th);
@@ -1487,8 +1486,8 @@ impl QuantumSpacetimeUniverse {
         for i in 0..n {
             let (px, py, pz) = self.coords(i);
             let (dir, h) = hat([px as f64, py as f64, pz as f64]);
-            for k in 0..3 {
-                self.higgs.phi[3 * i + k] = v * h * dir[k];
+            for (k, &dk) in dir.iter().enumerate() {
+                self.higgs.phi[3 * i + k] = v * h * dk;
                 self.higgs.pi[3 * i + k] = 0.0;
             }
         }
@@ -1508,14 +1507,14 @@ impl QuantumSpacetimeUniverse {
                 // el erizo, A_i^a = ε_aij·r̂_j/(g·r)); ∂_aφ̂ ≈ φ̂(r+â) − φ̂(r) y θ^c = −g·A_a^c
                 let dphi = [n1[0] - n0[0], n1[1] - n0[1], n1[2] - n0[2]];
                 let mut th = [0.0f64; 3];
-                for cc in 0..3 {
+                for (cc, th_c) in th.iter_mut().enumerate() {
                     let mut s = 0.0;
-                    for b in 0..3 {
-                        for e in 0..3 {
-                            s += levi(cc, b, e) * nm[b] * dphi[e];
+                    for (b, &nmb) in nm.iter().enumerate() {
+                        for (e, &dpe) in dphi.iter().enumerate() {
+                            s += levi(cc, b, e) * nmb * dpe;
                         }
                     }
-                    th[cc] = s;
+                    *th_c = s;
                 }
                 let u = self.ym.alg.exp_minus_i(&th);
                 self.ym.set_link(a * n + i, &u);

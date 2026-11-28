@@ -58,12 +58,12 @@ fn eval_2order_fast_scratch(
         fut[i] = fi;
     }
     let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-    for i in 0..n {
-        let mut mask = fut[i];
+    for &fi in fut.iter().take(n) {
+        let mut mask = fi;
         while mask != 0 {
             let j = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            match (fut[i] & past[j]).count_ones() {
+            match (fi & past[j]).count_ones() {
                 0 => n1 += 1,
                 1 => n2 += 1,
                 2 => n3 += 1,
@@ -928,46 +928,44 @@ pub fn run_parallel_tempering_adaptive_ex(
     let mut sc = OrderEvalScratch::new(n, matter_mode > 0);
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 24) ^ ((matter_mode as u64).wrapping_mul(0x9E37_79B9)));
 
+    #[cfg(not(target_arch = "wasm32"))]
     let mut resumed = false;
+    #[cfg(target_arch = "wasm32")]
+    let resumed = false;
     let (mut perms, mut spins) = {
         #[cfg(not(target_arch = "wasm32"))]
-        let loaded = if resume {
-            ckpt_tag.and_then(|tag| load_pt_checkpoint_states(tag, n, matter_mode, m_rep))
-        } else {
-            None
-        };
-        #[cfg(target_arch = "wasm32")]
-        let loaded: Option<(Vec<f64>, Vec<Vec<usize>>, Vec<Vec<i8>>, Option<u64>)> = {
-            let _ = resume;
-            None
-        };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let state_pair = if let Some(ck) = loaded {
-            betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
-            if let Some(rs) = ck.rng_seed {
-                rng = SplitMix64::from_state(rs);
-            }
-            resumed = true;
-            (ck.perms, ck.spins)
-        } else {
-            let mut ps = Vec::with_capacity(m_rep);
-            let mut ss = Vec::with_capacity(m_rep);
-            for _ in 0..m_rep {
-                let mut p: Vec<usize> = (0..n).collect();
-                for i in (1..n).rev() {
-                    let j = (rng.next_u64() as usize) % (i + 1);
-                    p.swap(i, j);
+        let state_pair = {
+            let loaded = if resume {
+                ckpt_tag.and_then(|tag| load_pt_checkpoint_states(tag, n, matter_mode, m_rep))
+            } else {
+                None
+            };
+            if let Some(ck) = loaded {
+                betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+                if let Some(rs) = ck.rng_seed {
+                    rng = SplitMix64::from_state(rs);
                 }
-                let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-                ps.push(p);
-                ss.push(sp);
+                resumed = true;
+                (ck.perms, ck.spins)
+            } else {
+                let mut ps = Vec::with_capacity(m_rep);
+                let mut ss = Vec::with_capacity(m_rep);
+                for _ in 0..m_rep {
+                    let mut p: Vec<usize> = (0..n).collect();
+                    for i in (1..n).rev() {
+                        let j = (rng.next_u64() as usize) % (i + 1);
+                        p.swap(i, j);
+                    }
+                    let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+                    ps.push(p);
+                    ss.push(sp);
+                }
+                (ps, ss)
             }
-            (ps, ss)
         };
         #[cfg(target_arch = "wasm32")]
         let state_pair = {
-            let _ = loaded;
+            let _ = resume;
             let mut ps = Vec::with_capacity(m_rep);
             let mut ss = Vec::with_capacity(m_rep);
             for _ in 0..m_rep {
@@ -1633,25 +1631,25 @@ pub fn run_via_b_wang_landau_2d(
     let split_b = ((mean_s_c * n as f64 - s_lo as f64) / bin_w_f).floor().clamp(1.0, (n_bins - 2) as f64) as usize;
     let mut b_lo_pk = 0usize;
     let mut p_lo_pk = 0.0f64;
-    for b in 0..=split_b {
-        if p_by_bin[b] > p_lo_pk {
-            p_lo_pk = p_by_bin[b];
+    for (b, &pb) in p_by_bin.iter().enumerate().take(split_b + 1) {
+        if pb > p_lo_pk {
+            p_lo_pk = pb;
             b_lo_pk = b;
         }
     }
     let mut b_hi_pk = split_b + 1;
     let mut p_hi_pk = 0.0f64;
-    for b in (split_b + 1)..n_bins {
-        if p_by_bin[b] > p_hi_pk {
-            p_hi_pk = p_by_bin[b];
+    for (b, &pb) in p_by_bin.iter().enumerate().skip(split_b + 1) {
+        if pb > p_hi_pk {
+            p_hi_pk = pb;
             b_hi_pk = b;
         }
     }
     let (latent_heat, barrier_df) = if p_lo_pk > 1e-6 && p_hi_pk > 1e-6 && b_hi_pk > b_lo_pk + 1 {
         let mut p_min = f64::INFINITY;
-        for b in (b_lo_pk + 1)..b_hi_pk {
-            if p_by_bin[b] > 0.0 && p_by_bin[b] < p_min {
-                p_min = p_by_bin[b];
+        for &pb in &p_by_bin[(b_lo_pk + 1)..b_hi_pk] {
+            if pb > 0.0 && pb < p_min {
+                p_min = pb;
             }
         }
         let p_ref = p_lo_pk.min(p_hi_pk);

@@ -35,8 +35,8 @@ pub fn m4_zero() -> M4 {
 
 pub fn m4_identity() -> M4 {
     let mut m = m4_zero();
-    for i in 0..4 {
-        m[i][i] = cx(1.0, 0.0);
+    for (i, row) in m.iter_mut().enumerate() {
+        row[i] = cx(1.0, 0.0);
     }
     m
 }
@@ -351,10 +351,10 @@ pub fn band_projector_s(w: &M4, ns: usize, band: i32) -> Option<M4> {
         return None;
     }
     let mut dev = 0.0f64;
-    for i in 0..ns {
-        for j in 0..ns {
+    for (i, row) in s2.iter().enumerate().take(ns) {
+        for (j, &val) in row.iter().enumerate().take(ns) {
             let target = if i == j { tr } else { 0.0 };
-            dev = dev.max((s2[i][j] - cx(target, 0.0)).norm());
+            dev = dev.max((val - cx(target, 0.0)).norm());
         }
     }
     if dev > 1e-9 * tr.max(1e-12) {
@@ -513,8 +513,8 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let b = i * 2 * self.sw.ns * nco + 2 * k * nco;
         let mut v = [cx(0.0, 0.0); 3];
-        for a in 0..nco {
-            v[a] = cx(self.sw.psi[b + 2 * a], self.sw.psi[b + 2 * a + 1]);
+        for (a, va) in v.iter_mut().enumerate().take(nco) {
+            *va = cx(self.sw.psi[b + 2 * a], self.sw.psi[b + 2 * a + 1]);
         }
         v
     }
@@ -957,8 +957,8 @@ impl QuantumSpacetimeUniverse {
             u = m4_mul(&self.sw.mat_in[parity][s], &u);
             let kk = k[sub.axis];
             let mut d = m4_identity();
-            for c in 0..ns {
-                d[c][c] = match sub.sign[c] {
+            for (c, row) in d.iter_mut().enumerate().take(ns) {
+                row[c] = match sub.sign[c] {
                     1 => C::from_polar(1.0, -kk),
                     -1 => C::from_polar(1.0, kk),
                     _ => cx(1.0, 0.0),
@@ -1094,6 +1094,7 @@ impl QuantumSpacetimeUniverse {
         let cn: f64 = colour.iter().take(nco).map(|v| v.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let mut comps: Vec<Vec<C>> = vec![vec![cx(0.0, 0.0); n]; namp];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             let (x, y, z) = self.coords(i);
             let p = [x as f64, y as f64, z as f64];
@@ -1120,6 +1121,7 @@ impl QuantumSpacetimeUniverse {
                 fft.forward(c);
             }
             let start = (self.t & 1) as usize;
+            #[allow(clippy::needless_range_loop)]
             for i in 0..n {
                 let (x, y, z) = self.coords(i);
                 let kz = if self.dim == 3 { wavenumber(z, self.d) } else { self.sw.kz };
@@ -1193,8 +1195,8 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let q = self.em.q;
         let mut r = [0.0; 3];
-        for a in 0..self.dim {
-            r[a] = q * 0.5 * (self.em.a[a * n + c] + self.em.a[a * n + self.nb(c, a, -1)]);
+        for (a, ra) in r.iter_mut().enumerate().take(self.dim) {
+            *ra = q * 0.5 * (self.em.a[a * n + c] + self.em.a[a * n + self.nb(c, a, -1)]);
         }
         r
     }
@@ -1206,13 +1208,13 @@ impl QuantumSpacetimeUniverse {
         let mut buf: Vec<C> = src.iter().map(|v| cx(v - mean, 0.0)).collect();
         let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
         fft.forward(&mut buf);
-        for i in 0..n {
+        for (i, bi) in buf.iter_mut().enumerate().take(n) {
             let (x, y, z) = self.coords(i);
             let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos()) + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
             if self.dim == 3 {
                 lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
             }
-            buf[i] = if lam > 1e-12 { buf[i] / lam } else { cx(0.0, 0.0) };
+            *bi = if lam > 1e-12 { *bi / lam } else { cx(0.0, 0.0) };
         }
         fft.inverse(&mut buf);
         buf.iter().map(|c| c.re).collect()
@@ -1313,6 +1315,7 @@ impl QuantumSpacetimeUniverse {
         }
         let start = (self.t & 1) as usize;
         let (mut plus, mut tot) = (0.0, 0.0);
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             let (x, y, z) = self.coords(i);
             let kz = if self.dim == 3 { wavenumber(z, self.d) } else { self.sw.kz };
@@ -1553,6 +1556,7 @@ impl QuantumSpacetimeUniverse {
     /// §2.16: paquete gaussiano proyectado sobre la banda ±1 (Dirac 3D o Weyl), con el color dado
     /// (SU(N)) y el espín de `set_packet_spin`. Inyecta antes de activar el campo: la proyección
     /// supone A = 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn inject_dirac_packet_3d(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, band: i32, colour: u32) {
         if !self.sw.active {
             self.set_message("inject_dirac_packet_3d necesita el escenario Dirac 3D o Weyl.");
@@ -1573,6 +1577,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// El mismo paquete con el espinor de la banda en k₀ pero sin proyectar (para comparar).
+    #[allow(clippy::too_many_arguments)]
     pub fn inject_dirac_packet_3d_unprojected(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, band: i32, colour: u32) {
         if !self.sw.active {
             return;

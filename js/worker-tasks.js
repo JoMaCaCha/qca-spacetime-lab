@@ -24,7 +24,10 @@ export const ALLOWED_TASKS = Object.freeze({
 
   // Phase 14–15 (Open quantum systems, MPS, causal sets, Lorentz, Floquet)
   false_vacuum_lockdown: Object.freeze({ mode: 'oqOut' }),
-  wigner_open_oscillator: Object.freeze({ mode: 'wigner', statsLen: 9 }),
+  wigner_open_oscillator: Object.freeze({ mode: 'wigner', statsLen: 11 }),
+  reverse_physics_high_entropy_limit: Object.freeze({ mode: 'oqOut' }),
+  reverse_physics_hilbert_topology: Object.freeze({ mode: 'typedArray' }),
+  reverse_physics_lindblad_measurement: Object.freeze({ mode: 'oqOut' }),
   gaussian_desqueezing_run: Object.freeze({ mode: 'prefixPtr', hdr: 7, countIdx: 6, stride: 4 }),
   gaussian_same_purity_comparison: Object.freeze({ mode: 'typedArray' }),
   analog_bogoliubov_entanglement: Object.freeze({ mode: 'typedArray' }),

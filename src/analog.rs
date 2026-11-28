@@ -399,8 +399,8 @@ impl Strip {
             let f = e / (1.0 + e / self.emax);
             let ph = cis(-(self.v[x] - self.g[x] * f));
             let s = (p[0] + p[1] + p[2] + p[3]) * 0.5;
-            for c in 0..4 {
-                self.phi[x][c] = (p[c] * cm - isn * (s - p[c])) * ph;
+            for (dst, &pc) in self.phi[x].iter_mut().zip(&p) {
+                *dst = (pc * cm - isn * (s - pc)) * ph;
             }
         }
         for x in 0..w {
@@ -436,16 +436,16 @@ impl Strip {
         let mut ov = cz();
         for x in 0..self.w {
             let b = self.background(x);
-            for c in 0..4 {
-                ov += b[c].conj() * self.psi[x][c];
+            for (&bc, &pc) in b.iter().zip(&self.psi[x]) {
+                ov += bc.conj() * pc;
             }
         }
         let ph = if ov.norm() > 0.0 { ov / ov.norm() } else { C::new(1.0, 0.0) };
         let mut s = 0.0;
         for x in 0..self.w {
             let b = self.background(x);
-            for c in 0..4 {
-                s += (self.psi[x][c] - ph * b[c]).norm_sqr();
+            for (&bc, &pc) in b.iter().zip(&self.psi[x]) {
+                s += (pc - ph * bc).norm_sqr();
             }
         }
         s.sqrt()
@@ -812,9 +812,9 @@ impl HawkingJob {
                 *aj *= kaj * inv_w;
             }
             self.fwd.process(&mut a);
-            for x in 0..w {
+            for (x, ax) in a.iter_mut().enumerate().take(w) {
                 let beta = -self.rho * (self.th_base[x] + self.th_delta[x] * sr);
-                a[x].re += 2.0 * beta * a[x].im;
+                ax.re += 2.0 * beta * ax.im;
             }
         }
         self.inv.process(&mut a);
@@ -938,8 +938,6 @@ pub struct Analog {
     /// Puntos de las líneas de vórtice (x, y, z, componente) del último análisis.
     pub line_pts: Vec<f32>,
     pub line_info: Vec<f64>,
-    /// Caché de perfiles de Thomas–Fermi / GP radial para `unruh.rs`: (clave de 5 f64 bits, resumen, perfiles).
-    pub(crate) tf_cache: Option<([u64; 5], Vec<f64>, Vec<f64>)>,
 }
 
 impl Analog {
@@ -954,7 +952,6 @@ impl Analog {
             disk: None,
             line_pts: Vec::new(),
             line_info: vec![0.0; 4],
-            tf_cache: None,
         }
     }
 }

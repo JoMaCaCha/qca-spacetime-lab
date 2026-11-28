@@ -2628,7 +2628,7 @@ const EXP_GROUPS = {
   research: new Set([128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139]),
   lorentz: new Set([109, 117, 119, 121, 126, 127, 129, 131, 134, 137]),
   gravity: new Set([7, 8, 9, 10, 11, 12, 49, 50, 52, 62, 77, 101, 102, 103, 104, 105, 106, 107, 118, 124, 125, 130, 132, 135, 138]),
-  qft: new Set([81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110, 111, 112, 114, 115, 116, 122, 123, 128, 133, 136, 139]),
+  qft: new Set([81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110, 111, 112, 114, 115, 116, 122, 123, 128, 133, 136, 139, 140]),
 };
 
 function addExperiment(def) {
@@ -2955,7 +2955,7 @@ function bindPreBootUI() {
     });
   }
 
-  // Register and render all 139 experiments immediately so filters/search/language work pre-boot
+  // Register and render all 140 experiments immediately so filters/search/language work pre-boot
   registerExperiments({
     Universe,
     getWasm: () => wasm,

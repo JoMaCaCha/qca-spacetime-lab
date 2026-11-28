@@ -1,4 +1,4 @@
-// All 139 computational physics experiments (registered on app initialization).
+// All 140 computational physics experiments (registered on app initialization).
 
 import {
   $,
@@ -3391,7 +3391,7 @@ addExperiment({
     rows.push({ label: 'compresión gaussiana pura (teorema de Hudson)', pred: 'estado comprimido puro con N_W < 10⁻³ (TWA exacta)', meas: `N_W = ${e3(g[0])}, pureza = ${fmt(g[2], 4)}, Δq²/Δp² = ${fmt(g[3] / Math.max(1e-9, g[4]), 2)}`, ok: g[0] < 1e-3 && g[2] > 0.999 });
     rows.push({ label: 'interacción no gaussiana (g₃ = 0,14, g₄ = 0,08)', pred: 'N_W > 0,10 y W_mín < −0,02 (regiones azules: TWA falla)', meas: `N_W = ${fmt(ng[0], 4)}, W_mín = ${fmt(ng[1], 4)}, ∫W = ${fmt(ng[5], 4)}`, ok: ng[0] > 0.10 && ng[1] < -0.02 });
     rows.push({ label: 'decoherencia ambiental sobre el estado no gaussiano', pred: 'suprime la negatividad (< 25 % del caso unitario)', meas: `N_W = ${fmt(dec[0], 4)} (${fmt(100 * dec[0] / Math.max(1e-9, ng[0]), 1)} %), pureza = ${fmt(dec[2], 3)}`, ok: dec[0] < 0.25 * ng[0] });
-    rows.push({ label: 'gato de Schrödinger (α = 1,8) en baño térmico (n_th = 3)', pred: 'puro: N_W > 0,25 → cálido: N_W < 0,02 y estado mezcla (no colapso)', meas: `puro: N_W = ${fmt(cat0[0], 3)} → cálido: N_W = ${fmt(catW[0], 4)}, pureza = ${fmt(catW[2], 3)}`, ok: cat0[0] > 0.25 && catW[0] < 0.02 && catW[2] < 0.4 });
+    rows.push({ label: 'gato de Schrödinger (α = 1,8) en baño térmico (n_th = 3)', pred: 'puro: N_W > 0,25 → cálido: N_W < 0,02 y estado mezcla (no colapso)', meas: `puro: N_W = ${fmt(cat0[0], 3)} (S_vN = ${e3(cat0[9])}) → cálido: N_W = ${fmt(catW[0], 4)}, pureza = ${fmt(catW[2], 3)}, S_vN = ${fmt(catW[9], 3)}`, ok: cat0[0] > 0.25 && catW[0] < 0.02 && catW[2] < 0.4 });
     return {
       id: 111, rows, note: 'El mapa muestra W(q, p) del estado no gaussiano (naranja: W > 0; azul: W < 0). Mientras el sistema es gaussiano (como la aproximación de Wigner truncada del experimento 103), W ≥ 0 siempre. Con autointeracciones cúbicas/cuárticas la negatividad de Wigner crece con el tiempo (Ireland y Vennin, JCAP 07, 2026), señalando dónde una evolución clásica por trayectorias deja de bastar. El baño térmico borra rápidamente las franjas de interferencia (incluso a n_th = 3), dejando una mezcla clásica impropia: explica la desaparición de la interferencia pero no resuelve el problema de la medida.',
       plot: { xlabel: 'q', ylabel: 'p', heatmap: { n: ngrid, data: wdata, lim: 4.5, wmin: ng[1], caption: `N_W = ${fmt(ng[0], 3)}` } }
@@ -4286,6 +4286,44 @@ addExperiment({
         xlabel: 'anisotropía de Schrieffer–Wolff Δ_ef = (v_A² + v_B²)/(2 v_A v_B)', ylabel: 'correlador alternado C_Néel(d = 4)', series: [
           { x: j10.map(r => r[2]), y: j10.map(r => r[5]), label: 'J = 1,00', color: '#6cb6ff', points: true },
           { x: j25.map(r => r[2]), y: j25.map(r => r[5]), label: 'J = 2,50 (fase Néel BKT)', color: '#f0883e', points: true },
+        ]
+      }
+    };
+  }
+});
+
+addExperiment({
+  id: 140, title: 'Física inversa (Carcassi–Aidala 2026): alta entropía, topología de Hilbert y medida de Lindblad', desc: 'Pone a prueba y matiza cuantitativamente tres resultados de <i>Reverse Physics</i> (Carcassi, Landini, Thrien y Aidala, <i>Physica Scripta</i> arXiv:2411.00972 y quant-ph 2026): (1) el límite clásico como límite de alta entropía S_vN ≫ 0 en 1 modo (N_W → 0 y S_Wig → S_vN) contrastado con el límite de 2 modos donde igual pureza no determina separabilidad (Exp 112); (2) la patología topológica de la norma L² de Hilbert frente a observables no acotados (Δ⟨H⟩, distancia de Wasserstein W_1^(q) y norma de grafo H¹); (3) la equivalencia entre medida proyectiva no selectiva con degeneración (regla de Lüders) y equilibración de Lindblad frente al control unitario reversible.',
+  async run(ctx) {
+    const rows = [];
+    ctx.progress(0.25, 'límite clásico de alta entropía (1 modo)'); await nextFrame();
+    const he = Array.from(await runInWorker('reverse_physics_high_entropy_limit', [1.6, 0.5, 2.0]));
+    const nHe = Math.round(he[8]);
+    const hePts = Array.from({ length: nHe }, (_, i) => he.slice(9 + 9 * i, 9 + 9 * (i + 1)));
+    ctx.progress(0.5, 'contraste en 2 modos (misma pureza)'); await nextFrame();
+    const cmp = Array.from(await runInWorker('gaussian_same_purity_comparison', [0.75, 0.10, 0.35, 0.2, 2.0]));
+    ctx.progress(0.7, 'patología topológica L² vs observables'); await nextFrame();
+    const ht = Array.from(await runInWorker('reverse_physics_hilbert_topology', []));
+    const na = Math.round(ht[0]), nb = Math.round(ht[1]);
+    const recA = (i) => ht.slice(3 + 7 * i, 3 + 7 * (i + 1));
+    const recB = (i) => ht.slice(3 + 7 * (na + i), 3 + 7 * (na + i + 1));
+    const a0 = recA(0), aLast = recA(na - 1), b0 = recB(0), bLast = recB(nb - 1);
+    ctx.progress(0.9, 'medida no selectiva (Lüders) como Lindblad'); await nextFrame();
+    const lm = Array.from(await runInWorker('reverse_physics_lindblad_measurement', [2.5, 12.0]));
+
+    rows.push({ label: '1 modo: límite clásico de alta entropía (gato α = 1,6 → baño n_th = 2)', pred: 'S_vN > 1,7 borra N_W (< 2×10⁻³) y reduce |S_Wig − S_vN| < 0,05 (frente a 1 − ln 2 = 0,307 en vacío)', meas: `S_vN: ${e3(he[3])} → ${fmt(he[4], 3)}, N_W: ${fmt(he[1], 3)} → ${e3(he[2])}, |S_Wig−S_vN| = ${fmt(he[5], 4)} (vacío ${fmt(he[0], 4)}), ΔqΔp = ${fmt(he[6], 2)}`, ok: he[4] > 1.70 && he[2] < 2e-3 && he[5] < 0.05 && he[5] < 0.2 * he[0] });
+    rows.push({ label: 'matiz 2 modos: igual pureza (entropía Rényi-2) ≠ igual clasicidad', pred: 'γ_A = γ_B (±10⁻⁶), pero A sigue entrelazado (E_N > 0,2) y B es separable (E_N = 0)', meas: `γ_A = ${fmt(cmp[0], 6)}, E_NA = ${fmt(cmp[3], 3)} | γ_B = ${fmt(cmp[4], 6)}, E_NB = ${fmt(cmp[7], 3)}`, ok: Math.abs(cmp[0] - cmp[4]) < 1e-6 && cmp[3] > 0.2 && cmp[7] === 0 });
+    rows.push({ label: 'topología Hilbert (ε = 0,005 fija, n = 4 → 256): F = 0,995 constante', pred: 'd_L2 = 0,0708 invariante mientras Δ⟨H⟩ crece 64×, W_1^(q) > 2× y d_H1 > 6×', meas: `d_L2 = ${fmt(aLast[2], 4)}, Δ⟨H⟩: ${fmt(a0[4], 3)} → ${fmt(aLast[4], 3)}, W_1^(q): ${fmt(a0[5], 4)} → ${fmt(aLast[5], 4)}, d_H1: ${fmt(a0[6], 3)} → ${fmt(aLast[6], 3)}`, ok: Math.abs(a0[2] - aLast[2]) < 1e-10 && aLast[4] > 60 * a0[4] && aLast[5] > 2 * a0[5] && aLast[6] > 6 * a0[6] });
+    rows.push({ label: 'topología Hilbert (ε_n = 0,2/√n → 0): converge en L², diverge en energía', pred: 'd_L2 cae (< 0,4×) pero Δ⟨H⟩ crece > 7,5×, W_1^(q) > 0,10 y d_H1 crece > 2×', meas: `d_L2: ${fmt(b0[2], 4)} → ${fmt(bLast[2], 4)}, Δ⟨H⟩: ${fmt(b0[4], 2)} → ${fmt(bLast[4], 2)}, W_1^(q) = ${fmt(bLast[5], 3)}, d_H1: ${fmt(b0[6], 2)} → ${fmt(bLast[6], 2)}`, ok: bLast[2] < 0.4 * b0[2] && bLast[4] > 7.5 * b0[4] && bLast[5] > 0.10 && bLast[6] > 2.0 * b0[6] });
+    rows.push({ label: 'medida proyectiva no selectiva (Lüders degenerada) vía Lindblad', pred: '‖ρ − ρ_Lüders‖ < 10⁻⁵, coherencia degenerada y p_k conservados (< 10⁻¹¹), S_vN → H_Born', meas: `dist = ${e3(lm[0])}, err_deg = ${e3(lm[1])}, err_Born = ${e3(lm[2])}, S_vN = ${fmt(lm[4], 5)} vs H_Born = ${fmt(lm[5], 5)}`, ok: lm[0] < 1e-5 && lm[1] < 1e-11 && lm[2] < 1e-11 && Math.abs(lm[4] - lm[5]) < 1e-5 && lm[6] < 1e-11 });
+    rows.push({ label: 'control unitario reversible (γ = 0, H no conmuta con Â)', pred: 'evolución determinista reversible conserva S_vN = 0 (< 10⁻¹⁰)', meas: `máx S_vN(unitario) = ${e3(lm[8])}`, ok: lm[8] < 1e-10 });
+
+    return {
+      id: 140, rows, note: 'La curva muestra cómo, al crecer la entropía de von Neumann S_vN en 1 modo, desaparece la negatividad de Wigner N_W → 0 y la entropía diferencial clásica de espacio de fases S_Wig converge hacia S_vN (Carcassi, Landini y Aidala, arXiv:2411.00972), pero el contraste de 2 modos recuerda que la pureza/entropía global sola no decide el entrelazamiento (Exp 112). En paralelo, la secuencia ε_n = 0,2/√n exhibe explícitamente la desconexión entre convergencia L² y observables físicos (corregida por la norma de grafo H¹), y el disipador hermítico L = √γ·Â converge exactamente a la regla de Lüders conservando las coherencias dentro de los subespacios degenerados.',
+      plot: {
+        xlabel: 'entropía de von Neumann S_vN(ρ) [nats]', ylabel: 'N_W / |S_Wig − S_vN|', series: [
+          { x: hePts.map(r => r[1]), y: hePts.map(r => r[4]), label: 'negatividad de Wigner N_W(S_vN)', color: '#6cb6ff', points: true },
+          { x: hePts.map(r => r[1]), y: hePts.map(r => r[3]), label: 'brecha cuántico-clásica |S_Wig − S_vN|', color: '#f0883e', points: true },
         ]
       }
     };

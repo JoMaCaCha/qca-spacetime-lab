@@ -138,8 +138,8 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
     let dim = 2 * n;
     // matriz L en bandas (orden u_0, v_0, u_1, v_1, …): ancho de banda 2 a cada lado
     let mut band = vec![[C::new(0.0, 0.0); 5]; dim]; // columnas j − i = −2..2
-    for i in 0..n {
-        let s = f[i] * f[i];
+    for (i, &fi) in f.iter().enumerate().take(n) {
+        let s = fi * fi;
         let pot = rad.nl(s) + s * rad.nl_prime(s);
         let p = s * rad.nl_prime(s);
         let (lo_u, di_u, up_u) = rad.lap(i, kappa + ell);
@@ -220,10 +220,10 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
     for s in 1..=steps {
         for (r, dst) in rhs.iter_mut().enumerate() {
             let mut v = C::new(0.0, 0.0);
-            for k in 0..5 {
+            for (k, &b_rk) in bmat[r].iter().enumerate() {
                 let col = r as isize + k as isize - 2;
                 if col >= 0 && (col as usize) < dim {
-                    v += bmat[r][k] * psi[col as usize];
+                    v += b_rk * psi[col as usize];
                 }
             }
             *dst = v;
