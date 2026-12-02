@@ -8,7 +8,6 @@
 //!     compuertas estrictamente locales de 2 sitios) + Fotón Yee-4 S₄.
 
 use crate::linalg::eig;
-use crate::noncubic_pheno::hermitian_eig;
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, dirac_matrix, m4_zero, M4};
 use crate::sun::C;
@@ -229,20 +228,35 @@ fn path_peierls_and_links(
     (C::from_polar(1.0, theta), touched, nsteps)
 }
 
-/// Aplica una capa disjunta de compuertas locales de 2 sitios (paridad `p ∈ {0, 1}`) acumulando
+/// Campo gauge U(1) de fondo sobre los enlaces cúbicos de una caja 3D.
+#[derive(Clone, Copy)]
+struct U1Gauge<'a> {
+    a_links: &'a [f64],
+    q: f64,
+}
+
+/// Conjunto de enlaces y compuertas precomputadas (S₂ y S₄ Yoshida–Suzuki) del circuito Iso-SC+FCC.
+#[derive(Clone, Copy)]
+struct IsoCircuit<'a> {
+    specs: &'a [IsoBondSpec],
+    gates_s2: &'a [G8],
+    gates_w1: &'a [G8],
+    gates_w0: &'a [G8],
+}
+
+/// Aplica una capa disjunta de compuertas locales de 2 sitios (paridad `par ∈ {0, 1}`) acumulando
 /// exactamente la corriente de continuidad en los enlaces cúbicos U(1) recorridos.
-#[allow(clippy::too_many_arguments)]
 fn apply_iso_layer(
     psi: &mut [C],
     bx: &TwdBox,
     spec: &IsoBondSpec,
-    use_path_b: bool,
-    p: usize,
     gate: &G8,
-    a_links: &[f64],
-    q: f64,
+    path_b_par: (bool, usize),
+    gauge: U1Gauge<'_>,
     mut cur: Option<&mut [f64]>,
 ) {
+    let (use_path_b, p) = path_b_par;
+    let U1Gauge { a_links, q } = gauge;
     let n = bx.n();
     let path = if use_path_b { spec.path_b } else { spec.path_a };
     for i in 0..n {
@@ -283,23 +297,20 @@ fn apply_iso_layer(
 
 /// Paso simétrico de Strang S₂(τ) en espacio real 3D con compuertas estrictamente locales de 2 sitios
 /// (18 capas + masa local + 18 capas en orden inverso, promediando caminos L_A y L_B en FCC).
-#[allow(clippy::too_many_arguments)]
 fn iso_strang_s2_step(
     psi: &mut [C],
     bx: &TwdBox,
     specs: &[IsoBondSpec],
     gates_half: &[G8],
-    r_wilson: f64,
-    mass: f64,
-    tau: f64,
-    a_links: &[f64],
-    q: f64,
+    mass_tau: (f64, f64),
+    gauge: U1Gauge<'_>,
     mut cur: Option<&mut [f64]>,
 ) {
+    let (mass, tau) = mass_tau;
     // Primera mitad: 9 enlaces × 2 paridades (FCC usa camino L_A en ida y L_B en vuelta ⇒ simétrico!)
     for (idx, sp) in specs.iter().enumerate() {
-        apply_iso_layer(psi, bx, sp, false, 0, &gates_half[idx], a_links, q, cur.as_deref_mut());
-        apply_iso_layer(psi, bx, sp, false, 1, &gates_half[idx], a_links, q, cur.as_deref_mut());
+        apply_iso_layer(psi, bx, sp, &gates_half[idx], (false, 0), gauge, cur.as_deref_mut());
+        apply_iso_layer(psi, bx, sp, &gates_half[idx], (false, 1), gauge, cur.as_deref_mut());
     }
     // Compuerta local diagonal exp(−i τ m β) (el término +3rβ ya vive dentro de los 3 enlaces SC!)
     if mass != 0.0 {
@@ -314,50 +325,34 @@ fn iso_strang_s2_step(
             psi[4 * i + 3] *= e_neg;
         }
     }
-    let _ = r_wilson;
     // Segunda mitad en orden inverso (y camino L_B para enlaces FCC)
     for (idx, sp) in specs.iter().enumerate().rev() {
-        apply_iso_layer(psi, bx, sp, true, 1, &gates_half[idx], a_links, q, cur.as_deref_mut());
-        apply_iso_layer(psi, bx, sp, true, 0, &gates_half[idx], a_links, q, cur.as_deref_mut());
+        apply_iso_layer(psi, bx, sp, &gates_half[idx], (true, 1), gauge, cur.as_deref_mut());
+        apply_iso_layer(psi, bx, sp, &gates_half[idx], (true, 0), gauge, cur.as_deref_mut());
     }
 }
 
 /// Paso palindrómico de 4.º orden de Yoshida–Suzuki S₄(dt) = S₂(w₁ dt) S₂(w₀ dt) S₂(w₁ dt),
 /// estrictamente unitario, estrictamente local en compuertas de 2 sitios y exacto en ley de Gauss!
-#[allow(clippy::too_many_arguments)]
 fn iso_suzuki_s4_step(
     psi: &mut [C],
     bx: &TwdBox,
-    specs: &[IsoBondSpec],
-    gates_w1: &[G8],
-    gates_w0: &[G8],
-    r_wilson: f64,
-    mass: f64,
-    dt: f64,
-    a_links: &[f64],
-    q: f64,
+    circ: &IsoCircuit<'_>,
+    mass_dt: (f64, f64),
+    gauge: U1Gauge<'_>,
     mut cur: Option<&mut [f64]>,
 ) {
+    let (mass, dt) = mass_dt;
     let w1 = 1.0 / (2.0 - 2.0f64.cbrt());
     let w0 = 1.0 - 2.0 * w1;
-    iso_strang_s2_step(psi, bx, specs, gates_w1, r_wilson, mass, w1 * dt, a_links, q, cur.as_deref_mut());
-    iso_strang_s2_step(psi, bx, specs, gates_w0, r_wilson, mass, w0 * dt, a_links, q, cur.as_deref_mut());
-    iso_strang_s2_step(psi, bx, specs, gates_w1, r_wilson, mass, w1 * dt, a_links, q, cur);
+    iso_strang_s2_step(psi, bx, circ.specs, circ.gates_w1, (mass, w1 * dt), gauge, cur.as_deref_mut());
+    iso_strang_s2_step(psi, bx, circ.specs, circ.gates_w0, (mass, w0 * dt), gauge, cur.as_deref_mut());
+    iso_strang_s2_step(psi, bx, circ.specs, circ.gates_w1, (mass, w1 * dt), gauge, cur);
 }
 
 /// Cuasi-energía exacta ω(k) de la red infinita del circuito real de compuertas locales de 2 sitios
 /// (S₂ o S₄) obtenida por teorema de Bloch en la supercelda 2×2×2 (matriz unitaria exacta 32×32).
-#[allow(clippy::too_many_arguments)]
-fn brickwall_exact_omega(
-    specs: &[IsoBondSpec],
-    gates_s2: &[G8],
-    gates_w1: &[G8],
-    gates_w0: &[G8],
-    use_s4: bool,
-    r_wilson: f64,
-    dt: f64,
-    k: [f64; 3],
-) -> f64 {
+fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 3]) -> f64 {
     let bx = TwdBox {
         dims: [2, 2, 2],
         twist: [
@@ -369,13 +364,14 @@ fn brickwall_exact_omega(
     let dim = 32usize;
     let mut u = vec![cx(0.0, 0.0); dim * dim];
     let mut col = vec![cx(0.0, 0.0); dim];
+    let no_gauge = U1Gauge { a_links: &[], q: 0.0 };
     for j in 0..dim {
         col.fill(cx(0.0, 0.0));
         col[j] = cx(1.0, 0.0);
         if use_s4 {
-            iso_suzuki_s4_step(&mut col, &bx, specs, gates_w1, gates_w0, r_wilson, 0.0, dt, &[], 0.0, None);
+            iso_suzuki_s4_step(&mut col, &bx, circ, (0.0, dt), no_gauge, None);
         } else {
-            iso_strang_s2_step(&mut col, &bx, specs, gates_s2, r_wilson, 0.0, dt, &[], 0.0, None);
+            iso_strang_s2_step(&mut col, &bx, circ.specs, circ.gates_s2, (0.0, dt), no_gauge, None);
         }
         for i in 0..dim {
             u[i * dim + j] = col[i];
@@ -654,7 +650,7 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
                 div += e_vec[a * n + i] - e_vec[a * n + box_shift(&bx, i, dm).0];
             }
             let r: f64 = (0..4).map(|sp| p_vec[4 * i + sp].norm_sqr()).sum();
-            mx = mx.max((div - q_charge * (r - rho_mean)).abs());
+            mx = crate::util::max_propagating_nan(mx, (div - q_charge * (r - rho_mean)).abs());
         }
         mx
     };
@@ -679,19 +675,20 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
     }
     let mut e_g = e_links.clone();
 
+    let circ = IsoCircuit { specs: &specs, gates_s2: &gates_s2, gates_w1: &gates_w1, gates_w0: &gates_w0 };
     // Evolucionamos 6 pasos completos S₄ con campo Maxwell dinámico en ambas copias
     let mut cur = vec![0.0; 3 * n];
     let mut cur_g = vec![0.0; 3 * n];
     for _ in 0..6 {
         cur.fill(0.0);
-        iso_suzuki_s4_step(&mut psi, &bx, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_links, q_charge, Some(&mut cur));
+        iso_suzuki_s4_step(&mut psi, &bx, &circ, (0.1, dt), U1Gauge { a_links: &a_links, q: q_charge }, Some(&mut cur));
         for (ev, &cv) in e_links.iter_mut().zip(&cur) {
             *ev -= q_charge * cv;
         }
         maxwell_3d_substeps(&bx, &mut a_links, &mut e_links, dt, 4);
 
         cur_g.fill(0.0);
-        iso_suzuki_s4_step(&mut psi_g, &bx, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_g, q_charge, Some(&mut cur_g));
+        iso_suzuki_s4_step(&mut psi_g, &bx, &circ, (0.1, dt), U1Gauge { a_links: &a_g, q: q_charge }, Some(&mut cur_g));
         for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
             *ev -= q_charge * cv;
         }
@@ -704,10 +701,10 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
     for i in 0..n {
         let r1: f64 = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
         let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
-        gauge_dens_err = gauge_dens_err.max((r1 - r2).abs());
+        gauge_dens_err = crate::util::max_propagating_nan(gauge_dens_err, (r1 - r2).abs());
     }
     for (&el, &eg) in e_links.iter().zip(&e_g) {
-        gauge_e_err = gauge_e_err.max((el - eg).abs());
+        gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
     }
 
     // --- Parte 2: Espectro exacto del circuito local en espacio real (S₂ vs S₄ en supercelda 2×2×2) ---
@@ -724,18 +721,27 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
         let mut a2_sum = 0.0;
         let mut dc_max = 0.0f64;
         for &d in &dirs {
-            let v1 = brickwall_exact_omega(&specs, &gates_s2, &gates_w1, &gates_w0, use_s4, r_opt, dt, [k1 * d[0], k1 * d[1], k1 * d[2]]) / k1;
-            let v2 = brickwall_exact_omega(&specs, &gates_s2, &gates_w1, &gates_w0, use_s4, r_opt, dt, [k2 * d[0], k2 * d[1], k2 * d[2]]) / k2;
+            let v1 = brickwall_exact_omega(&circ, use_s4, dt, [k1 * d[0], k1 * d[1], k1 * d[2]]) / k1;
+            let v2 = brickwall_exact_omega(&circ, use_s4, dt, [k2 * d[0], k2 * d[1], k2 * d[2]]) / k2;
             let c_eff = (k2 * k2 * v1 - k1 * k1 * v2) / dk2;
             let a2 = (v2 - v1) / (c_eff * dk2);
-            dc_max = dc_max.max((c_eff - 1.0).abs());
-            a2_mn = a2_mn.min(a2);
-            a2_mx = a2_mx.max(a2);
+            dc_max = crate::util::max_propagating_nan(dc_max, (c_eff - 1.0).abs());
+            if !a2.is_finite() {
+                a2_mn = f64::NAN;
+                a2_mx = f64::NAN;
+            } else {
+                if a2 < a2_mn {
+                    a2_mn = a2;
+                }
+                if a2 > a2_mx {
+                    a2_mx = a2;
+                }
+            }
             a2_sum += a2;
         }
         let kt = [0.21, 0.13, 0.07];
-        let asym = (brickwall_exact_omega(&specs, &gates_s2, &gates_w1, &gates_w0, use_s4, r_opt, dt, kt)
-            - brickwall_exact_omega(&specs, &gates_s2, &gates_w1, &gates_w0, use_s4, r_opt, dt, [-kt[0], -kt[1], -kt[2]]))
+        let asym = (brickwall_exact_omega(&circ, use_s4, dt, kt)
+            - brickwall_exact_omega(&circ, use_s4, dt, [-kt[0], -kt[1], -kt[2]]))
         .abs();
         (a2_mx - a2_mn, a2_sum / dirs.len() as f64, asym, dc_max)
     };
@@ -755,7 +761,7 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
     ];
     let mut s4_corner_min = f64::INFINITY;
     for c in corners {
-        let om = brickwall_exact_omega(&specs, &gates_s2, &gates_w1, &gates_w0, true, r_opt, dt, c);
+        let om = brickwall_exact_omega(&circ, true, dt, c);
         s4_corner_min = s4_corner_min.min(om);
     }
 
@@ -828,7 +834,6 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
 pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     let l = l_slab.clamp(10, 16);
     let m = clamp_finite(m_bulk, 0.35, 0.70, 0.55);
-    let dim = 4 * l;
 
     let kernel_s = |model: usize, k: [f64; 3]| -> [f64; 3] {
         match model {
@@ -847,34 +852,7 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     };
 
     let build_and_diag = |model: usize, k: [f64; 3]| -> (Vec<f64>, Vec<C>) {
-        let mut h = vec![cx(0.0, 0.0); dim * dim];
-        let m0 = (1.0 - m) + (1.0 - k[0].cos()) + (1.0 - k[1].cos()) + (1.0 - k[2].cos());
-        let sv = kernel_s(model, k);
-        let s2 = [
-            [cx(sv[2], 0.0), cx(sv[0], -sv[1])],
-            [cx(sv[0], sv[1]), cx(-sv[2], 0.0)],
-        ];
-        for s in 0..l {
-            let b = 4 * s;
-            for r in 0..2 {
-                for c in 0..2 {
-                    h[(b + r) * dim + (b + c)] += s2[r][c];
-                    h[(b + 2 + r) * dim + (b + 2 + c)] -= s2[r][c];
-                }
-            }
-            for r in 0..2 {
-                h[(b + r) * dim + (b + 2 + r)] += cx(m0, 0.0);
-                h[(b + 2 + r) * dim + (b + r)] += cx(m0, 0.0);
-            }
-            if s + 1 < l {
-                let bn = 4 * (s + 1);
-                for r in 0..2 {
-                    h[(b + 2 + r) * dim + (bn + r)] -= cx(1.0, 0.0);
-                    h[(bn + r) * dim + (b + 2 + r)] -= cx(1.0, 0.0);
-                }
-            }
-        }
-        hermitian_eig(h, dim)
+        crate::noncubic_pheno::kaplan_sen_slab_eig(l, m, k, kernel_s(model, k))
     };
 
     let dirs = iso_unit_dirs();
@@ -892,47 +870,11 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     // 3 modelos × 7 campos: [chi_left, chi_right, net_chiral, a2_spread, a2_mean, corner_gap, tier_flag]
     let mut out = Vec::with_capacity(21);
     for model in 0..3usize {
-        // 1. Quiralidad de las dos fronteras en k = (k_eval, 0, 0)
-        // Seleccionamos explícitamente entre modos de energía positiva ordenados por |E| creciente
-        // (sin riesgo de que ambos índices colapsen a order[0] si los 4 menores |E| no incluyen modos > 0).
+        // 1. Quiralidad de las dos fronteras en k = (k_eval, 0, 0) vía selector compartido con proyección P_L
         let (ev0, vec0) = build_and_diag(model, [k_eval, 0.0, 0.0]);
-        let mut pos_order: Vec<usize> = (0..dim).filter(|&i| ev0[i] > 0.0).collect();
-        pos_order.sort_by(|&i, &j| ev0[i].total_cmp(&ev0[j]));
-        let mut order: Vec<usize> = (0..dim).collect();
-        order.sort_by(|&i, &j| ev0[i].abs().total_cmp(&ev0[j].abs()));
-        let candidates: Vec<usize> = if pos_order.len() >= 2 {
-            pos_order.iter().copied().take(4).collect()
-        } else {
-            order.iter().copied().take(4).collect()
-        };
-        let (mut left_idx, mut right_idx) = (candidates[0], candidates[1.min(candidates.len() - 1)]);
-        let (mut best_l, mut best_r) = (-1.0, -1.0);
-        for &idx in &candidates {
-            let wl: f64 = (0..(l / 2)).map(|s| (0..4).map(|c| vec0[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
-            let wr: f64 = ((l / 2)..l).map(|s| (0..4).map(|c| vec0[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
-            if wl > best_l {
-                best_l = wl;
-                left_idx = idx;
-            }
-            if wr > best_r {
-                best_r = wr;
-                right_idx = idx;
-            }
-        }
-        if left_idx == right_idx && candidates.len() >= 2 {
-            right_idx = if candidates[0] == left_idx { candidates[1] } else { candidates[0] };
-        }
-        let g5_of = |idx: usize| -> f64 {
-            (0..l)
-                .map(|s| {
-                    let pl = vec0[(4 * s) * dim + idx].norm_sqr() + vec0[(4 * s + 1) * dim + idx].norm_sqr();
-                    let pr = vec0[(4 * s + 2) * dim + idx].norm_sqr() + vec0[(4 * s + 3) * dim + idx].norm_sqr();
-                    pl - pr
-                })
-                .sum()
-        };
-        let chi_l = g5_of(left_idx);
-        let chi_r = g5_of(right_idx);
+        let edge = crate::noncubic_pheno::kaplan_sen_edge_modes(&ev0, &vec0, l);
+        let chi_l = edge.chi_left;
+        let chi_r = edge.chi_right;
         let net_chi = chi_l + chi_r;
 
         // 2. Dispersión direccional del modo Weyl de frontera en 10 direcciones
@@ -1076,11 +1018,11 @@ fn yee4_magnetic_force_into(bx: &TwdBox, a_links: &[f64], sc: &mut Yee4Scratch) 
     e_mag
 }
 
-/// Energía electromagnética exacta del hamiltoniano `Yee-4`: H = ½ Σ_a ⟨E_a, M_a E_a⟩ + ½ Σ_{a<b} ‖W_{ab}‖².
-fn yee4_total_energy(bx: &TwdBox, a_links: &[f64], e_links: &[f64]) -> f64 {
+/// Energía electromagnética exacta del hamiltoniano `Yee-4`: H = ½ Σ_a ⟨E_a, M_a E_a⟩ + ½ Σ_{a<b} ‖W_{ab}‖²,
+/// reutilizando el espacio temporal `sc` sin asignaciones en bucles.
+fn yee4_total_energy_scratch(bx: &TwdBox, a_links: &[f64], e_links: &[f64], sc: &mut Yee4Scratch) -> f64 {
     let n = bx.n();
-    let mut sc = Yee4Scratch::new(n);
-    let e_mag = yee4_magnetic_force_into(bx, a_links, &mut sc);
+    let e_mag = yee4_magnetic_force_into(bx, a_links, sc);
     let mut e_el = 0.0;
     for a in 0..3 {
         let es = &e_links[(a * n)..((a + 1) * n)];
@@ -1091,13 +1033,19 @@ fn yee4_total_energy(bx: &TwdBox, a_links: &[f64], e_links: &[f64]) -> f64 {
 }
 
 /// Integrador simpléctico de 4.º orden de Yoshida–Suzuki S₄ para el fotón real `Yee-4` en 3D
-/// con fusión de medios impulsos consecutivos (FSAL) y búferes reutilizados (0 asignaciones por subpaso).
-fn yee4_suzuki_s4_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt: f64, sub: usize) {
+/// con fusión de medios impulsos consecutivos (FSAL) y búferes `sc` reutilizados (0 asignaciones por paso).
+fn yee4_suzuki_s4_substeps_scratch(
+    bx: &TwdBox,
+    a_links: &mut [f64],
+    e_links: &mut [f64],
+    dt: f64,
+    sub: usize,
+    sc: &mut Yee4Scratch,
+) {
     if sub == 0 {
         return;
     }
     let n = bx.n();
-    let mut sc = Yee4Scratch::new(n);
     let w1 = 1.0 / (2.0 - 2.0f64.cbrt());
     let w0 = 1.0 - 2.0 * w1;
     let h = dt / sub as f64;
@@ -1117,23 +1065,23 @@ fn yee4_suzuki_s4_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64]
     };
 
     // Primer medio impulso FSAL: E ← E − (w₁ h / 2) F(A)
-    let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+    let _ = yee4_magnetic_force_into(bx, a_links, sc);
     for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
         *ev -= kick_half * fv;
     }
     for s in 0..sub {
-        drift(a_links, e_links, w1 * h, &mut sc);
-        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        drift(a_links, e_links, w1 * h, sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, sc);
         for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
             *ev -= kick_mid * fv;
         }
-        drift(a_links, e_links, w0 * h, &mut sc);
-        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        drift(a_links, e_links, w0 * h, sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, sc);
         for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
             *ev -= kick_mid * fv;
         }
-        drift(a_links, e_links, w1 * h, &mut sc);
-        let _ = yee4_magnetic_force_into(bx, a_links, &mut sc);
+        drift(a_links, e_links, w1 * h, sc);
+        let _ = yee4_magnetic_force_into(bx, a_links, sc);
         let k_end = if s + 1 < sub { kick_join } else { kick_half };
         for (ev, &fv) in e_links.iter_mut().zip(&sc.force) {
             *ev -= k_end * fv;
@@ -1232,22 +1180,24 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
     }
     let mut e_g = e_links.clone();
 
+    let circ6 = IsoCircuit { specs: &specs, gates_s2: &[], gates_w1: &gates_w1, gates_w0: &gates_w0 };
     let mut cur = vec![0.0; 3 * n6];
     let mut cur_g = vec![0.0; 3 * n6];
+    let mut sc6 = Yee4Scratch::new(n6);
     for _ in 0..6 {
         cur.fill(0.0);
-        iso_suzuki_s4_step(&mut psi, &bx6, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_links, q_ch, Some(&mut cur));
+        iso_suzuki_s4_step(&mut psi, &bx6, &circ6, (0.1, dt), U1Gauge { a_links: &a_links, q: q_ch }, Some(&mut cur));
         for (ev, &cv) in e_links.iter_mut().zip(&cur) {
             *ev -= q_ch * cv;
         }
-        yee4_suzuki_s4_substeps(&bx6, &mut a_links, &mut e_links, dt, 2);
+        yee4_suzuki_s4_substeps_scratch(&bx6, &mut a_links, &mut e_links, dt, 2, &mut sc6);
 
         cur_g.fill(0.0);
-        iso_suzuki_s4_step(&mut psi_g, &bx6, &specs, &gates_w1, &gates_w0, r_opt, 0.1, dt, &a_g, q_ch, Some(&mut cur_g));
+        iso_suzuki_s4_step(&mut psi_g, &bx6, &circ6, (0.1, dt), U1Gauge { a_links: &a_g, q: q_ch }, Some(&mut cur_g));
         for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
             *ev -= q_ch * cv;
         }
-        yee4_suzuki_s4_substeps(&bx6, &mut a_g, &mut e_g, dt, 2);
+        yee4_suzuki_s4_substeps_scratch(&bx6, &mut a_g, &mut e_g, dt, 2, &mut sc6);
     }
     let norm_drift = (psi.iter().map(|z| z.norm_sqr()).sum::<f64>() - 1.0).abs();
     let mut gauss_res = 0.0f64;
@@ -1261,12 +1211,12 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         }
         let r1: f64 = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
         let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
-        gauss_res = gauss_res.max((div - q_ch * (r1 - rho_mean)).abs());
-        gauge_dens_err = gauge_dens_err.max((r1 - r2).abs());
+        gauss_res = crate::util::max_propagating_nan(gauss_res, (div - q_ch * (r1 - rho_mean)).abs());
+        gauge_dens_err = crate::util::max_propagating_nan(gauge_dens_err, (r1 - r2).abs());
     }
     let mut gauge_e_err = 0.0f64;
     for (&el, &eg) in e_links.iter().zip(&e_g) {
-        gauge_e_err = gauge_e_err.max((el - eg).abs());
+        gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
     }
 
     // --- Parte 2: Propagación real en malla 3D 16³ (isotropía Yee-2 vs Yee-4 S₄ + birrefringencia 45°) ---
@@ -1384,7 +1334,11 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
                 a[ax * n16 + i] = m_op[ax].sqrt() * v_init[ax] * (base_ph + 0.5 * kv[ax]).cos();
             }
         }
-        let e0 = if use_yee4 { yee4_total_energy(&bx16, &a, &e) } else { 1.0 };
+        let mut sc16 = if use_yee4 { Some(Yee4Scratch::new(n16)) } else { None };
+        let e0 = match sc16.as_mut() {
+            Some(sc) => yee4_total_energy_scratch(&bx16, &a, &e, sc),
+            None => 1.0,
+        };
         let proj = |a_arr: &[f64], v_vec: [f64; 3]| -> f64 {
             let mut s = 0.0;
             for i in 0..n16 {
@@ -1402,8 +1356,8 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         let mut max_pol_leak = 0.0f64;
         let mut c1_hist = Vec::with_capacity(n_steps);
         for _ in 0..n_steps {
-            if use_yee4 {
-                yee4_suzuki_s4_substeps(&bx16, &mut a, &mut e, h_step, 2);
+            if let Some(sc) = sc16.as_mut() {
+                yee4_suzuki_s4_substeps_scratch(&bx16, &mut a, &mut e, h_step, 2, sc);
             } else {
                 maxwell_3d_substeps(&bx16, &mut a, &mut e, h_step, 4);
             }
@@ -1412,7 +1366,10 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             c1_hist.push(c1);
             max_pol_leak = max_pol_leak.max((c2 / c1_0.abs().max(1e-12)).abs());
         }
-        let e1 = if use_yee4 { yee4_total_energy(&bx16, &a, &e) } else { 1.0 };
+        let e1 = match sc16.as_mut() {
+            Some(sc) => yee4_total_energy_scratch(&bx16, &a, &e, sc),
+            None => 1.0,
+        };
         let e_drift = ((e1 - e0) / e0.max(1e-30)).abs();
         let mut om_sum = 0.0;
         let mut om_cnt = 0usize;
@@ -1473,25 +1430,22 @@ impl QuantumSpacetimeUniverse {
     /// Fase 18 (Vía A): QCA 3+1D isotrópico de orden n = 4 en espacio real con acoplamiento U(1)
     /// dinámico y ley de Gauss exacta, contraste S₂ vs S₄ Yoshida–Suzuki y auditoría de 5 fotones 3+1D
     /// (Mlodinow–Brun 2025, Bisio et al. 2016, Eon et al. 2023 fijo/palindrómico y nuevo Yee-4 S₄).
-    pub fn via_a_realspace_n4_qca(&mut self, dt: f64) -> *const f64 {
-        self.oq.out = run_via_a_realspace_n4_qca(dt);
-        self.oq.out.as_ptr()
+    pub fn via_a_realspace_n4_qca(&mut self, dt: f64) -> Vec<f64> {
+        run_via_a_realspace_n4_qca(dt)
     }
 
     /// Fase 19 (Vía A — extensión quiral 4+1D): frontera quiral de Kaplan–Sen (2024) en losa finita
     /// comparando núcleo cúbico estándar vs Iso-SC+FCC (isotropía direccional exacta) vs Symanzik-4
     /// (cono de Weyl de orden n = 4 exacto sin dobladores, preservando la cancelación de Golterman–Shamir).
-    pub fn via_a_chiral_kaplan_sen_n4(&mut self, l_slab: u32, m_bulk: f64) -> *const f64 {
-        self.oq.out = run_via_a_chiral_kaplan_sen_n4(l_slab as usize, m_bulk);
-        self.oq.out.as_ptr()
+    pub fn via_a_chiral_kaplan_sen_n4(&mut self, l_slab: u32, m_bulk: f64) -> Vec<f64> {
+        run_via_a_chiral_kaplan_sen_n4(l_slab as usize, m_bulk)
     }
 
     /// Fase 20 (Vía A — acoplamiento 3D completo en espacio real): une el fermión Iso-SC+FCC S₄ con
     /// el fotón real simpléctico `Yee-4 S₄` en la misma malla 6³ (Gauss e invariancia gauge exactas)
     /// y propaga ondas polarizadas en 16³ (isotropía axial vs diagonal y cero rotación de polarización
     /// frente a la birrefringencia directa de Mlodinow–Brun 2025).
-    pub fn via_a_coupled_yee4_3d(&mut self, dt: f64) -> *const f64 {
-        self.oq.out = run_via_a_coupled_yee4_3d(dt);
-        self.oq.out.as_ptr()
+    pub fn via_a_coupled_yee4_3d(&mut self, dt: f64) -> Vec<f64> {
+        run_via_a_coupled_yee4_3d(dt)
     }
 }

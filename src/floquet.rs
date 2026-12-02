@@ -208,6 +208,7 @@ impl QuantumSpacetimeUniverse {
         }
         f.active = true;
         self.flq = f;
+        self.sync_engine();
     }
 
     /// Pone una partícula (norma 1) en el sitio (x, y).
@@ -231,7 +232,11 @@ impl QuantumSpacetimeUniverse {
         if !self.flq.active || self.flq.l == 0 {
             return;
         }
-        for _ in 0..periods.min(50_000) {
+        #[cfg(target_arch = "wasm32")]
+        let max_periods = (50_000_000usize / self.flq.l.saturating_mul(self.flq.l).max(1)).clamp(1, 50_000) as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_periods = 50_000u32;
+        for _ in 0..periods.min(max_periods) {
             self.flq.period();
         }
     }

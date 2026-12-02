@@ -1,0 +1,332 @@
+// Layer 2b: Phase 9 Pair Laboratory & boson production analytical/numerical tools.
+
+import {
+  $,
+  readFinite,
+  readInt,
+  CancelledError,
+  nextFrame,
+  fmt,
+  e3,
+  gaussRand,
+} from './utils.js';
+import {
+  tr,
+} from './i18n.js';
+import {
+  drawAxes,
+  drawPlot,
+  unruhPlot,
+} from './plots.js';
+import {
+  S,
+  dctx,
+  isBusy,
+  plLab,
+  f64view,
+  runInWorker,
+} from './state.js';
+import {
+  sliderSet,
+} from './universe.js';
+
+// ---------------------------------------------------------------- Phase 9: Pair laboratory & boson production
+export const NODE_V = ['0', 'π/2', 'π', '−π/2'];
+export const nodeLabel = (n) => `(${NODE_V[n >> 4]}, ${NODE_V[(n >> 2) & 3]}, ${NODE_V[n & 3]})`;
+export const nodeOdd = (n) => [n >> 4, (n >> 2) & 3, n & 3].filter((i) => i === 1 || i === 3).length % 2 === 1;
+export const schPred = (m, qe, c) => qe / (2 * Math.PI) * Math.exp(-Math.PI * m * m / (c * qe));
+export const higgsPred = (mf, mh, dm) => {
+  const b = Math.sqrt(Math.max(0, 1 - 4 * mf * mf / (mh * mh)));
+  return mh * mh * dm * dm * b ** 3 / (16 * Math.PI);
+};
+export const wPred = (M, th) => M * M * th * th / (96 * Math.PI);
+export const zPred = (M, ph) => M * M * ph * ph / (48 * Math.PI);
+
+export function resWindow(kind, mf, mb) {
+  const e = mb / 2;
+  const q = Math.sqrt(Math.max(1e-6, e * e - (kind === 0 ? mf * mf : 0)));
+  return [Math.max(0.005, q - 0.05), q + 0.05];
+}
+
+export function decayRate(u, kind, node, mf, mb, amp, steps = 2000) {
+  const [a, b] = resWindow(kind, mf, mb);
+  return u.pair_rate_decay_window(kind, node, mf, mb, amp, steps, a, b, 0.0004);
+}
+
+export function decayPred(kind, mf, mb, amp) {
+  return kind === 0 ? higgsPred(mf, mb, amp) : kind === 1 ? wPred(mb, amp) : zPred(mb, amp);
+}
+
+export function colourDir(kind) {
+  const n = new Float32Array(8);
+  if (kind === '3') n[2] = 1;
+  else if (kind === '8') n[7] = 1;
+  else for (let i = 0; i < 8; i++) n[i] = gaussRand();
+  return n;
+}
+
+export const cubicInv = (l) => l.reduce((s, x) => s + x * x * x, 0);
+
+export function plUI() {
+  const p = $('pl-proc').value;
+  const show = (cls, on) => document.querySelectorAll('.' + cls).forEach((e) => { e.hidden = !on; });
+  show('pl-1d', p === 'sch' || p === 'col' || p === 'str');
+  show('pl-sch', p === 'sch' || p === 'col');
+  show('pl-col', p === 'col');
+  show('pl-3d', p === 'hig' || p === 'w' || p === 'z');
+  show('pl-z', p === 'z');
+  show('pl-str', p === 'str');
+  $('pl-node-row').hidden = !(p === 'hig' || p === 'w' || p === 'z');
+  $('pl-walk-row').hidden = !(p === 'sch' || p === 'str');
+  if (p === 'str') { sliderSet('s-plm', 0.3); sliderSet('s-plth', 0.5); }
+  else if (p === 'sch' || p === 'col') { sliderSet('s-plm', 0.1); sliderSet('s-plth', 0.3); }
+}
+
+export async function plCompute() {
+  const u = plLab();
+  const p = $('pl-proc').value;
+  const st = $('pl-status');
+  const cv = $('pl-canvas');
+  const th = S.plWalk ? readFinite('s-plth', 0.3, 0.05, 1) : 0;
+  const m = readFinite('s-plm', 0.1, 0, 0.5);
+  const qe = readFinite('s-plqe', 0.02, 0.002, 0.08);
+  const checkStop = () => {
+    if (S.plStop || S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+  };
+
+  if (p === 'sch') {
+    const c = u.lazy_walk_c_eff(m, th);
+    const mult = th > 0 ? 1 : 2;
+    const qs = [0.005, 0.01, 0.02, 0.04, qe].sort((a, b) => a - b);
+    const meas = [];
+    const pred = [];
+    for (const x of qs) {
+      checkStop();
+      meas.push(u.pair_rate_schwinger(m, x, 4096, th));
+      pred.push(mult * schPred(m, x, c));
+      await nextFrame();
+      checkStop();
+    }
+    const i = qs.indexOf(qe);
+    st.textContent = `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(meas[i] / pred[i], 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(u.pair_max_occupation(), 3)} ≤ 1)`;
+    drawPlot(cv, {
+      xlabel: 'q·E',
+      ylabel: 'log₁₀ tasa',
+      series: [
+        { x: qs, y: pred.map(Math.log10), label: mult === 2 ? '2 × continuo' : 'continuo (c_ef)', color: '#8b95a7', dash: true },
+        { x: qs, y: meas.map(Math.log10), label: 'mar lleno', points: true },
+      ],
+    });
+  } else if (p === 'col') {
+    const thCol = readFinite('s-plth', 0.3, 0.05, 1);
+    const c = u.lazy_walk_c_eff(m, thCol);
+    const dirs = ['3', '8', 'r'];
+    const out = [];
+    for (const d of dirs) {
+      checkStop();
+      const n = colourDir(d === 'r' ? 'r' : d);
+      const lam = Array.from(u.colour_channel_charges(n));
+      const pr = lam.reduce((s, l) => s + (Math.abs(l) > 1e-9 ? schPred(m, Math.abs(l) * qe, c) : 0), 0);
+      out.push({ d, lam, r: u.pair_rate_colour_schwinger(n, qe, m, thCol, 2048), pr });
+      await nextFrame();
+      checkStop();
+    }
+    st.textContent = out.map((o) => `${o.d === 'r' ? 'aleatoria' : 'T' + (o.d === '3' ? '³' : '⁸')}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, tasa ${e3(o.r)} frente a ${e3(o.pr)}`).join('; ');
+    drawPlot(cv, {
+      xlabel: 'dirección (T³, T⁸, aleatoria)',
+      ylabel: 'tasa',
+      series: [
+        { x: [0, 1, 2], y: out.map((o) => o.pr), label: 'Σ por autovalores', color: '#8b95a7', points: true },
+        { x: [0, 1, 2], y: out.map((o) => o.r), label: 'SU(3) completo', points: true },
+      ],
+    });
+  } else if (p === 'hig' || p === 'w' || p === 'z') {
+    checkStop();
+    const node = readInt('pl-node', 0, 0, 63);
+    const mf = readFinite('s-plmf', 0.05, 0, 0.09);
+    const mb = readFinite('s-plmb', 0.2, 0.1, 0.4);
+    const amp = 1e-4;
+    const kind = p === 'hig' ? 0 : p === 'w' ? 1 : ($('pl-right').checked ? 3 : 2);
+    const [qa, qb] = resWindow(kind, mf, mb);
+    const r = await runInWorker('pair_rate_decay_window', [kind, node, mf, mb, amp, 2000, qa, qb, 0.0004]);
+    checkStop();
+    const pr = decayPred(kind, mf, mb, amp);
+    let txt = `nodo ${nodeLabel(node)} (cuasi-energía ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pares por celda y paso = ${fmt(r / pr, 4)} × Γ·n (${e3(pr)}), en |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 pasos.`;
+    if (p === 'z') {
+      const s2 = readFinite('s-pls2', 0.2312, 0, 0.5);
+      const b = Array.from(f64view(u.z_branching_ptr(s2), 4));
+      txt += ` Fracciones del Z con s² = ${s2}: invisible ${fmt(100 * b[0], 1)} %, hadrones ${fmt(100 * b[1], 1)} %, leptones cargados ${fmt(100 * b[2], 1)} % (PDG: 20,0, 69,9 y 10,1 %).`;
+    }
+    st.textContent = txt;
+    drawPlot(cv, {
+      xlabel: 'Γ·n del continuo (gris) y el nodo (azul)',
+      ylabel: 'pares por celda y paso',
+      series: [
+        { x: [0, 1], y: [pr, pr], color: '#8b95a7', dash: true, label: 'Γ·n' },
+        { x: [0.5], y: [r], points: true, label: 'nodo' },
+      ],
+    });
+  } else if (p === 'str') {
+    const q = readFinite('pl-q', 0.4, 0.01, 2);
+    const d = readInt('pl-d', 48, 2, 100);
+    u.string_breaking_start(128, m, th, q, d);
+    const info = u.string_breaking_info();
+    const N = info[0];
+    for (let k = 0; k < 300; k++) {
+      checkStop();
+      const o = Array.from(f64view(u.string_breaking_step(4), 5));
+      if (k % 5 === 0) {
+        const pr = Array.from(f64view(u.string_breaking_profiles_ptr(), 2 * N));
+        const xs = pr.slice(0, N).map((_, i) => i);
+        drawPlot(cv, {
+          xlabel: 'x (anillo de 128 celdas)',
+          ylabel: 'E(x) y 5·(n − 1)',
+          series: [
+            { x: xs, y: pr.slice(0, N), label: 'E(x)' },
+            { x: xs, y: pr.slice(N).map((v) => 5 * v), label: '5·(n(x) − 1)', color: '#f0883e' },
+          ],
+        });
+        st.textContent = `paso ${4 * (k + 1)}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`;
+        await nextFrame();
+        checkStop();
+      }
+    }
+    const pe = u.string_breaking_pairs();
+    st.textContent += `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`;
+  } else if (p === 'unr') {
+    const sets = [];
+    for (const dt of [0, 0.25]) {
+      checkStop();
+      const lv = Array.from(await runInWorker('unruh_occupations', [100, dt]));
+      checkStop();
+      const pts = [];
+      for (let k = 0; k < 10; k++) {
+        pts.push({ x: lv[2 * k], n: lv[2 * k + 1], T: lv[2 * k] / Math.log((1 - lv[2 * k + 1]) / lv[2 * k + 1]) });
+      }
+      sets.push({ pts, label: dt ? 'mar de Floquet, dt = 0,25' : 'mar del hamiltoniano' });
+    }
+    st.textContent = `Wilson–Dirac 1D (r = 1, m = 0), intervalo de 100 sitios: temperatura de los 10 niveles más bajos del generador = ${sets[0].pts.map((q) => fmt(q.T, 4)).join(', ')} × 1/2π; con el mar de Floquet (dt = 0,25): ${sets[1].pts.map((q) => fmt(q.T, 3)).join(', ')} (error O(dt²)).`;
+    unruhPlot(cv, sets);
+  }
+}
+
+export function shellPower(u) {
+  const p = u.gauge_shell_power_ptr();
+  const n = f64view(p, 1)[0];
+  const d = f64view(p, 1 + 4 * n);
+  const out = [];
+  for (let i = 0; i < n; i++) out.push({ k2: d[1 + 4 * i], w: d[2 + 4 * i], z: d[3 + 4 * i], g: d[4 + 4 * i] });
+  return out;
+}
+
+export function resonantShells(u, shells) {
+  let bw = { mu: -1 };
+  let bz = { mu: -1 };
+  for (const s of shells) {
+    if (s.k2 < 1e-9 || s.k2 > 1.0) continue;
+    const mw = u.floquet_exponent(s.k2, 0);
+    const mz = u.floquet_exponent(s.k2, 1);
+    if (mw > bw.mu) bw = { mu: mw, k2: s.k2 };
+    if (mz > bz.mu) bz = { mu: mz, k2: s.k2 };
+  }
+  return { w: bw, z: bz };
+}
+
+export function phase9Frame() {
+  const d = S.diagSeries;
+  if (!d || isBusy()) return;
+  const t = S.u.time_step();
+  if (d.t.length && t - d.t[d.t.length - 1] < 10) return;
+  if (d.kind === 'hosc') {
+    const sh = shellPower(S.u);
+    const pick = (k2) => sh.find((s) => Math.abs(s.k2 - k2) < 1e-6) || { w: 0, z: 0, g: 0 };
+    d.t.push(t);
+    d.w.push(pick(d.res.w.k2).w);
+    d.z.push(pick(d.res.z.k2).z);
+    d.g.push(sh.reduce((s, x) => s + x.g, 0));
+  } else if (d.kind === 'emb') {
+    d.t.push(t);
+    d.y.push(S.u.charged_w_energy());
+  } else if (d.kind === 'cmb') {
+    d.t.push(t);
+    d.y.push(S.u.charged_gluon_energy());
+  }
+  if (d.t.length > 400) for (const k of ['t', 'w', 'z', 'g', 'y']) if (d[k]) d[k].shift();
+}
+
+export function phase9Diag(x1, y0, w, h) {
+  const d = S.diagSeries;
+  if (!d || d.t.length < 2) return false;
+  const dpr = window.devicePixelRatio || 1;
+  drawAxes(dctx, x1, y0, w, h, d.title);
+  const ser = d.kind === 'hosc'
+    ? [['#6cb6ff', d.w, 'W±'], ['#f0883e', d.z, 'Z'], ['#f2cc60', d.g, 'fotón (todas las capas)']]
+    : [['#6cb6ff', d.y, d.kind === 'emb' ? 'W cargados' : 'gluones cargados']];
+  let lmin = Infinity;
+  let lmax = -Infinity;
+  for (const [, ys] of ser) {
+    for (const v of ys) {
+      if (v > 0) {
+        const l = Math.log10(v);
+        lmin = Math.min(lmin, l);
+        lmax = Math.max(lmax, l);
+      }
+    }
+  }
+  if (!Number.isFinite(lmin)) return true;
+  if (lmax - lmin < 1) lmax = lmin + 1;
+  const t0 = d.t[0];
+  const t1 = d.t[d.t.length - 1];
+  const X = (t) => x1 + (t - t0) / Math.max(1, t1 - t0) * w;
+  const Y = (l) => y0 + h - (l - lmin) / (lmax - lmin) * Math.max(1, h - 20 * dpr);
+  ser.forEach(([col, ys, lab], j) => {
+    dctx.strokeStyle = col;
+    dctx.lineWidth = 1.5 * dpr;
+    dctx.beginPath();
+    let st = false;
+    ys.forEach((v, i) => {
+      if (!(v > 0)) return;
+      const x = X(d.t[i]);
+      const y = Y(Math.log10(v));
+      if (st) dctx.lineTo(x, y);
+      else { dctx.moveTo(x, y); st = true; }
+    });
+    dctx.stroke();
+    dctx.fillStyle = col;
+    dctx.fillText(lab, x1 + 6, y0 + 30 * dpr + 13 * dpr * j);
+  });
+  if (d.kind === 'hosc') {
+    for (const [col, ys, mu] of [['#6cb6ff', d.w, d.res.w.mu], ['#f0883e', d.z, d.res.z.mu]]) {
+      const i0 = Math.min(3, ys.length - 1);
+      if (!(ys[i0] > 0)) continue;
+      const l0 = Math.log10(ys[i0]);
+      const ta = d.t[i0];
+      dctx.strokeStyle = col;
+      dctx.setLineDash([4 * dpr, 4 * dpr]);
+      dctx.beginPath();
+      dctx.moveTo(X(ta), Y(l0));
+      dctx.lineTo(X(t1), Y(Math.min(lmax, l0 + 2 * mu * (t1 - ta) / Math.LN10)));
+      dctx.stroke();
+      dctx.setLineDash([]);
+    }
+  }
+  dctx.fillStyle = '#8b95a7';
+  dctx.fillText(`t = ${t0} … ${t1} (discontinuas: Floquet)`, x1 + w - 200 * dpr, y0 + h - 4 * dpr);
+  return true;
+}
+
+export function phase9HUD(lines) {
+  const u = S.u;
+  if (S.diagSeries && S.diagSeries.kind === 'hosc' && u.higgs_mode() === 2) {
+    const e = u.gauge_energy_split();
+    const tot = e[2] + e[3] + e[4];
+    lines.push(`energía: Higgs ${fmt(e[1], 4)}   eléctrica de gauge: W± ${fmt(100 * e[2] / tot, 1)} %, Z ${fmt(100 * e[3] / tot, 1)} %, fotón ${fmt(100 * e[4] / tot, 1)} % (total ${e3(tot)})`);
+  }
+  if (S.diagSeries && S.diagSeries.kind === 'emb' && u.higgs_mode() === 2) {
+    lines.push(`W cargados: energía ${e3(u.charged_w_energy())}   |Φ₁| máx (condensado) ${e3(u.charged_higgs_max())}`);
+  }
+  if (S.diagSeries && S.diagSeries.kind === 'cmb') {
+    lines.push(`gluones cargados: energía ${e3(u.charged_gluon_energy())}`);
+  }
+}
+

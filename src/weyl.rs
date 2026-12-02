@@ -169,7 +169,15 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn weyl_filtered_packet(&mut self, c0: [f64; 3], sigma: f64, knode: [f64; 3], chirality: i32, half_width: f64, t_max: usize) -> (Vec<f64>, f64) {
         let (w, h, d) = (self.w, self.h, self.d);
         let plane = w * h;
-        let raw = self.sw_build_packet(c0, [sigma; 3], knode, 1, [cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)], false, 1.0);
+        let raw = self.sw_build_packet(crate::spinor::SpinorPacketSpec {
+            c0,
+            sigma: [sigma; 3],
+            k0: knode,
+            band: 1,
+            colour: [cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)],
+            project: false,
+            amount: 1.0,
+        });
         let namp = 2;
         // FFT en z de cada (x, y, componente)
         let mut planner = rustfft::FftPlanner::<f64>::new();
@@ -387,7 +395,11 @@ impl QuantumSpacetimeUniverse {
         let Some(n2) = self.n.checked_mul(2) else {
             return Vec::new();
         };
-        if n2 == 0 || n2 > 1024 || n2.checked_mul(n2).is_none() {
+        #[cfg(target_arch = "wasm32")]
+        let max_n2 = 512usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_n2 = 1024usize;
+        if n2 == 0 || n2 > max_n2 || n2.checked_mul(n2).is_none() {
             return Vec::new();
         }
         let saved = self.sw.kz;
@@ -395,11 +407,12 @@ impl QuantumSpacetimeUniverse {
             self.sw_refresh_phases();
         }
         let mut tmp = vec![0.0f64; 2 * n2];
+        let mut v = vec![0.0f64; 2 * n2];
         let mut spectrum = |u: &mut QuantumSpacetimeUniverse, kz: f64| -> crate::linalg::Eigen {
             u.sw.kz = kz;
             let mut a = vec![cx(0.0, 0.0); n2 * n2];
             for col in 0..n2 {
-                let mut v = vec![0.0f64; 2 * n2];
+                v.fill(0.0);
                 v[2 * col] = 1.0;
                 u.sw_step_buffer(&mut v, &mut tmp, 0);
                 for row in 0..n2 {
@@ -433,7 +446,8 @@ impl QuantumSpacetimeUniverse {
             (proj.iter().map(|c| c / nn).collect(), nn)
         };
         let mut out = Vec::new();
-        let (k0, k1) = (kz0 as f64, kz1 as f64);
+        let k_lim = 4.0 * std::f64::consts::PI;
+        let (k0, k1) = ((kz0 as f64).clamp(-k_lim, k_lim), (kz1 as f64).clamp(-k_lim, k_lim));
         let e = spectrum(self, k0);
         let Some(i0) = (0..n2).min_by(|&i, &j| {
             wrap_angle(-e.values[i].arg() - eps0 as f64)
@@ -449,7 +463,11 @@ impl QuantumSpacetimeUniverse {
         let mut kz = k0;
         let mut h = dk;
         let mut iters = 0usize;
-        while (k1 - kz) * dir > 1e-9 && iters < 200_000 {
+        #[cfg(target_arch = "wasm32")]
+        let max_iters = 2_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_iters = 20_000usize;
+        while (k1 - kz) * dir > 1e-9 && iters < max_iters {
             iters += 1;
             let step = h.min((k1 - kz).abs());
             let e = spectrum(self, kz + dir * step);
@@ -499,9 +517,10 @@ impl QuantumSpacetimeUniverse {
         }
         self.sw.kz = kz0 as f64;
         let mut tmp = vec![0.0f64; 2 * n2];
+        let mut v = vec![0.0f64; 2 * n2];
         let mut a = vec![cx(0.0, 0.0); n2 * n2];
         for col in 0..n2 {
-            let mut v = vec![0.0f64; 2 * n2];
+            v.fill(0.0);
             v[2 * col] = 1.0;
             self.sw_step_buffer(&mut v, &mut tmp, 0);
             for row in 0..n2 {

@@ -438,11 +438,29 @@ impl QuantumSpacetimeUniverse {
         self.sw.slice = self.dim == 2;
         self.sw.rebuild();
         self.sw_alloc();
+        self.sync_engine();
     }
 
     pub(crate) fn sw_alloc(&mut self) {
-        self.ensure_em_buffers();
-        let len = self.n * 2 * self.sw.ns * self.ncol.max(1);
+        let len = self
+            .n
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.sw.ns))
+            .and_then(|v| v.checked_mul(self.ncol.max(1)));
+        let bytes = len
+            .and_then(|l| l.checked_mul(2 * std::mem::size_of::<f64>()))
+            .and_then(|b| {
+                self.dim
+                    .checked_mul(self.n)
+                    .and_then(|ln| ln.checked_mul(2 * std::mem::size_of::<f64>()))
+                    .and_then(|pb| b.checked_add(pb))
+            });
+        if !self.check_mode_budget(bytes, "espinores 3D/Weyl") {
+            self.sw = SpinorWalk::new();
+            self.sync_engine();
+            return;
+        }
+        let len = len.unwrap_or(0);
         self.sw.psi = vec![0.0; len];
         self.sw.tmp = vec![0.0; len];
         self.sw.energy_buf.clear();
@@ -520,8 +538,11 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub(crate) fn sw_refresh_phases(&mut self) {
-        let q = self.em.q;
         let links = self.dim * self.n;
+        if self.em.a.len() < links {
+            self.ensure_em_buffers();
+        }
+        let q = self.em.q;
         if self.sw.ph.len() != 2 * links {
             self.sw.ph = vec![0.0; 2 * links];
         }
@@ -593,6 +614,9 @@ impl QuantumSpacetimeUniverse {
             }
             self.sw_shift::<NS, NC>(&psi, &mut tmp, &sub, gauge);
             std::mem::swap(&mut psi, &mut tmp);
+            if self.has_walls {
+                self.sw_absorb_walls::<NS, NC>(&mut psi);
+            }
             for (ip, p) in parts.iter_mut().enumerate() {
                 self.sw_apply_matrix::<NS, NC>(p, &m);
                 if cur && distinct {
@@ -603,6 +627,9 @@ impl QuantumSpacetimeUniverse {
                 }
                 self.sw_shift::<NS, NC>(p, &mut tmp, &sub, gauge);
                 std::mem::swap(p, &mut tmp);
+                if self.has_walls {
+                    self.sw_absorb_walls::<NS, NC>(p);
+                }
             }
         }
         self.sw_finish::<NS, NC>(&mut psi, parity);
@@ -675,8 +702,23 @@ impl QuantumSpacetimeUniverse {
             self.sw_apply_matrix::<NS, NC>(psi, &self.sw.mat_in[parity][s]);
             self.sw_shift::<NS, NC>(psi, tmp, &sub, gauge);
             std::mem::swap(psi, tmp);
+            if self.has_walls {
+                self.sw_absorb_walls::<NS, NC>(psi);
+            }
         }
         self.sw_finish::<NS, NC>(psi, parity);
+    }
+
+    #[inline(always)]
+    fn sw_absorb_walls<const NS: usize, const NC: usize>(&self, psi: &mut [f64]) {
+        let st_ = 2 * NS * NC;
+        for i in 0..self.n {
+            if self.wall[i] != 0 {
+                for k in 0..st_ {
+                    psi[i * st_ + k] = 0.0;
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -708,9 +750,13 @@ impl QuantumSpacetimeUniverse {
         let a = sub.axis;
         let st_ = 2 * NS * NC;
         let has_nb = self.em.nbp.len() == self.dim * n;
+        let has_walls = self.has_walls;
         if NC == 1 {
             for i in 0..n {
                 let ip = if has_nb { self.em.nbp[a * n + i] as usize } else { self.nb(i, a, 1) };
+                if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                    continue;
+                }
                 let mut s = 0.0;
                 for k in 0..NS {
                     match sub.sign[k] {
@@ -732,6 +778,9 @@ impl QuantumSpacetimeUniverse {
             let mut t = [0.0f64; 8];
             for i in 0..n {
                 let ip = if has_nb { self.em.nbp[a * n + i] as usize } else { self.nb(i, a, 1) };
+                if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                    continue;
+                }
                 let u = self.ym.link(a * n + i);
                 let o = (a * n + i) * ng;
                 for k in 0..NS {
@@ -1080,12 +1129,26 @@ impl QuantumSpacetimeUniverse {
         }
         u
     }
+}
 
+/// Especificación de un paquete gaussiano de espinor 3D/Weyl para `sw_build_packet`.
+#[derive(Clone, Copy)]
+pub(crate) struct SpinorPacketSpec {
+    pub c0: [f64; 3],
+    pub sigma: [f64; 3],
+    pub k0: [f64; 3],
+    pub band: i32,
+    pub colour: [C; 3],
+    pub project: bool,
+    pub amount: f64,
+}
+
+impl QuantumSpacetimeUniverse {
     /// Paquete gaussiano proyectado sobre su banda (§4.3): envolvente con e^{ik₀·r}, espinor de la
     /// banda en k₀ (⊗ color), FFT de cada componente por P(k) y vuelta. Devuelve el paquete (norma
     /// `amount`) en un búfer aparte.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sw_build_packet(&mut self, c0: [f64; 3], sigma: [f64; 3], k0: [f64; 3], band: i32, colour: [C; 3], project: bool, amount: f64) -> Vec<f64> {
+    pub(crate) fn sw_build_packet(&mut self, spec: SpinorPacketSpec) -> Vec<f64> {
+        let SpinorPacketSpec { c0, sigma, k0, band, colour, project, amount } = spec;
         let ns = self.sw.ns;
         let nco = self.ncol;
         let namp = ns * nco;
@@ -1201,12 +1264,11 @@ impl QuantumSpacetimeUniverse {
         r
     }
 
-    /// Potencial φ de −∇²_red φ = src (media nula) en el toro, por FFT.
-    pub(crate) fn poisson_potential(&self, src: &[f64]) -> Vec<f64> {
+    /// Potencial φ de −∇²_red φ = src (media nula) en el toro, por FFT (reutilizando `fft`).
+    pub(crate) fn poisson_potential(&self, src: &[f64], fft: &mut FftN<f64>) -> Vec<f64> {
         let n = self.n;
         let mean = src.iter().sum::<f64>() / n as f64;
         let mut buf: Vec<C> = src.iter().map(|v| cx(v - mean, 0.0)).collect();
-        let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
         fft.forward(&mut buf);
         for (i, bi) in buf.iter_mut().enumerate().take(n) {
             let (x, y, z) = self.coords(i);
@@ -1242,14 +1304,19 @@ impl QuantumSpacetimeUniverse {
         (0..self.n).map(|i| b[i * st..(i + 1) * st].iter().map(|v| v * v).sum()).collect()
     }
 
-    /// Suma un búfer al estado (y, en el modo por partes, lo guarda como parte propia).
+    /// Suma un búfer al estado (y, en el modo por partes, lo guarda como parte propia, hasta 16 partes).
     pub(crate) fn sw_add_buffer(&mut self, b: Vec<f64>, center: [f64; 3]) {
+        const MAX_SW_PARTS: usize = 16;
         for (p, v) in self.sw.psi.iter_mut().zip(b.iter()) {
             *p += *v;
         }
         if self.sw.parts_mode {
-            self.sw.parts.push(b);
-            self.sw.part_centers.push(center);
+            if self.sw.parts.len() < MAX_SW_PARTS {
+                self.sw.parts.push(b);
+                self.sw.part_centers.push(center);
+            } else {
+                self.set_message("Límite de 16 partes simultáneas en modo espinores alcanzado.");
+            }
         }
         self.sw.center = center;
         self.sw_mirror();
@@ -1303,13 +1370,12 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Fracción de la norma en la banda +1 (proyector de la FFT, supone A = 0 o pequeño).
-    pub(crate) fn sw_band_fraction(&self, b: &[f64]) -> f64 {
+    pub(crate) fn sw_band_fraction(&self, b: &[f64], fft: &mut FftN<f64>) -> f64 {
         let ns = self.sw.ns;
         let nco = self.ncol;
         let namp = ns * nco;
         let n = self.n;
         let mut comps: Vec<Vec<C>> = (0..namp).map(|k| (0..n).map(|i| cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1])).collect()).collect();
-        let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
         for c in comps.iter_mut() {
             fft.forward(c);
         }
@@ -1402,7 +1468,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// ⟨∂²ω/∂k_a²⟩ promediado sobre el espectro de un búfer (la inercia de un paquete, §2.16).
-    pub(crate) fn sw_mean_curvature(&self, b: &[f64], axis: usize) -> f64 {
+    pub(crate) fn sw_mean_curvature(&self, b: &[f64], axis: usize, fft: &mut FftN<f64>) -> f64 {
         if !self.sw.active {
             return f64::NAN;
         }
@@ -1410,7 +1476,6 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let namp = ns * nco;
         let n = self.n;
-        let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
         let mut weight = vec![0.0f64; n];
         for k in 0..namp {
             let mut c: Vec<C> = (0..n).map(|i| cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1])).collect();
@@ -1572,7 +1637,15 @@ impl QuantumSpacetimeUniverse {
         let c0 = [x as f64, y as f64, if self.dim == 3 { z as f64 } else { 0.0 }];
         let k0 = [kx as f64, ky as f64, if self.dim == 3 { kz as f64 } else { self.sw.kz }];
         let s = sigma as f64;
-        let b = self.sw_build_packet(c0, [s, s, s], k0, if band < 0 { -1 } else { 1 }, col, true, self.packet_norm);
+        let b = self.sw_build_packet(SpinorPacketSpec {
+            c0,
+            sigma: [s, s, s],
+            k0,
+            band: if band < 0 { -1 } else { 1 },
+            colour: col,
+            project: true,
+            amount: self.packet_norm,
+        });
         self.sw_add_buffer(b, c0);
     }
 
@@ -1589,7 +1662,15 @@ impl QuantumSpacetimeUniverse {
         let c0 = [x as f64, y as f64, if self.dim == 3 { z as f64 } else { 0.0 }];
         let k0 = [kx as f64, ky as f64, if self.dim == 3 { kz as f64 } else { self.sw.kz }];
         let s = sigma as f64;
-        let b = self.sw_build_packet(c0, [s, s, s], k0, if band < 0 { -1 } else { 1 }, col, false, self.packet_norm);
+        let b = self.sw_build_packet(SpinorPacketSpec {
+            c0,
+            sigma: [s, s, s],
+            k0,
+            band: if band < 0 { -1 } else { 1 },
+            colour: col,
+            project: false,
+            amount: self.packet_norm,
+        });
         self.sw_add_buffer(b, c0);
     }
 
@@ -1626,11 +1707,14 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Fracción de la norma en la banda +1 (Dirac 3D y Weyl; proyector de la FFT con A = 0).
-    pub fn spinor_band_population(&self) -> f64 {
+    pub fn spinor_band_population(&mut self) -> f64 {
         if !self.sw.active {
             return -1.0;
         }
-        self.sw_band_fraction(&self.sw.psi)
+        let mut fft = self.em_fft();
+        let r = self.sw_band_fraction(&self.sw.psi, &mut fft);
+        self.em.fft = Some(fft);
+        r
     }
 
     /// Cuasi-energías por paso de la banda +1 en k (Dirac 3D: con el orden fijo, los dos niveles de
@@ -1651,16 +1735,19 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// ⟨∂²ω/∂k_a²⟩ del estado actual (la inercia del paquete).
-    pub fn spinor_mean_curvature(&self, axis: u32) -> f64 {
+    pub fn spinor_mean_curvature(&mut self, axis: u32) -> f64 {
         if !self.sw.active {
             return f64::NAN;
         }
-        self.sw_mean_curvature(&self.sw.psi, (axis as usize).min(2))
+        let mut fft = self.em_fft();
+        let r = self.sw_mean_curvature(&self.sw.psi, (axis as usize).min(2), &mut fft);
+        self.em.fft = Some(fft);
+        r
     }
 
     /// ⟨E_axis⟩ de una carga externa gaussiana (como `add_static_charge`: total `charge`, σ =
     /// `sigma`) resuelta con Poisson en el toro, promediado sobre la densidad actual del estado.
-    pub fn static_charge_field_mean(&self, x: f32, y: f32, z: f32, charge: f32, sigma: f32, axis: u32) -> f64 {
+    pub fn static_charge_field_mean(&mut self, x: f32, y: f32, z: f32, charge: f32, sigma: f32, axis: u32) -> f64 {
         if !self.sw.active || ![x, y, z, charge, sigma].iter().all(|v| v.is_finite()) {
             return f64::NAN;
         }
@@ -1686,13 +1773,15 @@ impl QuantumSpacetimeUniverse {
         for v in src.iter_mut() {
             *v *= charge as f64 / tot;
         }
-        let phi = self.poisson_potential(&src);
+        let mut fft = self.em_fft();
+        let phi = self.poisson_potential(&src, &mut fft);
+        self.em.fft = Some(fft);
         let rho: Vec<f64> = (0..n).map(|i| self.sw_density(i)).collect();
         self.field_mean_over(&phi, &rho, (axis as usize).min(self.dim - 1))
     }
 
     /// ⟨E_axis⟩ sobre la parte `dst` del campo de una carga unidad con la forma de la parte `src`.
-    pub fn part_field_mean(&self, src: u32, dst: u32, axis: u32) -> f64 {
+    pub fn part_field_mean(&mut self, src: u32, dst: u32, axis: u32) -> f64 {
         let (s, d) = (src as usize, dst as usize);
         if s >= self.sw.parts.len() || d >= self.sw.parts.len() {
             return f64::NAN;
@@ -1702,17 +1791,23 @@ impl QuantumSpacetimeUniverse {
         for v in rs.iter_mut() {
             *v /= t.max(1e-300);
         }
-        let phi = self.poisson_potential(&rs);
+        let mut fft = self.em_fft();
+        let phi = self.poisson_potential(&rs, &mut fft);
+        self.em.fft = Some(fft);
         let rd = self.buffer_density(&self.sw.parts[d]);
         self.field_mean_over(&phi, &rd, (axis as usize).min(self.dim - 1))
     }
 
     /// ⟨∂²ω/∂k_a²⟩ de la parte p.
-    pub fn part_mean_curvature(&self, p: u32, axis: u32) -> f64 {
-        match self.sw.parts.get(p as usize) {
-            Some(b) => self.sw_mean_curvature(b, (axis as usize).min(2)),
-            None => f64::NAN,
+    pub fn part_mean_curvature(&mut self, p: u32, axis: u32) -> f64 {
+        let p = p as usize;
+        if p >= self.sw.parts.len() {
+            return f64::NAN;
         }
+        let mut fft = self.em_fft();
+        let r = self.sw_mean_curvature(&self.sw.parts[p], (axis as usize).min(2), &mut fft);
+        self.em.fft = Some(fft);
+        r
     }
 
     /// Energía de la materia: la cuasi-energía media −arg⟨ψ|F|ψ⟩·⟨ψ|ψ⟩, con F el paso siguiente

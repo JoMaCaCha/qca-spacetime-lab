@@ -25,8 +25,7 @@ fn t171_mps_schwinger_confinement_and_string_breaking() {
 
     // 2. Rotura cuántica de la cuerda en tiempo real (m pequeña = 0,15, J grande = 0,9, d = 6):
     //    el flujo eléctrico central cae drásticamente al crearse pares e⁺e⁻ y crece S_vN con energía conservada
-    let _ = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
-    let sb = u.open_quantum_out_slice().to_vec();
+    let sb = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
     println!(
         "t171 sb: E_c {:.3} → min {:.3} → fin {:.3}; S_vN max={:.4}; E_tot {:.4} → {:.4}",
         sb[0], sb[1], sb[2], sb[3], sb[5], sb[6]
@@ -74,8 +73,7 @@ fn t172_collins_one_loop_lv_and_mps_velocity() {
 fn t173_causal_set_lorentz_and_dynamic_graph() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. Conjunto causal 1+1D bajo boost fuerte η = 0,8 (factor de distorsión cúbica e^{1,6} ≈ 4,95×)
-    let _ = u.causal_set_lorentz_test(200, 0.8, 24, 7);
-    let cs = u.open_quantum_out_slice()[..7].to_vec();
+    let cs = u.causal_set_lorentz_test(200, 0.8, 24, 7);
     println!(
         "t173 causal set: d_MM={:.4}, diff_links={:.0}, deg={:.2}, BD_rest={:.3}, BD_boost={:.3}, cubic_dist={:.2}×",
         cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]
@@ -88,8 +86,7 @@ fn t173_causal_set_lorentz_and_dynamic_graph() {
     assert!(cs[5] > 4.5, "red cúbica fija sufriría distorsión e^{{2η}} ≈ 4,95×: {}", cs[5]);
 
     // 2. Caminata cuántica unitaria sobre grafo dinámico con retroacción materia-geometría
-    let _ = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
-    let dg = u.open_quantum_out_slice()[..7].to_vec();
+    let dg = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
     println!(
         "t173 dyn graph: x_flat={:.2}, x_curved={:.2}, delay={:.2}, c_flat={:.3}, c_center={:.3}, norm_err={:.2e}",
         dg[0], dg[1], dg[2], dg[3], dg[4], dg[5]

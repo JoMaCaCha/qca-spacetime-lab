@@ -1,0 +1,462 @@
+// Layer 1: Shared simulation state, WASM handles, canvas views, worker client, and pointer/unit helpers.
+
+import {
+  QuantumSpacetimeUniverse as Universe,
+} from '../pkg/qca_spacetime_lab.js';
+import {
+  readF32View,
+  readF64View,
+} from './wasm-mem.js';
+import {
+  $,
+  readFinite,
+  readInt,
+  CancelledError,
+  nextFrame,
+  fmt,
+} from './utils.js';
+import {
+  tr,
+} from './i18n.js';
+import {
+  createWorkerClient,
+} from './worker-client.js';
+export { Universe };
+
+let wasm = null;
+
+export function getWasm() {
+  return wasm;
+}
+
+export function setWasm(instance) {
+  wasm = instance;
+}
+
+// Pre-flight WebAssembly SIMD (simd128) probe module (16 bytes)
+export const WASM_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123,
+  3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+// Physical constants (§1.1)
+export const PL = { lP: 1.616e-35, tP: 5.391e-44, EP_J: 1.956e9, EP_GeV: 1.221e19, mP_kg: 2.176e-8 };
+export const ALL = 4294967295; // part_centroid(ALL, axis): full-state centroid
+export const SM_SPECIES = ['ν_L', 'e_L', 'e_R', 'u_L', 'd_L', 'u_R', 'd_R'];
+
+// ---------------------------------------------------------------- state
+export const S = {
+  u: null,
+  plU: null,
+  W: 256,
+  H: 256,
+  D: 1,
+  dim: 2,
+  nc: 4,
+  ncol: 1,
+  grid: '2d-256',
+  paused: false,
+  spf: 4,
+  frame: 0,
+  fps: 0,
+  fpsAcc: 0,
+  fpsFrames: 0,
+  lastT: performance.now(),
+  memBuf: null,
+  imgPtr: 0,
+  imageData: null,
+  view: 0,
+  slice: 24,
+  tool: 'inject',
+  units: 'lattice',
+  pointer: null,
+  rightDown: false,
+  shiftDrag: null,
+  hist: [],
+  solCount: 0,
+  sol: [],
+  solVersion: 0,
+  firstSeen: new Map(),
+  inspectId: null,
+  labRunning: false,
+  busy: false,
+  plBusy: false,
+  plStop: false,
+  plWalk: 1,
+  cancelRequested: false,
+  activeExpId: null,
+  seed: 0,
+  hasSeed: false,
+  sortKey: 'N',
+  sortDir: -1,
+  scenario: 0,
+  vort: [],
+  hvort: [],
+  vortCharge: 0,
+  vortImprinted: 0,
+  rafId: null,
+  crashed: false,
+  dirty: true,
+  diagDirty: true,
+  anTimer: null,
+  lastAnalysedStep: -1,
+  lastEmRmsStep: -1,
+  lastDiagStep: -1,
+  lastHudText: '',
+  lastWarnKey: '',
+  popSig: '',
+  popHeadSig: '',
+  toast: null,
+  toastLevel: 'w-info',
+  place: null,
+  bath: false,
+  relaxLeft: 0,
+  wallX: null,
+  wallTrack: null,
+  autoSpec: null,
+  autoCollect: 0,
+  lightTraj: [],
+  nordHist: [],
+  stringOn: false,
+  flavourOn: false,
+  smCfg: null,
+  smYseed: undefined,
+  diagSeries: null,
+  emRmsHist: [],
+  an: null,
+  bandPop: undefined,
+  skyB: undefined,
+  lastExpResults: new Map(),
+};
+
+export const viewCanvas = typeof document !== 'undefined' ? $('view') : null;
+export const vctx = viewCanvas ? viewCanvas.getContext('2d') : null;
+export const overlay = typeof document !== 'undefined' ? $('overlay') : null;
+export const octx = overlay ? overlay.getContext('2d') : null;
+export const diag = typeof document !== 'undefined' ? $('diag') : null;
+export const dctx = diag ? diag.getContext('2d') : null;
+
+export function markDirty() {
+  S.dirty = true;
+  S.diagDirty = true;
+}
+
+export function isBusy() {
+  return Boolean(S.busy || S.labRunning || S.plBusy);
+}
+
+export function resetPlLabBuffers() {
+  if (S.plU && typeof S.plU.reset_lab_buffers === 'function') {
+    try { S.plU.reset_lab_buffers(); } catch (_) { /* ignore */ }
+  }
+}
+
+export function plLab() {
+  if (!S.plU) S.plU = new Universe(8, 8, 1, 0.5, 0, 1);
+  return S.plU;
+}
+
+export function f32view(ptr, len) {
+  if (!wasm || !Number.isInteger(len) || len <= 0) return new Float32Array(0);
+  return readF32View(wasm.memory.buffer, ptr, len);
+}
+
+export function f64view(ptr, len) {
+  if (!wasm || !Number.isInteger(len) || len <= 0) return new Float64Array(0);
+  return readF64View(wasm.memory.buffer, ptr, len);
+}
+
+export async function yieldFrame() {
+  if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+  await nextFrame();
+  if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+}
+
+// ---------------------------------------------------------------- boot & fatal banners
+export function renderBootError(kind, err) {
+  const root = document.createElement('div');
+  root.className = 'boot-err';
+
+  const h2 = document.createElement('h2');
+  const pEs = document.createElement('p');
+  const pEn = document.createElement('p');
+  pEn.className = 'boot-err-en';
+
+  if (kind === 'file') {
+    h2.textContent = 'No se puede abrir directamente como archivo local (file://) / Cannot run directly from file://';
+    pEs.textContent = 'Has abierto index.html directamente desde file://. Los navegadores bloquean los módulos ES, Web Workers y WebAssembly por CORS en file://. Ejecútalo desde un servidor HTTP local (por ejemplo: python -m http.server 8000 en esta carpeta) y abre http://localhost:8000.';
+    pEn.textContent = 'You opened index.html directly via file://. Browsers block ES modules, Web Workers, and WebAssembly over file:// due to CORS. Serve this folder over HTTP (e.g. python -m http.server 8000) and open http://localhost:8000.';
+  } else if (kind === 'simd') {
+    h2.textContent = 'Navegador sin soporte WebAssembly SIMD (simd128) / WebAssembly SIMD not supported';
+    pEs.textContent = 'Este simulador requiere WebAssembly SIMD (simd128), disponible en Chrome 91+, Firefox 89+, Safari 16.4+ y Edge 91+. Actualiza el navegador o activa WebAssembly SIMD.';
+    pEn.textContent = 'This simulator requires WebAssembly SIMD (simd128), supported in Chrome 91+, Firefox 89+, Safari 16.4+, and Edge 91+. Please update your browser or enable WebAssembly SIMD.';
+  } else {
+    h2.textContent = 'Error de red o carga de WebAssembly / Failed to load WebAssembly module';
+    pEs.textContent = 'No se pudo descargar o inicializar el binario WebAssembly (pkg/qca_spacetime_lab_bg.wasm). Comprueba que el servidor HTTP local sirve la carpeta pkg/ con MIME application/wasm y recarga la página.';
+    pEn.textContent = 'Could not fetch or initialize the WebAssembly binary (pkg/qca_spacetime_lab_bg.wasm). Check that your HTTP server serves the pkg/ directory with application/wasm MIME type and reload.';
+  }
+
+  root.append(h2, pEs, pEn);
+  if (err !== undefined && err !== null) {
+    const pre = document.createElement('pre');
+    pre.className = 'boot-err-pre';
+    pre.textContent = String(err && err.message ? err.message : err);
+    root.append(pre);
+  }
+  document.body.replaceChildren(root);
+}
+
+export function showFatalBanner(err) {
+  const banner = $('fatal-banner');
+  if (!banner) return;
+  const wrap = document.createElement('div');
+  const title = document.createElement('strong');
+  title.textContent = tr('fatal_title');
+  const pre = document.createElement('pre');
+  pre.textContent = String(err && err.message ? err.message : err);
+  wrap.append(title, pre);
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'primary';
+  btn.textContent = tr('reload');
+  btn.addEventListener('click', () => location.reload());
+
+  banner.replaceChildren(wrap, btn);
+  banner.hidden = false;
+}
+
+
+// ---------------------------------------------------------------- toast & worker client
+let hudUpdater = null;
+export function registerHudUpdater(fn) {
+  hudUpdater = fn;
+}
+
+let toastTimer = null;
+export function showToast(t, level = 'w-info') {
+  S.toast = t;
+  S.toastLevel = level === 'w-warn' ? 'w-warn' : 'w-info';
+  clearTimeout(toastTimer);
+  if (S.u && hudUpdater) hudUpdater();
+  markDirty();
+  toastTimer = setTimeout(() => {
+    S.toast = null;
+    if (S.u && hudUpdater) hudUpdater();
+    markDirty();
+  }, 3500);
+}
+
+export const workerClient = createWorkerClient({
+  getWasm: () => wasm,
+  getPlLab: plLab,
+  resetPlLabBuffers,
+  isCancelled: () => S.cancelRequested,
+  getCancelMessage: () => tr('cancelled_msg'),
+  onCancel: () => {
+    showToast(tr('cancel_requested'), 'w-info');
+  },
+});
+
+export const { runInWorker } = workerClient;
+
+export function cancelActiveWork() {
+  S.cancelRequested = true;
+  S.plStop = true;
+  workerClient.cancelActiveWork();
+}
+
+
+// ---------------------------------------------------------------- units (§1.1)
+export const U = {
+  time(steps) {
+    if (S.units === 'planck') return `${fmt(steps, 0)} t_P`;
+    if (S.units === 'si') return Number.isFinite(steps) ? `${(steps * PL.tP).toExponential(3)} s` : '—';
+    return `${fmt(steps, 0)} ${tr('units_steps')}`;
+  },
+  len(cells) {
+    if (S.units === 'planck') return `${fmt(cells, 2)} ℓ_P`;
+    if (S.units === 'si') return Number.isFinite(cells) ? `${(cells * PL.lP).toExponential(3)} m` : '—';
+    return `${fmt(cells, 2)} ${tr('units_cells')}`;
+  },
+  energy(rad) {
+    if (S.units === 'planck') return `${fmt(rad, 4)} E_P`;
+    if (S.units === 'si') return Number.isFinite(rad) ? `${(rad * PL.EP_GeV).toExponential(3)} GeV` : '—';
+    return `${fmt(rad, 4)} ${tr('units_rad_step')}`;
+  },
+  vel(v) {
+    return S.units === 'lattice'
+      ? `${fmt(v, 4)} ${tr('units_cells_step')} (${fmt(v, 4)} c)`
+      : `${fmt(v, 4)} c`;
+  },
+  norm(N) {
+    const rawCap = S.u ? (S.u.capacity() > 0 ? S.u.capacity() : 20 * S.u.e_max()) : 20;
+    const cap = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : 20;
+    if (S.units === 'planck') return `${fmt(N / cap, 4)} E_P*`;
+    if (S.units === 'si') return Number.isFinite(N) ? `${(N / cap * PL.EP_GeV).toExponential(3)} GeV*` : '—';
+    return `${fmt(N, 1)}`;
+  },
+  mass(m) {
+    if (S.units === 'planck') return `${fmt(m, 3)} m_P`;
+    if (S.units === 'si') return Number.isFinite(m) ? `${(m * PL.mP_kg).toExponential(3)} kg` : '—';
+    return `${fmt(m, 3)}`;
+  },
+};
+
+export function unitsHint() {
+  const el = $('units-hint');
+  if (!el) return;
+  const key = S.units === 'planck'
+    ? 'units_hint_planck'
+    : S.units === 'si'
+      ? 'units_hint_si'
+      : 'units_hint_lattice';
+  el.textContent = tr(key);
+}
+
+// ---------------------------------------------------------------- aspect ratio helper (strict CSP)
+const AR_CLASSES = ['ar-1-1', 'ar-7-4', 'ar-1-2', 'ar-2-1', 'ar-4-1', 'ar-8-1', 'ar-16-1', 'ar-strip'];
+
+export function setCanvasAspect(W, H) {
+  const wrap = $('canvas-wrap');
+  if (!wrap) return;
+  wrap.classList.remove(...AR_CLASSES);
+  const ratio = H > 0 ? W / H : 1;
+  let cls = 'ar-1-1';
+  if (Math.abs(ratio - 1) < 0.02) cls = 'ar-1-1';
+  else if (Math.abs(ratio - 1.75) < 0.05) cls = 'ar-7-4';
+  else if (Math.abs(ratio - 0.5) < 0.05) cls = 'ar-1-2';
+  else if (Math.abs(ratio - 2) < 0.05) cls = 'ar-2-1';
+  else if (Math.abs(ratio - 4) < 0.1) cls = 'ar-4-1';
+  else if (Math.abs(ratio - 8) < 0.2) cls = 'ar-8-1';
+  else if (Math.abs(ratio - 16) < 0.5) cls = 'ar-16-1';
+  else if (ratio > 16) cls = 'ar-strip';
+  wrap.classList.add(cls);
+}
+
+
+export function clearAnalogTimer() {
+  if (S.anTimer !== null) {
+    clearTimeout(S.anTimer);
+    S.anTimer = null;
+  }
+}
+
+export function resetHistory() {
+  S.hist = [];
+  S.firstSeen.clear();
+  S.inspectId = null;
+  S.sol = [];
+  S.solCount = 0;
+  S.solVersion++;
+  S.popSig = '';
+  S.lastAnalysedStep = -1;
+  S.lastEmRmsStep = -1;
+  S.lastDiagStep = -1;
+  S.emRmsHist = [];
+  markDirty();
+}
+
+
+export function ensureViews() {
+  const ptr = S.u.get_image_ptr();
+  if (S.memBuf !== wasm.memory.buffer || S.imgPtr !== ptr) {
+    S.memBuf = wasm.memory.buffer;
+    S.imgPtr = ptr;
+    S.imageData = new ImageData(new Uint8ClampedArray(S.memBuf, ptr, S.W * S.H * 4), S.W, S.H);
+  }
+}
+
+export function updateSeedPlaceholder() {
+  const el = $('seed');
+  if (!el) return;
+  el.placeholder = S.hasSeed ? tr('seed_last', S.seed) : tr('seed_random');
+}
+
+
+// ---------------------------------------------------------------- pointer events
+export function cellOf(e) {
+  const r = viewCanvas.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return { x: 0, y: 0, fx: 0, fy: 0 };
+  const fx = Math.min(S.W - 1e-6, Math.max(0, (e.clientX - r.left) / r.width * S.W));
+  const fy = Math.min(S.H - 1e-6, Math.max(0, (e.clientY - r.top) / r.height * S.H));
+  const x = Math.min(S.W - 1, Math.max(0, Math.floor(fx)));
+  const y = Math.min(S.H - 1, Math.max(0, Math.floor(fy)));
+  return { x, y, fx, fy };
+}
+
+export function depthAt(x, y) {
+  return S.dim === 3 ? (S.view === 1 ? S.slice : S.u.mip_depth(x, y)) : 0;
+}
+
+export function resetPointerState() {
+  S.pointer = null;
+  S.rightDown = false;
+  S.shiftDrag = null;
+  markDirty();
+}
+
+export function paintBarrier(c) {
+  const t = 3;
+  const x = c.x - 1;
+  const y = c.y - 1;
+  const mip = S.dim === 3 && S.view !== 1;
+  const z = S.dim === 3 ? (mip ? 0 : S.slice) : 0;
+  const d = S.dim === 3 ? (mip ? S.D : 1) : 1;
+  if ($('bar-type').value === 'mass') {
+    if (S.scenario === 2) S.u.paint_dirac_mass(x, y, t, t, -readFinite('s-wm', 0.3, 0.05, 0.8));
+    return;
+  }
+  if ($('bar-type').value === 'wall') S.u.add_wall(x, y, z, t, t, d);
+  else S.u.add_barrier(x, y, z, t, t, d, readFinite('s-v', 0.5, -1, 1));
+}
+
+export function applyPointer() {
+  if (!S.pointer || S.tool !== 'inject' || S.scenario !== 0) return false;
+  const { x, y } = S.pointer;
+  if (S.u.gauge_group() > 1) {
+    S.u.inject_colour_wavepacket(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200), 0, 0, 0, readInt('inj-colour', 0, 0, 2));
+  } else {
+    S.u.inject_energy_blob(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200));
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- analysis, HUD & diagnostics
+export function refreshVortices() {
+  const n = S.u.analyze_vortices();
+  const count = Math.min(n, 4096);
+  const d = f32view(S.u.vortex_data_ptr(), 3 * count);
+  S.vort = [];
+  for (let k = 0; k < count; k++) S.vort.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]);
+  S.vortCharge = S.u.total_topological_charge();
+  S.vortImprinted = S.u.imprinted_vortex_count();
+}
+
+
+export function resizeDiag() {
+  if (!diag) return;
+  const r = diag.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(300, Math.round(r.width * dpr));
+  const h = Math.max(1, Math.round(r.height * dpr));
+  if (diag.width !== w || diag.height !== h) {
+    diag.width = w;
+    diag.height = h;
+  }
+}
+
+export function resizeOverlay() {
+  if (!overlay) return;
+  const r = overlay.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(r.width * dpr));
+  const h = Math.max(1, Math.round(r.height * dpr));
+  if (overlay.width !== w || overlay.height !== h) {
+    overlay.width = w;
+    overlay.height = h;
+  }
+}
+

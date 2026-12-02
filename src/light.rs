@@ -298,7 +298,7 @@ impl QuantumSpacetimeUniverse {
             a[i] = e * u0[0];
             b[i] = e * u0[1];
         }
-        let mut fft = FftN::<f64>::new(w, h, 1);
+        let mut fft = self.em_fft();
         fft.forward(&mut a);
         fft.forward(&mut b);
         for i in 0..n {
@@ -310,6 +310,7 @@ impl QuantumSpacetimeUniverse {
         }
         fft.inverse(&mut a);
         fft.inverse(&mut b);
+        self.em.fft = Some(fft);
         let nrm: f64 = a.iter().chain(b.iter()).map(|c| c.norm_sqr()).sum();
         if !nrm.is_finite() || nrm <= 0.0 {
             return;

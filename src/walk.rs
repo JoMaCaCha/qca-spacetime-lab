@@ -68,39 +68,40 @@ impl QuantumSpacetimeUniverse {
         let psi = &self.buffer_read;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
+            use core::arch::wasm32::*;
+            const _: () = assert!(core::mem::size_of::<[f32; 4]>() == 16);
             let inv = 1.0 / self.e_max;
             assert!(self.e_eff.len() >= n && psi.len() >= n * stride);
-            // SAFETY: compilación condicional wasm32+simd128; arriba se comprobó que `self.e_eff.len() >= n`
-            // y `i + 4 <= n` en cada almacén `v128_store` de 16 bytes (en wasm32 SIMD no requiere alineación > 1).
-            unsafe {
-                use core::arch::wasm32::*;
-                let v_one = f32x4_splat(1.0);
-                let v_zero = f32x4_splat(0.0);
-                let v_emax = f32x4_splat(self.e_max);
-                let v_inv = f32x4_splat(inv);
-                let v_cap = f32x4_splat((1.0e12_f32 * self.e_max).min(1.0e34));
-                let mut i = 0usize;
-                let out_ptr = self.e_eff.as_mut_ptr();
-                while i + 4 <= n {
-                    let e0 = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
-                    let e1 = pair_sum_sq::<NC>(&psi[(i + 1) * stride..(i + 2) * stride]);
-                    let e2 = pair_sum_sq::<NC>(&psi[(i + 2) * stride..(i + 3) * stride]);
-                    let e3 = pair_sum_sq::<NC>(&psi[(i + 3) * stride..(i + 4) * stride]);
-                    let ev = f32x4(e0, e1, e2, e3);
-                    // `f32x4_le` devuelve falso en NaN y en +Inf o e > 1e12*e_max: esos carriles saturan a e_max.
-                    let in_range = f32x4_le(ev, v_cap);
-                    let ev_pos = f32x4_max(ev, v_zero);
-                    let ev_safe = v128_bitselect(ev_pos, v_zero, in_range);
-                    let raw = f32x4_div(ev_safe, f32x4_add(v_one, f32x4_mul(ev_safe, v_inv)));
-                    let eff = v128_bitselect(raw, v_emax, in_range);
-                    v128_store(out_ptr.add(i) as *mut v128, eff);
-                    i += 4;
-                }
-                while i < n {
-                    let e = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
-                    self.e_eff[i] = e_eff_sat(e, self.e_max);
-                    i += 1;
-                }
+            let v_one = f32x4_splat(1.0);
+            let v_zero = f32x4_splat(0.0);
+            let v_emax = f32x4_splat(self.e_max);
+            let v_inv = f32x4_splat(inv);
+            let v_cap = f32x4_splat((1.0e12_f32 * self.e_max).min(1.0e34));
+            let mut i = 0usize;
+            let out_ptr = self.e_eff.as_mut_ptr();
+            while i + 4 <= n {
+                let e0 = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
+                let e1 = pair_sum_sq::<NC>(&psi[(i + 1) * stride..(i + 2) * stride]);
+                let e2 = pair_sum_sq::<NC>(&psi[(i + 2) * stride..(i + 3) * stride]);
+                let e3 = pair_sum_sq::<NC>(&psi[(i + 3) * stride..(i + 4) * stride]);
+                let ev = f32x4(e0, e1, e2, e3);
+                // `f32x4_le` devuelve falso en NaN y en +Inf o e > 1e12*e_max:
+                // enmascarar NaN explícitamente a 0.0 para coincidir con `e_eff_sat` escalar.
+                let is_nan = f32x4_ne(ev, ev);
+                let in_range = f32x4_le(ev, v_cap);
+                let ev_pos = f32x4_max(ev, v_zero);
+                let ev_safe = v128_bitselect(ev_pos, v_zero, in_range);
+                let raw = f32x4_div(ev_safe, f32x4_add(v_one, f32x4_mul(ev_safe, v_inv)));
+                let eff = v128_bitselect(v_zero, v128_bitselect(raw, v_emax, in_range), is_nan);
+                // SAFETY: arriba se comprobó `self.e_eff.len() >= n` y `i + 4 <= n`, por lo que `out_ptr.add(i)`
+                // apunta a 4 `f32` (16 bytes) escribibles; en wasm32+simd128 `v128_store` admite alineación de 1 byte.
+                unsafe { v128_store(out_ptr.add(i) as *mut v128, eff) };
+                i += 4;
+            }
+            while i < n {
+                let e = pair_sum_sq::<NC>(&psi[i * stride..(i + 1) * stride]);
+                self.e_eff[i] = e_eff_sat(e, self.e_max);
+                i += 1;
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -258,47 +259,59 @@ impl QuantumSpacetimeUniverse {
                         }
                         // SAFETY: `1 <= x` y `x + 4 <= w - 1`, por lo que `i - 1 >= row` e `i + 5 <= row + w <= self.n`;
                         // todos los desplazamientos (`i`, `i-1`, `i+1`, `row_ym+x`, `row_yp+x`, `row_zm+x`, `row_zp+x`)
-                        // tienen al menos 4 `f32` válidos dentro de `self.e_eff`/`self.potential`, comprobados arriba;
-                        // `cta`/`sta` son arrays `[f32; 4]` de 16 bytes. En wasm32+simd128 `v128_load`/`v128_store` admiten
-                        // punteros sin alineación de 16 bytes.
-                        let (ct_arr, st_arr) = unsafe {
-                            let own = v128_load(e_ptr.add(i) as *const v128);
-                            let mut wnl = if alpha_zero {
-                                f32x4_mul(g_v, own)
-                            } else {
-                                let xm = v128_load(e_ptr.add(i - 1) as *const v128);
-                                let xp = v128_load(e_ptr.add(i + 1) as *const v128);
-                                let ym_v = v128_load(e_ptr.add(row_ym + x) as *const v128);
-                                let yp_v = v128_load(e_ptr.add(row_yp + x) as *const v128);
-                                let mut nb = f32x4_add(f32x4_add(xm, xp), f32x4_add(ym_v, yp_v));
-                                if NC == 6 {
-                                    let zm_v = v128_load(e_ptr.add(row_zm + x) as *const v128);
-                                    let zp_v = v128_load(e_ptr.add(row_zp + x) as *const v128);
-                                    nb = f32x4_add(nb, f32x4_add(zm_v, zp_v));
-                                }
-                                f32x4_add(f32x4_mul(c_own, own), f32x4_mul(c_nb, nb))
+                        // tienen al menos 4 `f32` válidos dentro de `self.e_eff`/`self.potential` (comprobados arriba).
+                        // En wasm32+simd128 `v128_load` admite punteros sin alineación de 16 bytes.
+                        let own = unsafe { v128_load(e_ptr.add(i) as *const v128) };
+                        let mut wnl = if alpha_zero {
+                            f32x4_mul(g_v, own)
+                        } else {
+                            // SAFETY: mismos límites verificados arriba para `e_ptr` y `row_{ym,yp,zm,zp} + x + 4 <= self.n`.
+                            let (xm, xp, ym_v, yp_v) = unsafe {
+                                (
+                                    v128_load(e_ptr.add(i - 1) as *const v128),
+                                    v128_load(e_ptr.add(i + 1) as *const v128),
+                                    v128_load(e_ptr.add(row_ym + x) as *const v128),
+                                    v128_load(e_ptr.add(row_yp + x) as *const v128),
+                                )
                             };
-                            if gamma_phi {
-                                let pv = f32x4(
-                                    self.phi_total(i),
-                                    self.phi_total(i + 1),
-                                    self.phi_total(i + 2),
-                                    self.phi_total(i + 3),
-                                );
-                                wnl = f32x4_add(wnl, f32x4_mul(f32x4_splat(gam), pv));
+                            let mut nb = f32x4_add(f32x4_add(xm, xp), f32x4_add(ym_v, yp_v));
+                            if NC == 6 {
+                                // SAFETY: en 3D `row_zm + x + 4 <= self.n` y `row_zp + x + 4 <= self.n`.
+                                let (zm_v, zp_v) = unsafe {
+                                    (
+                                        v128_load(e_ptr.add(row_zm + x) as *const v128),
+                                        v128_load(e_ptr.add(row_zp + x) as *const v128),
+                                    )
+                                };
+                                nb = f32x4_add(nb, f32x4_add(zm_v, zp_v));
                             }
-                            let theta = if has_pot {
-                                f32x4_sub(v128_load(pot_ptr.add(i) as *const v128), wnl)
-                            } else {
-                                f32x4_neg(wnl)
-                            };
-                            let (ctv, stv) = crate::util::fast_cos_sin_x4(theta);
-                            let mut cta = [0.0f32; 4];
-                            let mut sta = [0.0f32; 4];
-                            v128_store(cta.as_mut_ptr() as *mut v128, ctv);
-                            v128_store(sta.as_mut_ptr() as *mut v128, stv);
-                            (cta, sta)
+                            f32x4_add(f32x4_mul(c_own, own), f32x4_mul(c_nb, nb))
                         };
+                        if gamma_phi {
+                            let pv = f32x4(
+                                self.phi_total(i),
+                                self.phi_total(i + 1),
+                                self.phi_total(i + 2),
+                                self.phi_total(i + 3),
+                            );
+                            wnl = f32x4_add(wnl, f32x4_mul(f32x4_splat(gam), pv));
+                        }
+                        let theta = if has_pot {
+                            // SAFETY: `self.potential.len() >= self.n` e `i + 4 <= self.n` (comprobado arriba).
+                            let pot_v = unsafe { v128_load(pot_ptr.add(i) as *const v128) };
+                            f32x4_sub(pot_v, wnl)
+                        } else {
+                            f32x4_neg(wnl)
+                        };
+                        let (ctv, stv) = crate::util::fast_cos_sin_x4(theta);
+                        let mut ct_arr = [0.0f32; 4];
+                        let mut st_arr = [0.0f32; 4];
+                        const _: () = assert!(core::mem::size_of::<[f32; 4]>() == 16);
+                        // SAFETY: `ct_arr` y `st_arr` son `[f32; 4]` (16 bytes verificados por `const` assert).
+                        unsafe {
+                            v128_store(ct_arr.as_mut_ptr() as *mut v128, ctv);
+                            v128_store(st_arr.as_mut_ptr() as *mut v128, stv);
+                        }
                         for k in 0..4 {
                             let b = (i + k) * stride;
                             apply_cell::<NC>(&mut self.buffer_read[b..b + stride], cm, sm, f, ct_arr[k], st_arr[k]);
@@ -393,10 +406,12 @@ impl QuantumSpacetimeUniverse {
         if cap_active {
             self.ensure_cap_buffers();
         }
+        let has_walls = self.has_walls;
         self.cap_stack.clear();
         {
             let src = &self.buffer_read;
             let dst = &mut self.buffer_write;
+            let wall = &self.wall;
             let cap_stack = &mut self.cap_stack;
             let cap_flag = &mut self.cap_flag;
             for z in 0..d {
@@ -436,7 +451,7 @@ impl QuantumSpacetimeUniverse {
                             dst[b + 10] = src[sb];
                             dst[b + 11] = src[sb + 1];
                         }
-                        if cap_active {
+                        if cap_active && !(has_walls && wall[i] != 0) {
                             let e = pair_sum_sq::<NC>(&dst[b..b + stride]);
                             if e > cap_hi {
                                 cap_stack.push_back(i as u32);
@@ -507,6 +522,15 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Libera la memoria reservada para el tope (`cap_shadow` y colas) al desactivarlo.
+    pub(crate) fn release_cap_buffers(&mut self) {
+        self.cap_shadow = Vec::new();
+        self.cap_flag = Vec::new();
+        self.cap_touched = Vec::new();
+        self.cap_touched_list = Vec::new();
+        self.cap_stack = std::collections::VecDeque::new();
+    }
+
     /// Paso 4: tope absoluto E_cap (§2.5). Una celda que lo supera conserva E_cap y reparte el
     /// exceso a partes iguales entre sus vecinas que no son muro, reescalando amplitudes (las
     /// fases se mantienen y la norma total se conserva). Con U(1) dinámico, cada reparto se
@@ -540,6 +564,9 @@ impl QuantumSpacetimeUniverse {
         while let Some(ci) = self.cap_stack.pop_front() {
             let i = ci as usize;
             self.cap_flag[i] = 0;
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             self.cap_touch(i, stride);
             let e = self.shadow_energy(i, stride);
             if !e.is_finite() || e <= cap_hi {

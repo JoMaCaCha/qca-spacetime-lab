@@ -111,17 +111,17 @@ impl QuantumSpacetimeUniverse {
 
     /// Suma un paquete φ(r) = A·env(r)·e^{iθ(r)} con el espinor simétrico (1, …, 1)/√n_c,
     /// normalizado para que la norma añadida sobre un campo vacío sea `amount`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_symmetric_packet(&mut self, cx: f64, cy: f64, cz: f64, sigma: f64, amount: f64, k: [f64; 3], phase0: f64) {
-        if !amount.is_finite() || amount <= 0.0 {
+    pub(crate) fn add_symmetric_packet(&mut self, c0: [f64; 3], sigma: f64, amount: f64, k: [f64; 3], phase0: f64) {
+        if !amount.is_finite() || amount <= 0.0 || !self.has_matter_read() {
             return;
         }
+        let [cx, cy, cz] = c0;
         let amount = amount.min(1e12);
         if self.ncol > 1 {
             // con SU(N), el color 0 de la base (§4.3) y la fase global como factor
             let mut col = crate::sun::basis_colour(self.ncol, 0);
             col[0] = rustfft::num_complex::Complex::from_polar(1.0, phase0);
-            self.add_colour_packet(cx, cy, cz, sigma, amount, k, col);
+            self.add_colour_packet(c0, sigma, amount, k, col);
             return;
         }
         let mut sum = 0.0f64;
@@ -175,6 +175,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn sum_psi_at(&self, cell: usize) -> (f32, f32) {
         let stride = self.stride();
         let b = cell * stride;
+        if b + stride > self.buffer_read.len() {
+            return (0.0, 0.0);
+        }
         let (mut sr, mut si) = (0.0, 0.0);
         for k in 0..self.nc * self.ncol {
             sr += self.buffer_read[b + 2 * k];
@@ -190,10 +193,18 @@ impl QuantumSpacetimeUniverse {
     /// (radio 6 en 2D y 4 en 3D), normalizado a ⟨|φ|²⟩ = energy_level y ψ_k = φ/√n_c en todos
     /// los canales. Reemplaza el campo y pone t = 0.
     pub fn seed_random_soup(&mut self, energy_level: f32, seed: u32) {
+        if !self.has_matter_read() {
+            return;
+        }
         let n = self.n;
         let level = crate::util::clamp_finite(energy_level as f64, 0.0, 1e12, 0.0);
         let mut rng = SplitMix64::new(seed as u64);
-        let mut field = std::mem::take(&mut self.buffer_write);
+        let had_write = self.buffer_write.len() >= 2 * n;
+        let mut field = if had_write {
+            std::mem::take(&mut self.buffer_write)
+        } else {
+            vec![0.0f32; 2 * n]
+        };
         for i in 0..n {
             field[2 * i] = rng.gauss() as f32;
             field[2 * i + 1] = rng.gauss() as f32;
@@ -267,8 +278,10 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        field.iter_mut().for_each(|v| *v = 0.0);
-        self.buffer_write = field;
+        if had_write {
+            field.iter_mut().for_each(|v| *v = 0.0);
+            self.buffer_write = field;
+        }
         self.t = 0;
         self.theta_ref = 0.0;
         self.sol.reset();
@@ -287,7 +300,7 @@ impl QuantumSpacetimeUniverse {
         let (sr, si) = self.sum_psi_at(c);
         let ph = if sr * sr + si * si > 1e-24 { (si as f64).atan2(sr as f64) } else { 0.0 };
         let (cx, cy, cz) = self.coords(c);
-        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount, [0.0; 3], ph);
+        self.add_symmetric_packet([cx as f64, cy as f64, cz as f64], radius as f64 / 2.0, amount, [0.0; 3], ph);
     }
 
     /// Como `inject_energy_blob`, con el factor de fase e^{i(k·(r − r₀)) + i·phase}. Mantén |k| ≲ 0,6.
@@ -303,7 +316,7 @@ impl QuantumSpacetimeUniverse {
         let c = self.wrap_cell(x, y, z);
         let (cx, cy, cz) = self.coords(c);
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
-        self.add_symmetric_packet(cx as f64, cy as f64, cz as f64, radius as f64 / 2.0, amount, [kx as f64, ky as f64, kz], phase as f64);
+        self.add_symmetric_packet([cx as f64, cy as f64, cz as f64], radius as f64 / 2.0, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
 
     /// Variante con centro real (para el laboratorio): igual que `inject_wavepacket`.
@@ -315,7 +328,7 @@ impl QuantumSpacetimeUniverse {
         let amount = (amount as f64).min(1e12);
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
         let cz = if self.dim == 3 { z as f64 } else { 0.0 };
-        self.add_symmetric_packet(x as f64, y as f64, cz, sigma as f64, amount, [kx as f64, ky as f64, kz], phase as f64);
+        self.add_symmetric_packet([x as f64, y as f64, cz], sigma as f64, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
 
     /// Fija V = v (limitado a [−π, π]) en el rectángulo (prisma en 3D). No acumula (§2.4).
@@ -425,7 +438,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Multiplica todo el campo por e^{i(k·r)} (empujón brusco a un estado ya relajado).
     pub fn boost_field(&mut self, kx: f32, ky: f32, kz: f32) {
-        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) {
+        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) || !self.has_matter_read() {
             return;
         }
         let stride = self.stride();
@@ -446,25 +459,35 @@ impl QuantumSpacetimeUniverse {
 
     /// Desplaza todo el campo (dx, dy, dz) celdas en el toro (equivale a mover el resto de la escena).
     pub fn translate_field(&mut self, dx: i32, dy: i32, dz: i32) {
+        if !self.has_matter_read() {
+            return;
+        }
         let stride = self.stride();
         let dx_w = wrap_i(dx, self.w) as i32;
         let dy_w = wrap_i(dy, self.h) as i32;
         let dz_w = if self.dim == 3 { wrap_i(dz, self.d) as i32 } else { 0 };
         let src = std::mem::take(&mut self.buffer_read);
-        let mut dst = std::mem::take(&mut self.buffer_write);
+        let had_write = self.buffer_write.len() == src.len();
+        let mut dst = if had_write {
+            std::mem::take(&mut self.buffer_write)
+        } else {
+            vec![0.0f32; src.len()]
+        };
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
             dst[j * stride..(j + 1) * stride].copy_from_slice(&src[i * stride..(i + 1) * stride]);
         }
         self.buffer_read = dst;
-        self.buffer_write = src;
+        if had_write {
+            self.buffer_write = src;
+        }
     }
 
     /// Pone a cero la amplitud fuera de |r − r₀| < radius (recorta un solitón relajado y deja
     /// fuera la radiación que emitió al formarse).
     pub fn mask_outside(&mut self, x: f32, y: f32, z: f32, radius: f32) {
-        if !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) {
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || !self.has_matter_read() {
             return;
         }
         let r2 = if radius < 0.0 { -1.0 } else { (radius as f64) * (radius as f64) };
@@ -533,7 +556,7 @@ impl QuantumSpacetimeUniverse {
     /// con fases aleatorias, en el espinor simétrico y normalizado a ⟨E⟩ = `mean_density`.
     /// Con k₀ = m\*·v es la distribución de velocidades de §3.4. Reemplaza el campo y pone t = 0.
     pub fn seed_gaussian_gas(&mut self, k0: f32, mean_density: f32, seed: u32) {
-        if !(k0.is_finite() && mean_density.is_finite()) {
+        if !(k0.is_finite() && mean_density.is_finite()) || !self.has_matter_read() {
             return;
         }
         let mean_density = (mean_density as f64).clamp(0.0, 1e12);
@@ -553,7 +576,10 @@ impl QuantumSpacetimeUniverse {
             let th = 2.0 * std::f64::consts::PI * rng.next_f64();
             *v = rustfft::num_complex::Complex::new((amp * th.cos()) as f32, (amp * th.sin()) as f32);
         }
-        self.fft.inverse(&mut buf);
+        self.ensure_fft32();
+        if let Some(fft) = self.fft.as_mut() {
+            fft.inverse(&mut buf);
+        }
         let mut s = 0.0f64;
         let mut cnt = 0usize;
         for (i, c) in buf.iter().enumerate().take(n) {
@@ -591,7 +617,7 @@ impl QuantumSpacetimeUniverse {
     /// S(x) = s_phase·δ₀·cos(kx) en el espinor simétrico (modo de densidad con la velocidad
     /// del modo creciente: s_phase = (m\* / k²)·(d ln δ/dt), §3.4).
     pub fn seed_density_mode(&mut self, rho: f32, delta0: f32, mode: u32, s_phase: f32) {
-        if !(rho.is_finite() && delta0.is_finite() && s_phase.is_finite()) {
+        if !(rho.is_finite() && delta0.is_finite() && s_phase.is_finite()) || !self.has_matter_read() {
             return;
         }
         let rho = (rho as f64).clamp(0.0, 1e12);

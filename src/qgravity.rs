@@ -21,49 +21,6 @@ use wasm_bindgen::prelude::*;
 
 // ------------------------------------------------------------------ 1. Monte Carlo dinámico de conjuntos causales (Surya 2012)
 
-/// Evalúa (S_BD, N_rel, N_1) en un 2-orden representado por una permutación `perm` de 0..N (N ≤ 64).
-/// i ≺ j si y solo si i < j y perm[i] < perm[j].
-/// Acción exacta de Benincasa–Dowker en 2D: S_BD = N − 2 N₁ + 4 N₂ − 2 N₃.
-#[inline]
-fn eval_2order_bd(perm: &[usize]) -> (f64, usize, usize) {
-    let n = perm.len();
-    assert!(n <= 64, "eval_2order_bd requiere N <= 64 (recibido {n})");
-    let mut fut = [0u64; 64];
-    let mut past = [0u64; 64];
-    let mut n_rel = 0usize;
-    for i in 0..n {
-        let pi = perm[i];
-        let mut fi = 0u64;
-        for j in (i + 1)..n {
-            if pi < perm[j] {
-                fi |= 1u64 << j;
-                past[j] |= 1u64 << i;
-                n_rel += 1;
-            }
-        }
-        fut[i] = fi;
-    }
-    let mut n1 = 0i64;
-    let mut n2 = 0i64;
-    let mut n3 = 0i64;
-    for &fi in fut.iter().take(n) {
-        let mut mask = fi;
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let k = (fi & past[j]).count_ones();
-            match k {
-                0 => n1 += 1,
-                1 => n2 += 1,
-                2 => n3 += 1,
-                _ => {}
-            }
-        }
-    }
-    let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
-    (s_bd, n_rel, n1 as usize)
-}
-
 /// Monte Carlo de Metropolis sobre el espacio de 2-órdenes causales Ω_{2D} (Surya 2012) con peso
 /// de Boltzmann exp(+β · S_BD), barriendo β ∈ {−0,25, 0,0, 0,25, 0,55, 0,90, 1,40, 2,00}.
 /// Devuelve cabecera [S0/N, dMM0, R0, S_hi/N, dMM_hi, R_hi, S_neg/N, N1_neg/N, n_betas] + tabla por β.
@@ -82,7 +39,7 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
             let j = (rng.next_u64() as usize) % (i + 1);
             perm.swap(i, j);
         }
-        let (mut s_cur, mut rel_cur, mut n1_cur) = eval_2order_bd(&perm);
+        let (mut s_cur, mut rel_cur, mut n1_cur) = crate::via_b_causal_pt::eval_2order_bd_only(&perm);
         let mut s_sum = 0.0;
         let mut s2_sum = 0.0;
         let mut r_sum = 0.0;
@@ -98,7 +55,7 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
                     b += 1;
                 }
                 perm.swap(a, b);
-                let (s_new, rel_new, n1_new) = eval_2order_bd(&perm);
+                let (s_new, rel_new, n1_new) = crate::via_b_causal_pt::eval_2order_bd_only(&perm);
                 let ds = s_new - s_cur;
                 let accept = if beta * ds >= 0.0 {
                     true
@@ -494,18 +451,16 @@ pub fn run_spin2_emergent_gravity_check() -> Vec<f64> {
 impl QuantumSpacetimeUniverse {
     /// Fase 16 (Surya, CQG 2012): Monte Carlo dinámico de conjuntos causales 2D con la acción exacta
     /// de Benincasa–Dowker S_BD = N − 2 N₁ + 4 N₂ − 2 N₃ bajo peso exp(+β S_BD).
-    /// Devuelve puntero a [S0/N, dMM0, R0, Shi/N, dMM_hi, R_hi, Sneg/N, N1_neg/N, n_betas, β, S/N, χ_S, dMM, R, N1/N, …].
-    pub fn causal_set_bd_mc(&mut self, n_pts: u32, sweeps: u32, seed: u32) -> *const f64 {
-        self.oq.out = run_causal_set_bd_mc(n_pts as usize, sweeps as usize, seed as u64);
-        self.oq.out.as_ptr()
+    /// Devuelve `[S0/N, dMM0, R0, Shi/N, dMM_hi, R_hi, Sneg/N, N1_neg/N, n_betas, β, S/N, χ_S, dMM, R, N1/N, …]`.
+    pub fn causal_set_bd_mc(&mut self, n_pts: u32, sweeps: u32, seed: u32) -> Vec<f64> {
+        run_causal_set_bd_mc(n_pts as usize, sweeps as usize, seed as u64)
     }
 
     /// Fase 16 (Creutz 1980; Kennedy–Pendleton 1985): Monte Carlo cuántico de Yang–Mills SU(2) en
     /// 3+1D euclídeo (malla L⁴): plaqueta media ⟨P(β)⟩ y razón de Creutz χ(2, 2) (confinamiento).
-    /// Devuelve puntero a [P(1), P_fuerte(1), P(3), P_débil(3), χ22(1,5), χ22(2,0), n_betas, β, P, Pf, Pd, χ22, …].
-    pub fn lattice_su2_4d_mc(&mut self, l: u32, therm: u32, meas: u32, seed: u32) -> *const f64 {
-        self.oq.out = run_su2_4d_mc(l as usize, therm as usize, meas as usize, seed as u64);
-        self.oq.out.as_ptr()
+    /// Devuelve `[P(1), P_fuerte(1), P(3), P_débil(3), χ22(1,5), χ22(2,0), n_betas, β, P, Pf, Pd, χ22, …]`.
+    pub fn lattice_su2_4d_mc(&mut self, l: u32, therm: u32, meas: u32, seed: u32) -> Vec<f64> {
+        run_su2_4d_mc(l as usize, therm as usize, meas as usize, seed as u64)
     }
 
     /// Fase 16 (Fierz–Pauli y Weinberg–Witten 1980): verificación de polarizaciones de espín 2,

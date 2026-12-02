@@ -218,7 +218,7 @@ impl Skyrme {
         b / (2.0 * PI * PI)
     }
 
-    /// Densidad de energía por punto (media de las dos versiones), para dibujarla.
+    /// Densidad de energía por punto coherente con `self.centered` (derivada centrada o media de las dos laterales).
     pub fn refresh_density(&mut self) {
         let n = self.n;
         if n < 5 || self.psi.len() < 4 * n * n * n {
@@ -233,20 +233,37 @@ impl Skyrme {
             for y in 1..n - 1 {
                 for x in 1..n - 1 {
                     let i = self.idx(x, y, z);
-                    let f = self.phi_at(i);
-                    let mut acc = 0.0;
-                    for s in [1i64, -1] {
+                    let acc = if self.centered {
                         let mut d = [[0.0f64; 4]; 3];
                         for a in 0..3 {
-                            let mut c = [x as i64, y as i64, z as i64];
-                            c[a] += s;
-                            let p = self.phi_at(self.idx(c[0] as usize, c[1] as usize, c[2] as usize));
+                            let mut cp = [x, y, z];
+                            let mut cm = [x, y, z];
+                            cp[a] += 1;
+                            cm[a] -= 1;
+                            let pp = self.phi_at(self.idx(cp[0], cp[1], cp[2]));
+                            let pm = self.phi_at(self.idx(cm[0], cm[1], cm[2]));
                             for k in 0..4 {
-                                d[a][k] = (p[k] - f[k]) / (s as f64 * h);
+                                d[a][k] = (pp[k] - pm[k]) / (2.0 * h);
                             }
                         }
-                        acc += 0.5 * skyrme_density(&d, None);
-                    }
+                        skyrme_density(&d, None)
+                    } else {
+                        let f = self.phi_at(i);
+                        let mut sum = 0.0;
+                        for s in [1i64, -1] {
+                            let mut d = [[0.0f64; 4]; 3];
+                            for a in 0..3 {
+                                let mut c = [x as i64, y as i64, z as i64];
+                                c[a] += s;
+                                let p = self.phi_at(self.idx(c[0] as usize, c[1] as usize, c[2] as usize));
+                                for k in 0..4 {
+                                    d[a][k] = (p[k] - f[k]) / (s as f64 * h);
+                                }
+                            }
+                            sum += 0.5 * skyrme_density(&d, None);
+                        }
+                        sum
+                    };
                     self.dens[i] = acc as f32;
                 }
             }
@@ -657,6 +674,7 @@ impl QuantumSpacetimeUniverse {
         let m_hist = if n > 45 { 5 } else { 10 };
         self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
         self.sky.refresh_density();
+        self.sync_engine();
     }
 
     /// L-BFGS con la energía de diferencias hacia delante y hacia atrás (o centrada, para ver el
@@ -712,6 +730,7 @@ impl QuantumSpacetimeUniverse {
         self.sky.energy = f;
         let m_hist = if self.sky.n > 45 { 5 } else { 10 };
         self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
+        self.sky.refresh_density();
     }
 
     /// B = (1/2π²)∫det[φ, ∂₁φ, ∂₂φ, ∂₃φ] (derivadas centradas).

@@ -8,7 +8,6 @@
 //! Es Yang–Mills clásico real: los gluones tienen color, interactúan entre sí y la dinámica es
 //! caótica, pero **no confina** (el confinamiento es cuántico).
 
-use crate::fftn::FftN;
 use crate::sun::{basis_colour, quat_conj, quat_exp_minus_i, quat_load, quat_mul, quat_reunitarize, quat_store, Algebra, Mat, C};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -104,6 +103,9 @@ impl QuantumSpacetimeUniverse {
         }
         let nco = self.ncol;
         let b = i * 2 * self.nc * nco + 2 * k * nco;
+        if b + 2 * nco > self.buffer_read.len() {
+            return [cz(); 3];
+        }
         let mut v = [cz(); 3];
         for (a, slot) in v.iter_mut().enumerate().take(nco) {
             *slot = Complex::new(self.buffer_read[b + 2 * a] as f64, self.buffer_read[b + 2 * a + 1] as f64);
@@ -477,8 +479,15 @@ impl QuantumSpacetimeUniverse {
         let mut tb = [0.0f64; 8];
         // corrientes en x (antes de T_x)
         if dynamic {
+            let has_walls = self.has_walls;
             for i in 0..n {
                 let ip = self.nb(i, 0, 1);
+                if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                    for c in 0..ng {
+                        self.ym.j[i * ng + c] = 0.0;
+                    }
+                    continue;
+                }
                 let up = ld(&self.buffer_read, i, 0);
                 let w_ = self.ym.link(i).apply_dag(&ld(&self.buffer_read, ip, 1));
                 self.ym.alg.charge(&up, &mut ta);
@@ -513,13 +522,30 @@ impl QuantumSpacetimeUniverse {
                     st(&mut dst, i, 1, &b);
                 }
             }
+            if self.has_walls {
+                let stride = 2 * self.namp();
+                for i in 0..n {
+                    if self.wall[i] != 0 {
+                        for k in 0..stride {
+                            dst[i * stride + k] = 0.0;
+                        }
+                    }
+                }
+            }
             self.buffer_read = src;
             self.buffer_write = dst;
         }
         // corrientes en y (antes del salto en y)
         if dynamic {
+            let has_walls = self.has_walls;
             for i in 0..n {
                 let ip = self.nb(i, 1, 1);
+                if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                    for c in 0..ng {
+                        self.ym.j[(n + i) * ng + c] = 0.0;
+                    }
+                    continue;
+                }
                 let a = ld(&self.buffer_write, i, 0);
                 let w_ = self.ym.link(n + i).apply_dag(&ld(&self.buffer_write, ip, 1));
                 self.ym.alg.charge(&a, &mut ta);
@@ -639,7 +665,7 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn ym_add_gradient(&mut self, src: &[f64]) {
         let n = self.n;
         let ng = self.ym.ng;
-        let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
+        let mut fft = self.em_fft();
         let mut buf = vec![Complex::new(0.0, 0.0); n];
         for c in 0..ng {
             let mean = (0..n).map(|i| src[i * ng + c]).sum::<f64>() / n as f64;
@@ -663,6 +689,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.em.fft = Some(fft);
     }
 
     /// U = 1 y Ẽ con la ley de Gauss de la materia y de las cargas externas (§2.11).
@@ -693,16 +720,83 @@ impl QuantumSpacetimeUniverse {
         self.ym_store_gauss_ref();
     }
 
-    /// Reasigna los búferes de la materia para n_c·N amplitudes por celda.
-    pub(crate) fn resize_colour(&mut self, ncol: usize) {
-        self.ncol = ncol;
-        let len = self.n * 2 * self.nc_max * ncol.max(1);
-        if self.buffer_read.len() != len {
-            self.buffer_read = vec![0.0; len];
-            self.buffer_write = vec![0.0; len];
+    /// Estima la huella en bytes de activar `ncol` colores (búferes de materia opcionales + YmField + espinores).
+    pub(crate) fn estimate_colour_bytes(&self, ncol: usize) -> Option<usize> {
+        self.estimate_colour_bytes_inner(ncol, true)
+    }
+
+    pub(crate) fn estimate_colour_bytes_gauge_only(&self, ncol: usize) -> Option<usize> {
+        self.estimate_colour_bytes_inner(ncol, false)
+    }
+
+    fn estimate_colour_bytes_inner(&self, ncol: usize, alloc_matter: bool) -> Option<usize> {
+        let ncol = ncol.max(1);
+        let mut total = if alloc_matter {
+            let buf_elems = self.n.checked_mul(2)?.checked_mul(self.nc_max)?.checked_mul(ncol)?;
+            buf_elems.checked_mul(2 * std::mem::size_of::<f32>())?
         } else {
-            self.buffer_read.fill(0.0);
-            self.buffer_write.fill(0.0);
+            0
+        };
+        if ncol > 1 {
+            let ng = ncol * ncol - 1;
+            let links = self.dim.checked_mul(self.n)?;
+            let ym_f64 = links
+                .checked_mul(2 * ncol * ncol)?
+                .checked_add(links.checked_mul(3 * ng)?)?
+                .checked_add(self.n.checked_mul(2 * ng)?)?;
+            let ym_f32 = self.n.checked_mul(3)?;
+            let nb_u32 = links.checked_mul(2)?;
+            total = total
+                .checked_add(ym_f64.checked_mul(std::mem::size_of::<f64>())?)?
+                .checked_add(ym_f32.checked_mul(std::mem::size_of::<f32>())?)?
+                .checked_add(nb_u32.checked_mul(std::mem::size_of::<u32>())?)?;
+        }
+        if alloc_matter && self.sw.active {
+            let sw_elems = self.n.checked_mul(2)?.checked_mul(self.sw.ns)?.checked_mul(ncol)?;
+            total = total.checked_add(sw_elems.checked_mul(2 * std::mem::size_of::<f64>())?)?;
+        }
+        Some(total)
+    }
+
+    /// Reasigna los búferes de la materia para n_c·N amplitudes por celda.
+    /// Devuelve `false` sin mutar el estado si excede `MAX_MODE_BYTES`.
+    pub(crate) fn resize_colour(&mut self, ncol: usize) -> bool {
+        self.resize_colour_inner(ncol, true)
+    }
+
+    /// Reasigna solo el campo gauge SU(`ncol`) (sin reservar `buffer_read`/`buffer_write` ociosos,
+    /// para modos autónomos como Higgs doblete/adjunto).
+    pub(crate) fn resize_colour_gauge_only(&mut self, ncol: usize) -> bool {
+        self.resize_colour_inner(ncol, false)
+    }
+
+    fn resize_colour_inner(&mut self, ncol: usize, alloc_matter: bool) -> bool {
+        if ncol > 1 && !self.check_mode_budget(self.estimate_colour_bytes_inner(ncol, alloc_matter), &format!("SU({ncol})")) {
+            return false;
+        }
+        if alloc_matter {
+            let Some(len) = self
+                .n
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(self.nc_max))
+                .and_then(|v| v.checked_mul(ncol.max(1)))
+            else {
+                self.set_message("Desbordamiento de tamaño de búfer en resize_colour.");
+                return false;
+            };
+            self.ncol = ncol;
+            if self.buffer_read.len() != len {
+                self.buffer_read = vec![0.0; len];
+                self.buffer_write = vec![0.0; len];
+            } else {
+                self.buffer_read.fill(0.0);
+                self.buffer_write.fill(0.0);
+            }
+        } else {
+            self.ncol = ncol;
+            self.buffer_read = Vec::new();
+            self.buffer_write = Vec::new();
+            self.e_eff = Vec::new();
         }
         if ncol > 1 {
             self.ensure_nb_tables();
@@ -711,15 +805,16 @@ impl QuantumSpacetimeUniverse {
             self.ym = YmField::new_minimal(1, self.dim, 0);
         }
         self.em.mode = 0;
-        if self.sw.active {
+        if alloc_matter && self.sw.active {
             self.sw_alloc();
         }
+        true
     }
 
     /// Paquete con vector de color: φ·e_colour en todos los canales (Grover) o el espinor de la
     /// banda ⊗ color (Dirac).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_colour_packet(&mut self, cx: f64, cy: f64, cz_: f64, sigma: f64, amount: f64, k: [f64; 3], colour: [C; 3]) {
+    pub(crate) fn add_colour_packet(&mut self, c0: [f64; 3], sigma: f64, amount: f64, k: [f64; 3], colour: [C; 3]) {
+        let [cx, cy, cz_] = c0;
         if !(cx.is_finite()
             && cy.is_finite()
             && cz_.is_finite()
@@ -729,6 +824,7 @@ impl QuantumSpacetimeUniverse {
             && colour.iter().all(|c| c.re.is_finite() && c.im.is_finite()))
             || sigma <= 0.0
             || amount <= 0.0
+            || !self.has_matter_read()
         {
             return;
         }
@@ -833,13 +929,20 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let n = n.clamp(1, 3) as usize;
-        self.higgs.mode = 0;
-        self.resize_colour(n);
+        if n > 1 && !self.check_mode_budget(self.estimate_colour_bytes(n), &format!("SU({n})")) {
+            return;
+        }
+        self.higgs = crate::higgs::HiggsField::new();
+        if !self.resize_colour(n) {
+            self.sync_engine();
+            return;
+        }
         self.em.substeps = if n > 1 { 2 } else { 1 };
         if n > 1 {
             self.em.q = 7e-3;
             self.e_cap = 0.0;
         }
+        self.sync_engine();
         self.clear();
     }
 
@@ -855,10 +958,14 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let n = n.clamp(1, 3) as usize;
-        self.resize_colour(n);
+        if !self.resize_colour(n) {
+            return;
+        }
+        self.fl = crate::flavour::Flavour::new();
         self.em.substeps = 2;
         self.em.q = if n > 1 { 0.5 } else { 1.0 };
         self.em.kappa = 1.0;
+        self.sync_engine();
         self.clear();
     }
 
@@ -876,7 +983,7 @@ impl QuantumSpacetimeUniverse {
         let c = self.wrap_cell(x, y, z);
         let (cx, cy, czz) = self.coords(c);
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
-        self.add_colour_packet(cx as f64, cy as f64, czz as f64, radius as f64 / 2.0, amount as f64, [kx as f64, ky as f64, kz], basis_colour(self.ncol, colour as usize));
+        self.add_colour_packet([cx as f64, cy as f64, czz as f64], radius as f64 / 2.0, amount as f64, [kx as f64, ky as f64, kz], basis_colour(self.ncol, colour as usize));
     }
 
     /// Paquete de color con un vector de color arbitrario (re/im de hasta 3 componentes).
@@ -886,7 +993,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let col = [Complex::new(c0r as f64, c0i as f64), Complex::new(c1r as f64, c1i as f64), Complex::new(c2r as f64, c2i as f64)];
-        self.add_colour_packet(x as f64, y as f64, z as f64, sigma as f64, amount as f64, [kx as f64, ky as f64, 0.0], col);
+        self.add_colour_packet([x as f64, y as f64, z as f64], sigma as f64, amount as f64, [kx as f64, ky as f64, 0.0], col);
     }
 
     /// Paquete de quark de Dirac 2D (norma 1): espinor de la banda +1 en k ⊗ color de la base.
@@ -1088,7 +1195,7 @@ impl QuantumSpacetimeUniverse {
             self.em_init_gauss();
         }
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x6100_B47A);
-        let mut fft = FftN::<f64>::new(self.w, self.h, self.d);
+        let mut fft = self.em_fft();
         let mut comp: Vec<Vec<Complex<f64>>> = (0..dim).map(|_| vec![Complex::new(0.0, 0.0); n]).collect();
         let mut noise = vec![0.0f64; dim * n * ng];
         for c in 0..ng {
@@ -1128,6 +1235,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.em.fft = Some(fft);
         let ms: f64 = noise.iter().map(|v| v * v).sum::<f64>() / (dim * n) as f64;
         let s = if ms > 0.0 { amplitude as f64 / ms.sqrt() } else { 0.0 };
         if self.ncol > 1 {
@@ -1280,6 +1388,9 @@ impl QuantumSpacetimeUniverse {
         if self.ncol <= 1 {
             return 1.0;
         }
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let nco = self.ncol;
         let c = (colour as usize).min(nco - 1);
         let stride = 2 * self.nc * nco;
@@ -1305,6 +1416,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Centroide (eje 0 o 1) de la densidad del color `colour` con media circular (Wong).
     pub fn colour_centroid(&self, axis: u32, colour: u32) -> f64 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let nco = self.ncol.max(1);
         let c = (colour as usize).min(nco - 1);
         let stride = 2 * self.nc * nco;
@@ -1371,7 +1485,7 @@ impl QuantumSpacetimeUniverse {
             self.sw.psi = bufs.remove(0);
             self.sw.parts = bufs;
             self.sw_mirror();
-        } else {
+        } else if self.has_matter_read() {
             let stride = self.stride();
             for (i, omega) in omegas.iter().enumerate() {
                 for k in 0..self.nc {

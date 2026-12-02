@@ -20,7 +20,10 @@ Independent Python / NumPy / SciPy verification of Pathway A:
 """
 
 from __future__ import annotations
+import csv
+import json
 import math
+import pathlib
 import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -227,6 +230,15 @@ def main() -> int:
         # Check asymptotic coefficient (om_p - om_m) / k^2 -> + n_x n_y n_z (exact!)
         coeff_num = (om_p - om_m) / (kmag ** 2)
         print(f"  |k|={kmag:.4f}: om_+={om_p:.8f}, om_-={om_m:.8f}, (om_+ - om_-)/|k|^2 = {coeff_num:+.6f} (exact +n_x n_y n_z = {+nxyz:+.6f})")
+        check(
+            abs(coeff_num - nxyz) < 0.25 * (kmag ** 2) + 1e-5,
+            f"Asymptotic birefringence coefficient mismatch at |k|={kmag}: {coeff_num} vs {nxyz}",
+        )
+        if kmag <= 0.05:
+            check(
+                abs(coeff_num - nxyz) < 1e-3,
+                f"IR birefringence coefficient mismatch at |k|={kmag}: {coeff_num} vs {nxyz}",
+            )
 
     # Direct real-field (E, B) matrix-power polarization rotation check at k_ref and k_obl
     k_ref = np.array([0.21, 0.13, 0.07])
@@ -262,19 +274,25 @@ def main() -> int:
     ks_test = [0.05, 0.10, 0.20, 0.40]
     for km in ks_test:
         _, ev = yee4_dynamical_matrix(km * n_hat)
-        check(abs(ev[0]) < 1e-14, f"Gauge zero mode broken: {ev[0]}")
+        check(abs(float(ev[0])) < 1e-14, f"Gauge zero mode broken: {ev[0]}")
         om1 = math.sqrt(max(0.0, float(ev[1])))
         om2 = math.sqrt(max(0.0, float(ev[2])))
         errs_disp.append(abs(0.5 * (om1 + om2) - km) / km)
         errs_split.append(abs(om2 - om1))
         print(f"  |k|={km:.2f}: |om_bar/|k| - 1| = {errs_disp[-1]:.3e}, |om_2 - om_1| = {errs_split[-1]:.3e}")
-    if errs_disp[0] <= 0.0 or errs_disp[1] <= 0.0 or errs_split[0] <= 0.0 or errs_split[1] <= 0.0:
-        raise RuntimeError(f"Non-positive scaling errors encountered: disp={errs_disp[:2]}, split={errs_split[:2]}")
-    order_disp = math.log(errs_disp[1] / errs_disp[0]) / math.log(2.0)
-    order_split = math.log(errs_split[1] / errs_split[0]) / math.log(2.0)
-    print(f"  Measured scaling exponents: dispersion error ~ k^{order_disp:.2f} (exact 4.00 => n=4), birefringence ~ k^{order_split:.2f} (exact 7.00!)")
-    check(3.85 < order_disp < 4.15, f"Expected k^4 dispersion scaling, got {order_disp}")
-    check(6.75 < order_split < 7.25, f"Expected k^7 birefringence scaling, got {order_split}")
+    if any(e <= 0.0 or not math.isfinite(e) for e in errs_disp) or any(e <= 0.0 or not math.isfinite(e) for e in errs_split):
+        raise RuntimeError(f"Non-positive/non-finite scaling errors encountered: disp={errs_disp}, split={errs_split}")
+    orders_disp = [math.log(errs_disp[i + 1] / errs_disp[i]) / math.log(2.0) for i in range(len(ks_test) - 1)]
+    orders_split = [math.log(errs_split[i + 1] / errs_split[i]) / math.log(2.0) for i in range(len(ks_test) - 1)]
+    print(
+        "  Measured scaling exponents across all k pairs: "
+        f"dispersion ~ k^{orders_disp[0]:.2f}, k^{orders_disp[1]:.2f}, k^{orders_disp[2]:.2f} (exact 4.00 => n=4); "
+        f"birefringence ~ k^{orders_split[0]:.2f}, k^{orders_split[1]:.2f}, k^{orders_split[2]:.2f} (exact 7.00!)"
+    )
+    check(3.85 < orders_disp[0] < 4.15 and 3.80 < orders_disp[1] < 4.20 and 3.70 < orders_disp[2] < 4.30,
+          f"Expected k^4 dispersion scaling across all k pairs, got {orders_disp}")
+    check(6.75 < orders_split[0] < 7.25 and 6.65 < orders_split[1] < 7.35 and 6.50 < orders_split[2] < 7.50,
+          f"Expected k^7 birefringence scaling across all k pairs, got {orders_split}")
 
     # Check coarse oblique mode k = (2pi/16)(2,1,1)
     _, ev_obl = yee4_dynamical_matrix(k_obl)
@@ -283,12 +301,51 @@ def main() -> int:
     yee4_rot_T10 = 10.0 * 0.5 * abs(om2_obl - om1_obl)
     ratio = rot_T10 / max(yee4_rot_T10, 1e-16)
     print(f"  At k=(2pi/16)(2,1,1), T=10: Yee-4 phase shift = {yee4_rot_T10:.3e} rad vs MB = {rot_T10:.4f} rad ({ratio:.0f}x suppression!)")
+    check(ratio > 200.0, f"Expected >200x birefringence suppression of Yee-4 vs Mlodinow-Brun, got {ratio:.1f}x")
 
     # Check full 3D BZ corner gap (no fermion/photon doublers)
     corners = [np.array([a, b, c]) * math.pi for a in (0, 1) for b in (0, 1) for c in (0, 1) if (a, b, c) != (0, 0, 0)]
     min_corner_om = min(math.sqrt(max(0.0, float(yee4_dynamical_matrix(kc)[1][1]))) for kc in corners)
     print(f"  Minimum Yee-4 frequency across all 7 BZ corners (doubler check): {min_corner_om:.6f} (exact 7/3 = {7/3:.6f})")
     check(abs(min_corner_om - 7.0 / 3.0) < 1e-12, f"BZ corner gap mismatch: {min_corner_om}")
+
+    # 4. Cross-check published Rust datasets in datos_investigacion/via_a_*.{csv,json}
+    data_dir = pathlib.Path(__file__).resolve().parent.parent / "datos_investigacion"
+    csv_qca = data_dir / "via_a_qca_n4.csv"
+    json_yee4 = data_dir / "via_a_coupled_yee4.json"
+    check(csv_qca.exists(), f"Missing Pathway A CSV dataset: {csv_qca}")
+    check(json_yee4.exists(), f"Missing Pathway A JSON dataset: {json_yee4}")
+    print("\n[4] Cross-checking Rust datasets (via_a_qca_n4.csv & via_a_coupled_yee4.json):")
+    with csv_qca.open("r", encoding="utf-8") as f:
+        qca_rows = {row["modelo"]: row for row in csv.DictReader(f)}
+    check("Mlodinow-Brun-2025" in qca_rows and "Yee4-S4-Nuevo" in qca_rows,
+          f"Missing required rows in {csv_qca}: {list(qca_rows.keys())}")
+    _, om_ref_p, om_ref_m = mlodinow_brun_matrix_and_omega(k_ref)
+    mb_asym_py = abs(om_ref_p - om_ref_m)
+    mb_asym_rust = float(qca_rows["Mlodinow-Brun-2025"]["cpt_asym"])
+    check(math.isfinite(mb_asym_rust) and abs(mb_asym_rust - mb_asym_py) < 1e-5,
+          f"MB cpt_asym mismatch (Rust CSV vs Python): {mb_asym_rust} vs {mb_asym_py}")
+    y4_row = qca_rows["Yee4-S4-Nuevo"]
+    y4_asym = float(y4_row["cpt_asym"])
+    y4_spr = float(y4_row["a2_spread"])
+    y4_gap = float(y4_row["corner_gap"])
+    y4_pass = round(float(y4_row["pass_n4"]))
+    check(all(math.isfinite(v) for v in (y4_asym, y4_spr, y4_gap)), f"Non-finite Yee-4 CSV values: {y4_row}")
+    check(y4_asym < 1e-12 and y4_spr < 5e-4 and y4_gap > 2.0 and y4_pass == 1,
+          f"Yee-4 CSV audit bounds failed: {y4_row}")
+    print(f"  via_a_qca_n4.csv: MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}, pass_n4={y4_pass}")
+
+    with json_yee4.open("r", encoding="utf-8") as f:
+        y4_json = json.load(f)
+    for k_num in ("norm_drift", "gauss_residual", "gauge_dens_err", "gauge_e_err", "pol_rot_mlodinow_brun",
+                  "pol_leak_yee4_45deg", "biref_suppression_ratio", "aniso_improvement_yee2_over_yee4", "max_energy_drift_yee4"):
+        check(k_num in y4_json and math.isfinite(float(y4_json[k_num])), f"Missing or non-finite {k_num} in {json_yee4}")
+    mb_rot_rust = float(y4_json["pol_rot_mlodinow_brun"])
+    check(abs(mb_rot_rust - rot_T10) < 1e-4, f"MB T=10 oblique rotation mismatch: Rust={mb_rot_rust} vs Py={rot_T10}")
+    check(float(y4_json["gauss_residual"]) < 1e-12 and float(y4_json["biref_suppression_ratio"]) > 200.0
+          and float(y4_json["aniso_improvement_yee2_over_yee4"]) > 40.0,
+          f"Unexpected Yee-4 real-space bounds in {json_yee4}: {y4_json}")
+    print(f"  via_a_coupled_yee4.json: MB rot Rust={mb_rot_rust:.6f} vs Py={rot_T10:.6f}, supp={float(y4_json['biref_suppression_ratio']):.1f}x")
 
     print("\nALL PATHWAY A INDEPENDENT VERIFICATIONS PASSED!")
     return 0

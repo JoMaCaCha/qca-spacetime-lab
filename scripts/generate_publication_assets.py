@@ -77,7 +77,7 @@ def require_finite(val: float | str, label: str = "value") -> float:
 def parse_int(val: float | str, label: str = "int") -> int:
     """Parse an integer consistently from CSV/JSON fields (e.g. '16' or '16.0')."""
     num = require_finite(val, label)
-    return int(round(num))
+    return round(num)
 
 
 def load_csv(name: str) -> list[dict[str, str]]:
@@ -159,8 +159,8 @@ def make_fig_via_a() -> dict:
         ax = axes[0]
         short_labels = [QCA_LABEL_MAP.get(r["modelo"], r["modelo"]) for r in qca_rows]
         x = np.arange(len(qca_rows))
-        cpt = [max(float(r["cpt_asym"]), 1e-16) for r in qca_rows]
-        spr = [max(float(r["a2_spread"]), 1e-16) for r in qca_rows]
+        cpt = [max(require_finite(r["cpt_asym"], "cpt_asym"), 1e-16) for r in qca_rows]
+        spr = [max(require_finite(r["a2_spread"], "a2_spread"), 1e-16) for r in qca_rows]
         w = 0.36
         ax.bar(x - w / 2, np.log10(cpt), w, label=r"$\log_{10}$ asim. CPT ($n=1$)", color="#2b6cb0")
         ax.bar(x + w / 2, np.log10(spr), w, label=r"$\log_{10}$ spread $A_2$ ($n=2$)", color="#dd6b20")
@@ -176,8 +176,8 @@ def make_fig_via_a() -> dict:
         ax = axes[1]
         c_labels = [CHIRAL_LABEL_MAP.get(r["modelo"], r["modelo"]) for r in chiral_rows]
         xc = np.arange(len(chiral_rows))
-        c_spr = [max(float(r["a2_spread"]), 1e-8) for r in chiral_rows]
-        c_mean = [max(abs(float(r["a2_mean"])), 1e-8) for r in chiral_rows]
+        c_spr = [max(require_finite(r["a2_spread"], "chiral a2_spread"), 1e-8) for r in chiral_rows]
+        c_mean = [max(abs(require_finite(r["a2_mean"], "chiral a2_mean")), 1e-8) for r in chiral_rows]
         ax.bar(xc - 0.18, np.log10(c_spr), 0.34, label=r"$\log_{10}\,\mathrm{spread}(A_2)$", color="#dd6b20")
         ax.bar(xc + 0.18, np.log10(c_mean), 0.34, label=r"$\log_{10}\,|\langle A_2\rangle|$", color="#2f855a")
         ax.set_xticks(xc)
@@ -187,14 +187,16 @@ def make_fig_via_a() -> dict:
         ax.set_ylim(-6.0, 0.2)
         ax.legend(loc="lower left", framealpha=0.92)
         for i, r in enumerate(chiral_rows):
-            ax.text(i, -0.35, f"gap={float(r['corner_gap']):.2f}", ha="center", fontsize=7.6, color="#333")
+            ax.text(i, -0.35, f"gap={require_finite(r['corner_gap'], 'chiral corner_gap'):.2f}", ha="center", fontsize=7.6, color="#333")
 
         # Panel (c): Real-space 16^3 Yee-2 vs Yee-4 S4 isotropy & 45-deg birefringence vs Mlodinow-Brun
         ax = axes[2]
-        aniso_y2 = abs(float(yee4["c_dg_yee2"]) - float(yee4["c_ax_yee2"]))
-        aniso_y4 = abs(float(yee4["c_dg_yee4"]) - float(yee4["c_ax_yee4"]))
-        biref_mb = float(yee4["pol_rot_mlodinow_brun"])
-        biref_y4 = float(yee4["pol_leak_yee4_45deg"])
+        aniso_y2 = abs(require_finite(yee4["c_dg_yee2"], "c_dg_yee2") - require_finite(yee4["c_ax_yee2"], "c_ax_yee2"))
+        aniso_y4 = abs(require_finite(yee4["c_dg_yee4"], "c_dg_yee4") - require_finite(yee4["c_ax_yee4"], "c_ax_yee4"))
+        biref_mb = require_finite(yee4["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
+        biref_y4 = require_finite(yee4["pol_leak_yee4_45deg"], "pol_leak_yee4_45deg")
+        aniso_impr = require_finite(yee4["aniso_improvement_yee2_over_yee4"], "aniso_improvement_yee2_over_yee4")
+        biref_supp = require_finite(yee4["biref_suppression_ratio"], "biref_suppression_ratio")
         cats = ["Anisotropia\n|c_dg - c_ax|", "Birrefringencia\n45 deg (T=10)"]
         x3 = np.arange(2)
         ax.bar(x3 - 0.18, [max(aniso_y2, 1e-12), max(biref_mb, 1e-12)], 0.34, label="Yee-2 / MB 2025", color="#c53030")
@@ -205,8 +207,8 @@ def make_fig_via_a() -> dict:
         ax.set_ylabel("Error en espacio real (escala log)")
         ax.set_title("(c) Propagacion 3D real 16^3: Yee-4 S4")
         ax.legend(loc="upper left", framealpha=0.92)
-        ax.text(0, max(aniso_y2, 1e-4) * 1.6, f"{float(yee4['aniso_improvement_yee2_over_yee4']):.0f}x menor", ha="center", fontsize=8.0, fontweight="bold", color="#22543d")
-        ax.text(1, max(biref_mb, 1e-4) * 1.6, f"{float(yee4['biref_suppression_ratio']):.0f}x menor", ha="center", fontsize=8.0, fontweight="bold", color="#22543d")
+        ax.text(0, max(aniso_y2, 1e-4) * 1.6, f"{aniso_impr:.0f}x menor", ha="center", fontsize=8.0, fontweight="bold", color="#22543d")
+        ax.text(1, max(biref_mb, 1e-4) * 1.6, f"{biref_supp:.0f}x menor", ha="center", fontsize=8.0, fontweight="bold", color="#22543d")
         ax.set_ylim(2e-7, 6.0)
 
         save_fig(fig, "fig_via_a")
@@ -240,13 +242,15 @@ def make_fig_via_b() -> dict:
             fit = fits_by_mode.get(mode)
             if fit is None:
                 raise KeyError(f"Missing FSS fit entry for mode={mode!r} in via_b_fss_fits.json")
-            inv_n = np.array([1.0 / float(r["N"]) for r in rows_m])
-            dmm = np.array([float(r["dmm_b0"]) for r in rows_m])
-            err = np.array([float(r["dmm_b0_err"]) for r in rows_m])
+            inv_n = np.array([1.0 / require_finite(r["N"], "FSS N") for r in rows_m])
+            dmm = np.array([require_finite(r["dmm_b0"], "dmm_b0") for r in rows_m])
+            err = np.array([require_finite(r["dmm_b0_err"], "dmm_b0_err") for r in rows_m])
+            dmm_inf = require_finite(fit["dmm_inf"], "dmm_inf")
+            dmm_slope = require_finite(fit["dmm_slope"], "dmm_slope")
             ax.errorbar(inv_n, dmm, yerr=err, fmt=mk, color=col, capsize=3, ms=5.5,
-                        label=f"{mode}: $d_\\infty={fit['dmm_inf']:.3f}$")
+                        label=f"{mode}: $d_\\infty={dmm_inf:.3f}$")
             xs = np.linspace(0.0, 0.055, 40)
-            ax.plot(xs, fit["dmm_inf"] + fit["dmm_slope"] * xs, color=col, ls=ls, lw=1.3, alpha=0.85)
+            ax.plot(xs, dmm_inf + dmm_slope * xs, color=col, ls=ls, lw=1.3, alpha=0.85)
         ax.axhline(2.0, color="#111", ls=":", lw=1.0)
         ax.set_xlabel(r"$1 / N$  ($N \in \{20, 28, 36, 48, 64\}$)")
         ax.set_ylabel(r"Dimension Myrheim-Meyer $d_{\mathrm{MM}}(\beta=0)$")
@@ -257,20 +261,20 @@ def make_fig_via_b() -> dict:
         # Panel (b): Wang-Landau multicanonical chi_peak & free-energy barrier Delta F vs N
         ax = axes[1]
         for nf, col, mk, lbl in [(0, "#2b6cb0", "o", "Puro (Nf=0)"), (1, "#2f855a", "s", "SJ (Nf=1)")]:
-            sub = sorted([r for r in wl_rows if int(r["Nf"]) == nf], key=lambda r: int(r["N"]))
+            sub = sorted([r for r in wl_rows if parse_int(r["Nf"], "WL Nf") == nf], key=lambda r: parse_int(r["N"], "WL N"))
             if not sub:
                 raise ValueError(f"Missing Wang-Landau rows for Nf={nf}")
-            ns = [int(r["N"]) for r in sub]
-            chi = [float(r["chi_peak_wl"]) for r in sub]
+            ns = [parse_int(r["N"], "WL N") for r in sub]
+            chi = [require_finite(r["chi_peak_wl"], "chi_peak_wl") for r in sub]
             ax.plot(ns, chi, marker=mk, color=col, lw=1.8, ms=6, label=f"{lbl}: $\\chi_{{\\mathrm{{pico}}}}$ (WL)")
         ax.set_xlabel("Tamano del conjunto causal $N$")
         ax.set_ylabel(r"Susceptibilidad $\chi_S(\beta_c)$ (Wang-Landau)")
         ax.set_title("(b) Barrera 1.er orden (Wang-Landau)")
         ax2 = ax.twinx()
         for nf, col, ls, lbl in [(0, "#c53030", "--", "Puro: $\\Delta F$"), (1, "#dd6b20", ":", "SJ1: $\\Delta F$")]:
-            sub = sorted([r for r in wl_rows if int(r["Nf"]) == nf], key=lambda r: int(r["N"]))
-            ns = [int(r["N"]) for r in sub]
-            df = [float(r["barrier_df"]) for r in sub]
+            sub = sorted([r for r in wl_rows if parse_int(r["Nf"], "WL Nf") == nf], key=lambda r: parse_int(r["N"], "WL N"))
+            ns = [parse_int(r["N"], "WL N") for r in sub]
+            df = [require_finite(r["barrier_df"], "barrier_df") for r in sub]
             ax2.plot(ns, df, color=col, ls=ls, marker="^", ms=5, lw=1.4, label=lbl)
         ax2.set_ylabel(r"Barrera energia libre $\Delta F(\beta_c)$", color="#9b2c2c")
         ax2.spines["right"].set_visible(True)
@@ -293,8 +297,8 @@ def make_fig_via_b() -> dict:
         m_all = [r for r in sw_rows if parse_int(r["Nf"], "Nf") == 1]
         m_extra = [r for r in m_all if abs(require_finite(r["m_scalar"], "m_scalar") - 0.80) >= 1e-6]
         if m_extra:
-            m_all_vals = [float(r["m_scalar"]) for r in m_all]
-            d_m = [float(r["dmm_mean"]) for r in m_extra]
+            m_all_vals = [require_finite(r["m_scalar"], "m_scalar") for r in m_all]
+            d_m = [require_finite(r["dmm_mean"], "dmm_mean") for r in m_extra]
             ax.scatter([1.0] * len(d_m), d_m, color="#dd6b20", marker="x", s=45, zorder=5,
                        label=f"Otras masas $m \\in [{min(m_all_vals):.2f},{max(m_all_vals):.2f}]$ ($N_f=1$)")
         ax.axhline(2.0, color="#111", ls=":", lw=1.0, label="Variedad plana 2D ($d=2$)")
@@ -322,9 +326,9 @@ def make_fig_via_c() -> dict:
     try:
         # Panel (a): Continuum trajectory v_IR(N_r -> inf) -> sqrt(v_A v_B) via exact OLS fit
         ax = axes[0]
-        inv_nr = np.array([1.0 / float(r["N_r"]) for r in cont_rows], dtype=np.float64)
-        v_ir = np.array([0.5 * (float(r["vA_IR"]) + float(r["vB_IR"])) for r in cont_rows], dtype=np.float64)
-        v_geom = float(sc_res["v_geom"])
+        inv_nr = np.array([1.0 / require_finite(r["N_r"], "cont N_r") for r in cont_rows], dtype=np.float64)
+        v_ir = np.array([0.5 * (require_finite(r["vA_IR"], "vA_IR") + require_finite(r["vB_IR"], "vB_IR")) for r in cont_rows], dtype=np.float64)
+        v_geom = require_finite(sc_res["v_geom"], "v_geom")
         ax.plot(inv_nr, v_ir, "o-", color="#2b6cb0", ms=6.5, lw=1.8, label=r"Lanczos exacto $v_A^{\mathrm{IR}} = v_B^{\mathrm{IR}}$")
         xs = np.linspace(0.0, 0.18, 50)
         slope, intercept = np.polyfit(inv_nr, v_ir, 1)
@@ -381,20 +385,24 @@ def make_fig_via_c() -> dict:
         # Panel (c): BKT Neel phase diagram C_Neel(d=4) & c_eff vs Delta_eff + TDVP inset summary
         ax = axes[2]
         for jg, col, mk, ls in [(1.0, "#2b6cb0", "o", "--"), (2.5, "#c53030", "s", "-")]:
-            sub = sorted([r for r in bkt_rows if abs(float(r["J"]) - jg) < 1e-4], key=lambda r: float(r["Delta_eff"]))
+            sub = sorted([r for r in bkt_rows if abs(require_finite(r["J"], "BKT J") - jg) < 1e-4], key=lambda r: require_finite(r["Delta_eff"], "Delta_eff"))
             if not sub:
                 raise ValueError(f"Missing BKT phase diagram rows for J={jg}")
-            de = [float(r["Delta_eff"]) for r in sub]
-            cn = [float(r["C_neel_d4"]) for r in sub]
+            de = [require_finite(r["Delta_eff"], "Delta_eff") for r in sub]
+            cn = [require_finite(r["C_neel_d4"], "C_neel_d4") for r in sub]
             ax.plot(de, cn, marker=mk, color=col, ls=ls, lw=1.8, ms=6, label=rf"$C_{{\mathrm{{Neel}}}}(d=4),\ J={jg:.1f}$")
         ax.set_xlabel(r"Anisotropia Schrieffer-Wolff $\Delta_{\mathrm{ef}} = \frac{v_A^2+v_B^2}{2 v_A v_B}$")
         ax.set_ylabel(r"Correlador alternado $C_{\mathrm{Neel}}(d=4)$")
         ax.set_title("(c) Transicion BKT de Neel + 2-site TDVP")
         ax.axvline(1.0, color="#111", ls=":", lw=1.0)
+        l_sites_tdvp = parse_int(tdvp["l_sites"], "l_sites")
+        mis_j0 = require_finite(tdvp["mismatch_LC_J0"], "mismatch_LC_J0")
+        mis_j050 = require_finite(tdvp["mismatch_LC_J050"], "mismatch_LC_J050")
+        drift_e = require_finite(tdvp["max_energy_drift"], "max_energy_drift")
         tdvp_txt = (
-            f"2-site U(1)-TDVP (L={int(tdvp['l_sites'])}, 2^{int(tdvp['l_sites'])})\n"
-            f"J=0: mis={tdvp['mismatch_LC_J0']:.2f}  ->  J=0.5: mis={tdvp['mismatch_LC_J050']:.2f}\n"
-            f"drift E = {tdvp['max_energy_drift']:.1e}"
+            f"2-site U(1)-TDVP (L={l_sites_tdvp}, 2^{l_sites_tdvp})\n"
+            f"J=0: mis={mis_j0:.2f}  ->  J=0.5: mis={mis_j050:.2f}\n"
+            f"drift E = {drift_e:.1e}"
         )
         ax.text(0.97, 0.06, tdvp_txt, transform=ax.transAxes, ha="right", va="bottom",
                 fontsize=7.4, bbox=dict(boxstyle="round,pad=0.35", facecolor="#edf2f7", edgecolor="#a0aec0"))

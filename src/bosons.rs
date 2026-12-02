@@ -65,8 +65,8 @@ pub fn envelope_rate(ys: &[f64], t0: usize, t1: usize) -> f64 {
 
 impl QuantumSpacetimeUniverse {
     fn bos_require_ew(&mut self) -> bool {
-        if self.higgs.mode != 2 {
-            self.set_message("Hace falta el escenario electrodébil: el doblete de Higgs de §2.12 (set_higgs con el modo 2).");
+        if self.higgs.mode != 2 || self.sm.active {
+            self.set_message("Hace falta el escenario electrodébil de Higgs sin el modelo estándar activo (set_higgs con modo 2).");
             return false;
         }
         true
@@ -136,12 +136,15 @@ impl QuantumSpacetimeUniverse {
 
     /// Rotaciones aleatorias exp(−i·amp·n·T) de todos los enlaces SU(N), con Ẽ = 0 (Gauss exacta).
     fn bos_seed_links(&mut self, amp: f64, seed: u64) {
-        let ng = self.ym.ng;
+        let ng = self.ym.ng.min(8);
         let alg = Algebra::new(self.ym.n);
         let mut rng = SplitMix64::new(seed ^ 0xB05);
+        let mut th = [0.0f64; 8];
         for l in 0..self.dim * self.n {
-            let th: Vec<f64> = (0..ng).map(|_| amp * rng.gauss()).collect();
-            let u = self.ym.link(l).mul(&alg.exp_minus_i(&th));
+            for slot in th.iter_mut().take(ng) {
+                *slot = amp * rng.gauss();
+            }
+            let u = self.ym.link(l).mul(&alg.exp_minus_i(&th[..ng]));
             self.ym.set_link(l, &u);
         }
     }
@@ -583,10 +586,12 @@ impl QuantumSpacetimeUniverse {
             self.set_message("El campo de color uniforme es del escenario materia en 3D (SU(N) puro).");
             return;
         }
-        if self.ncol < 2 {
-            self.resize_colour(2);
+        if self.ncol < 2 && !self.resize_colour(2) {
+            return;
         }
-        self.higgs.mode = 0;
+        self.higgs = crate::higgs::HiggsField::new();
+        self.fl = crate::flavour::Flavour::new();
+        self.e_cap = 0.0;
         self.clear();
         self.em.mode = 2;
         self.em.substeps = self.em.substeps.max(2);

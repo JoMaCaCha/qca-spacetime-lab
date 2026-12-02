@@ -160,6 +160,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn flavour_mirror(&mut self) {
         let nf = self.fl.nf;
         let n = self.w * self.h;
+        if self.ncol != 1 || self.buffer_read.len() < 4 * n || self.fl.psi.len() < 2 * nf * n {
+            return;
+        }
         let mut norms = [0.0f64; 3];
         for i in 0..n {
             let (mut a, mut b) = (c(0.0, 0.0), c(0.0, 0.0));
@@ -228,6 +231,7 @@ impl QuantumSpacetimeUniverse {
         let nf = masses.len();
         if !(2..=3).contains(&nf) {
             self.fl = Flavour::new();
+            self.sync_engine();
             return;
         }
         if !delta.is_finite() || !masses.iter().all(|v| v.is_finite()) || !angles.iter().all(|v| v.is_finite()) {
@@ -256,6 +260,7 @@ impl QuantumSpacetimeUniverse {
         self.fl.psi = vec![c(0.0, 0.0); self.w * self.h * 2 * nf];
         self.fl.tmp = self.fl.psi.clone();
         self.fl.active = true;
+        self.sync_engine();
         self.clear();
     }
 

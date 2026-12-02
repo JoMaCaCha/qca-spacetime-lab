@@ -63,7 +63,7 @@ def build_sector_states(n_rungs: int) -> tuple[list[int], dict[int, int]]:
     return states, idx_map
 
 
-def build_schwinger_sparse(n_rungs: int, v_a: float, v_b: float, j_gauge: float) -> tuple[sp.csr_matrix, np.ndarray, np.ndarray]:
+def build_schwinger_sparse(n_rungs: int, v_a: float, v_b: float, j_gauge: float) -> tuple[sp.csr_matrix, np.ndarray, list[int]]:
     states, idx_map = build_sector_states(n_rungs)
     d = len(states)
     occ = np.zeros((d, n_rungs), dtype=np.int8)
@@ -182,7 +182,7 @@ def verify_schrieffer_wolff_xxz(v_a: float, v_b: float, j_large: float = 50.0) -
     # In H_XXZ = J_perp (S^x_1 S^x_2 + S^y_1 S^y_2) + J_z (S^z_1 S^z_2 - 1/4):
     #   S^x S^x + S^y S^y = (1/2)(S^+ S^- + S^- S^+) has eigenvalues +/- 1/2 on the singlet/triplet,
     #   so E_anti - E_sym = J_perp, while -(E_sym + E_anti) = J_z!
-    e_sym_num, e_anti_num = evals[0], evals[1]
+    e_sym_num, e_anti_num = float(evals[0]), float(evals[1])
     j_perp_num = e_anti_num - e_sym_num
     j_z_num = -(e_sym_num + e_anti_num)
     delta_num = j_z_num / j_perp_num
@@ -240,20 +240,24 @@ def main() -> int:
         print(f"  N_r={nr:2d} (dim={H.shape[0]:5d}), J={jg:.6f}: E0={e0:+.6f}, vA_IR={va_ir:.6f}, vB_IR={vb_ir:.6f}, mis={mis:.2e}{cmp_msg}")
     check(checked_count == 2, f"Expected 2 Rust continuum trajectory checks, ran {checked_count}")
 
-    # 1b. Independent exact Peschel free-fermion entanglement cross-check against via_c_cft_scaling.csv
+    # 1b. Independent exact Peschel free-fermion entanglement cross-check against via_c_cft_scaling.csv (mandatory)
     csv_cft = data_dir / "via_c_cft_scaling.csv"
-    if csv_cft.exists():
-        print("\n[1b] Exact Peschel free-fermion half-chain entropy S(J=0) vs via_c_cft_scaling.csv:")
-        max_peschel_err = 0.0
-        with csv_cft.open("r", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                nr_cft = int(float(row["N_r"]))
-                s_rust = float(row["S_J0_exact"])
-                s_py = exact_peschel_free_entropy(nr_cft)
-                err_s = abs(s_py - s_rust)
-                max_peschel_err = max(max_peschel_err, err_s)
-                print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
-        check(max_peschel_err < 1e-5, f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}")
+    check(csv_cft.exists(), f"Missing mandatory CFT scaling dataset: {csv_cft}")
+    print("\n[1b] Exact Peschel free-fermion half-chain entropy S(J=0) vs via_c_cft_scaling.csv:")
+    max_peschel_err = 0.0
+    peschel_rows = 0
+    with csv_cft.open("r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            nr_cft = round(float(row["N_r"]))
+            s_rust = float(row["S_J0_exact"])
+            check(math.isfinite(s_rust), f"Non-finite S_J0_exact at N_r={nr_cft}: {s_rust!r}")
+            s_py = exact_peschel_free_entropy(nr_cft)
+            err_s = abs(s_py - s_rust)
+            max_peschel_err = max(max_peschel_err, err_s)
+            peschel_rows += 1
+            print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
+    check(peschel_rows >= 4, f"Expected at least 4 rows in {csv_cft}, got {peschel_rows}")
+    check(max_peschel_err < 1e-5, f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}")
 
     # 2. Full J sweep at N_r = 8 (dim = 4,900) verifying J = 0 -> J = 1.0 synchronization and E_0
     print("\n[2] Exact J-sweep at N_r = 8 (dim = 4,900, U(1)_A x U(1)_B exact):")

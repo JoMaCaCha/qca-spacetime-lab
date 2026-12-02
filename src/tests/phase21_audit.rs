@@ -11,7 +11,7 @@
 //! - Cancelación libre en `analog_bogoliubov_entanglement`, retraso de Shapiro envuelto, RK4 rígido en `open_quantum` y casos borde de DMRG/MPS/U(1)-DMRG (`PHY-4`, `TN-1`).
 
 use crate::dmrg::{run_dmrg, SparseMpo};
-use crate::mps::{mps_interacting_lightcone, schwinger_string_breaking_mps};
+use crate::mps::{mps_interacting_lightcone, schwinger_string_breaking_mps, SchwingerStringConfig};
 use crate::util::{e_eff_sat, fast_cos_sin, max_propagating_nan};
 use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo};
 use crate::QuantumSpacetimeUniverse;
@@ -310,30 +310,35 @@ fn t203_analog_bogoliubov_shapiro_open_quantum_and_dmrg_edge_cases() {
     assert!((bog[4] - en_exact).abs() < 1e-4, "E_N a r=8 rota: {} vs {}", bog[4], en_exact);
 
     // 2. Retraso de Shapiro en anillo periódico con muchos pasos (sin inversión por wrap-around)
-    let _ = u.dynamic_graph_walk_test(48, 0.25, 0.85, 0.35, 1.0, 90);
-    let dg = u.open_quantum_out_slice();
+    let dg = u.dynamic_graph_walk_test(48, 0.25, 0.85, 0.35, 1.0, 90);
     assert!(dg.len() >= 6 && dg[2].is_finite() && dg[2] > 0.0, "retraso de Shapiro invertido/no finito: {:?}", &dg[..dg.len().min(7)]);
 
     // 3. RK4 rígido en open_quantum (g3, g4 grandes) permanece finito y conserva traza
-    let _ = u.wigner_open_oscillator(0.2, 0.4, 0.35, 0.25, 0.2, 0.1, 0.5, 0, 0.0, 1.0, 60, 24, 4.0);
-    let wig = u.open_quantum_out_slice();
+    let wig = u.wigner_open_oscillator(0.2, 0.4, 0.35, 0.25, 0.2, 0.1, 0.5, 0, 0.0, 1.0, 60, 24, 4.0);
     assert!(wig.len() >= 7 && wig[..7].iter().all(|v| v.is_finite()), "wigner rígido devolvió NaN: {:?}", &wig[..wig.len().min(9)]);
     assert!(wig[6] < 1e-6, "deriva de traza en wigner rígido: {}", wig[6]);
 
     // 4. Casos borde de DMRG, MPS y U(1)-DMRG sin pánico ni colapso silencioso
     let mpo1 = SparseMpo::xxz(1, 0.5, 0.5);
     let (e1, _) = run_dmrg(&mpo1, 4, 2, 1);
-    assert!(e1.is_finite());
+    assert!(e1.is_finite() && e1.abs() < 1e-12, "cadena XXZ de 1 sitio sin enlaces debe dar E=0: {e1}");
 
     let lc1 = mps_interacting_lightcone(6, 0.5, 0.1, 8, 0.05, 1);
-    assert!(lc1.iter().all(|v| v.is_finite()));
+    assert_eq!(lc1, vec![0.0; 5], "steps < 2 debe devolver cabecera nula segura: {lc1:?}");
+    let lc4 = mps_interacting_lightcone(6, 0.5, 0.1, 8, 0.05, 4);
+    assert_eq!(lc4.len(), 5);
+    assert!(lc4.iter().all(|v| v.is_finite()), "lightcone no finito: {lc4:?}");
+    assert!(lc4[1] > 0.5 && lc4[2] >= 0.0, "velocidad Bethe positiva y entropía no negativa: {lc4:?}");
 
-    let sb2 = schwinger_string_breaking_mps(2, 0.5, 0.2, 0.5, 1, 8, 0.05, 4);
-    assert!(sb2.iter().all(|v| v.is_finite()));
+    let sb2 = schwinger_string_breaking_mps(SchwingerStringConfig {
+        l: 2, w: 0.5, m: 0.2, j_coup: 0.5, dist: 1, chi_max: 8, dt: 0.05, steps: 4,
+    });
+    assert_eq!(sb2.len(), 8);
+    assert!(sb2.iter().all(|&v| v == 0.0), "L < 4 debe devolver cabecera nula segura: {sb2:?}");
 
     let mpo_u1 = schwinger_2f_exact_mpo(2, 1.0, 0.5, 0.2);
     let (eu1, _) = run_u1_dmrg(&mpo_u1, 8, 2);
-    assert!(eu1.is_finite());
+    assert!(eu1.is_finite() && eu1 < -0.5, "fundamental 2-peldaños Schwinger debe ser negativo: {eu1}");
 }
 
 #[test]

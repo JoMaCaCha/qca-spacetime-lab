@@ -112,6 +112,9 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// Fondo uniforme de la banda simétrica: ψ_k = √ρ̄/√(n_c·N)·(1 + ruido relativo complejo).
     pub fn seed_uniform_background(&mut self, rho: f32, noise: f32, seed: u32) {
+        if !self.has_matter_read() {
+            return;
+        }
         let rho = if rho.is_finite() { rho.max(0.0) as f64 } else { 0.5 };
         let noise = if noise.is_finite() { noise.max(0.0) as f64 } else { 0.0 };
         let mut rng = SplitMix64::new(seed as u64 ^ 0x5EED_BA5E);
@@ -141,7 +144,7 @@ impl QuantumSpacetimeUniverse {
     /// Solo 2D (en 3D actúa en todos los planos z). La carga total en el toro es siempre 0:
     /// imprime configuraciones neutras.
     pub fn imprint_vortex(&mut self, x: f32, y: f32, charge: i32) {
-        if !(x.is_finite() && y.is_finite()) || charge == 0 {
+        if !(x.is_finite() && y.is_finite()) || charge == 0 || !self.has_matter_read() {
             return;
         }
         let max_q = if self.scenario == 10 { 4 } else { 1 };

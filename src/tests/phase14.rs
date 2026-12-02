@@ -12,8 +12,7 @@ fn t165_false_vacuum_cosmic_lockdown() {
     let mut u = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.1, 1.0);
     // Pozo doble asimétrico: energía inicial estrictamente por debajo de la barrera
     let run = |u: &mut QuantumSpacetimeUniverse, gamma: f32, kind: u32| -> Vec<f64> {
-        let _ = u.false_vacuum_lockdown(0.5, 1.45, 0.025, 1.0, gamma, kind, 14.0, 350);
-        u.open_quantum_out_slice().to_vec()
+        u.false_vacuum_lockdown(0.5, 1.45, 0.025, 1.0, gamma, kind, 14.0, 350)
     };
     let closed = run(&mut u, 0.0, 1);
     let mid = run(&mut u, 1.0, 1);
@@ -71,8 +70,7 @@ fn t165_false_vacuum_cosmic_lockdown() {
 fn t166_wigner_negativity_and_decoherence() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let run = |u: &mut QuantumSpacetimeUniverse, om: f32, xi: f32, g3: f32, g4: f32, gphi: f32, gth: f32, nth: f32, init: u32, a0: f32, tm: f32| -> Vec<f64> {
-        let _ = u.wigner_open_oscillator(om, xi, g3, g4, gphi, gth, nth, init, a0, tm, 200, 48, 4.5);
-        u.open_quantum_out_slice()[..9].to_vec()
+        u.wigner_open_oscillator(om, xi, g3, g4, gphi, gth, nth, init, a0, tm, 200, 48, 4.5)[..9].to_vec()
     };
     // 1. Teorema de Hudson: compresión gaussiana pura (g3 = g4 = 0, γ = 0) ⇒ N_W ≈ 0 pese a compresión fuerte
     let gauss = run(&mut u, 0.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 1.4);
@@ -334,8 +332,7 @@ fn t205_reverse_physics_entropy_hilbert_and_lindblad() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
 
     // 0. Comprobación de los nuevos índices [9] = S_vN y [10] = S_Wig^+ en wigner_open_oscillator
-    let _ = u.wigner_open_oscillator(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 10, 56, 5.5);
-    let vac_w = u.open_quantum_out_slice().to_vec();
+    let vac_w = u.wigner_open_oscillator(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 10, 56, 5.5);
     assert_eq!(vac_w.len(), 11);
     assert!(vac_w[9] < 1e-10, "vacío puro debe tener S_vN = 0: {}", vac_w[9]);
     let expected_vac_wig = 1.0 - 2.0f64.ln();
@@ -346,8 +343,7 @@ fn t205_reverse_physics_entropy_hilbert_and_lindblad() {
     );
 
     // 1. Límite clásico de alta entropía (Carcassi, Landini y Aidala, Physica Scripta / arXiv:2411.00972)
-    let _ = u.reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
-    let he = u.open_quantum_out_slice().to_vec();
+    let he = u.reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
     assert!(he.len() >= 9 && he.iter().all(|v| v.is_finite()), "high_entropy no finito");
     let (vac_gap, init_neg, final_neg, init_svn, final_svn, final_gap, final_dqdp, max_tr_err) =
         (he[0], he[1], he[2], he[3], he[4], he[5], he[6], he[7]);
@@ -396,8 +392,7 @@ fn t205_reverse_physics_entropy_hilbert_and_lindblad() {
     assert!(b_last[6] > 2.0 * b0[6], "norma de grafo H¹ debe detectar la divergencia: {} -> {}", b0[6], b_last[6]);
 
     // 3. Medida proyectiva no selectiva (Lüders degenerada) como equilibración de Lindblad
-    let _ = u.reverse_physics_lindblad_measurement(2.5, 12.0);
-    let lm = u.open_quantum_out_slice().to_vec();
+    let lm = u.reverse_physics_lindblad_measurement(2.5, 12.0);
     assert!(lm.len() >= 10 && lm.iter().all(|v| v.is_finite()), "lindblad_measurement no finito");
     let (dist_f, deg_err, born_err, s0, sf, h_born, mono_viol, tr_err, s_uni_max) =
         (lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], lm[6], lm[7], lm[8]);
@@ -413,8 +408,6 @@ fn t205_reverse_physics_entropy_hilbert_and_lindblad() {
     assert!(s_uni_max < 1e-10, "control unitario reversible debe conservar S_vN = 0: {s_uni_max}");
 
     // 4. Seguridad FFI ante NaN/Inf
-    let _ = u.reverse_physics_high_entropy_limit(f32::NAN, f32::INFINITY, -1.0);
-    assert!(u.open_quantum_out_slice().iter().all(|v| v.is_finite()));
-    let _ = u.reverse_physics_lindblad_measurement(f32::NAN, f32::INFINITY);
-    assert!(u.open_quantum_out_slice().iter().all(|v| v.is_finite()));
+    assert!(u.reverse_physics_high_entropy_limit(f32::NAN, f32::INFINITY, -1.0).iter().all(|v| v.is_finite()));
+    assert!(u.reverse_physics_lindblad_measurement(f32::NAN, f32::INFINITY).iter().all(|v| v.is_finite()));
 }

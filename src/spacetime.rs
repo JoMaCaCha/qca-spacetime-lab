@@ -241,7 +241,6 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
 /// Esto garantiza unitariedad exacta de la caminata (norma conservada a 10⁻¹⁵) mientras una masa
 /// central curva el cono de luz local y retrasa un paquete de prueba (análogo escalar del retraso
 /// de Shapiro sobre un grafo dinámico, sin ser gravedad de espín 2 de Einstein).
-#[allow(clippy::too_many_arguments)]
 pub fn run_dynamic_graph_walk(l: usize, theta0: f64, lam_geom: f64, gamma_geom: f64, mass_amp: f64, steps: usize) -> Vec<f64> {
     let n = l.clamp(32, 256);
     let theta0 = clamp_finite(theta0, 0.0, 1.0, 0.25);
@@ -347,25 +346,23 @@ impl QuantumSpacetimeUniverse {
     /// Fase 15 (Bombelli, Henson y Sorkin, 2009; Benincasa y Dowker, 2010): conjunto causal 1+1D
     /// en un diamante de Minkowski, invariancia de Lorentz bajo boost `eta_boost`, dimensión fractal
     /// de Myrheim–Meyer y operador de onda discreto □_ρ sobre φ = ½(t² − x²) (valor exacto = 2).
-    /// Devuelve puntero a [d_MM, diff_enlaces_boost, grado_medio, BD_reposo, BD_boost, dist_cubica, n_pts, x0, t0, …].
-    pub fn causal_set_lorentz_test(&mut self, n_pts: u32, eta_boost: f32, trials: u32, seed: u32) -> *const f64 {
+    /// Devuelve `[d_MM, diff_enlaces_boost, grado_medio, BD_reposo, BD_boost, dist_cubica, n_pts, x0, t0, …]`.
+    pub fn causal_set_lorentz_test(&mut self, n_pts: u32, eta_boost: f32, trials: u32, seed: u32) -> Vec<f64> {
         let eta = clamp_finite(eta_boost as f64, -4.0, 4.0, 0.0);
-        self.oq.out = run_causal_set_analysis(n_pts as usize, eta, (trials as usize).clamp(1, 200), seed as u64);
-        self.oq.out.as_ptr()
+        run_causal_set_analysis(n_pts as usize, eta, (trials as usize).clamp(1, 200), seed as u64)
     }
 
     /// Fase 15: caminata cuántica unitaria sobre un grafo dinámico con retroacción materia-geometría
     /// (modelo de juguete de métrica emergente: retraso de Shapiro y conservación exacta de norma).
-    /// Devuelve puntero a [x_plano, x_curvo, retraso, c_plano, c_centro, err_norma, L, c(0)…c(L−1)].
-    pub fn dynamic_graph_walk_test(&mut self, l: u32, theta0: f32, lam_geom: f32, gamma_geom: f32, mass_amp: f32, steps: u32) -> *const f64 {
-        self.oq.out = run_dynamic_graph_walk(
+    /// Devuelve `[x_plano, x_curvo, retraso, c_plano, c_centro, err_norma, L, c(0)…c(L−1)]`.
+    pub fn dynamic_graph_walk_test(&mut self, l: u32, theta0: f32, lam_geom: f32, gamma_geom: f32, mass_amp: f32, steps: u32) -> Vec<f64> {
+        run_dynamic_graph_walk(
             l as usize,
             clamp_finite(theta0 as f64, 0.0, 1.0, 0.25),
             clamp_finite(lam_geom as f64, 0.0, 2.0, 0.5),
             clamp_finite(gamma_geom as f64, 0.01, 1.0, 0.25),
             clamp_finite(mass_amp as f64, 0.0, 5.0, 1.0),
             (steps as usize).clamp(10, 200),
-        );
-        self.oq.out.as_ptr()
+        )
     }
 }

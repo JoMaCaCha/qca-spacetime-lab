@@ -6,7 +6,7 @@ import { tr } from './i18n.js';
 export function drawAxes(ctx, x0, y0, w, h, title) {
   const dpr = window.devicePixelRatio || 1;
   ctx.strokeStyle = '#2a3240';
-  ctx.lineWidth = 1;
+  ctx.lineWidth = Math.max(1, dpr);
   ctx.strokeRect(x0, y0, w, h);
   ctx.fillStyle = '#8b95a7';
   ctx.fillText(title, x0 + 6 * dpr, y0 + 14 * dpr);
@@ -32,8 +32,9 @@ export function drawPlot(c, plot) {
     const hm = plot.heatmap;
     const N = hm.n;
     if (!Number.isInteger(N) || N <= 0 || !hm.data || hm.data.length < N * N) return;
-    const pad = 26 * dpr;
-    const S = Math.min(c.width - pad - 54 * dpr, c.height - pad - 12 * dpr);
+    const pad = 30 * dpr;
+    const legendW = 104 * dpr;
+    const S = Math.min(c.width - pad - legendW, c.height - pad - 14 * dpr);
     if (!(S > 0)) return;
     const ox = pad;
     const oy = 8 * dpr;
@@ -43,44 +44,99 @@ export function drawPlot(c, plot) {
       if (Number.isFinite(val) && val > vmax) vmax = val;
     }
     if (!(vmax > 0)) vmax = 1;
-    const cellW = S / N;
-    const cellH = S / N;
-    for (let iy = 0; iy < N; iy++) {
-      for (let ix = 0; ix < N; ix++) {
-        const raw = hm.data[iy * N + ix];
-        const v = Number.isFinite(raw) ? raw / vmax : 0;
-        let R;
-        let G;
-        let B;
-        if (v < 0) {
-          const t = Math.min(1, -v);
-          R = Math.round(18 * (1 - t) + 45 * t);
-          G = Math.round(22 * (1 - t) + 140 * t);
-          B = Math.round(30 * (1 - t) + 255 * t);
-        } else {
-          const t = Math.min(1, v);
-          R = Math.round(18 * (1 - t) + 245 * t);
-          G = Math.round(22 * (1 - t) + 125 * t);
-          B = Math.round(30 * (1 - t) + 55 * t);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(ox, oy, S, S);
+    ctx.clip();
+    const canImageData = typeof document !== 'undefined'
+      && typeof document.createElement === 'function'
+      && typeof ctx.drawImage === 'function';
+    let blitted = false;
+    if (canImageData) {
+      const off = document.createElement('canvas');
+      off.width = N;
+      off.height = N;
+      const octx = typeof off.getContext === 'function' ? off.getContext('2d') : null;
+      if (octx && typeof octx.createImageData === 'function' && typeof octx.putImageData === 'function') {
+        const img = octx.createImageData(N, N);
+        const px = img.data;
+        for (let iy = 0; iy < N; iy++) {
+          const dstRow = (N - 1 - iy) * N;
+          const srcRow = iy * N;
+          for (let ix = 0; ix < N; ix++) {
+            const raw = hm.data[srcRow + ix];
+            const v = Number.isFinite(raw) ? raw / vmax : 0;
+            let R;
+            let G;
+            let B;
+            if (v < 0) {
+              const t = Math.min(1, -v);
+              R = Math.round(18 * (1 - t) + 45 * t);
+              G = Math.round(22 * (1 - t) + 140 * t);
+              B = Math.round(30 * (1 - t) + 255 * t);
+            } else {
+              const t = Math.min(1, v);
+              R = Math.round(18 * (1 - t) + 245 * t);
+              G = Math.round(22 * (1 - t) + 125 * t);
+              B = Math.round(30 * (1 - t) + 55 * t);
+            }
+            const o = (dstRow + ix) * 4;
+            px[o] = R;
+            px[o + 1] = G;
+            px[o + 2] = B;
+            px[o + 3] = 255;
+          }
         }
-        ctx.fillStyle = `rgb(${R},${G},${B})`;
-        ctx.fillRect(ox + ix * cellW, oy + (N - 1 - iy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
+        octx.putImageData(img, 0, 0);
+        const prevSmooth = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(off, ox, oy, S, S);
+        ctx.imageSmoothingEnabled = prevSmooth;
+        blitted = true;
       }
     }
+    if (!blitted) {
+      const cellW = S / N;
+      const cellH = S / N;
+      for (let iy = 0; iy < N; iy++) {
+        for (let ix = 0; ix < N; ix++) {
+          const raw = hm.data[iy * N + ix];
+          const v = Number.isFinite(raw) ? raw / vmax : 0;
+          let R;
+          let G;
+          let B;
+          if (v < 0) {
+            const t = Math.min(1, -v);
+            R = Math.round(18 * (1 - t) + 45 * t);
+            G = Math.round(22 * (1 - t) + 140 * t);
+            B = Math.round(30 * (1 - t) + 255 * t);
+          } else {
+            const t = Math.min(1, v);
+            R = Math.round(18 * (1 - t) + 245 * t);
+            G = Math.round(22 * (1 - t) + 125 * t);
+            B = Math.round(30 * (1 - t) + 55 * t);
+          }
+          ctx.fillStyle = `rgb(${R},${G},${B})`;
+          ctx.fillRect(ox + ix * cellW, oy + (N - 1 - iy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
+        }
+      }
+    }
+    ctx.restore();
     ctx.strokeStyle = '#2a3240';
+    ctx.lineWidth = Math.max(1, dpr);
     ctx.strokeRect(ox, oy, S, S);
     ctx.fillStyle = '#8b95a7';
     ctx.fillText(plot.xlabel || 'q', ox + S - 24 * dpr, oy + S + 14 * dpr);
-    ctx.fillText(plot.ylabel || 'p', ox + 4, oy + 12 * dpr);
+    ctx.fillText(plot.ylabel || 'p', ox + 4 * dpr, oy + 12 * dpr);
     if (hm.lim) {
-      ctx.fillText(fmt(hm.lim, 1), 2, oy + 10 * dpr);
-      ctx.fillText(fmt(-hm.lim, 1), 2, oy + S);
+      ctx.fillText(fmt(hm.lim, 1), 2 * dpr, oy + 10 * dpr);
+      ctx.fillText(fmt(-hm.lim, 1), 2 * dpr, oy + S);
     }
-    const bx = ox + S + 10 * dpr;
+    const bx = ox + S + 8 * dpr;
     ctx.fillStyle = '#f57d37';
     ctx.fillText(`+W (${fmt(vmax, 3)})`, bx, oy + 14 * dpr);
     ctx.fillStyle = '#2d8cff';
-    ctx.fillText(`−W (mín ${fmt(hm.wmin ?? -vmax, 3)})`, bx, oy + 30 * dpr);
+    ctx.fillText(`−W (${tr('plot_min')} ${fmt(hm.wmin ?? -vmax, 3)})`, bx, oy + 30 * dpr);
     if (hm.caption) {
       ctx.fillStyle = '#8b95a7';
       ctx.fillText(hm.caption, bx, oy + 48 * dpr);
@@ -89,9 +145,12 @@ export function drawPlot(c, plot) {
   }
 
   const series = Array.isArray(plot.series) ? plot.series : [];
-  const pad = 26 * dpr;
-  const W = Math.max(1, c.width - pad - 8);
-  const H = Math.max(1, c.height - pad - 8);
+  const padL = 42 * dpr;
+  const padT = 8 * dpr;
+  const padR = 8 * dpr;
+  const padB = 22 * dpr;
+  const W = Math.max(1, c.width - padL - padR);
+  const H = Math.max(1, c.height - padT - padB);
   let xmin = Infinity;
   let xmax = -Infinity;
   let ymin = Infinity;
@@ -108,21 +167,35 @@ export function drawPlot(c, plot) {
     }
   }
   ctx.strokeStyle = '#2a3240';
-  ctx.strokeRect(pad, 8, W, H);
+  ctx.lineWidth = Math.max(1, dpr);
+  ctx.strokeRect(padL, padT, W, H);
   if (!Number.isFinite(xmin) || !Number.isFinite(ymin)) {
     ctx.fillStyle = '#8b95a7';
-    ctx.fillText(plot.xlabel || '', pad + W - 120 * dpr, c.height - 4);
-    ctx.fillText(plot.ylabel || '', pad + 4, 20 * dpr);
+    ctx.fillText(plot.xlabel || '', padL + Math.max(0, W - 120 * dpr), c.height - 4 * dpr);
+    ctx.fillText(plot.ylabel || '', padL + 4 * dpr, padT + 12 * dpr);
     return;
   }
-  if (!(xmax > xmin)) xmax = xmin + 1;
-  if (!(ymax > ymin)) ymax = ymin + 1;
+  if (!(xmax > xmin)) {
+    const xSpan = Math.max(1, Math.abs(xmin) * 1e-6);
+    xmin -= 0.5 * xSpan;
+    xmax += 0.5 * xSpan;
+  }
+  if (!(ymax > ymin)) {
+    const ySpan = Math.max(1, Math.abs(ymin) * 1e-6);
+    ymin -= 0.5 * ySpan;
+    ymax += 0.5 * ySpan;
+  }
   const yr = ymax - ymin;
   ymin -= 0.05 * yr;
   ymax += 0.05 * yr;
-  const X = (x) => pad + (x - xmin) / (xmax - xmin) * W;
-  const Y = (y) => 8 + H - (y - ymin) / (ymax - ymin) * H;
+  const X = (x) => padL + (x - xmin) / (xmax - xmin) * W;
+  const Y = (y) => padT + H - (y - ymin) / (ymax - ymin) * H;
+  const mr = 2 * dpr;
 
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(padL, padT, W, H);
+  ctx.clip();
   for (const s of series) {
     if (!s || !s.x || !s.y) continue;
     const len = Math.min(s.x.length, s.y.length);
@@ -133,7 +206,7 @@ export function drawPlot(c, plot) {
     if (s.points) {
       for (let i = 0; i < len; i++) {
         if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) continue;
-        ctx.fillRect(X(s.x[i]) - 2, Y(s.y[i]) - 2, 4, 4);
+        ctx.fillRect(X(s.x[i]) - mr, Y(s.y[i]) - mr, 2 * mr, 2 * mr);
       }
     } else {
       ctx.beginPath();
@@ -149,16 +222,19 @@ export function drawPlot(c, plot) {
       ctx.stroke();
     }
   }
+  ctx.restore();
   ctx.setLineDash([]);
   ctx.fillStyle = '#8b95a7';
-  ctx.fillText(plot.xlabel || '', pad + W - 120 * dpr, c.height - 4);
-  ctx.fillText(plot.ylabel || '', pad + 4, 20 * dpr);
-  ctx.fillText(fmt(ymax, 3), 2, 14 * dpr);
-  ctx.fillText(fmt(ymin, 3), 2, 8 + H);
+  const xl = plot.xlabel || '';
+  const xlW = ctx.measureText(xl).width;
+  ctx.fillText(xl, Math.max(padL, padL + W - xlW), c.height - 4 * dpr);
+  ctx.fillText(plot.ylabel || '', padL + 4 * dpr, padT + 12 * dpr);
+  ctx.fillText(fmt(ymax, 3), 2 * dpr, padT + 10 * dpr);
+  ctx.fillText(fmt(ymin, 3), 2 * dpr, padT + H);
   series.forEach((s, i) => {
     if (!s || !s.label) return;
     ctx.fillStyle = s.color || '#6cb6ff';
-    ctx.fillText(s.label, pad + 8, 30 * dpr + i * 12 * dpr);
+    ctx.fillText(s.label, padL + 8 * dpr, padT + 24 * dpr + i * 12 * dpr);
   });
 }
 
@@ -265,5 +341,5 @@ export function unruhPlot(cv, sets) {
       color: cols[j % 3],
     });
   });
-  drawPlot(cv, { xlabel: 'ω/T del generador', ylabel: 'ocupación n', series });
+  drawPlot(cv, { xlabel: tr('unruh_xlabel'), ylabel: tr('unruh_ylabel'), series });
 }

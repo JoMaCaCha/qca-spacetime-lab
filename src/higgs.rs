@@ -168,6 +168,21 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Estima la huella en bytes de los búferes del campo de Higgs para `nf` componentes.
+    pub(crate) fn estimate_higgs_bytes(&self, nf: usize) -> Option<usize> {
+        let g_mult = if nf == 4 { 4 } else if nf == 3 { 3 } else { 1 };
+        let f64_elems = self
+            .n
+            .checked_mul(3 * nf + 3 + g_mult)?
+            .checked_add(self.dim.checked_mul(self.n)?.checked_mul(2)?)?;
+        let f32_elems = self.n;
+        let u8_elems = self.n.checked_add(self.dim.checked_mul(self.n)?)?;
+        f64_elems
+            .checked_mul(std::mem::size_of::<f64>())?
+            .checked_add(f32_elems.checked_mul(std::mem::size_of::<f32>())?)?
+            .checked_add(u8_elems)
+    }
+
     /// Reserva φ y π (y los auxiliares) para el modo dado.
     pub(crate) fn higgs_alloc(&mut self, nf: usize) {
         let n = self.n;
@@ -656,11 +671,27 @@ impl QuantumSpacetimeUniverse {
 
     /// Guarda la ley de Gauss actual como referencia (tras sembrar un estado).
     pub(crate) fn higgs_store_gauss_ref(&mut self) {
+        let n = self.n;
+        let links = self.dim * n;
+        let ready = match self.higgs.mode {
+            1 => self.higgs.phi.len() >= 2 * n && self.higgs.pi.len() >= 2 * n && self.em.e.len() >= links,
+            2 => {
+                self.higgs.phi.len() >= 4 * n
+                    && self.higgs.pi.len() >= 4 * n
+                    && self.em.e.len() >= links
+                    && self.ym.e.len() >= links * self.ym.ng
+            }
+            3 => self.higgs.phi.len() >= 3 * n && self.higgs.pi.len() >= 3 * n && self.ym.e.len() >= links * self.ym.ng,
+            _ => false,
+        };
+        if !ready {
+            return;
+        }
         let w = self.higgs_gauss_width();
         let mut g = std::mem::take(&mut self.higgs.g_ref);
-        g.resize(w * self.n, 0.0);
+        g.resize(w * n, 0.0);
         let mut tmp = [0.0f64; 8];
-        for i in 0..self.n {
+        for i in 0..n {
             self.higgs_gauss_at(i, &mut tmp);
             g[i * w..(i + 1) * w].copy_from_slice(&tmp[..w]);
         }
@@ -823,12 +854,23 @@ impl QuantumSpacetimeUniverse {
         self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, 1e3, 0.0);
         match mode {
             0 => {
-                self.higgs.mode = 0;
+                let was_su2 = self.higgs.mode >= 2 || self.ncol > 1;
+                self.higgs = HiggsField::new();
+                self.bos.record = false;
+                if was_su2 {
+                    self.resize_colour(1);
+                }
+                self.em = crate::em::EmField::new(self.w, self.h, self.d);
+                self.sync_engine();
+                self.clear();
                 return;
             }
             1 => {
+                if !self.check_mode_budget(self.estimate_higgs_bytes(2), "Higgs abeliano") {
+                    return;
+                }
                 if self.ncol > 1 {
-                    self.resize_colour(1);
+                    self.resize_colour_gauge_only(1);
                 }
                 self.higgs.mode = 1;
                 self.higgs.bias = 0.0;
@@ -839,11 +881,20 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             _ => {
+                let total_bytes = self
+                    .estimate_colour_bytes_gauge_only(2)
+                    .and_then(|c| self.estimate_higgs_bytes(4).and_then(|h| c.checked_add(h)));
+                if !self.check_mode_budget(total_bytes, "Higgs doblete SU(2)×U(1)") {
+                    return;
+                }
                 if self.ncol != 2 {
-                    self.resize_colour(2);
+                    if !self.resize_colour_gauge_only(2) {
+                        return;
+                    }
                 } else {
                     self.ym = crate::yangmills::YmField::new(2, self.dim, self.n);
                 }
+                self.e_cap = 0.0;
                 self.higgs.mode = 2;
                 self.higgs_alloc(4);
                 self.em.q = 0.5 * self.higgs.gp;
@@ -853,6 +904,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.sync_engine();
         self.clear();
         self.ensure_em_buffers();
         self.em.mode = 2;
@@ -878,6 +930,11 @@ impl QuantumSpacetimeUniverse {
 
     /// Doblete: SU(2) con g y U(1)_Y con g′ (la carga U(1) del Higgs es g′/2).
     pub fn set_electroweak_couplings(&mut self, g: f32, g_prime: f32) {
+        self.message.clear();
+        if self.sm.active {
+            self.set_message("En el modelo estándar los acoplamientos electrodébiles se configuran con set_scenario_sm.");
+            return;
+        }
         if !(g.is_finite() && g_prime.is_finite()) {
             return;
         }
@@ -985,7 +1042,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Energía dentro de la esfera (círculo en 2D) de radio r alrededor de (x, y, z).
     pub fn higgs_energy_in_sphere(&mut self, x: f32, y: f32, z: f32, radius: f32) -> f64 {
-        if self.higgs.mode == 0 {
+        if self.higgs.mode == 0 || !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || radius <= 0.0 {
             return 0.0;
         }
         self.higgs_compute_energy_density();
@@ -1056,7 +1113,7 @@ impl QuantumSpacetimeUniverse {
                 vec![mg, mh, if mg > 0.0 { c / mg } else { f64::INFINITY }, if mh > 0.0 { c / mh } else { f64::INFINITY }]
             }
             2 => {
-                let (g, gp) = (self.higgs.g, self.higgs.gp);
+                let (g, gp) = (self.higgs.g.abs(), self.higgs.gp.abs());
                 let mw = (c2 * g * g * v * v / 2.0).sqrt();
                 let mz = (c2 * (g * g + gp * gp) * v * v / 2.0).sqrt();
                 let gn = (g * g + gp * gp).sqrt();
@@ -1064,8 +1121,8 @@ impl QuantumSpacetimeUniverse {
                 vec![mw, mz, cw, (4.0 * lam * v * v).sqrt()]
             }
             3 => {
-                let g = self.higgs.g;
-                let mono = if g.abs() > 1e-15 { 4.0 * PI * self.em.kappa * v / g } else { f64::INFINITY };
+                let g = self.higgs.g.abs();
+                let mono = if g > 1e-15 { 4.0 * PI * self.em.kappa * v / g } else { f64::INFINITY };
                 vec![c2.sqrt() * g * v, (2.0 * lam).sqrt() * v, mono, 0.0]
             }
             _ => vec![0.0; 4],
@@ -1075,7 +1132,7 @@ impl QuantumSpacetimeUniverse {
     /// Siembra φ = v + amp_phi·ruido complejo y π = amp_pi·ruido (y lo guarda como referencia de
     /// Gauss): el estado aleatorio de los tests de Gauss.
     pub fn seed_higgs_random(&mut self, amp_phi: f32, amp_pi: f32, seed: u32) {
-        if self.higgs.mode == 0 {
+        if self.higgs.mode == 0 || !(amp_phi.is_finite() && amp_pi.is_finite()) {
             return;
         }
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x4166_5300);
@@ -1097,7 +1154,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Ruido en φ (φ += amp·ruido) sin tocar π: la semilla de las relajaciones.
     pub fn add_higgs_noise(&mut self, amp: f32, seed: u32) {
-        if self.higgs.mode == 0 {
+        if self.higgs.mode == 0 || !amp.is_finite() {
             return;
         }
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x4e01_5e00);
@@ -1111,7 +1168,7 @@ impl QuantumSpacetimeUniverse {
     /// Abeliano: 0 = fotón (A_y), 1 = Higgs (|φ|), 2 = fase de φ.
     /// Doblete: 0 = W¹ (U_y), 1 = W³ (U_y), 2 = B (A_y), 3 = Higgs (Φ₂).
     pub fn seed_higgs_wave(&mut self, kind: u32, k_index: u32, amp: f32) {
-        if self.higgs.mode == 0 || self.dim < 2 {
+        if self.higgs.mode == 0 || self.dim < 2 || !amp.is_finite() {
             return;
         }
         self.ensure_em_buffers();
@@ -1148,7 +1205,7 @@ impl QuantumSpacetimeUniverse {
     /// Vórtice de devanado w en (x, y): φ ← φ·f(r)·e^{iwθ}, con θ la suma de imágenes del toro
     /// y f(r) = r/√(r² + core²). La carga total del toro debe ser 0 para que la fase sea periódica.
     pub fn imprint_higgs_vortex(&mut self, x: f32, y: f32, winding: i32, core: f32) {
-        if self.higgs.mode != 1 {
+        if self.higgs.mode != 1 || !(x.is_finite() && y.is_finite() && core.is_finite()) {
             return;
         }
         let (w, h) = (self.w as f64, self.h as f64);
@@ -1176,7 +1233,7 @@ impl QuantumSpacetimeUniverse {
     /// Fija φ (y π = 0) en las celdas a menos de `radius` de (x, y, z), con su valor actual:
     /// los núcleos fijados de §3.9.
     pub fn pin_higgs_cells(&mut self, x: f32, y: f32, z: f32, radius: f32) {
-        if self.higgs.mode == 0 {
+        if self.higgs.mode == 0 || !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || radius < 0.0 {
             return;
         }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
@@ -1202,7 +1259,7 @@ impl QuantumSpacetimeUniverse {
     /// alrededor de la plaqueta, y con él la posición del vórtice, queda fijo, pero |φ| y los
     /// campos gauge se relajan libremente (fijar el valor entero sesga la energía del núcleo).
     pub fn pin_higgs_phase(&mut self, x: f32, y: f32, radius: f32) {
-        if self.higgs.mode != 1 {
+        if self.higgs.mode != 1 || !(x.is_finite() && y.is_finite() && radius.is_finite()) || radius < 0.0 {
             return;
         }
         let dims = [self.w as f64, self.h as f64];
@@ -1228,7 +1285,7 @@ impl QuantumSpacetimeUniverse {
     /// Perfil radial de |φ| alrededor de (x, y) (2D, abeliano o cualquier modo): pares
     /// [r₀, |φ|₀, r₁, |φ|₁, …] en los radios discretos de las celdas, hasta rmax.
     pub fn higgs_radial_profile(&self, x: f32, y: f32, rmax: f32) -> Vec<f64> {
-        if self.higgs.mode == 0 {
+        if self.higgs.mode == 0 || !(x.is_finite() && y.is_finite() && rmax.is_finite()) || rmax < 0.0 {
             return Vec::new();
         }
         let (w, h) = (self.w as f64, self.h as f64);
@@ -1261,7 +1318,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Pone |φ| = a en una celda conservando su fase (abeliano).
     pub fn set_higgs_abs(&mut self, x: i32, y: i32, z: i32, a: f32) {
-        if self.higgs.mode != 1 {
+        if self.higgs.mode != 1 || !a.is_finite() {
             return;
         }
         let i = self.wrap_cell(x, y, z);
@@ -1283,7 +1340,7 @@ impl QuantumSpacetimeUniverse {
     /// π = −v·Dφ (diferencia centrada covariante), E = −v × B, y la ley de Gauss restaurada con una
     /// corrección longitudinal (FFT).
     pub fn boost_higgs_region(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, vx: f32, vy: f32) {
-        if self.higgs.mode != 1 || self.dim != 2 {
+        if self.higgs.mode != 1 || self.dim != 2 || !(vx.is_finite() && vy.is_finite()) {
             return;
         }
         let n = self.n;
@@ -1343,11 +1400,20 @@ impl QuantumSpacetimeUniverse {
             self.set_message("El campo de Higgs se usa en el escenario materia (la materia queda en pausa).");
             return;
         }
+        let total_bytes = self
+            .estimate_colour_bytes_gauge_only(2)
+            .and_then(|c| self.estimate_higgs_bytes(3).and_then(|h| c.checked_add(h)));
+        if !self.check_mode_budget(total_bytes, "Higgs adjunto SU(2)") {
+            return;
+        }
         if self.ncol != 2 {
-            self.resize_colour(2);
+            if !self.resize_colour_gauge_only(2) {
+                return;
+            }
         } else {
             self.ym = crate::yangmills::YmField::new(2, self.dim, self.n);
         }
+        self.e_cap = 0.0;
         self.higgs.g = crate::util::clamp_finite(g as f64, -10.0, 10.0, 0.5);
         self.higgs.v = crate::util::clamp_finite(v as f64, 0.0, 1e3, 1.0);
         self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, 1e3, 0.0);
@@ -1356,6 +1422,7 @@ impl QuantumSpacetimeUniverse {
         for i in 0..self.n {
             self.higgs.phi[3 * i + 2] = self.higgs.v;
         }
+        self.sync_engine();
         self.clear();
         self.ensure_em_buffers();
         self.em.mode = 2;
@@ -1369,6 +1436,9 @@ impl QuantumSpacetimeUniverse {
     pub fn seed_thooft_polyakov(&mut self, x: f32, y: f32, z: f32) {
         if self.higgs.mode != 3 {
             self.set_message("Primero activa el Higgs adjunto (set_adjoint_higgs).");
+            return;
+        }
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
             return;
         }
         let (c0, n) = ([x as f64, y as f64, z as f64], self.n);
@@ -1457,6 +1527,9 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Primero activa el Higgs adjunto (set_adjoint_higgs).");
             return;
         }
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && d.is_finite()) {
+            return;
+        }
         let n = self.n;
         let (g, v) = (self.higgs.g, self.higgs.v);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
@@ -1537,8 +1610,11 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let h = half.min(128) as i32;
-        let (x0, y0, z0) = (x.round() as i32 - h, y.round() as i32 - h, z.round() as i32 - h);
-        let (x1, y1, z1) = (x0.wrapping_add(2 * h), y0.wrapping_add(2 * h), z0.wrapping_add(2 * h));
+        let cx = (x as f64).rem_euclid(self.w as f64).round() as i32;
+        let cy = (y as f64).rem_euclid(self.h as f64).round() as i32;
+        let cz = (z as f64).rem_euclid(self.d as f64).round() as i32;
+        let (x0, y0, z0) = (cx - h, cy - h, cz - h);
+        let (x1, y1, z1) = (cx + h, cy + h, cz + h);
         let mut total = 0.0;
         // caras normales a cada eje: plano (a, b) con la normal c = a × b
         let faces: [(usize, usize); 3] = [(1, 2), (2, 0), (0, 1)];
@@ -1570,13 +1646,16 @@ impl QuantumSpacetimeUniverse {
 
     /// Celda de |φ| mínimo a menos de `radius` de (x, y, z): [x, y, z, |φ|] (sigue los polos).
     pub fn higgs_min_abs_near(&self, x: f32, y: f32, z: f32, radius: f32) -> Vec<f64> {
+        if self.higgs.mode == 0 {
+            return vec![0.0; 4];
+        }
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || radius < 0.0 {
+            return vec![0.0, 0.0, 0.0, f64::NAN];
+        }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let r2 = (radius as f64).powi(2);
         let nf = self.higgs.nf.max(1);
         let mut best = (f64::INFINITY, 0usize);
-        if self.higgs.mode == 0 {
-            return vec![0.0; 4];
-        }
         for i in 0..self.n {
             let (px, py, pz) = self.coords(i);
             let dx = min_image(px as f64 - x as f64, dims[0]);
@@ -1590,6 +1669,9 @@ impl QuantumSpacetimeUniverse {
                 best = (a, i);
             }
         }
+        if !best.0.is_finite() {
+            return vec![0.0, 0.0, 0.0, f64::NAN];
+        }
         let (px, py, pz) = self.coords(best.1);
         vec![px as f64, py as f64, pz as f64, best.0.sqrt()]
     }
@@ -1597,7 +1679,7 @@ impl QuantumSpacetimeUniverse {
     /// Razón Σ½c²|DΦ|² / Σ(1/g²)·2κ(2 − Re Tr P) en la corteza r0 < r < r1 alrededor de (x, y, z)
     /// (Bogomolny: 1).
     pub fn higgs_bogomolny_ratio(&self, x: f32, y: f32, z: f32, r0: f32, r1: f32) -> f64 {
-        if self.higgs.mode != 3 {
+        if self.higgs.mode != 3 || !(x.is_finite() && y.is_finite() && z.is_finite() && r0.is_finite() && r1.is_finite()) {
             return 0.0;
         }
         let n = self.n;
@@ -1681,7 +1763,9 @@ impl QuantumSpacetimeUniverse {
     /// La expansión o colapso posterior es dinámica clásica de campo; la nucleación por túnel
     /// corresponde al módulo cuántico `false_vacuum_lockdown`.
     pub fn seed_vacuum_bubble(&mut self, cx_pos: f32, cy_pos: f32, cz_pos: f32, radius: f32, wall: f32) {
-        if self.higgs.mode != 1 {
+        if self.higgs.mode != 1
+            || !(cx_pos.is_finite() && cy_pos.is_finite() && cz_pos.is_finite() && radius.is_finite() && wall.is_finite())
+        {
             return;
         }
         let v = self.higgs.v;

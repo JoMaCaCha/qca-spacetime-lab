@@ -18,8 +18,7 @@ use crate::QuantumSpacetimeUniverse;
 #[test]
 fn t192_via_a_coupled_yee4_3d() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let _ = u.via_a_coupled_yee4_3d(0.25);
-    let out = u.open_quantum_out_slice().to_vec();
+    let out = u.via_a_coupled_yee4_3d(0.25);
     println!("t192 Vía A — Espacio real 3D acoplado Iso-SC+FCC S₄ + Yee-4 S₄:");
     println!(
         "  Malla 6³ acoplada: norm_drift={:.2e}, gauss={:.2e}, gauge_ρ={:.2e}, gauge_E={:.2e}",
@@ -52,8 +51,7 @@ fn t192_via_a_coupled_yee4_3d() {
 #[test]
 fn t193_via_b_wang_landau_and_matter_sweep() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let _ = u.via_b_wl_and_matter_sweep(2800);
-    let out = u.open_quantum_out_slice().to_vec();
+    let out = u.via_b_wl_and_matter_sweep(2800);
     let n_wl = out[0] as usize;
     let n_sw = out[1] as usize;
     println!("t193 Vía B — Wang–Landau multicanónico (reponderación continua β ∈ [0; 0,35]):");
@@ -104,8 +102,7 @@ fn t193_via_b_wang_landau_and_matter_sweep() {
 #[test]
 fn t194_via_c_tdvp_and_bkt_diagram() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let _ = u.via_c_tdvp_and_bkt_diagram(12, 28);
-    let out = u.open_quantum_out_slice().to_vec();
+    let out = u.via_c_tdvp_and_bkt_diagram(12, 28);
     println!(
         "t194 Vía C — 2-site U(1)-TDVP en tiempo real (N_r = {:.0}, L = {:.0} sitios, 2^{:.0} estados):",
         out[0], 2.0 * out[0], 2.0 * out[0]

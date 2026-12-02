@@ -6,22 +6,22 @@
 
 use crate::research_io::{block_bootstrap_mean_err, integrated_autocorr_time, lin_fit_r2, susceptibility_cv_binder};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::research_io::{format_json_f64, read_research_file, write_research_file};
+use crate::research_io::{format_json_exp, format_json_f64, read_research_file_result, write_research_file};
 use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
 use wasm_bindgen::prelude::*;
 
 /// Workspace reutilizable para evitar asignaciones de heap en el bucle interno de Monte Carlo.
-struct OrderEvalScratch {
+pub(crate) struct OrderEvalScratch {
     gr: Vec<f64>,
     d_col: Vec<f64>,
     mat: Vec<f64>,
 }
 
 impl OrderEvalScratch {
-    fn new(n: usize, need_matter: bool) -> Self {
-        let len = if need_matter { n * n } else { 0 };
+    pub(crate) fn new(n: usize, need_matter: bool) -> Self {
+        let len = if need_matter { n.saturating_mul(n) } else { 0 };
         Self {
             gr: vec![0.0; len],
             d_col: vec![0.0; len],
@@ -30,50 +30,104 @@ impl OrderEvalScratch {
     }
 }
 
-/// Evalúa en un 2-orden `perm` (hasta N = 128 elementos con `u128`):
+/// Métricas exactas de un 2-orden causal 2D: acción de Benincasa–Dowker `S_BD`, acción cuántica
+/// de Sorkin–Johnston `S_mat` y número de relaciones causales `n_rel`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Causal2OrderMetrics {
+    pub s_bd: f64,
+    pub s_mat: f64,
+    pub n_rel: usize,
+}
+
+/// Evalúa solo `(S_BD, n_rel, n1)` en un 2-orden `perm` (ruta rápida `u64` para N ≤ 64, `u128` hasta 128).
+#[inline]
+pub(crate) fn eval_2order_bd_only(perm: &[usize]) -> (f64, usize, usize) {
+    let n = perm.len();
+    assert!(n <= 128, "eval_2order_bd_only requiere N <= 128 (recibido {n})");
+    if n <= 64 {
+        let mut fut = [0u64; 64];
+        let mut past = [0u64; 64];
+        let mut n_rel = 0usize;
+        for i in 0..n {
+            let pi = perm[i];
+            let mut fi = 0u64;
+            for j in (i + 1)..n {
+                if pi < perm[j] {
+                    fi |= 1u64 << j;
+                    past[j] |= 1u64 << i;
+                    n_rel += 1;
+                }
+            }
+            fut[i] = fi;
+        }
+        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+        for &fi in fut.iter().take(n) {
+            let mut mask = fi;
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                match (fi & past[j]).count_ones() {
+                    0 => n1 += 1,
+                    1 => n2 += 1,
+                    2 => n3 += 1,
+                    _ => {}
+                }
+            }
+        }
+        let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
+        (s_bd, n_rel, n1 as usize)
+    } else {
+        let mut fut = [0u128; 128];
+        let mut past = [0u128; 128];
+        let mut n_rel = 0usize;
+        for i in 0..n {
+            let pi = perm[i];
+            let mut fi = 0u128;
+            for j in (i + 1)..n {
+                if pi < perm[j] {
+                    fi |= 1u128 << j;
+                    past[j] |= 1u128 << i;
+                    n_rel += 1;
+                }
+            }
+            fut[i] = fi;
+        }
+        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+        for &fi in fut.iter().take(n) {
+            let mut mask = fi;
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                match (fi & past[j]).count_ones() {
+                    0 => n1 += 1,
+                    1 => n2 += 1,
+                    2 => n3 += 1,
+                    _ => {}
+                }
+            }
+        }
+        let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
+        (s_bd, n_rel, n1 as usize)
+    }
+}
+
+/// Evalúa en un 2-orden `perm` (hasta N = 128, con ruta rápida `u64` para N ≤ 64):
 ///   - S_BD = N − 2 N₁ + 4 N₂ − 2 N₃ (acción exacta de Benincasa–Dowker),
-///   - número de relaciones causales `n_rel`,
+///   - número de relaciones causales `n_rel` y enlaces `n1`,
 ///   - acción cuántica de 1 lazo de Sorkin–Johnston S_mat = ½ ln det(I + Δ^T Δ) (solo si `need_matter`).
-fn eval_2order_fast_scratch(
+pub(crate) fn eval_2order_bd_and_sj(
     perm: &[usize],
     m_scalar: f64,
     need_matter: bool,
     sc: &mut OrderEvalScratch,
-) -> (f64, f64, usize) {
+) -> Causal2OrderMetrics {
     let n = perm.len();
-    assert!(n <= 128, "eval_2order_fast requiere N <= 128 (recibido {n})");
-    let mut fut = [0u128; 128];
-    let mut past = [0u128; 128];
-    let mut n_rel = 0usize;
-    for i in 0..n {
-        let pi = perm[i];
-        let mut fi = 0u128;
-        for j in (i + 1)..n {
-            if pi < perm[j] {
-                fi |= 1u128 << j;
-                past[j] |= 1u128 << i;
-                n_rel += 1;
-            }
-        }
-        fut[i] = fi;
+    if n == 0 || n > 128 || !m_scalar.is_finite() {
+        return Causal2OrderMetrics { s_bd: 0.0, s_mat: 0.0, n_rel: 0 };
     }
-    let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-    for &fi in fut.iter().take(n) {
-        let mut mask = fi;
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            match (fi & past[j]).count_ones() {
-                0 => n1 += 1,
-                1 => n2 += 1,
-                2 => n3 += 1,
-                _ => {}
-            }
-        }
-    }
-    let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
     if !need_matter {
-        return (s_bd, 0.0, n_rel);
+        let (s_bd, n_rel, _) = eval_2order_bd_only(perm);
+        return Causal2OrderMetrics { s_bd, s_mat: 0.0, n_rel };
     }
 
     let n2_len = n * n;
@@ -87,40 +141,125 @@ fn eval_2order_fast_scratch(
     let mat = &mut sc.mat[..n2_len];
     gr.fill(0.0);
     d_col.fill(0.0);
-
-    // 1. Propagador retardado exacto de Johnston (PRL 2009): (I + ½ m² C) G_R = ½ C
-    // Aprovechamos `fut[i] & past[j]` para iterar SOLO sobre k con i ≺ k ≺ j!
     let c_mass = 0.5 * m_scalar * m_scalar;
-    for j in 1..n {
-        let pj = past[j];
-        for i in (0..j).rev() {
-            if ((pj >> i) & 1) == 0 {
-                continue;
-            }
-            let mut val = 0.5;
-            let mut mid = fut[i] & pj;
-            while mid != 0 {
-                let k = mid.trailing_zeros() as usize;
-                mid &= mid - 1;
-                val -= c_mass * gr[k * n + j];
-            }
-            gr[i * n + j] = val;
-        }
-    }
 
-    // 2. Empaquetado por columnas de Δ = G_R − G_R^T: d_col[i * n + k] = Δ[k, i]
-    for i in 0..n {
-        let mut mask = fut[i];
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let g = gr[i * n + j];
-            d_col[j * n + i] = g;
-            d_col[i * n + j] = -g;
+    let (s_bd, n_rel) = if n <= 64 {
+        let mut fut = [0u64; 64];
+        let mut past = [0u64; 64];
+        let mut n_rel = 0usize;
+        for i in 0..n {
+            let pi = perm[i];
+            let mut fi = 0u64;
+            for j in (i + 1)..n {
+                if pi < perm[j] {
+                    fi |= 1u64 << j;
+                    past[j] |= 1u64 << i;
+                    n_rel += 1;
+                }
+            }
+            fut[i] = fi;
         }
-    }
+        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+        for &fi in fut.iter().take(n) {
+            let mut mask = fi;
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                match (fi & past[j]).count_ones() {
+                    0 => n1 += 1,
+                    1 => n2 += 1,
+                    2 => n3 += 1,
+                    _ => {}
+                }
+            }
+        }
+        for j in 1..n {
+            let pj = past[j];
+            for i in (0..j).rev() {
+                if ((pj >> i) & 1) == 0 {
+                    continue;
+                }
+                let mut val = 0.5;
+                let mut mid = fut[i] & pj;
+                while mid != 0 {
+                    let k = mid.trailing_zeros() as usize;
+                    mid &= mid - 1;
+                    val -= c_mass * gr[k * n + j];
+                }
+                gr[i * n + j] = val;
+            }
+        }
+        for i in 0..n {
+            let mut mask = fut[i];
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let g = gr[i * n + j];
+                d_col[j * n + i] = g;
+                d_col[i * n + j] = -g;
+            }
+        }
+        ((n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64, n_rel)
+    } else {
+        let mut fut = [0u128; 128];
+        let mut past = [0u128; 128];
+        let mut n_rel = 0usize;
+        for i in 0..n {
+            let pi = perm[i];
+            let mut fi = 0u128;
+            for j in (i + 1)..n {
+                if pi < perm[j] {
+                    fi |= 1u128 << j;
+                    past[j] |= 1u128 << i;
+                    n_rel += 1;
+                }
+            }
+            fut[i] = fi;
+        }
+        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+        for &fi in fut.iter().take(n) {
+            let mut mask = fi;
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                match (fi & past[j]).count_ones() {
+                    0 => n1 += 1,
+                    1 => n2 += 1,
+                    2 => n3 += 1,
+                    _ => {}
+                }
+            }
+        }
+        for j in 1..n {
+            let pj = past[j];
+            for i in (0..j).rev() {
+                if ((pj >> i) & 1) == 0 {
+                    continue;
+                }
+                let mut val = 0.5;
+                let mut mid = fut[i] & pj;
+                while mid != 0 {
+                    let k = mid.trailing_zeros() as usize;
+                    mid &= mid - 1;
+                    val -= c_mass * gr[k * n + j];
+                }
+                gr[i * n + j] = val;
+            }
+        }
+        for i in 0..n {
+            let mut mask = fut[i];
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let g = gr[i * n + j];
+                d_col[j * n + i] = g;
+                d_col[i * n + j] = -g;
+            }
+        }
+        ((n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64, n_rel)
+    };
 
-    // 3. M = I + Δ^T Δ (triángulo inferior) y factorización de Cholesky in-place
+    // M = I + Δ^T Δ (triángulo inferior) y factorización de Cholesky compartida
     for i in 0..n {
         let ci = &d_col[(i * n)..((i + 1) * n)];
         for j in 0..=i {
@@ -132,23 +271,18 @@ fn eval_2order_fast_scratch(
             mat[i * n + j] = sum;
         }
     }
-    let mut log_det_half = 0.0;
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = mat[i * n + j];
-            for k in 0..j {
-                sum -= mat[i * n + k] * mat[j * n + k];
-            }
-            if i == j {
-                let diag = sum.max(1e-30).sqrt();
-                mat[i * n + i] = diag;
-                log_det_half += diag.ln();
-            } else {
-                mat[i * n + j] = sum / mat[j * n + j];
-            }
-        }
-    }
-    (s_bd, log_det_half, n_rel)
+    let log_det_half = crate::linalg::cholesky_half_log_det_lower(mat, n);
+    Causal2OrderMetrics { s_bd, s_mat: log_det_half, n_rel }
+}
+
+fn eval_2order_fast_scratch(
+    perm: &[usize],
+    m_scalar: f64,
+    need_matter: bool,
+    sc: &mut OrderEvalScratch,
+) -> (f64, f64, usize) {
+    let m = eval_2order_bd_and_sj(perm, m_scalar, need_matter, sc);
+    (m.s_bd, m.s_mat, m.n_rel)
 }
 
 /// Precalcula las máscaras de adyacencia no dirigida de enlaces causales (N₁) para un 2-orden fijo `perm`,
@@ -183,13 +317,21 @@ fn build_link_adj(perm: &[usize]) -> [u128; 128] {
     adj
 }
 
-/// Realiza `n / 2` intentos de giro de espines de Ising a orden causal fijo en O(deg) por giro.
-fn ising_spin_sweep_fixed_order(perm: &[usize], spins: &mut [i8], m_cur: &mut f64, j_ising: f64, rng: &mut SplitMix64) {
+/// Realiza `n / 2` intentos de giro de espines de Ising a orden causal fijo en O(deg) por giro,
+/// reutilizando la máscara de adyacencia `adj_slot` mientras el orden `perm` no cambie.
+fn ising_spin_sweep_fixed_order(
+    perm: &[usize],
+    adj_slot: &mut Option<[u128; 128]>,
+    spins: &mut [i8],
+    m_cur: &mut f64,
+    j_ising: f64,
+    rng: &mut SplitMix64,
+) {
     let n = perm.len();
     if n == 0 {
         return;
     }
-    let adj = build_link_adj(perm);
+    let adj = adj_slot.get_or_insert_with(|| build_link_adj(perm));
     for _ in 0..(n / 2) {
         let idx = (rng.next_u64() as usize) % n;
         let si = spins[idx] as i64;
@@ -357,6 +499,7 @@ pub fn run_parallel_tempering_2d(
     let mut pair_tries = vec![0usize; m_rep.saturating_sub(1)];
     let mut pair_accs = vec![0usize; m_rep.saturating_sub(1)];
 
+    let mut adj_cache: Vec<Option<[u128; 128]>> = vec![None; m_rep];
     let moves_per_sweep = (n / 2).max(6);
     for sw in 0..sweeps {
         // 1. Movimientos locales de Metropolis dentro de cada réplica
@@ -383,13 +526,16 @@ pub fn run_parallel_tempering_2d(
                     s_cur[r] = sn;
                     m_cur[r] = mn;
                     r_cur[r] = rn;
+                    if is_ising {
+                        adj_cache[r] = None;
+                    }
                 } else {
                     perms[r].swap(a, b);
                 }
             }
             // Si hay espines de Ising, hacemos además un barrido O(deg) de giro de espines a orden fijo
             if is_ising {
-                ising_spin_sweep_fixed_order(&perms[r], &mut spins[r], &mut m_cur[r], j_ising, &mut rng);
+                ising_spin_sweep_fixed_order(&perms[r], &mut adj_cache[r], &mut spins[r], &mut m_cur[r], j_ising, &mut rng);
             }
         }
 
@@ -404,6 +550,7 @@ pub fn run_parallel_tempering_2d(
             if dw >= 0.0 || rng.next_f64() < dw.exp() {
                 perms.swap(r, r + 1);
                 spins.swap(r, r + 1);
+                adj_cache.swap(r, r + 1);
                 s_cur.swap(r, r + 1);
                 m_cur.swap(r, r + 1);
                 r_cur.swap(r, r + 1);
@@ -550,21 +697,28 @@ fn sanitize_ckpt_tag(tag: &str) -> Option<&str> {
     }
 }
 
-/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
-/// incluyendo metadatos (`n_elem`, `matter_mode`), `rng_seed` y la escalera adaptada `betas`.
+/// Metadatos de un checkpoint JSON de Parallel Tempering (solo nativo).
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn save_pt_checkpoint(
-    tag: &str,
+#[derive(Clone, Copy)]
+struct PtCheckpointMeta<'a> {
+    tag: &'a str,
     n_elem: usize,
     matter_mode: i32,
     sweeps: usize,
     rng_seed: u64,
+}
+
+/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
+/// incluyendo metadatos (`n_elem`, `matter_mode`), `rng_seed` y la escalera adaptada `betas`.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_pt_checkpoint(
+    meta: PtCheckpointMeta<'_>,
     betas: &[f64],
     perms: &[Vec<usize>],
     spins: &[Vec<i8>],
     res: &PtRunResult,
 ) {
+    let PtCheckpointMeta { tag, n_elem, matter_mode, sweeps, rng_seed } = meta;
     let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
         eprintln!("[via_b] etiqueta de checkpoint inválida rechazada: {:?}", tag);
         return;
@@ -588,7 +742,7 @@ fn save_pt_checkpoint(
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&format_json_f64(b, 8));
+        s.push_str(&format_json_exp(b, 17));
     }
     s.push_str("],\n  \"perms\": [\n");
     for (r, p) in perms.iter().enumerate() {
@@ -614,37 +768,92 @@ fn save_pt_checkpoint(
     }
     s.push_str("  ]\n}\n");
     if let Err(e) = write_research_file(&format!("checkpoints/{}.json", clean_tag), &s) {
+        PT_CHECKPOINT_IO_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         eprintln!("[via_b] error guardando checkpoint {}: {}", clean_tag, e);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct LoadedPtCheckpoint {
-    betas: Vec<f64>,
-    perms: Vec<Vec<usize>>,
-    spins: Vec<Vec<i8>>,
-    rng_seed: Option<u64>,
+static PT_CHECKPOINT_IO_ERRORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Número acumulado de errores de E/S en checkpoints de Parallel Tempering (para código de salida CLI).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pt_checkpoint_io_error_count() -> usize {
+    PT_CHECKPOINT_IO_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Intenta cargar estado completo (`betas`, `perms`, `spins`, `rng_seed`) desde un checkpoint existente
-/// (solo nativo), validando estrictamente metadatos (`n_elem`, `matter_mode`), sintaxis JSON sin
-/// caracteres espurios, biyección de `0..n_elem` en `perms` y valores `±1` en `spins`.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_pt_checkpoint_states(
-    tag: &str,
+pub(crate) struct LoadedPtCheckpoint {
+    pub(crate) betas: Vec<f64>,
+    pub(crate) perms: Vec<Vec<usize>>,
+    pub(crate) spins: Vec<Vec<i8>>,
+    pub(crate) rng_seed: Option<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum CkptLoadOutcome {
+    Loaded(LoadedPtCheckpoint),
+    NotFound,
+    Corrupt(String),
+}
+
+/// Parsea y valida estrictamente el JSON de un checkpoint PT (anclaje de claves de objeto, rechazo
+/// de comas finales, signo `+` ilegal, filas sin coma separadora y verificación de monotonicidad de `betas`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_pt_checkpoint_json(
+    txt: &str,
     n_elem: usize,
     matter_mode: i32,
     m_rep: usize,
 ) -> Option<LoadedPtCheckpoint> {
-    let clean_tag = sanitize_ckpt_tag(tag)?;
-    let txt = read_research_file(&format!("checkpoints/{}.json", clean_tag))?;
+    let trimmed = txt.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
 
+    // Busca `"clave"` únicamente en posición de clave de objeto JSON (tras `{` o `,` fuera de strings).
     let after_key_colon = |key: &str| -> Option<&str> {
-        let pos = txt.find(key)?;
-        let rest = txt[pos + key.len()..].trim_start();
-        let rest = rest.strip_prefix(':')?;
-        Some(rest.trim_start())
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        let mut depth = 0i32;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth == 1 && &trimmed[start..i] == key {
+                        let rest = trimmed[i..].trim_start();
+                        if let Some(after) = rest.strip_prefix(':') {
+                            return Some(after.trim_start());
+                        }
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        None
     };
+
     let parse_i64_field = |key: &str| -> Option<i64> {
         let rest = after_key_colon(key)?;
         let mut end = 0usize;
@@ -691,19 +900,20 @@ fn load_pt_checkpoint_states(
     if parse_i64_field("\"matter_mode\"")? != matter_mode as i64 {
         return None;
     }
-    let rng_seed = if txt.contains("\"rng_seed\"") {
+    let rng_seed = if after_key_colon("\"rng_seed\"").is_some() {
         Some(parse_u64_field("\"rng_seed\"")?)
     } else {
         None
     };
 
-    // Parseo estricto de array 1D de f64 ("betas")
+    // Parseo estricto RFC 8259 de array 1D de f64 ("betas"): rechaza comas finales y signo '+' ilegal
     let parse_f64_array = |key: &str| -> Option<Vec<f64>> {
         let rest = after_key_colon(key)?;
         let rest = rest.strip_prefix('[')?;
         let mut vals = Vec::new();
         let mut tok = String::new();
         let mut saw_ws_after_tok = false;
+        let mut expect_val = false;
         let mut closed = false;
         for ch in rest.chars() {
             match ch {
@@ -714,6 +924,8 @@ fn load_pt_checkpoint_states(
                             return None;
                         }
                         vals.push(v);
+                    } else if expect_val {
+                        return None;
                     }
                     closed = true;
                     break;
@@ -729,13 +941,20 @@ fn load_pt_checkpoint_states(
                     vals.push(v);
                     tok.clear();
                     saw_ws_after_tok = false;
+                    expect_val = true;
                 }
                 ' ' | '\n' | '\r' | '\t' => {
                     if !tok.is_empty() {
                         saw_ws_after_tok = true;
                     }
                 }
-                '-' | '+' | '.' | 'e' | 'E' | '0'..='9' => {
+                '+' => {
+                    if saw_ws_after_tok || !matches!(tok.as_bytes().last(), Some(b'e' | b'E')) {
+                        return None;
+                    }
+                    tok.push(ch);
+                }
+                '-' | '.' | 'e' | 'E' | '0'..='9' => {
                     if saw_ws_after_tok {
                         return None;
                     }
@@ -750,7 +969,7 @@ fn load_pt_checkpoint_states(
         Some(vals)
     };
 
-    // Parseo estricto de matriz JSON 2D de enteros: rechaza cualquier carácter no permitido
+    // Parseo estricto de matriz JSON 2D de enteros: exige coma entre filas y rechaza cualquier carácter ilegal
     let parse_matrix = |key: &str| -> Option<Vec<Vec<i64>>> {
         let rest = after_key_colon(key)?;
         if !rest.starts_with('[') {
@@ -762,13 +981,14 @@ fn load_pt_checkpoint_states(
         let mut num = String::new();
         let mut saw_ws_after_num = false;
         let mut expect_elem = false;
+        let mut need_row_sep = false;
         let mut closed = false;
         for ch in rest.chars() {
             match ch {
                 '[' => {
                     if depth == 0 {
                         depth = 1;
-                    } else if depth == 1 && num.is_empty() {
+                    } else if depth == 1 && num.is_empty() && !need_row_sep {
                         depth = 2;
                         expect_elem = false;
                     } else {
@@ -787,6 +1007,7 @@ fn load_pt_checkpoint_states(
                         expect_elem = false;
                         rows.push(std::mem::take(&mut cur));
                         depth = 1;
+                        need_row_sep = true;
                     } else if depth == 1 {
                         if expect_elem {
                             return None;
@@ -808,10 +1029,11 @@ fn load_pt_checkpoint_states(
                         saw_ws_after_num = false;
                         expect_elem = true;
                     } else if depth == 1 {
-                        if rows.is_empty() || expect_elem {
+                        if !need_row_sep || expect_elem {
                             return None;
                         }
                         expect_elem = true;
+                        need_row_sep = false;
                     } else {
                         return None;
                     }
@@ -837,7 +1059,7 @@ fn load_pt_checkpoint_states(
     };
 
     let betas = parse_f64_array("\"betas\"")?;
-    if betas.len() != m_rep {
+    if betas.len() != m_rep || !betas.windows(2).all(|w| w[0] <= w[1]) {
         return None;
     }
     let p_rows = parse_matrix("\"perms\"")?;
@@ -883,6 +1105,30 @@ fn load_pt_checkpoint_states(
     })
 }
 
+/// Intenta cargar estado completo (`betas`, `perms`, `spins`, `rng_seed`) desde un checkpoint existente
+/// (solo nativo), distinguiendo ausencia (`NotFound`) de archivo corrupto/inaccesible (`Corrupt`).
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pt_checkpoint_states(
+    tag: &str,
+    n_elem: usize,
+    matter_mode: i32,
+    m_rep: usize,
+) -> CkptLoadOutcome {
+    let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
+        return CkptLoadOutcome::Corrupt("etiqueta de checkpoint inválida".to_string());
+    };
+    let rel = format!("checkpoints/{}.json", clean_tag);
+    let txt = match read_research_file_result(&rel) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CkptLoadOutcome::NotFound,
+        Err(e) => return CkptLoadOutcome::Corrupt(format!("error de lectura: {e}")),
+    };
+    match parse_pt_checkpoint_json(&txt, n_elem, matter_mode, m_rep) {
+        Some(ck) => CkptLoadOutcome::Loaded(ck),
+        None => CkptLoadOutcome::Corrupt("JSON de checkpoint corrupto o incompatible".to_string()),
+    }
+}
+
 /// Fase 19 (Vía B): *Parallel Tempering* con escalera adaptativa de 20 réplicas (Katzgraber–Trebst)
 /// fijando β = 0 en `zero_idx`. Determinista por defecto (guarda checkpoint si `ckpt_tag` es `Some`,
 /// pero NO reanuda automáticamente a menos que se invoque `run_parallel_tempering_adaptive_ex(..., true)`).
@@ -895,22 +1141,45 @@ pub fn run_parallel_tempering_adaptive(
     seed: u64,
     ckpt_tag: Option<&str>,
 ) -> PtRunResult {
-    run_parallel_tempering_adaptive_ex(n_elem, base_betas, zero_idx, sweeps, matter_mode, seed, ckpt_tag, false)
+    run_parallel_tempering_adaptive_ex(PtAdaptiveConfig {
+        n_elem,
+        base_betas,
+        zero_idx,
+        sweeps,
+        matter_mode,
+        seed,
+        ckpt_tag,
+        resume: false,
+    })
+}
+
+/// Parámetros de configuración para `run_parallel_tempering_adaptive_ex`.
+#[derive(Clone, Copy)]
+pub struct PtAdaptiveConfig<'a> {
+    pub n_elem: usize,
+    pub base_betas: &'a [f64],
+    pub zero_idx: usize,
+    pub sweeps: usize,
+    pub matter_mode: i32,
+    pub seed: u64,
+    pub ckpt_tag: Option<&'a str>,
+    pub resume: bool,
+}
+
+/// Estado mutable de las réplicas durante un barrido de Parallel Tempering.
+struct PtEnsemble {
+    perms: Vec<Vec<usize>>,
+    spins: Vec<Vec<i8>>,
+    adj_cache: Vec<Option<[u128; 128]>>,
+    s_cur: Vec<f64>,
+    m_cur: Vec<f64>,
+    r_cur: Vec<usize>,
 }
 
 /// Versión extendida de `run_parallel_tempering_adaptive` con reanudación explícita (`resume: bool`)
 /// desde `datos_investigacion/checkpoints/<tag>.json`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_parallel_tempering_adaptive_ex(
-    n_elem: usize,
-    base_betas: &[f64],
-    zero_idx: usize,
-    sweeps: usize,
-    matter_mode: i32,
-    seed: u64,
-    ckpt_tag: Option<&str>,
-    resume: bool,
-) -> PtRunResult {
+pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunResult {
+    let PtAdaptiveConfig { n_elem, base_betas, zero_idx, sweeps, matter_mode, seed, ckpt_tag, resume } = cfg;
     let n = n_elem.clamp(12, 96);
     let sanitized_base: Vec<f64> = if base_betas.len() >= 2 {
         base_betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect()
@@ -930,37 +1199,68 @@ pub fn run_parallel_tempering_adaptive_ex(
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut resumed = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut preserve_corrupt_ckpt = false;
     #[cfg(target_arch = "wasm32")]
     let resumed = false;
-    let (mut perms, mut spins) = {
+    let (perms, spins) = {
         #[cfg(not(target_arch = "wasm32"))]
         let state_pair = {
-            let loaded = if resume {
-                ckpt_tag.and_then(|tag| load_pt_checkpoint_states(tag, n, matter_mode, m_rep))
+            let outcome = if resume {
+                if let Some(tag) = ckpt_tag {
+                    load_pt_checkpoint_states(tag, n, matter_mode, m_rep)
+                } else {
+                    CkptLoadOutcome::NotFound
+                }
             } else {
-                None
+                CkptLoadOutcome::NotFound
             };
-            if let Some(ck) = loaded {
-                betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
-                if let Some(rs) = ck.rng_seed {
-                    rng = SplitMix64::from_state(rs);
-                }
-                resumed = true;
-                (ck.perms, ck.spins)
-            } else {
-                let mut ps = Vec::with_capacity(m_rep);
-                let mut ss = Vec::with_capacity(m_rep);
-                for _ in 0..m_rep {
-                    let mut p: Vec<usize> = (0..n).collect();
-                    for i in (1..n).rev() {
-                        let j = (rng.next_u64() as usize) % (i + 1);
-                        p.swap(i, j);
+            match outcome {
+                CkptLoadOutcome::Loaded(ck) => {
+                    betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+                    if let Some(rs) = ck.rng_seed {
+                        rng = SplitMix64::from_state(rs);
                     }
-                    let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-                    ps.push(p);
-                    ss.push(sp);
+                    resumed = true;
+                    (ck.perms, ck.spins)
                 }
-                (ps, ss)
+                CkptLoadOutcome::Corrupt(reason) => {
+                    eprintln!(
+                        "[via_b] ADVERTENCIA: --resume falló en checkpoint '{}' ({}); se conserva sin sobrescribir y se inicia corrida fresca.",
+                        ckpt_tag.unwrap_or(""),
+                        reason
+                    );
+                    PT_CHECKPOINT_IO_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    preserve_corrupt_ckpt = true;
+                    let mut ps = Vec::with_capacity(m_rep);
+                    let mut ss = Vec::with_capacity(m_rep);
+                    for _ in 0..m_rep {
+                        let mut p: Vec<usize> = (0..n).collect();
+                        for i in (1..n).rev() {
+                            let j = (rng.next_u64() as usize) % (i + 1);
+                            p.swap(i, j);
+                        }
+                        let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+                        ps.push(p);
+                        ss.push(sp);
+                    }
+                    (ps, ss)
+                }
+                CkptLoadOutcome::NotFound => {
+                    let mut ps = Vec::with_capacity(m_rep);
+                    let mut ss = Vec::with_capacity(m_rep);
+                    for _ in 0..m_rep {
+                        let mut p: Vec<usize> = (0..n).collect();
+                        for i in (1..n).rev() {
+                            let j = (rng.next_u64() as usize) % (i + 1);
+                            p.swap(i, j);
+                        }
+                        let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+                        ps.push(p);
+                        ss.push(sp);
+                    }
+                    (ps, ss)
+                }
             }
         };
         #[cfg(target_arch = "wasm32")]
@@ -997,59 +1297,66 @@ pub fn run_parallel_tempering_adaptive_ex(
         r_cur[r] = nr;
     }
 
+    let mut ens = PtEnsemble {
+        perms,
+        spins,
+        adj_cache: vec![None; m_rep],
+        s_cur,
+        m_cur,
+        r_cur,
+    };
     let moves_per_sweep = (n / 2).max(6);
     let do_sweep = |sw: usize,
                     betas_ref: &[f64],
-                    perms: &mut [Vec<usize>],
-                    spins: &mut [Vec<i8>],
-                    s_cur: &mut [f64],
-                    m_cur: &mut [f64],
-                    r_cur: &mut [usize],
+                    ens: &mut PtEnsemble,
                     pair_tries: &mut [usize],
                     pair_accs: &mut [usize],
                     sc: &mut OrderEvalScratch,
                     rng: &mut SplitMix64| {
-        for r in 0..m_rep {
-            let beta = betas_ref[r];
+        for (r, &beta) in betas_ref.iter().enumerate().take(m_rep) {
             for _ in 0..moves_per_sweep {
                 let a = (rng.next_u64() as usize) % n;
                 let mut b = (rng.next_u64() as usize) % (n - 1);
                 if b >= a {
                     b += 1;
                 }
-                perms[r].swap(a, b);
+                ens.perms[r].swap(a, b);
                 let (sn, mn, rn) = if is_ising {
-                    eval_2order_with_ising(&perms[r], &spins[r])
+                    eval_2order_with_ising(&ens.perms[r], &ens.spins[r])
                 } else {
-                    eval_2order_fast_scratch(&perms[r], m_scalar, matter_mode > 0, sc)
+                    eval_2order_fast_scratch(&ens.perms[r], m_scalar, matter_mode > 0, sc)
                 };
                 let dw = if is_ising {
-                    beta * (sn - s_cur[r]) - j_ising * (mn - m_cur[r])
+                    beta * (sn - ens.s_cur[r]) - j_ising * (mn - ens.m_cur[r])
                 } else {
-                    beta * (sn - s_cur[r]) - nf * (mn - m_cur[r])
+                    beta * (sn - ens.s_cur[r]) - nf * (mn - ens.m_cur[r])
                 };
                 if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                    s_cur[r] = sn;
-                    m_cur[r] = mn;
-                    r_cur[r] = rn;
+                    ens.s_cur[r] = sn;
+                    ens.m_cur[r] = mn;
+                    ens.r_cur[r] = rn;
+                    if is_ising {
+                        ens.adj_cache[r] = None;
+                    }
                 } else {
-                    perms[r].swap(a, b);
+                    ens.perms[r].swap(a, b);
                 }
             }
             if is_ising {
-                ising_spin_sweep_fixed_order(&perms[r], &mut spins[r], &mut m_cur[r], j_ising, rng);
+                ising_spin_sweep_fixed_order(&ens.perms[r], &mut ens.adj_cache[r], &mut ens.spins[r], &mut ens.m_cur[r], j_ising, rng);
             }
         }
         let mut r = sw % 2;
         while r + 1 < m_rep {
-            let dw = (betas_ref[r + 1] - betas_ref[r]) * (s_cur[r] - s_cur[r + 1]);
+            let dw = (betas_ref[r + 1] - betas_ref[r]) * (ens.s_cur[r] - ens.s_cur[r + 1]);
             pair_tries[r] += 1;
             if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                perms.swap(r, r + 1);
-                spins.swap(r, r + 1);
-                s_cur.swap(r, r + 1);
-                m_cur.swap(r, r + 1);
-                r_cur.swap(r, r + 1);
+                ens.perms.swap(r, r + 1);
+                ens.spins.swap(r, r + 1);
+                ens.adj_cache.swap(r, r + 1);
+                ens.s_cur.swap(r, r + 1);
+                ens.m_cur.swap(r, r + 1);
+                ens.r_cur.swap(r, r + 1);
                 pair_accs[r] += 1;
             }
             r += 2;
@@ -1069,19 +1376,7 @@ pub fn run_parallel_tempering_adaptive_ex(
             let mut w_tries = vec![0usize; m_rep - 1];
             let mut w_accs = vec![0usize; m_rep - 1];
             for sw in 0..warmup {
-                do_sweep(
-                    sw,
-                    &betas,
-                    &mut perms,
-                    &mut spins,
-                    &mut s_cur,
-                    &mut m_cur,
-                    &mut r_cur,
-                    &mut w_tries,
-                    &mut w_accs,
-                    &mut sc,
-                    &mut rng,
-                );
+                do_sweep(sw, &betas, &mut ens, &mut w_tries, &mut w_accs, &mut sc, &mut rng);
             }
             let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
             adapt_beta_segment(&mut betas, &w_rates, 0, zero_idx);
@@ -1100,13 +1395,13 @@ pub fn run_parallel_tempering_adaptive_ex(
     let mut pair_accs = vec![0usize; m_rep - 1];
 
     for sw in 0..(therm + n_meas) {
-        do_sweep(sw, &betas, &mut perms, &mut spins, &mut s_cur, &mut m_cur, &mut r_cur, &mut pair_tries, &mut pair_accs, &mut sc, &mut rng);
+        do_sweep(sw, &betas, &mut ens, &mut pair_tries, &mut pair_accs, &mut sc, &mut rng);
         if sw >= therm {
             for r in 0..m_rep {
-                s_hist[r].push(s_cur[r]);
-                sn_hist[r].push(s_cur[r] / n as f64);
-                d_hist[r].push(mm_dim_2d(2.0 * r_cur[r] as f64 / pairs_tot));
-                m_hist[r].push(m_cur[r] / n as f64);
+                s_hist[r].push(ens.s_cur[r]);
+                sn_hist[r].push(ens.s_cur[r] / n as f64);
+                d_hist[r].push(mm_dim_2d(2.0 * ens.r_cur[r] as f64 / pairs_tot));
+                m_hist[r].push(ens.m_cur[r] / n as f64);
             }
         }
     }
@@ -1171,8 +1466,16 @@ pub fn run_parallel_tempering_adaptive_ex(
     };
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(tag) = ckpt_tag {
-        save_pt_checkpoint(tag, n, matter_mode, sweeps, rng.state(), &betas, &perms, &spins, &res);
+    if !preserve_corrupt_ckpt {
+        if let Some(tag) = ckpt_tag {
+            save_pt_checkpoint(
+                PtCheckpointMeta { tag, n_elem: n, matter_mode, sweeps, rng_seed: rng.state() },
+                &betas,
+                &ens.perms,
+                &ens.spins,
+                &res,
+            );
+        }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ckpt_tag;
@@ -1231,16 +1534,16 @@ pub fn run_via_b_fss_suite_ex(
             let _ = (save_ckpt, resume);
             None
         };
-        run_parallel_tempering_adaptive_ex(
-            n,
-            &VIA_B_BETAS_20,
-            4,
-            sw,
-            m,
-            0x19B0_2026 ^ (idx as u64 * 104729),
-            tag.as_deref(),
+        run_parallel_tempering_adaptive_ex(PtAdaptiveConfig {
+            n_elem: n,
+            base_betas: &VIA_B_BETAS_20,
+            zero_idx: 4,
+            sweeps: sw,
+            matter_mode: m,
+            seed: 0x19B0_2026 ^ (idx as u64 * 104729),
+            ckpt_tag: tag.as_deref(),
             resume,
-        )
+        })
     });
 
     let mut fits = Vec::with_capacity(modes.len());
@@ -1323,27 +1626,10 @@ pub fn run_via_b_causal_pt_scaling(n_small: usize, n_large: usize, sweeps: usize
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let runs: Vec<PtRunResult> = std::thread::scope(|sc| {
-        let handles: Vec<_> = tasks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (n, m))| {
-                sc.spawn(move || {
-                    run_parallel_tempering_2d(n, &VIA_B_BETAS, sweeps, m, 0x18B0_2026 ^ (idx as u64 * 7919))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let indexed_tasks: Vec<(usize, (usize, i32))> = tasks.into_iter().enumerate().collect();
+    let runs: Vec<PtRunResult> = par_map(&indexed_tasks, |&(idx, (n, m))| {
+        run_parallel_tempering_2d(n, &VIA_B_BETAS, sweeps, m, 0x18B0_2026 ^ (idx as u64 * 7919))
     });
-    #[cfg(target_arch = "wasm32")]
-    let runs: Vec<PtRunResult> = tasks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (n, m))| {
-            run_parallel_tempering_2d(n, &VIA_B_BETAS, sweeps, m, 0x18B0_2026 ^ (idx as u64 * 7919))
-        })
-        .collect();
 
     // Formato de salida compacto:
     // Cabecera (3): [n_runs (8), n_betas (12), n_fields_per_rep (8)]
@@ -1521,12 +1807,13 @@ pub fn run_via_b_wang_landau_2d(
         }
     }
 
-    // 2. Fase multicanónica de producción con g(S) CONGELADO (balance detallado 100 % exacto!):
-    //    Reponderar g_eff(b) = g(b) + ln H(b) produce observables canónicos 100 % insesgados!
-    let mut hist = vec![0u64; n_bins];
-    let mut s_sum = vec![0.0f64; n_bins];
-    let mut s2_sum = vec![0.0f64; n_bins];
-    let mut d_sum = vec![0.0f64; n_bins];
+    // 2. Fase multicanónica de producción con g(b) CONGELADO (balance detallado 100 % exacto!):
+    //    Acumulamos un histograma EXACTO por valor entero de S_BD ∈ [s_lo, s_hi) para eliminar por
+    //    completo el sesgo de reponderación intra-bin (desigualdad de Jensen) y la curtosis fija.
+    let n_exact = (s_hi - s_lo).max(1) as usize;
+    let mut exact_hist = vec![0u64; n_exact];
+    let mut exact_d_sum = vec![0.0f64; n_exact];
+    let mut bin_hist = vec![0u64; n_bins];
     let prod_steps = (steps_per_stage * 14).max(20000);
     for _ in 0..prod_steps {
         let a = (rng.next_u64() % n as u64) as usize;
@@ -1549,70 +1836,76 @@ pub fn run_via_b_wang_landau_2d(
         } else {
             perm.swap(a, b);
         }
-        hist[b_cur] += 1;
-        s_sum[b_cur] += s_cur;
-        s2_sum[b_cur] += s_cur * s_cur;
-        d_sum[b_cur] += mm_dim_2d(2.0 * r_cur as f64 / pairs_tot);
-    }
-
-    // Corrección exacta de histograma residual: g_eff(b) = g(b) + ln(hist[b]) en los bines visitados
-    let mut visited = Vec::new();
-    for b in 0..n_bins {
-        if hist[b] >= 5 {
-            let h = hist[b] as f64;
-            visited.push((b, g[b] + h.ln(), s_sum[b] / h, s2_sum[b] / h, d_sum[b] / h));
+        bin_hist[b_cur] += 1;
+        let s_int = s_cur.round() as i64;
+        if s_int >= s_lo && s_int < s_hi {
+            let si = (s_int - s_lo) as usize;
+            exact_hist[si] += 1;
+            exact_d_sum[si] += mm_dim_2d(2.0 * r_cur as f64 / pairs_tot);
         }
     }
-    let visited_frac = visited.len() as f64 / n_bins.max(1) as f64;
 
-    // 3. Reponderación canónica continua en β ∈ [0,00; 0,35] (paso Δβ = 0,002)
-    let eval_beta = |beta: f64| -> (f64, f64, f64, f64, Vec<(f64, f64)>) {
-        if visited.is_empty() {
-            return (0.0, 0.0, 0.0, 2.0, Vec::new());
+    // Densidad de estados logarítmica exacta en cada entero S visitado: ln Ω(S) = g(b(S)) + ln H_exact(S)
+    let mut visited_s: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for si in 0..n_exact {
+        if exact_hist[si] > 0 {
+            let s_val = (s_lo + si as i64) as f64;
+            if let Some(b) = to_bin(s_val) {
+                let h = exact_hist[si] as f64;
+                visited_s.push((b, g[b] + h.ln(), s_val, exact_d_sum[si] / h));
+            }
+        }
+    }
+    let visited_bins = bin_hist.iter().filter(|&&c| c > 0).count();
+    let visited_frac = visited_bins as f64 / n_bins.max(1) as f64;
+
+    // 3. Reponderación canónica continua EXACTA sobre estados enteros S en β ∈ [0,00; 0,35] (Δβ = 0,002)
+    let eval_beta = |beta: f64| -> (f64, f64, f64, f64, Vec<f64>, f64, f64) {
+        if visited_s.is_empty() {
+            return (0.0, 0.0, 0.0, 2.0, vec![0.0; n_bins], 0.0, 1.0);
         }
         let mut max_lw = f64::NEG_INFINITY;
-        for &(_, ge, sm, _, _) in &visited {
-            max_lw = max_lw.max(ge + beta * sm);
+        for &(_, ge, sv, _) in &visited_s {
+            max_lw = max_lw.max(ge + beta * sv);
         }
         let mut z = 0.0;
         let mut m1 = 0.0;
         let mut dm = 0.0;
-        let mut probs = Vec::with_capacity(visited.len());
-        for &(_, ge, sm, _, dbar) in &visited {
-            let w = (ge + beta * sm - max_lw).exp();
+        let mut p_by_bin = vec![0.0f64; n_bins];
+        for &(b, ge, sv, dbar) in &visited_s {
+            let w = (ge + beta * sv - max_lw).exp();
             z += w;
-            m1 += w * sm;
+            m1 += w * sv;
             dm += w * dbar;
-            probs.push((sm, w));
+            p_by_bin[b] += w;
         }
-        let mean_s = m1 / z.max(1e-30);
-        let mean_d = dm / z.max(1e-30);
+        let z_safe = z.max(1e-300);
+        let mean_s = m1 / z_safe;
+        let mean_d = dm / z_safe;
         let mut mu2 = 0.0;
         let mut mu4 = 0.0;
-        for &(_, ge, sm, s2m, _) in &visited {
-            let w = (ge + beta * sm - max_lw).exp() / z.max(1e-30);
-            let d = sm - mean_s;
+        for &(_, ge, sv, _) in &visited_s {
+            let w = (ge + beta * sv - max_lw).exp() / z_safe;
+            let d = sv - mean_s;
             let d2 = d * d;
-            // Ley de varianza total incorporando la varianza intra-bin acumulada en `s2_sum`
-            let var_b = (s2m - sm * sm).max(0.0);
-            mu2 += w * (d2 + var_b);
-            mu4 += w * (d2 * d2 + 6.0 * d2 * var_b + 1.8 * var_b * var_b);
+            mu2 += w * d2;
+            mu4 += w * d2 * d2;
         }
         let chi = mu2 / n as f64;
         let binder = if mu2 > 1e-20 { 1.0 - mu4 / (3.0 * mu2 * mu2) } else { 0.0 };
-        for p in probs.iter_mut() {
-            p.1 /= z.max(1e-30);
+        for pb in &mut p_by_bin {
+            *pb /= z_safe;
         }
-        (mean_s / n as f64, chi, binder, mean_d, probs)
+        (mean_s / n as f64, chi, binder, mean_d, p_by_bin, max_lw, z_safe)
     };
 
-    let (_, _, _, dmm_b0, _) = eval_beta(0.0);
+    let (_, _, _, dmm_b0, _, _, _) = eval_beta(0.0);
     let mut best_chi = -1.0f64;
     let mut beta_c = 0.0f64;
     let mut binder_min = f64::INFINITY;
     for step in 0..=175 {
         let beta = step as f64 * 0.002;
-        let (_, chi, b4, _, _) = eval_beta(beta);
+        let (_, chi, b4, _, _, _, _) = eval_beta(beta);
         if chi > best_chi {
             best_chi = chi;
             beta_c = beta;
@@ -1623,11 +1916,7 @@ pub fn run_via_b_wang_landau_2d(
     }
 
     // 4. Calor latente Δs y barrera de energía libre ΔF en β_c (dos picos a ambos lados de ⟨S⟩_{β_c})
-    let (mean_s_c, _, _, _, probs_c) = eval_beta(beta_c);
-    let mut p_by_bin = vec![0.0f64; n_bins];
-    for (idx, &(b, _, _, _, _)) in visited.iter().enumerate() {
-        p_by_bin[b] = probs_c[idx].1;
-    }
+    let (mean_s_c, _, _, _, p_by_bin, max_lw_c, z_c) = eval_beta(beta_c);
     let split_b = ((mean_s_c * n as f64 - s_lo as f64) / bin_w_f).floor().clamp(1.0, (n_bins - 2) as f64) as usize;
     let mut b_lo_pk = 0usize;
     let mut p_lo_pk = 0.0f64;
@@ -1647,9 +1936,15 @@ pub fn run_via_b_wang_landau_2d(
     }
     let (latent_heat, barrier_df) = if p_lo_pk > 1e-6 && p_hi_pk > 1e-6 && b_hi_pk > b_lo_pk + 1 {
         let mut p_min = f64::INFINITY;
-        for &pb in &p_by_bin[(b_lo_pk + 1)..b_hi_pk] {
-            if pb > 0.0 && pb < p_min {
-                p_min = pb;
+        for (b, &pb) in p_by_bin.iter().enumerate().take(b_hi_pk).skip(b_lo_pk + 1) {
+            // Un bin no visitado (pb == 0) en el valle entre picos acota la probabilidad por ≤ 0.5 cuentas
+            let pb_eff = if pb > 0.0 {
+                pb
+            } else {
+                (0.5 * (g[b] + beta_c * bin_center(b) - max_lw_c).exp() / z_c).max(1e-300)
+            };
+            if pb_eff < p_min {
+                p_min = pb_eff;
             }
         }
         let p_ref = p_lo_pk.min(p_hi_pk);
@@ -1735,13 +2030,8 @@ pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -
         [nf as f64, ms, dm, de, tau]
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    return std::thread::scope(|sc| {
-        let hs: Vec<_> = specs.into_iter().enumerate().map(|t| sc.spawn(move || run_one(t))).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    specs.into_iter().enumerate().map(run_one).collect()
+    let indexed_specs: Vec<(usize, (usize, f64))> = specs.into_iter().enumerate().collect();
+    par_map(&indexed_specs, |&t| run_one(t))
 }
 
 /// Evalúa un único punto (N, N_f, m_scalar) en β = 0 mediante Metropolis directo con barras de
@@ -1798,22 +2088,13 @@ pub fn run_via_b_large_nf_point(
 /// (gravedad pura + Sorkin–Johnston N_f = 1) + barrido de masa m y especies N_f = 0..8 en β = 0.
 pub fn run_via_b_wl_and_matter_sweep(steps_per_stage: usize) -> Vec<f64> {
     let st = steps_per_stage.clamp(1200, 12000);
-    let wl_tasks = [(20usize, 0usize), (28, 0), (20, 1), (28, 1)];
-    #[cfg(not(target_arch = "wasm32"))]
-    let wl_res: Vec<WlResult> = std::thread::scope(|sc| {
-        let hs: Vec<_> = wl_tasks
-            .into_iter()
-            .enumerate()
-            .map(|(i, (n, nf))| sc.spawn(move || run_via_b_wang_landau_2d(n, nf, 0.8, st, 0x20B0_1111 ^ (i as u64 * 7919))))
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    #[cfg(target_arch = "wasm32")]
-    let wl_res: Vec<WlResult> = wl_tasks
+    let wl_tasks: Vec<(usize, (usize, usize))> = [(20usize, 0usize), (28, 0), (20, 1), (28, 1)]
         .into_iter()
         .enumerate()
-        .map(|(i, (n, nf))| run_via_b_wang_landau_2d(n, nf, 0.8, st, 0x20B0_1111 ^ (i as u64 * 7919)))
         .collect();
+    let wl_res: Vec<WlResult> = par_map(&wl_tasks, |&(i, (n, nf))| {
+        run_via_b_wang_landau_2d(n, nf, 0.8, st, 0x20B0_1111 ^ (i as u64 * 7919))
+    });
 
     let sweep = run_via_b_matter_mass_nf_sweep(24, 420, 0x20B0_5555);
     // Salida:
@@ -1845,28 +2126,33 @@ impl QuantumSpacetimeUniverse {
     /// Fase 18 (Vía B): Parallel Tempering sobre conjuntos causales 2D acoplados a materia cuántica
     /// de Sorkin–Johnston (N_f = 0, 1, 2) e Ising sobre enlaces en dos tamaños (escalado finito,
     /// susceptibilidad χ_S, Binder, block bootstrap y τ_int de Madras–Sokal).
-    pub fn via_b_causal_pt_scaling(&mut self, n_small: u32, n_large: u32, sweeps: u32) -> *const f64 {
-        self.oq.out = run_via_b_causal_pt_scaling(
-            n_small as usize,
-            n_large as usize,
-            (sweeps as usize).clamp(150, 2000),
-        );
-        self.oq.out.as_ptr()
+    pub fn via_b_causal_pt_scaling(&mut self, n_small: u32, n_large: u32, sweeps: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let (ns, nl, sw) = ((n_small as usize).clamp(14, 24), (n_large as usize).clamp(16, 28), (sweeps as usize).clamp(150, 600));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (ns, nl, sw) = (n_small as usize, n_large as usize, (sweeps as usize).clamp(150, 2000));
+        run_via_b_causal_pt_scaling(ns, nl, sw)
     }
 
     /// Fase 19 (Vía B): escalado de tamaño finito (FSS) con escalera adaptativa de 20 réplicas
     /// (Katzgraber–Trebst) en N ∈ {16, 22, 28} × 4 modelos de materia: ajusta χ_pico ∝ N^γ,
     /// extrapola d_MM(β=0, N → ∞) y β_c(∞), y mantiene alta tasa de intercambio de réplicas.
-    pub fn via_b_adaptive_fss(&mut self, sweeps: u32) -> *const f64 {
-        self.oq.out = run_via_b_adaptive_fss_compact(sweeps as usize);
-        self.oq.out.as_ptr()
+    pub fn via_b_adaptive_fss(&mut self, sweeps: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let sw = (sweeps as usize).clamp(120, 600);
+        #[cfg(not(target_arch = "wasm32"))]
+        let sw = sweeps as usize;
+        run_via_b_adaptive_fss_compact(sw)
     }
 
     /// Fase 20 (Vía B — Wang–Landau multicanónico + barrido de masa m y N_f = 0..8):
     /// supera el cuello de botella sobre la barrera de primer orden midiendo β_c continuo, calor
     /// latente Δs y barrera de energía libre ΔF, y comprueba la estabilidad de d_MM en m → 0 y N_f = 8.
-    pub fn via_b_wl_and_matter_sweep(&mut self, steps_per_stage: u32) -> *const f64 {
-        self.oq.out = run_via_b_wl_and_matter_sweep(steps_per_stage as usize);
-        self.oq.out.as_ptr()
+    pub fn via_b_wl_and_matter_sweep(&mut self, steps_per_stage: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let st = (steps_per_stage as usize).clamp(1200, 3600);
+        #[cfg(not(target_arch = "wasm32"))]
+        let st = steps_per_stage as usize;
+        run_via_b_wl_and_matter_sweep(st)
     }
 }

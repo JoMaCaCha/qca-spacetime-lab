@@ -1,6 +1,5 @@
 //! Utilidades numéricas compartidas: seno/coseno rápidos renormalizados, color HSV,
 //! envolturas toroidales, saturación segura, paralelismo acotado y ajustes usados por el laboratorio y los tests.
-#![allow(dead_code)]
 
 use std::f32::consts::{FRAC_2_PI, PI as PI32};
 use std::f64::consts::PI;
@@ -10,6 +9,18 @@ use std::f64::consts::PI;
 pub fn max_propagating_nan(a: f64, b: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() {
         f64::NAN
+    } else if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+/// Máximo de dos `f32` que propaga `NaN`/`±Inf` en lugar de ocultarlos.
+#[inline(always)]
+pub fn max_propagating_nan_f32(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        f32::NAN
     } else if b > a {
         b
     } else {
@@ -37,20 +48,23 @@ pub fn e_eff_sat(e: f32, e_max: f32) -> f32 {
 
 /// (cos x, sin x) con reducción de rango a [−π/4, π/4] y polinomios de Taylor de grado 8/9.
 /// El par se renormaliza para que |e^{ix}| = 1 a precisión de f32: así la fase no lineal
-/// conserva la norma exactamente (§4.2). Protegido ante entradas no finitas o `|x| > 1e6`.
+/// conserva la norma exactamente (§4.2). Protegido ante entradas no finitas o `|x| > 4096`.
 #[inline(always)]
 pub fn fast_cos_sin(x: f32) -> (f32, f32) {
     if !x.is_finite() {
         return (1.0, 0.0);
     }
-    if x.abs() > 1.0e6 {
+    if x.abs() > 4096.0 {
         let (s, c) = (x as f64).sin_cos();
         return (c as f32, s as f32);
     }
-    const PI_2_HI: f32 = 1.570_796_4;
-    const PI_2_LO: f32 = -4.371_139e-8;
+    // Reducción Cody–Waite en 3 partes exactas en f32 para |q| <= 8191:
+    // PI_2_1 = 201/128 (8 bits), PI_2_2 = 2029/2^22 (11 bits), PI_2_3 = resto exacto a ~1e-15.
+    const PI_2_1: f32 = 1.570_312_5;
+    const PI_2_2: f32 = 4.837_513e-4;
+    const PI_2_3: f32 = 7.549_79e-8;
     let q = (x * FRAC_2_PI).round();
-    let r = (x - q * PI_2_HI) - q * PI_2_LO;
+    let r = ((x - q * PI_2_1) - q * PI_2_2) - q * PI_2_3;
     let r2 = r * r;
     // sin r ≈ r − r³/6 + r⁵/120 − r⁷/5040 + r⁹/362880
     let s = r * (1.0 + r2 * (-1.666_666_7e-1 + r2 * (8.333_333e-3 + r2 * (-1.984_127e-4 + r2 * 2.755_731_9e-6))));
@@ -68,16 +82,13 @@ pub fn fast_cos_sin(x: f32) -> (f32, f32) {
 
 /// Versión SIMD 4-ancho (f32x4, sin ramas en la ruta rápida) de `fast_cos_sin` para wasm32 +simd128.
 /// Calcula 4 pares (cos x_i, sin x_i) renormalizados en paralelo, con respaldo escalar seguro ante
-/// valores no finitos o `|x| > 1e6`.
-///
-/// # Safety
-/// Requiere compilación con `target_arch = "wasm32"` y `target_feature = "simd128"`.
+/// valores no finitos o `|x| > 4096`. Solo usa operaciones puras sobre registros `v128`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(crate) unsafe fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+pub(crate) fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
     use core::arch::wasm32::*;
-    // Comprobar si los 4 carriles son finitos y |x| <= 1e6 (NaN produce falso en f32x4_le).
-    let in_range = f32x4_le(f32x4_abs(x), f32x4_splat(1.0e6));
+    // Comprobar si los 4 carriles son finitos y |x| <= 4096 (NaN produce falso en f32x4_le).
+    let in_range = f32x4_le(f32x4_abs(x), f32x4_splat(4096.0));
     if !i32x4_all_true(in_range) {
         let (c0, s0) = fast_cos_sin(f32x4_extract_lane::<0>(x));
         let (c1, s1) = fast_cos_sin(f32x4_extract_lane::<1>(x));
@@ -86,10 +97,14 @@ pub(crate) unsafe fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch
         return (f32x4(c0, c1, c2, c3), f32x4(s0, s1, s2, s3));
     }
     let frac_2_pi = f32x4_splat(FRAC_2_PI);
-    let pi_2_hi = f32x4_splat(1.570_796_4);
-    let pi_2_lo = f32x4_splat(-4.371_139e-8);
+    let pi_2_1 = f32x4_splat(1.570_312_5);
+    let pi_2_2 = f32x4_splat(4.837_513e-4);
+    let pi_2_3 = f32x4_splat(7.549_79e-8);
     let q = f32x4_nearest(f32x4_mul(x, frac_2_pi));
-    let r = f32x4_sub(f32x4_sub(x, f32x4_mul(q, pi_2_hi)), f32x4_mul(q, pi_2_lo));
+    let r = f32x4_sub(
+        f32x4_sub(f32x4_sub(x, f32x4_mul(q, pi_2_1)), f32x4_mul(q, pi_2_2)),
+        f32x4_mul(q, pi_2_3),
+    );
     let r2 = f32x4_mul(r, r);
     // Polinomios de Taylor grado 9 (sin) y grado 8 (cos)
     let mut s = f32x4_splat(2.755_731_9e-6);
@@ -287,6 +302,7 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 
 /// Ajuste por mínimos cuadrados de y = a + b·x + c·x² (centrado en x̄ para mejor condicionamiento);
 /// devuelve (a, b, c). Para `len < 3` degrada limpiamente a ajuste lineal/constante.
+#[cfg(test)]
 pub fn fit_quadratic(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let len = xs.len().min(ys.len());
     if len == 0 {
@@ -347,6 +363,7 @@ pub fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> [f64; 3] {
 }
 
 /// Minimización por sección dorada en `[a, b]` evaluando la función una sola vez por iteración.
+#[cfg(test)]
 fn golden_minimize(mut a: f64, mut b: f64, iters: usize, f: impl Fn(f64) -> f64) -> f64 {
     if b <= a {
         return a;
@@ -376,23 +393,32 @@ fn golden_minimize(mut a: f64, mut b: f64, iters: usize, f: impl Fn(f64) -> f64)
 
 /// Ajuste de una sinusoide y ≈ c + a·cos(Ωt) + b·sin(Ωt): barrido de Ω en [w_lo, w_hi]
 /// y refinamiento por sección dorada del residuo (acotado en [w_lo, w_hi]). Devuelve (Ω, amplitud).
+#[cfg(test)]
 pub fn fit_sinusoid(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64) {
     let len = ts.len().min(ys.len());
     if len < 3 || !w_lo.is_finite() || !w_hi.is_finite() || w_hi <= w_lo {
         return (w_lo, 0.0);
     }
-    let sy2: f64 = ys[..len].iter().map(|&y| y * y).sum();
+    let my = ys[..len].iter().sum::<f64>() / len as f64;
+    let sy2: f64 = ys[..len]
+        .iter()
+        .map(|&y| {
+            let yc = y - my;
+            yc * yc
+        })
+        .sum();
     let resid = |w: f64| -> (f64, f64) {
         let mut m = [[0.0; 3]; 3];
         let mut r = [0.0; 3];
         for (&t, &y) in ts[..len].iter().zip(&ys[..len]) {
+            let yc = y - my;
             let (sn, cs) = (w * t).sin_cos();
             let f = [1.0, cs, sn];
             for i in 0..3 {
                 for j in i..3 {
                     m[i][j] += f[i] * f[j];
                 }
-                r[i] += f[i] * y;
+                r[i] += f[i] * yc;
             }
         }
         for i in 1..3 {
@@ -434,25 +460,34 @@ pub fn fit_sinusoid(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64) 
 
 /// Ajuste y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoide con deriva lineal, centrado en t̄).
 /// Devuelve (Ω, amplitud, deriva d).
+#[cfg(test)]
 pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64, f64, f64) {
     let len = ts.len().min(ys.len());
     if len < 4 || !w_lo.is_finite() || !w_hi.is_finite() || w_hi <= w_lo {
         return (w_lo, 0.0, 0.0);
     }
     let mt = ts[..len].iter().sum::<f64>() / len as f64;
-    let sy2: f64 = ys[..len].iter().map(|&y| y * y).sum();
+    let my = ys[..len].iter().sum::<f64>() / len as f64;
+    let sy2: f64 = ys[..len]
+        .iter()
+        .map(|&y| {
+            let yc = y - my;
+            yc * yc
+        })
+        .sum();
     let fit = |w: f64| -> (f64, [f64; 4]) {
         let mut m = [[0.0f64; 4]; 4];
         let mut r = [0.0f64; 4];
         for (&t, &y) in ts[..len].iter().zip(&ys[..len]) {
             let tc = t - mt;
+            let yc = y - my;
             let (sn, cs) = (w * tc).sin_cos();
             let f = [1.0, tc, cs, sn];
             for i in 0..4 {
                 for j in i..4 {
                     m[i][j] += f[i] * f[j];
                 }
-                r[i] += f[i] * y;
+                r[i] += f[i] * yc;
             }
         }
         for i in 1..4 {
@@ -545,10 +580,10 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
     x
 }
 
-/// Ejecuta `work` sobre `items` en un pool de hilos acotado por `available_parallelism()` en destino
-/// nativo (y secuencialmente en `wasm32`), preservando el orden de salida sin `.unwrap()`.
+/// Ejecuta `work(idx, item)` sobre `items` en un pool de hilos acotado por `available_parallelism()`
+/// en destino nativo (y secuencialmente en `wasm32`), preservando el orden de salida sin `.unwrap()`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
+pub fn par_map_indexed<T: Sync, R: Send, F: Fn(usize, &T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -561,7 +596,7 @@ pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) ->
         .min(total)
         .max(1);
     if n_threads <= 1 {
-        return items.iter().map(work).collect();
+        return items.iter().enumerate().map(|(idx, item)| work(idx, item)).collect();
     }
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<R>>> = (0..total).map(|_| Mutex::new(None)).collect();
@@ -573,7 +608,7 @@ pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) ->
                 if idx >= total {
                     break;
                 }
-                let val = work_ref(&items[idx]);
+                let val = work_ref(idx, &items[idx]);
                 if let Ok(mut guard) = slots[idx].lock() {
                     *guard = Some(val);
                 }
@@ -586,10 +621,15 @@ pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) ->
         .collect()
 }
 
-/// Versión secuencial para `wasm32`.
+/// Versión secuencial de `par_map_indexed` para `wasm32`.
 #[cfg(target_arch = "wasm32")]
+pub fn par_map_indexed<T: Sync, R: Send, F: Fn(usize, &T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
+    items.iter().enumerate().map(|(idx, item)| work(idx, item)).collect()
+}
+
+/// Ejecuta `work` sobre `items` en un pool de hilos acotado preservando el orden de salida.
 pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
-    items.iter().map(work).collect()
+    par_map_indexed(items, |_, item| work(item))
 }
 
 #[cfg(test)]

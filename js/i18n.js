@@ -66,6 +66,7 @@ export const I18N_EN = {
   h_insp: 'Inspected soliton',
   insp_hint: 'Select the "Inspect" tool and click on a soliton.',
   h_pop: 'Population',
+  h_experiments: 'Verification experiments',
   hist_hint: 'Mass histogram N showing whether typical soliton "species" emerge (connected components with E > 8⟨E⟩, ≥ 5 cells).',
   exp_intro: 'Each experiment runs directly inside the WebAssembly SIMD engine and reports prediction, measurement, and pass/fail tolerance.',
   flt_all: 'All',
@@ -74,6 +75,7 @@ export const I18N_EN = {
   flt_gravity: 'Gravity & Causal Sets',
   flt_qft: 'QFT, Gauge & Tensor Networks',
   btn_cancel: 'Stop',
+  aside_busy_label: 'Computation running…',
 };
 
 export const HEADER_SUB_TEXT = {
@@ -155,6 +157,9 @@ export const UI_TEXT = {
     sol_max: 'solitones máx ',
     computing: 'calculando…',
     plot_aria: (id) => `Gráfica del experimento ${id}`,
+    plot_min: 'mín',
+    unruh_xlabel: 'ω/T del generador',
+    unruh_ylabel: 'ocupación n',
   },
   en: {
     pause: 'Pause',
@@ -213,6 +218,9 @@ export const UI_TEXT = {
     sol_max: 'solitons max ',
     computing: 'computing…',
     plot_aria: (id) => `Experiment ${id} plot`,
+    plot_min: 'min',
+    unruh_xlabel: 'generator ω/T',
+    unruh_ylabel: 'occupation n',
   },
 };
 

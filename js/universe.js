@@ -1,0 +1,554 @@
+// Layer 2a: Universe lifecycle, live physics parameter controls (EM, Higgs, Yukawa, Gravity), and busy gating.
+
+import {
+  $,
+  setSafeRichText,
+  readFinite,
+  readInt,
+} from './utils.js';
+import {
+  Universe,
+  S,
+  viewCanvas,
+  markDirty,
+  isBusy,
+  showFatalBanner,
+  showToast,
+  U,
+  setCanvasAspect,
+  clearAnalogTimer,
+  resetHistory,
+  updateSeedPlaceholder,
+  resizeOverlay,
+} from './state.js';
+
+// ---------------------------------------------------------------- busy state management
+const SAFE_WHEN_BUSY_IDS = new Set([
+  'btn-exp-cancel',
+  'btn-aside-cancel',
+  'btn-pl-stop',
+  'btn-pause',
+  'color-mode',
+  'units',
+  's-gamma',
+  's-slice',
+]);
+
+export function setBusy(on, source = null) {
+  S.busy = on;
+  if (!on) S.cancelRequested = false;
+
+  document.querySelectorAll('button[data-exp]').forEach((b) => {
+    b.disabled = on;
+  });
+
+  const aside = document.querySelector('aside');
+  if (aside) {
+    const controls = aside.querySelectorAll('button, select, input');
+    for (const el of controls) {
+      if (SAFE_WHEN_BUSY_IDS.has(el.id)) continue;
+      if (el.closest('#view-seg')) continue;
+      if (on) {
+        if (!el.disabled) {
+          el.dataset.busyDisabled = '1';
+          el.disabled = true;
+        }
+      } else if (el.dataset.busyDisabled === '1') {
+        delete el.dataset.busyDisabled;
+        el.disabled = false;
+      }
+    }
+  }
+
+  const showGlobalCancel = Boolean(on && source && source !== 'pl');
+  const expCancel = $('btn-exp-cancel');
+  if (expCancel) {
+    expCancel.hidden = !showGlobalCancel;
+  }
+  const asideBar = $('aside-busy-bar');
+  if (asideBar) {
+    asideBar.hidden = !showGlobalCancel;
+  }
+  const plStop = $('btn-pl-stop');
+  if (plStop) {
+    plStop.hidden = !(on && source === 'pl');
+  }
+
+  if (!on && S.u) {
+    const sc = S.scenario;
+    $('s-m').disabled = sc >= 3;
+    $('s-g').disabled = sc >= 2;
+    $('s-emax').disabled = sc >= 2;
+    $('s-alpha').disabled = sc >= 2;
+    $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
+    if (sc === 0) higgsUI(S.u.higgs_mode());
+  }
+  markDirty();
+}
+
+
+// ---------------------------------------------------------------- universe creation
+export const DEF = {
+  2: { m: 0.5, g: 0.1, emax: 1, alpha: 0.5, cap: 20, spf: 4, soup: 0.5 },
+  3: { m: 0.5, g: 0.1, emax: 1, alpha: 0.5, cap: 30, spf: 1, soup: 0.5 },
+};
+
+export const SCEN_DEF = {
+  0: { m: 0.5, g: 0.1, alpha: 0.5, cap: null, color: 0 },
+  1: { m: 0.5, g: -0.03, alpha: 0, cap: 0, color: 0 },
+  2: { m: 0.1, g: 0, alpha: 0, cap: 0, color: 3 },
+  3: { m: 0, g: 0, alpha: 0, cap: 0, color: 3, spf: 2 },
+  4: { m: 0, g: 0, alpha: 0, cap: 0, color: 0, spf: 1 },
+  5: { m: 0.3, g: 0, alpha: 0, cap: 0, color: 0, spf: 1 },
+  6: { m: 0, g: 0, alpha: 0, cap: 0, color: 0, spf: 1 },
+  7: { m: 0, g: 0, alpha: 0, cap: 0, color: 0, spf: 2 },
+  8: { m: 0, g: 0, alpha: 0, cap: 0, color: 0, spf: 1 },
+  9: { m: 0, g: 0, alpha: 0, cap: 0, color: 0, spf: 1 },
+  10: { m: 1.4, g: -0.005, alpha: 0, cap: 0, color: 0, spf: 1 },
+};
+
+export function sliderSet(id, v) {
+  const el = $(id);
+  if (!el) return;
+  el.value = String(v);
+  el.dispatchEvent(new Event('input'));
+}
+
+
+export function createUniverse(grid, opts = {}) {
+  clearAnalogTimer();
+  S.place = null;
+  S.bandPop = undefined;
+  S.skyB = undefined;
+  const [kind, size] = grid.split('-');
+  const reqDim = kind === '3d' ? 3 : 2;
+  let reqW;
+  let reqH;
+  let reqD;
+  if (size.includes('x')) {
+    [reqW, reqH, reqD] = size.split('x').map(Number);
+    reqD = reqDim === 3 ? (reqD || 1) : 1;
+  } else {
+    const n = parseInt(size, 10);
+    reqW = n;
+    reqH = n;
+    reqD = reqDim === 3 ? n : 1;
+  }
+  if (S.u) {
+    try { S.u.free(); } catch (_) { /* ignore */ }
+    S.u = null;
+  }
+  let activeGrid = grid;
+  let activeDim = reqDim;
+  let d = DEF[activeDim];
+  let fellBack = false;
+  try {
+    S.u = new Universe(reqW, reqH, reqD, d.m, d.g, d.emax);
+  } catch (err) {
+    console.error(`Failed to allocate Universe(${reqW}x${reqH}x${reqD}):`, err);
+    if (grid !== '2d-128') {
+      try {
+        activeGrid = '2d-128';
+        activeDim = 2;
+        d = DEF[2];
+        S.u = new Universe(128, 128, 1, d.m, d.g, d.emax);
+        fellBack = true;
+      } catch (fallbackErr) {
+        S.u = null;
+        S.crashed = true;
+        S.paused = true;
+        if (S.rafId !== null) {
+          cancelAnimationFrame(S.rafId);
+          S.rafId = null;
+        }
+        showFatalBanner(fallbackErr);
+        throw fallbackErr;
+      }
+    } else {
+      S.u = null;
+      S.crashed = true;
+      S.paused = true;
+      if (S.rafId !== null) {
+        cancelAnimationFrame(S.rafId);
+        S.rafId = null;
+      }
+      showFatalBanner(err);
+      throw err;
+    }
+  }
+  // Read back actual (possibly clamped) dimensions from WASM (M-4)
+  const W = S.u.width();
+  const H = S.u.height();
+  const D = S.u.depth();
+  const dim = S.u.dim();
+  const nc = S.u.channels();
+  Object.assign(S, { W, H, D, dim, nc, grid: activeGrid });
+  if (fellBack && $('grid')) {
+    $('grid').value = activeGrid;
+  }
+  S.memBuf = null;
+  S.diagSeries = null;
+  viewCanvas.width = W;
+  viewCanvas.height = H;
+  setCanvasAspect(W, H);
+  if (!opts.keepSliders) {
+    sliderSet('s-m', d.m);
+    sliderSet('s-g', d.g);
+    sliderSet('s-emax', d.emax);
+    sliderSet('s-alpha', d.alpha);
+    sliderSet('s-cap', d.cap);
+    sliderSet('s-spf', d.spf);
+  } else {
+    applyAllSliders();
+  }
+  $('view3d').hidden = dim !== 3;
+  $('s-slice').max = String(Math.max(0, D - 1));
+  S.slice = Math.floor(D / 2);
+  $('s-slice').value = String(S.slice);
+  $('o-slice').textContent = String(S.slice);
+  S.u.set_view(S.view, S.slice);
+  S.u.set_render_mode(readInt('color-mode', 0, 0, 6));
+  autoGamma();
+  gravityDefaults();
+  S.scenario = 0;
+  emDefaults();
+  $('gauge-group').value = '1';
+  $('dirac-colour').value = '1';
+  S.bath = false;
+  applyGroupUI();
+  $('higgs-mode').value = '0';
+  higgsUI(0);
+  S.relaxLeft = 0;
+  $('scenario').value = '0';
+  resetHistory();
+  resizeOverlay();
+  scenarioPanels(0);
+  if (fellBack) {
+    showToast('No se pudo asignar la malla solicitada (memoria insuficiente); se restauró 128².', 'w-warn');
+  }
+  markDirty();
+}
+
+/** Creates a universe and enters a scenario with default parameters, without seeding. */
+export function scenarioUniverse(grid, sc) {
+  createUniverse(grid);
+  S.u.set_scenario(sc);
+  const actualSc = S.u.scenario();
+  S.scenario = actualSc;
+  S.nc = S.u.channels();
+  $('scenario').value = String(actualSc);
+  const d = SCEN_DEF[actualSc];
+  sliderSet('s-m', d.m);
+  sliderSet('s-g', d.g);
+  sliderSet('s-alpha', d.alpha);
+  sliderSet('s-cap', d.cap === null ? DEF[S.dim].cap : d.cap);
+  $('color-mode').value = String(d.color);
+  S.u.set_render_mode(d.color);
+  emDefaults();
+  scenarioPanels(sc);
+  markDirty();
+  return S.u;
+}
+
+
+export function seedSoup() {
+  if (!S.u) return;
+  let s = parseInt($('seed').value, 10);
+  if (!Number.isFinite(s)) s = Math.random() * 2 ** 31;
+  s = s >>> 0;
+  S.seed = s;
+  S.hasSeed = true;
+  updateSeedPlaceholder();
+  $('seed').value = '';
+  S.u.seed_random_soup(DEF[S.dim].soup, s);
+  resetHistory();
+}
+
+
+export function autoGamma() {
+  sliderSet('s-gamma', S.dim === 3 && S.view === 0 ? 2 : 0.5);
+}
+
+export function applyCap() {
+  if (!S.u) return;
+  let r = readFinite('s-cap', 20, 0, 60);
+  if (r > 0 && r < 10) r = 10;
+  S.u.set_capacity(r === 0 ? 0 : r * readFinite('s-emax', 1, 0.1, 4));
+  markDirty();
+}
+
+export function applyAllSliders() {
+  if (!S.u) return;
+  S.u.set_g(readFinite('s-g', 0.1, -0.2, 0.5));
+  S.u.set_e_max(readFinite('s-emax', 1, 0.1, 4));
+  S.u.set_mass(readFinite('s-m', 0.5, 0, 1.5));
+  S.u.set_neighbor_coupling(readFinite('s-alpha', 0.5, 0, 1));
+  applyCap();
+  S.spf = readInt('s-spf', 4, 1, 64);
+}
+
+// ---------------------------------------------------------------- electromagnetism (§2.9)
+export function emKappa() {
+  const c = readFinite('s-cgam', 0.5, 0.01, 4);
+  return c * c;
+}
+
+export function applyEM() {
+  if (!S.u) return;
+  const s = readInt('s-subs', 1, 1, 4);
+  S.u.set_field_substeps(s);
+  $('s-cgam').max = (s / Math.sqrt(S.dim)).toFixed(3);
+  const mode = readInt('em-mode', 0, 0, 2);
+  S.u.set_em(mode, readFinite('s-q', 0.004, 0, 2), emKappa());
+  S.emRmsHist = [];
+  S.lastEmRmsStep = -1;
+  markDirty();
+}
+
+export function emDefaults() {
+  const dirac = S.scenario === 2 || S.scenario === 3;
+  $('s-q').max = dirac ? '2' : '0.01';
+  $('s-q').step = dirac ? '0.05' : '0.0005';
+  $('em-mode').value = '0';
+  sliderSet('s-subs', dirac ? 2 : 1);
+  sliderSet('s-q', dirac ? 1 : 0.004);
+  sliderSet('s-cgam', dirac ? 1 : 0.5);
+  $('em-hint').textContent = dirac
+    ? 'Escenario Dirac con U(1): κ = 1 y s = 2, así que c_γ = c, el mismo cono de luz que la materia (§2.10). Es la electrodinámica clásica de una onda de espín ½: no hay pares (la norma se conserva) ni QED.'
+    : 'Electromagnetismo clásico real: invariancia gauge y ley de Gauss exactas en la red, fotones y efecto Aharonov–Bohm sobre la onda de materia. No es QED: no hay creación de pares ni correcciones cuánticas. En el escenario materia el fotón viaja a c_γ = √κ = 0,5·c, no a c (§1.1).';
+}
+
+export function colourOptions(n) {
+  const sel = $('inj-colour');
+  if (!sel) return;
+  const names = n === 2 ? ['↑ (arriba)', '↓ (abajo)'] : n === 3 ? ['rojo', 'verde', 'azul'] : ['—'];
+  const opts = names.map((t, i) => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = t;
+    return o;
+  });
+  sel.replaceChildren(...opts);
+}
+
+export function applyGroupUI() {
+  if (!S.u) return;
+  const n = S.u.gauge_group();
+  S.ncol = n;
+  $('sun-tools').hidden = n === 1 || S.scenario !== 0;
+  colourOptions(n);
+  $('s-cap').disabled = n > 1 && S.scenario === 0;
+  if (n > 1) sliderSet('s-spf', 1);
+  if (n > 1 && S.scenario === 0) {
+    sliderSet('s-subs', 2);
+    $('s-q').max = '0.05';
+    sliderSet('s-q', 0.007);
+  }
+  if (n > 1 && S.scenario === 2) {
+    sliderSet('s-subs', 2);
+    sliderSet('s-cgam', 1);
+    sliderSet('s-q', 0.5);
+  }
+}
+
+// ---------------------------------------------------------------- Higgs (§2.12)
+export function higgsUI(mode) {
+  $('row-hq').hidden = mode !== 1;
+  $('row-hg').hidden = mode < 2;
+  $('row-hgp').hidden = mode !== 2;
+  $('btn-hflux').disabled = mode !== 1 && mode !== 2;
+  $('btn-mpair').disabled = mode !== 1 || S.dim !== 3;
+  $('btn-hedgehog').disabled = mode !== 3;
+  $('ew-boson-tools').hidden = mode !== 2;
+}
+
+export function applyHiggs(mode) {
+  if (!S.u) return;
+  const v = readFinite('s-hv', 1, 0, 2);
+  const lam = readFinite('s-hl', 0.00125, 0, 0.06);
+  S.diagSeries = null;
+  if (mode === 0) {
+    S.u.set_higgs(0, v, lam);
+    S.u.set_em(0, S.u.em_q(), 0.25);
+    seedSoup();
+    $('color-mode').value = '0';
+    S.u.set_render_mode(0);
+    higgsUI(0);
+    markDirty();
+    return;
+  }
+  if (mode === 3 && S.dim !== 3) {
+    showToast("El monopolo de 't Hooft–Polyakov es 3D: elige una malla 3D.", 'w-warn');
+    $('higgs-mode').value = '0';
+    return;
+  }
+  S.u.set_field_substeps(S.dim === 3 ? 2 : 1);
+  if (mode === 1) {
+    S.u.set_em(2, readFinite('s-hq', 0.1, 0, 0.4), 0.25);
+    S.u.set_compact_magnetic_energy($('chk-compact').checked);
+    S.u.set_higgs(1, v, lam);
+  } else if (mode === 2) {
+    S.u.set_em(2, 0, 0.25);
+    S.u.set_electroweak_couplings(readFinite('s-hg', 0.3, 0.05, 1), readFinite('s-hgp', 0.18, 0, 0.6));
+    S.u.set_higgs(2, v, lam);
+  } else {
+    S.u.set_em(2, 0, 0.25);
+    S.u.set_adjoint_higgs(readFinite('s-hg', 0.5, 0.05, 1), v, lam);
+  }
+  S.u.add_higgs_noise(0.01, (Math.random() * 2 ** 31) >>> 0);
+  $('color-mode').value = '6';
+  S.u.set_render_mode(6);
+  higgsUI(mode);
+  resetHistory();
+}
+
+export function higgsDefaults(mode) {
+  if (mode === 1) { sliderSet('s-hv', 1); sliderSet('s-hl', 0.00125); sliderSet('s-hq', 0.1); }
+  if (mode === 2) { sliderSet('s-hv', 1); sliderSet('s-hl', 0.0056); sliderSet('s-hg', 0.3); sliderSet('s-hgp', 0.18); }
+  if (mode === 3) { sliderSet('s-hv', 1); sliderSet('s-hl', 0.05); sliderSet('s-hg', 0.5); }
+}
+
+// ---------------------------------------------------------------- domain walls & Yukawa (§2.13)
+export function applyYukawa() {
+  if (!S.u) return;
+  const mode = readInt('mass-mode', 0, 0, 2);
+  S.u.set_yukawa(mode, readFinite('s-yy', 0.3, 0.05, 0.8), readFinite('s-yv', 1, 0.2, 2), readFinite('s-ymh', 0.3, 0.05, 1));
+  markDirty();
+}
+
+// ---------------------------------------------------------------- gravity (§2.6)
+export function gravGamma() {
+  return readFinite('s-gamma-g', 1e-6, 0, 5e-6);
+}
+
+export function applyGravity() {
+  if (!S.u) return;
+  const mode = readInt('grav-mode', 0, 0, 2);
+  S.u.set_gravity(mode, gravGamma());
+  if (mode !== 1 && $('chk-exp').checked) $('chk-exp').checked = false;
+  markDirty();
+}
+
+export function gravityDefaults() {
+  $('s-cg').max = (1 / Math.sqrt(S.dim)).toFixed(3);
+  $('grav-mode').value = '0';
+  $('chk-exp').checked = false;
+  $('s-gamma-g').value = '1e-6';
+  $('o-gamma-g').textContent = '1.0e-6';
+  sliderSet('s-cg', 0.5);
+}
+
+export function setGravUI(mode, gamma) {
+  $('grav-mode').value = String(mode);
+  $('s-gamma-g').value = String(gamma);
+  $('o-gamma-g').textContent = Number(gamma).toExponential(1);
+}
+
+
+/** Single source of truth for panel visibility per scenario (§4.5, M-4). */
+export function syncControlsFromUniverse() {
+  if (!S.u) return;
+  S.W = S.u.width();
+  S.H = S.u.height();
+  S.D = S.u.depth();
+  S.dim = S.u.dim();
+  S.nc = S.u.channels();
+  S.scenario = S.u.scenario();
+  if ($('scenario')) $('scenario').value = String(S.scenario);
+  const gridSel = $('grid');
+  if (gridSel) {
+    const existingCustom = gridSel.querySelector('option[data-custom-grid="1"]');
+    const hasOpt = Array.from(gridSel.options).some((o) => o.dataset.customGrid !== '1' && o.value === S.grid);
+    if (hasOpt) {
+      if (existingCustom) existingCustom.remove();
+      gridSel.value = S.grid;
+    } else if (S.grid) {
+      const opt = existingCustom || document.createElement('option');
+      opt.dataset.customGrid = '1';
+      opt.value = S.grid;
+      opt.textContent = S.dim === 3 ? `${S.W}×${S.H}×${S.D} (exp)` : `${S.W}×${S.H} (exp)`;
+      if (!existingCustom) gridSel.append(opt);
+      gridSel.value = S.grid;
+    }
+  }
+  const grp = String(S.u.gauge_group());
+  if ($('gauge-group')) $('gauge-group').value = grp;
+  if ($('dirac-colour')) $('dirac-colour').value = grp;
+  const hm = S.scenario === 6 ? 0 : S.u.higgs_mode();
+  if ($('higgs-mode')) $('higgs-mode').value = String(hm);
+  higgsUI(hm);
+  scenarioPanels(S.scenario);
+  applyGroupUI();
+}
+
+export function scenarioPanels(sc) {
+  if (sc !== 10) {
+    clearAnalogTimer();
+    S.an = null;
+  }
+  const d3 = S.dim === 3;
+  $('p-vortex').hidden = sc !== 1;
+  $('p-dirac').hidden = !(sc === 2 || sc === 3);
+  $('p-dirac3d').hidden = !(sc === 2 && d3);
+  $('p-weyl').hidden = sc !== 3;
+  $('row-kz').hidden = !(sc === 3 && !d3);
+  $('p-nord').hidden = !(sc === 2 && !d3);
+  $('p-light').hidden = sc !== 4;
+  $('p-kaplan').hidden = sc !== 5;
+  $('p-sm').hidden = sc !== 6;
+  $('p-flavour').hidden = !(sc === 2 && !d3);
+  $('p-twd').hidden = sc !== 7;
+  $('p-sky').hidden = sc !== 8;
+  $('p-flq').hidden = sc !== 9;
+  $('p-analog').hidden = sc !== 10;
+  $('p-em').hidden = !(sc === 0 || sc === 2 || sc === 3);
+  $('p-grav').hidden = sc !== 0 && sc !== 1;
+  $('p-higgs').hidden = sc !== 0;
+  $('p-walls').hidden = !(sc === 2 && !d3);
+  $('dirac-colour-tools').hidden = sc !== 2;
+  $('row-group').hidden = sc !== 0;
+  $('s-m').disabled = sc >= 3;
+  $('s-g').disabled = sc >= 2;
+  $('s-emax').disabled = sc >= 2;
+  $('s-alpha').disabled = sc >= 2;
+  S.flavourOn = false;
+  S.autoSpec = null;
+  S.autoCollect = 0;
+  S.lightTraj = [];
+  S.nordHist = [];
+  S.stringOn = false;
+  S.bandPop = undefined;
+  S.skyB = undefined;
+  weylWarning();
+}
+
+export function weylWarning() {
+  const el = $('weyl-warn');
+  if (!el) return;
+  const fixed = readInt('weyl-var', 0, 0, 2) === 0;
+  const msg = (fixed ? '<b>Orden fijo:</b> es anisótropo y supera c fuera de los ejes (velocidad de grupo hasta 1,22; exacta en los ejes). ' : '')
+    + 'La quiralidad neta es 0 en cada cuasi-energía: el compañero de cada nodo está en la misma cuasi-energía (Nielsen–Ninomiya, también en las redes de Floquet). La caminata no tiene un fermión de Weyl sin compañero; el de Higashikawa et al. vive en media zona, que no es local. La anomalía es cuántica.';
+  setSafeRichText(el, msg);
+}
+
+
+export function imprintNeutral(x, y, q) {
+  S.u.imprint_vortex(x, y, q);
+  S.u.imprint_vortex((x + S.W / 2) % S.W, (y + S.H / 2) % S.H, -q);
+  markDirty();
+}
+
+export function collision(phase) {
+  if (!S.u || S.crashed || isBusy()) return;
+  S.u.clear();
+  resetHistory();
+  const cx = S.W / 2;
+  const cy = S.H / 2;
+  const cz = Math.floor(S.D / 2);
+  const amount = S.dim === 3 ? 3000 : 300;
+  const sep = S.dim === 3 ? 12 : 15;
+  S.u.inject_wavepacket(cx - sep, cy, cz, 6, amount, 0.15, 0, 0, 0);
+  S.u.inject_wavepacket(cx + sep, cy, cz, 6, amount, -0.15, 0, 0, phase);
+  markDirty();
+}
+

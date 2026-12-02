@@ -27,7 +27,6 @@
 //!    campos escalares cuánticos sobre el diagrama de fases de Surya (CQG 2012).
 
 use crate::dmrg::{run_dmrg, SparseMpo};
-use crate::linalg::jacobi_symmetric;
 use crate::rng::SplitMix64;
 use crate::util::{fibonacci_sphere, mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
@@ -67,8 +66,8 @@ impl LadderSector {
     }
 
     /// Aplica H real sobre `v` en O(dim · n_rungs) con condiciones periódicas (sin construir la matriz densa).
-    #[allow(clippy::too_many_arguments)]
-    fn matvec_real(&self, v: &[f64], out: &mut [f64], v_a: f64, v_b: f64, delta: f64, g_xy: f64, g_z: f64) {
+    fn matvec_real(&self, v: &[f64], out: &mut [f64], c: LadderCouplings) {
+        let LadderCouplings { v_a, v_b, delta, g_xy, g_z } = c;
         out.fill(0.0);
         let nr = self.n_rungs;
         let ha = 0.5 * v_a;
@@ -115,8 +114,8 @@ impl LadderSector {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn matvec_complex(&self, v: &[C], out: &mut [C], v_a: f64, v_b: f64, delta: f64, g_xy: f64, g_z: f64) {
+    fn matvec_complex(&self, v: &[C], out: &mut [C], c: LadderCouplings) {
+        let LadderCouplings { v_a, v_b, delta, g_xy, g_z } = c;
         for z in out.iter_mut() {
             *z = cx(0.0, 0.0);
         }
@@ -163,104 +162,34 @@ impl LadderSector {
     }
 }
 
-/// Diagonalización simétrica de matrices tridiagonales pequeñas (m × m) mediante `linalg::jacobi_symmetric`.
-/// Devuelve `(autovalores ascendentes, autovectores como columnas)`.
-fn diag_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let m = alphas.len();
-    if m == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut tmat = vec![0.0; m * m];
-    for i in 0..m {
-        tmat[i * m + i] = alphas[i];
-        if i + 1 < m && i < betas.len() {
-            tmat[i * m + i + 1] = betas[i];
-            tmat[(i + 1) * m + i] = betas[i];
-        }
-    }
-    jacobi_symmetric(&tmat, m)
+/// Acoplamientos de la escalera periódica de dos especies (piernas A/B + interacción por peldaño).
+#[derive(Clone, Copy)]
+struct LadderCouplings {
+    v_a: f64,
+    v_b: f64,
+    delta: f64,
+    g_xy: f64,
+    g_z: f64,
 }
 
-/// Estado fundamental exacto por Lanczos (precisión < 10⁻¹³) en un sector U(1) de la escalera.
-fn exact_sector_ground(sec: &LadderSector, v_a: f64, v_b: f64, delta: f64, g_xy: f64, g_z: f64) -> (f64, Vec<f64>) {
+/// Estado fundamental exacto por Lanczos (DGKS 2-pasadas + reinicio ortogonal) en un sector U(1) de la escalera.
+fn exact_sector_ground(sec: &LadderSector, c: LadderCouplings) -> (f64, Vec<f64>) {
     let dim = sec.states.len();
     if dim == 0 {
         return (0.0, Vec::new());
     }
     let kmax = if dim <= 1500 { 95usize.min(dim) } else { 65usize.min(dim) };
     let mut rng = SplitMix64::new(0x1701_5E00 ^ dim as u64);
-    let mut v0: Vec<f64> = (0..dim).map(|_| rng.next_f64() - 0.5).collect();
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
-    for x in v0.iter_mut() {
-        *x /= n0;
-    }
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
-    vs.push(v0);
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![0.0; dim];
-
-    for j in 0..kmax {
-        sec.matvec_real(&vs[j], &mut w, v_a, v_b, delta, g_xy, g_z);
-        let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x * y).sum();
-        alphas.push(a);
-        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
-            *wi -= a * vi;
-        }
-        if j > 0 {
-            let bp = betas[j - 1];
-            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
-                *wi -= bp * vi;
-            }
-        }
-        for vk in &vs {
-            let d: f64 = vk.iter().zip(&w).map(|(x, y)| x * y).sum();
-            for (wi, &vki) in w.iter_mut().zip(vk) {
-                *wi -= d * vki;
-            }
-        }
-        let b = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if b < 1e-13 || j + 1 == kmax {
-            break;
-        }
-        betas.push(b);
-        let inv = 1.0 / b;
-        vs.push(w.iter().map(|x| x * inv).collect());
-    }
-
-    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
-    if evals.is_empty() || vecs.is_empty() {
-        return (0.0, vec![0.0; dim]);
-    }
-    let e0 = evals[0];
-    let mut psi = vec![0.0; dim];
-    for (&yk, vk) in vecs[0].iter().zip(&vs) {
-        for (pi, &vi) in psi.iter_mut().zip(vk) {
-            *pi += yk * vi;
-        }
-    }
-    let nrm = psi.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in psi.iter_mut() {
-        *x /= nrm;
-    }
-    (e0, psi)
+    let v0: Vec<f64> = (0..dim).map(|_| rng.next_f64() - 0.5).collect();
+    crate::linalg::lanczos_real_ground(dim, &v0, kmax, |x, y| {
+        sec.matvec_real(x, y, c);
+    })
 }
 
 /// Velocidad colectiva infrarroja exacta v_α^IR = ω_dom(q) / (2 sin(q/2)) obtenida del
 /// factor de estructura dinámico exacto S_{αα}(q = 2π/N_r, ω) por Lanczos complejo hermítico
 /// sobre la escalera periódica (N_r = 8, L = 16 sitios, cero truncación).
-#[allow(clippy::too_many_arguments)]
-fn exact_ir_structure_velocity(
-    sec0: &LadderSector,
-    e0: f64,
-    gs0: &[f64],
-    leg: usize,
-    v_a: f64,
-    v_b: f64,
-    delta: f64,
-    g_xy: f64,
-    g_z: f64,
-) -> f64 {
+fn exact_ir_structure_velocity(sec0: &LadderSector, e0: f64, gs0: &[f64], leg: usize, c: LadderCouplings) -> f64 {
     let nr = sec0.n_rungs;
     let dim = sec0.states.len();
     if nr == 0 || dim == 0 {
@@ -295,44 +224,11 @@ fn exact_ir_structure_velocity(
     }
 
     let kmax = 45usize.min(dim);
-    let mut vs: Vec<Vec<C>> = Vec::with_capacity(kmax);
-    vs.push(v0);
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![cx(0.0, 0.0); dim];
+    let (alphas, betas, _) = crate::linalg::lanczos_complex_tridiag(&v0, kmax, |x, y| {
+        sec0.matvec_complex(x, y, c);
+    });
 
-    for j in 0..kmax {
-        sec0.matvec_complex(&vs[j], &mut w, v_a, v_b, delta, g_xy, g_z);
-        let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x.re * y.re + x.im * y.im).sum();
-        alphas.push(a);
-        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
-            *wi -= vi * a;
-        }
-        if j > 0 {
-            let bp = betas[j - 1];
-            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
-                *wi -= vi * bp;
-            }
-        }
-        for vk in &vs {
-            let mut d = cx(0.0, 0.0);
-            for (&vki, &wi) in vk.iter().zip(&w) {
-                d += vki.conj() * wi;
-            }
-            for (wi, &vki) in w.iter_mut().zip(vk) {
-                *wi -= vki * d;
-            }
-        }
-        let b = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-        if b < 1e-12 || j + 1 == kmax {
-            break;
-        }
-        betas.push(b);
-        let inv = 1.0 / b;
-        vs.push(w.iter().map(|&z| z * inv).collect());
-    }
-
-    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
+    let (evals, vecs) = crate::linalg::diag_sym_tridiag(&alphas, &betas);
     let m = evals.len().min(vecs.len());
     // Recopilamos polos físicos (ω_n = E_n − E_0 > 10⁻⁴, peso p_n = |y_{0,n}|²)
     let mut poles: Vec<(f64, f64)> = (0..m)
@@ -369,17 +265,7 @@ fn exact_ir_structure_velocity(
 /// Transferencia EXACTA de carga de sabor ΔN_B(t) = ⟨N_B(t)⟩ − N_r/2 tras inyectar σ⁺ en la
 /// especie A sobre el estado fundamental no degenerado (N_r par = 6, escalera periódica).
 /// Cuando g_xy = 0 (Control y Canal 1A), [H, N_B] = 0 ⇒ ΔN_B(t) = 0 con precisión de máquina (< 10⁻¹⁴)!
-#[allow(clippy::too_many_arguments)]
-fn exact_flavor_transfer(
-    sec0: &LadderSector,
-    gs0: &[f64],
-    sec1: &LadderSector,
-    v_a: f64,
-    v_b: f64,
-    delta: f64,
-    g_xy: f64,
-    g_z: f64,
-) -> f64 {
+fn exact_flavor_transfer(sec0: &LadderSector, gs0: &[f64], sec1: &LadderSector, c: LadderCouplings) -> f64 {
     let dim1 = sec1.states.len();
     let mut psi = vec![cx(0.0, 0.0); dim1];
     let mut nrm2 = 0.0;
@@ -412,7 +298,7 @@ fn exact_flavor_transfer(
     let mut max_tr = 0.0f64;
 
     let rhs = |y: &[C], dy: &mut [C]| {
-        sec1.matvec_complex(y, dy, v_a, v_b, delta, g_xy, g_z);
+        sec1.matvec_complex(y, dy, c);
         for z in dy.iter_mut() {
             *z = cx(z.im, -z.re);
         }
@@ -478,19 +364,20 @@ pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) ->
         let mut v_a_ir = 0.0;
         let mut v_b_ir = 0.0;
         let mut tr_ab = 0.0;
+        let c = LadderCouplings { v_a, v_b, delta, g_xy, g_z };
         for &nr in &nrs_ex {
             let sec0 = LadderSector::new(nr, nr);
             let sec1 = LadderSector::new(nr, nr + 1);
-            let (e0, gs0) = exact_sector_ground(&sec0, v_a, v_b, delta, g_xy, g_z);
-            let (e1, _) = exact_sector_ground(&sec1, v_a, v_b, delta, g_xy, g_z);
+            let (e0, gs0) = exact_sector_ground(&sec0, c);
+            let (e1, _) = exact_sector_ground(&sec1, c);
             inv_n.push(1.0 / nr as f64);
             gaps.push((e1 - e0).max(0.0));
             if nr == 6 {
-                tr_ab = exact_flavor_transfer(&sec0, &gs0, &sec1, v_a, v_b, delta, g_xy, g_z);
+                tr_ab = exact_flavor_transfer(&sec0, &gs0, &sec1, c);
             }
             if nr == 8 {
-                v_a_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 0, v_a, v_b, delta, g_xy, g_z);
-                v_b_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 1, v_a, v_b, delta, g_xy, g_z);
+                v_a_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 0, c);
+                v_b_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 1, c);
             }
         }
         let (gap_inf_raw, _) = crate::util::fit_linear(&inv_n, &gaps);
@@ -798,142 +685,6 @@ fn johnston_retarded_2d_into(prec: &[bool], n: usize, m: f64, gr: &mut [f64]) {
     }
 }
 
-/// Búferes reutilizables para `eval_2order_bd_and_matter`, evitando millones de asignaciones en MC.
-struct Causal2OrderScratch {
-    gr: Vec<f64>,
-    mat: Vec<f64>,
-}
-
-impl Causal2OrderScratch {
-    fn new(n: usize) -> Self {
-        let nn = n.saturating_mul(n);
-        Causal2OrderScratch {
-            gr: vec![0.0; nn],
-            mat: vec![0.0; nn],
-        }
-    }
-}
-
-/// Acción espectral cuántica a 1 lazo de Sorkin–Johnston sobre un 2-orden causal `perm`:
-///   S_mat[C] = ½ ln det(I + Δ^T Δ),   Δ = G_R − G_R^T (conmutador de Pauli–Jordan)
-/// calculada exactamente vía factorización de Cholesky L·L^T = I + Δ^T Δ ⇒ S_mat = Σ ln L_{ii}.
-/// Usa máscaras de bits `u64` y búferes `scratch` reutilizables (cero asignaciones por llamada).
-fn eval_2order_bd_and_matter(
-    perm: &[usize],
-    m: f64,
-    need_matter: bool,
-    scratch: &mut Causal2OrderScratch,
-) -> (f64, f64, usize) {
-    let n = perm.len();
-    if n == 0 || n > 64 || !m.is_finite() {
-        return (0.0, 0.0, 0);
-    }
-    let mut fut = [0u64; 64];
-    let mut past = [0u64; 64];
-    let mut n_rel = 0usize;
-    for i in 0..n {
-        let pi = perm[i];
-        let mut fi = 0u64;
-        for j in (i + 1)..n {
-            if pi < perm[j] {
-                fi |= 1u64 << j;
-                past[j] |= 1u64 << i;
-                n_rel += 1;
-            }
-        }
-        fut[i] = fi;
-    }
-    // 1. Acción de Benincasa–Dowker S_BD = N − 2 N₁ + 4 N₂ − 2 N₃
-    let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-    for &fi in &fut[..n] {
-        let mut mask = fi;
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            match (fi & past[j]).count_ones() {
-                0 => n1 += 1,
-                1 => n2 += 1,
-                2 => n3 += 1,
-                _ => {}
-            }
-        }
-    }
-    let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
-    if !need_matter {
-        return (s_bd, 0.0, n_rel);
-    }
-
-    // 2. Propagador retardado de Johnston G_R usando máscaras (fut[i] & past[j]) en búfer scratch
-    let nn = n * n;
-    if scratch.gr.len() < nn {
-        scratch.gr.resize(nn, 0.0);
-    }
-    if scratch.mat.len() < nn {
-        scratch.mat.resize(nn, 0.0);
-    }
-    let gr = &mut scratch.gr[..nn];
-    gr.fill(0.0);
-    let c_mass = 0.5 * m * m;
-    for j in 1..n {
-        let pj = past[j];
-        for i in (0..j).rev() {
-            if ((pj >> i) & 1) == 0 {
-                continue;
-            }
-            let mut val = 0.5;
-            let mut mask = fut[i] & pj;
-            while mask != 0 {
-                let k = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                val -= c_mass * gr[k * n + j];
-            }
-            gr[i * n + j] = val;
-        }
-    }
-
-    // Δ_{ij} = G_R[i, j] − G_R[j, i]; (Δ^T Δ)_{ij} = Σ_k Δ_{ki} Δ_{kj} sobre k ∈ rel[i] ∩ rel[j]
-    let mut rel = [0u64; 64];
-    for (r, (&p, &f)) in rel[..n].iter_mut().zip(past[..n].iter().zip(&fut[..n])) {
-        *r = p | f;
-    }
-    let mat = &mut scratch.mat[..nn];
-    mat.fill(0.0);
-    for i in 0..n {
-        mat[i * n + i] = 1.0;
-        let ri = rel[i];
-        for j in 0..=i {
-            let mut sum = 0.0;
-            let mut mask = ri & rel[j];
-            while mask != 0 {
-                let k = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let d_ki = if k < i { gr[k * n + i] } else { -gr[i * n + k] };
-                let d_kj = if k < j { gr[k * n + j] } else { -gr[j * n + k] };
-                sum += d_ki * d_kj;
-            }
-            mat[i * n + j] += sum;
-        }
-    }
-    // Factorización de Cholesky in-place (triángulo inferior)
-    let mut log_det_half = 0.0;
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = mat[i * n + j];
-            for k in 0..j {
-                sum -= mat[i * n + k] * mat[j * n + k];
-            }
-            if i == j {
-                let diag = sum.max(1e-30).sqrt();
-                mat[i * n + i] = diag;
-                log_det_half += diag.ln();
-            } else {
-                mat[i * n + j] = sum / mat[j * n + j];
-            }
-        }
-    }
-    (s_bd, log_det_half, n_rel)
-}
-
 /// Estudio 3 (Pregunta Abierta #3):
 /// Parte A: propagador retardado exacto de Johnston (PRL 2009) en espolvoreados 2D de Minkowski
 ///   (N = 140, m = 0,8, 12 realizaciones) frente a ½ J₀(m τ), midiendo la varianza no local σ_G(τ).
@@ -1025,7 +776,7 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
         let mut s_vals = Vec::with_capacity(seeds);
         let mut d_vals = Vec::with_capacity(seeds);
         let mut m_vals = Vec::with_capacity(seeds);
-        let mut scratch = Causal2OrderScratch::new(n);
+        let mut scratch = crate::via_b_causal_pt::OrderEvalScratch::new(n, nf > 0.0);
         let mut perm: Vec<usize> = vec![0; n];
         for sd in 0..seeds {
             let mut rng = SplitMix64::new(0x1703_CA05u64 ^ ((nf_idx * 100 + b_idx * 10 + sd) as u64 * 2654435761));
@@ -1037,7 +788,8 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                 perm.swap(i, j);
             }
             let need_mat = nf > 0.0;
-            let (mut s_cur, mut m_cur, mut rel_cur) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat, &mut scratch);
+            let cur = crate::via_b_causal_pt::eval_2order_bd_and_sj(&perm, m_scalar, need_mat, &mut scratch);
+            let (mut s_cur, mut m_cur, mut rel_cur) = (cur.s_bd, cur.s_mat, cur.n_rel);
             let mut s_acc = 0.0;
             let mut m_acc = 0.0;
             let mut r_acc = 0.0;
@@ -1050,7 +802,8 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                         b += 1;
                     }
                     perm.swap(a, b);
-                    let (s_new, m_new, rel_new) = eval_2order_bd_and_matter(&perm, m_scalar, need_mat, &mut scratch);
+                    let nxt = crate::via_b_causal_pt::eval_2order_bd_and_sj(&perm, m_scalar, need_mat, &mut scratch);
+                    let (s_new, m_new, rel_new) = (nxt.s_bd, nxt.s_mat, nxt.n_rel);
                     // Peso exp(+β S_BD − N_f S_mat)
                     let dw = beta * (s_new - s_cur) - nf * (m_new - m_cur);
                     if dw >= 0.0 || rng.next_f64() < dw.exp() {
@@ -1141,29 +894,26 @@ impl QuantumSpacetimeUniverse {
     /// Fase 17 (Estudio 1 — Pregunta abierta #1): diagrama de fases no perturbativo de restauración
     /// de Lorentz en dos especies cuánticas acopladas (Lanczos exacto periódico N_r = 4,6,8 +
     /// factor de estructura dinámico infrarrojo S_{αα}(q, ω) + transferencia RK4 + DMRG N_r = 8,16).
-    /// Devuelve puntero a [4, v_harm_pred, ...4 × [gap_inf, S8, S16, vA_IR, vB_IR, mismatch, max_dNB, dS]].
-    pub fn study1_two_species_lorentz_phases(&mut self, chi_dmrg: u32, chi_rt: u32) -> *const f64 {
-        self.oq.out = run_study1_two_species_lorentz_phases(
+    /// Devuelve `[4, v_harm_pred, ...4 × [gap_inf, S8, S16, vA_IR, vB_IR, mismatch, max_dNB, dS]]`.
+    pub fn study1_two_species_lorentz_phases(&mut self, chi_dmrg: u32, chi_rt: u32) -> Vec<f64> {
+        run_study1_two_species_lorentz_phases(
             (chi_dmrg as usize).clamp(14, 36),
             (chi_rt as usize).clamp(10, 24),
-        );
-        self.oq.out.as_ptr()
+        )
     }
 
     /// Fase 17 (Estudio 2 — Pregunta abierta #2): clasificación exhaustiva de 8 familias de QCA 3+1D
     /// bajo la triple restricción (CPT-par + sin dobladores + isotropía O(k²)), incluyendo el nuevo
     /// QCA palindrómico isotrópico SC+FCC Wilson–Dirac (r = 2/√3) con orden n = 4 exacto.
-    /// Devuelve puntero a [8, ...8 × [cpt_asym, doubler_gap, a2_spread, a2_mean, a4_max, pass_all3]].
-    pub fn study2_3d_qca_triple_classification(&mut self, grid_n: u32) -> *const f64 {
-        self.oq.out = run_study2_3d_qca_triple_classification(grid_n as usize);
-        self.oq.out.as_ptr()
+    /// Devuelve `[8, ...8 × [cpt_asym, doubler_gap, a2_spread, a2_mean, a4_max, pass_all3]]`.
+    pub fn study2_3d_qca_triple_classification(&mut self, grid_n: u32) -> Vec<f64> {
+        run_study2_3d_qca_triple_classification(grid_n as usize)
     }
 
     /// Fase 17 (Estudio 3 — Pregunta abierta #3): propagador retardado exacto de Johnston (PRL 2009)
     /// y Monte Carlo dinámico de conjuntos causales 2D acoplados a N_f = 0, 1, 2 campos escalares
     /// cuánticos (acción espectral de Sorkin–Johnston con barras de error de semillas independientes).
-    pub fn study3_causal_set_matter_backreaction(&mut self, n_mc: u32, sweeps: u32, n_seeds: u32) -> *const f64 {
-        self.oq.out = run_study3_causal_set_matter_backreaction(n_mc as usize, sweeps as usize, n_seeds as usize);
-        self.oq.out.as_ptr()
+    pub fn study3_causal_set_matter_backreaction(&mut self, n_mc: u32, sweeps: u32, n_seeds: u32) -> Vec<f64> {
+        run_study3_causal_set_matter_backreaction(n_mc as usize, sweeps as usize, n_seeds as usize)
     }
 }

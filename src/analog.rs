@@ -165,18 +165,31 @@ pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 
     m
 }
 
+/// Parámetros de la rejilla de Floquet–Bogoliubov sobre un fondo uniforme.
+#[derive(Clone, Copy)]
+pub(crate) struct ParametricGridCfg {
+    pub m: f64,
+    pub g: f64,
+    pub rho: f64,
+    pub emax: f64,
+    pub dim: u32,
+    pub nq: usize,
+    pub k0: f64,
+    pub offset: f64,
+}
+
 /// Máximo de ln|λ| por paso del Floquet–Bogoliubov del fondo uniforme (§2.7), con el q donde se
 /// alcanza. Rejilla q_j = 2π(j + ½)/nq por eje (evita el bloque de Goldstone en q = 0) y las
 /// simetrías exactas del bloque: q → −q (pareja conjugada), reflexiones transversales al flujo y,
 /// sin flujo, las permutaciones de ejes.
 pub(crate) fn parametric_rate_impl(m: f64, g: f64, rho: f64, emax: f64, dim: u32, nq: usize, k0: f64) -> (f64, [f64; 3]) {
-    parametric_rate_grid(m, g, rho, emax, dim, nq, k0, 0.5)
+    parametric_rate_grid(ParametricGridCfg { m, g, rho, emax, dim, nq, k0, offset: 0.5 })
 }
 
 /// Lo mismo con la rejilla q_j = 2π(j + offset)/nq (offset = 0: los q de una tira de nq celdas,
 /// sin el bloque de Goldstone j = 0).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn parametric_rate_grid(m: f64, g: f64, rho: f64, emax: f64, dim: u32, nq: usize, k0: f64, offset: f64) -> (f64, [f64; 3]) {
+pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
+    let ParametricGridCfg { m, g, rho, emax, dim, nq, k0, offset } = cfg;
     if !m.is_finite() || !g.is_finite() || !rho.is_finite() || !emax.is_finite() || !k0.is_finite() || !offset.is_finite() || rho <= 0.0 || emax <= 0.0 {
         return (0.0, [0.0; 3]);
     }
@@ -1078,8 +1091,12 @@ impl QuantumSpacetimeUniverse {
         let (cs, cp) = (s.sound(s.g_sub), s.sound(s.g_super));
         let (xb, xw) = s.horizons(1.0);
         // los q de la propia tira (2πj/W): una resonancia más estrecha que 2π/W no tiene modo en ella
-        let pr_sub = parametric_rate_grid(s.mass, s.g_sub, s.rho, s.emax, 1, s.w, s.k0, 0.0).0;
-        let pr_sup = parametric_rate_grid(s.mass, s.g_super, s.rho, s.emax, 1, s.w, s.k0, 0.0).0;
+        let pr_sub = parametric_rate_grid(ParametricGridCfg {
+            m: s.mass, g: s.g_sub, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
+        }).0;
+        let pr_sup = parametric_rate_grid(ParametricGridCfg {
+            m: s.mass, g: s.g_super, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
+        }).0;
         vec![
             s.w as f64,
             s.vg,
@@ -1135,6 +1152,11 @@ impl QuantumSpacetimeUniverse {
             self.an.map_n = job.rows.len();
         }
         f
+    }
+
+    /// Libera el trabajo parcial de Hawking en curso al cancelar el cálculo desde la interfaz.
+    pub fn hawking_cancel(&mut self) {
+        self.an.job = None;
     }
 
     /// Lado del mapa (filas calculadas).
@@ -1249,6 +1271,7 @@ impl QuantumSpacetimeUniverse {
         self.clear_barriers();
         self.an = Analog::new();
         self.an.setup = setup;
+        self.sync_engine();
         self.clear();
         self.e_max = 1.0;
         self.alpha = 0.0;
@@ -1387,53 +1410,39 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
-/// Determinante 4 × 4 mediante eliminación gaussiana con pivoteo parcial (evita cancelación de cofactores).
-fn det4(m: &[f64; 16]) -> f64 {
-    let mut u = *m;
-    let mut det = 1.0f64;
-    for k in 0..4 {
-        let mut piv = k;
-        let mut best = u[k * 4 + k].abs();
-        for r in (k + 1)..4 {
-            let v = u[r * 4 + k].abs();
-            if v > best {
-                best = v;
-                piv = r;
-            }
-        }
-        if !best.is_finite() || best < 1e-300 {
-            return 0.0;
-        }
-        if piv != k {
-            for c in k..4 {
-                u.swap(k * 4 + c, piv * 4 + c);
-            }
-            det = -det;
-        }
-        let diag = u[k * 4 + k];
-        det *= diag;
-        for r in (k + 1)..4 {
-            let f = u[r * 4 + k] / diag;
-            for c in (k + 1)..4 {
-                u[r * 4 + c] -= f * u[k * 4 + c];
-            }
+/// Autovalores y autovectores ortonormales (columnas de `q`) de una matriz real simétrica 4 × 4 (Jacobi).
+fn sym4_eigen(mut a: [f64; 16]) -> ([f64; 4], [f64; 16]) {
+    let mut v = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let m = 0.5 * (a[i * 4 + j] + a[j * 4 + i]);
+            a[i * 4 + j] = m;
+            a[j * 4 + i] = m;
         }
     }
-    det
-}
-
-/// Autovalores de una matriz simétrica 4 × 4 mediante Jacobi.
-fn sym4_eigvals(mut a: [f64; 16]) -> [f64; 4] {
-    for _ in 0..30 {
+    let scale = a.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    let tol = 1e-15 * scale.max(1e-300);
+    for _ in 0..40 {
+        let mut max_off = 0.0f64;
         for p in 0..4 {
             for q in (p + 1)..4 {
                 let apq = a[p * 4 + q];
-                if apq.abs() < 1e-15 {
+                max_off = max_off.max(apq.abs());
+                if apq.abs() <= tol {
                     continue;
                 }
                 let tau = (a[q * 4 + q] - a[p * 4 + p]) / (2.0 * apq);
-                let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
-                let c = 1.0 / (1.0 + t * t).sqrt();
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + tau.hypot(1.0))
+                } else {
+                    -1.0 / (-tau + tau.hypot(1.0))
+                };
+                let c = 1.0 / t.hypot(1.0);
                 let s = t * c;
                 a[p * 4 + p] -= t * apq;
                 a[q * 4 + q] += t * apq;
@@ -1448,44 +1457,77 @@ fn sym4_eigvals(mut a: [f64; 16]) -> [f64; 4] {
                         a[r * 4 + q] = s * arp + c * arq;
                         a[q * 4 + r] = a[r * 4 + q];
                     }
+                    let vrp = v[r * 4 + p];
+                    let vrq = v[r * 4 + q];
+                    v[r * 4 + p] = c * vrp - s * vrq;
+                    v[r * 4 + q] = s * vrp + c * vrq;
                 }
             }
         }
+        if max_off <= tol {
+            break;
+        }
     }
-    let mut vals = [a[0], a[5], a[10], a[15]];
-    vals.sort_by(f64::total_cmp);
-    vals
+    let vals = [a[0], a[5], a[10], a[15]];
+    (vals, v)
+}
+
+/// Menor autovalor simpléctico ν_− de una matriz de covarianza 4 × 4 (vía K = √S Ω √S,
+/// cuya norma de Frobenius es suma de cuadrados sin cancelación catastrófica O(e^{4r}) → O(1)).
+fn symp4_min_eigval(s: [f64; 16]) -> (f64, [f64; 4]) {
+    let (raw_ev, q) = sym4_eigen(s);
+    let mut ev = raw_ev;
+    ev.sort_by(f64::total_cmp);
+    if !raw_ev.iter().all(|v| v.is_finite()) || ev[0] < -1e-9 * ev[3].abs().max(1.0) {
+        return (f64::NAN, ev);
+    }
+    let lam = [raw_ev[0].max(0.0), raw_ev[1].max(0.0), raw_ev[2].max(0.0), raw_ev[3].max(0.0)];
+    let p_prod = (lam[0] * lam[1]).sqrt() * (lam[2] * lam[3]).sqrt();
+    // Δ = ν_+² + ν_-² = Σ_{i<j} λ_i λ_j (Qᵀ Ω Q)_{ij}², con Ω_{01}=1, Ω_{10}=-1, Ω_{23}=1, Ω_{32}=-1
+    let mut delta = 0.0f64;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let qoq = (q[i] * q[4 + j] - q[4 + i] * q[j]) + (q[8 + i] * q[12 + j] - q[12 + i] * q[8 + j]);
+            delta += lam[i] * lam[j] * qoq * qoq;
+        }
+    }
+    if !(delta.is_finite() && p_prod.is_finite()) {
+        return (f64::NAN, ev);
+    }
+    let s_plus = (delta + 2.0 * p_prod).max(0.0).sqrt();
+    let s_minus = (delta - 2.0 * p_prod).max(0.0).sqrt();
+    let nu_plus = 0.5 * (s_plus + s_minus);
+    let nu_minus = if nu_plus > 1e-300 { p_prod / nu_plus } else { 0.0 };
+    (nu_minus, ev)
 }
 
 /// Invariantes gaussianos exactos de una matriz de covarianza 4 × 4 (orden q₁, p₁, q₂, p₂; vacío = ½ I₄):
 /// (pureza γ, compresión efectiva r_eff, autovalor simpléctico menor ν_−, transpuesta parcial ν̃_−, negatividad logarítmica E_N).
 fn gaussian_invariants(sig: &[f64; 16]) -> (f64, f64, f64, f64, f64) {
-    let det_a = sig[0] * sig[5] - sig[1] * sig[4];
-    let det_b = sig[10] * sig[15] - sig[11] * sig[14];
-    let det_c = sig[2] * sig[7] - sig[3] * sig[6];
-    let ev = sym4_eigvals(*sig);
-    let i4_ev = ev[0].max(0.0) * ev[1].max(0.0) * ev[2].max(0.0) * ev[3].max(0.0);
-    let i4 = i4_ev.max(det4(sig)).max(1e-30);
-    let purity = (1.0 / (4.0 * i4.sqrt())).min(1.0);
-    let delta = det_a + det_b + 2.0 * det_c;
-    let disc = (delta * delta - 4.0 * i4).max(0.0).sqrt();
-    // Forma racionalizada 2·I₄ / (Δ + √(Δ² − 4I₄)) para evitar cancelación catastrófica
-    let nu_m2 = if delta > 0.0 {
-        (2.0 * i4 / (delta + disc).max(1e-300)).max(0.0)
-    } else {
-        (0.5 * (delta - disc)).max(0.0)
-    };
-    let nu_minus = nu_m2.sqrt();
-    let t_delta = det_a + det_b - 2.0 * det_c;
-    let t_disc = (t_delta * t_delta - 4.0 * i4).max(0.0).sqrt();
-    let nut_m2 = if t_delta > 0.0 {
-        (2.0 * i4 / (t_delta + t_disc).max(1e-300)).max(0.0)
-    } else {
-        (0.5 * (t_delta - t_disc)).max(0.0)
-    };
-    let nu_tilde = nut_m2.sqrt();
+    if !sig.iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let (nu_minus, ev) = symp4_min_eigval(*sig);
+    if !nu_minus.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let i4_sqrt = (ev[0].max(0.0) * ev[1].max(0.0)).sqrt() * (ev[2].max(0.0) * ev[3].max(0.0)).sqrt();
+    if !i4_sqrt.is_finite() || i4_sqrt <= 0.0 {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let purity = (1.0 / (4.0 * i4_sqrt)).min(1.0);
+    // Transpuesta parcial Λ Σ Λ con Λ = diag(1, 1, 1, −1)
+    let mut st = *sig;
+    for k in 0..3 {
+        st[k * 4 + 3] = -st[k * 4 + 3];
+        st[3 * 4 + k] = -st[3 * 4 + k];
+    }
+    let (nu_tilde, _) = symp4_min_eigval(st);
+    if !nu_tilde.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let log_neg = if nu_tilde > 0.0 && nu_tilde < 0.5 { -(2.0 * nu_tilde).log2() } else { 0.0 };
-    let r_eff = 0.25 * (ev[3].max(1e-15) / ev[0].max(1e-15)).ln().max(0.0);
+    let r_eff = 0.25 * (ev[3].max(1e-300) / ev[0].max(1e-300)).ln().max(0.0);
     (purity, r_eff, nu_minus, nu_tilde, log_neg)
 }
 
@@ -1543,6 +1585,14 @@ fn gaussian_rk4_step(sig: &mut [f64; 16], a: &[f64; 16], d: &[f64; 16], dt: f64,
         let k4 = gaussian_lyapunov_rhs(&t4, a, d);
         for i in 0..16 {
             sig[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+        // Re-simetrizar Σ en cada subpaso para impedir deriva asimétrica numérica
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let m = 0.5 * (sig[i * 4 + j] + sig[j * 4 + i]);
+                sig[i * 4 + j] = m;
+                sig[j * 4 + i] = m;
+            }
         }
     }
 }

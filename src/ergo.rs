@@ -464,10 +464,12 @@ impl QuantumSpacetimeUniverse {
             if r >= rad {
                 self.wall[i] = 1;
                 wrote_wall = true;
-                for k in 0..stride {
-                    self.buffer_read[i * stride + k] = 0.0;
+                if self.has_matter_read() {
+                    for k in 0..stride {
+                        self.buffer_read[i * stride + k] = 0.0;
+                    }
                 }
-            } else {
+            } else if self.has_matter_read() {
                 let p = table_at(h, &tab, r / xi) as f32;
                 for k in 0..stride {
                     self.buffer_read[i * stride + k] *= p;
@@ -513,6 +515,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Semilla multipolar: ψ ← ψ·(1 + amplitude·cos(lθ)·e^{−r²/(2ξ)²}) alrededor del centro del disco.
     pub fn seed_disk_multipole(&mut self, l: u32, amplitude: f32) {
+        if !self.has_matter_read() {
+            return;
+        }
         let amp = clamp_finite(amplitude as f64, -10.0, 10.0, 0.0);
         let (cx, cy, _) = self.an.disk.unwrap_or((self.w as f64 / 2.0 - 0.5, self.h as f64 / 2.0 - 0.5, f64::INFINITY));
         let xi = self.analog_xi();
@@ -532,7 +537,11 @@ impl QuantumSpacetimeUniverse {
     /// §2.28: [r_e/ξ, Im ω/(ρ̄f′)] con ρ̄ = 0,5: perfil por Newton radial y Crank–Nicolson como
     /// iteración de potencia (paso 0,25/(ρ̄f′)).
     pub fn vortex_radial_bdg(&mut self, charge: u32, rd_over_xi: f32, l: u32) -> *const f64 {
-        let rd = clamp_finite(rd_over_xi as f64, 2.0, 40.0, 10.0);
+        #[cfg(target_arch = "wasm32")]
+        let max_rd = 28.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_rd = 40.0;
+        let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
         let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), self.e_max as f64);
         self.an.out = vec![re, rate];
         self.an.out.as_ptr()
@@ -549,6 +558,9 @@ impl QuantumSpacetimeUniverse {
             if self.dim != 3 {
                 self.set_message("Los anillos de vórtice necesitan una malla 3D.");
             }
+            return;
+        }
+        if !self.has_matter_read() {
             return;
         }
         let xi = self.analog_xi();

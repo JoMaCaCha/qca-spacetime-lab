@@ -25,6 +25,20 @@ impl SplitMix64 {
         SplitMix64 { state, spare: None }
     }
 
+    /// Captura el estado completo del generador, incluyendo el valor de reserva de Box–Muller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub fn snapshot(&self) -> (u64, Option<f64>) {
+        (self.state, self.spare)
+    }
+
+    /// Restaura exactamente el generador (estado y reserva Box–Muller) desde `snapshot()`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub fn from_snapshot(state: u64, spare: Option<f64>) -> Self {
+        SplitMix64 { state, spare: spare.filter(|v| v.is_finite()) }
+    }
+
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -54,5 +68,25 @@ impl SplitMix64 {
         let th = 2.0 * std::f64::consts::PI * u2;
         self.spare = Some(r * th.sin());
         r * th.cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_box_muller_spare() {
+        let mut a = SplitMix64::new(42);
+        let _first = a.gauss(); // populates `spare`
+        let (st, sp) = a.snapshot();
+        assert!(sp.is_some());
+        let mut b = SplitMix64::from_snapshot(st, sp);
+        for _ in 0..8 {
+            assert_eq!(a.gauss().to_bits(), b.gauss().to_bits());
+        }
+        // Non-finite spare is sanitized to None
+        let mut c = SplitMix64::from_snapshot(st, Some(f64::NAN));
+        assert!(c.gauss().is_finite());
     }
 }

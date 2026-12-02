@@ -17,9 +17,7 @@ use qca_spacetime_lab::via_c_schwinger2f::{
     run_via_c_chi_convergence, run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz,
     run_via_c_tdvp_and_bkt_diagram,
 };
-use qca_spacetime_lab::QuantumSpacetimeUniverse;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use qca_spacetime_lab::{par_map_indexed, QuantumSpacetimeUniverse};
 use std::time::Instant;
 
 const VALID_TASKS: &[&str] = &[
@@ -66,6 +64,7 @@ fn print_usage() {
     println!("  --help, -h   Muestra esta ayuda.");
     println!("  --resume     Reanuda checkpoints previos en tareas FSS (all, phase19, via-b-fss).");
     println!("               Por defecto las corridas son frescas y deterministas (resume=false).");
+    println!("Nota: la tarea 'all' ejecuta phase15..phase20; 'pub-checks' y 'reverse-physics' se invocan explícitamente.");
     println!("Tareas disponibles:");
     println!("  {}", VALID_TASKS.join(" | "));
 }
@@ -79,47 +78,6 @@ fn save_research_or_fail(rel_path: &str, content: &str, had_io_err: &mut bool) {
 
 fn get_univ(slot: &mut Option<QuantumSpacetimeUniverse>) -> &mut QuantumSpacetimeUniverse {
     slot.get_or_insert_with(|| QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0))
-}
-
-/// Ejecuta `f` sobre todos los elementos de `items` usando como máximo `available_parallelism()` hilos
-/// del sistema operativo, preservando el orden original de salida sin `.unwrap()`.
-fn run_bounded_parallel<T, R, F>(items: &[T], f: F) -> Vec<R>
-where
-    T: Sync,
-    R: Send,
-    F: Fn(usize, &T) -> R + Sync,
-{
-    let n = items.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let n_threads = std::thread::available_parallelism()
-        .map_or(4, |p| p.get())
-        .min(n)
-        .max(1);
-    let next = AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|sc| {
-        for _ in 0..n_threads {
-            let f_ref = &f;
-            let next_ref = &next;
-            let res_ref = &results;
-            sc.spawn(move || loop {
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= items.len() {
-                    break;
-                }
-                let val = f_ref(idx, &items[idx]);
-                if let Ok(mut guard) = res_ref[idx].lock() {
-                    *guard = Some(val);
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .filter_map(|m| m.into_inner().ok().flatten())
-        .collect()
 }
 
 fn main() {
@@ -201,8 +159,7 @@ fn main() {
             "  Confinamiento (L=12, m=0,6, J=0,5): E0={:.4}, V(2)={:.4}, V(4)={:.4}, V(6)={:.4}, S_vN(0)={:.4}, S_vN(4)={:.4}, E_centro(4)={:.4}",
             conf[0], conf[1], conf[2], conf[3], conf[4], conf[5], conf[6]
         );
-        let _ = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
-        let sb = u.open_quantum_out_slice();
+        let sb = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
         println!(
             "  Rotura cuántica de cuerda (L=12, d=6, m=0,15, J=0,9): E_c {:.3} → mín {:.3} → fin {:.3}; S_vN máx={:.4} ({:.2} s)",
             sb[0], sb[1], sb[2], sb[3], t0.elapsed().as_secs_f64()
@@ -230,14 +187,12 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 3. Espacio-tiempo discreto covariante (Conjuntos Causales + Grafo Dinámico) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.causal_set_lorentz_test(200, 0.8, 24, 7);
-        let cs = u.open_quantum_out_slice();
+        let cs = u.causal_set_lorentz_test(200, 0.8, 24, 7);
         println!(
             "  Conjunto causal (N=200, boost η=0,8): d_MM={:.4} (exacto 2), Δenlaces={:.0}, grado_medio={:.2}, □_BD reposo={:.3} / boost={:.3} (exacto 2,0), distorsión cúbica={:.2}×",
             cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]
         );
-        let _ = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
-        let dg = u.open_quantum_out_slice();
+        let dg = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
         println!(
             "  Grafo dinámico: x_plano={:.2}, x_curvo={:.2}, retraso_Shapiro={:.2} celdas, c_centro={:.3} vs c_plano={:.3}, err_norma={:.2e} ({:.2} s)",
             dg[0], dg[1], dg[2], dg[4], dg[3], dg[5], t0.elapsed().as_secs_f64()
@@ -277,14 +232,12 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 7. [Fase 16] DMRG variacional (Bethe + CFT c=1) y flujo RG de Lorentz (Chadha–Nielsen) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.dmrg_xxz_cft_scaling(32, 4);
-        let r = u.open_quantum_out_slice();
+        let r = u.dmrg_xxz_cft_scaling(32, 4);
         println!(
             "  DMRG XXZ Δ=1/2 (L=16..48): e_∞={:.6} (Bethe {:.6}, err={:.2e}), c_CFT={:.4} (exacto 1,0)",
             r[0], r[1], r[2], r[3]
         );
-        let _ = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
-        let rg = u.open_quantum_out_slice();
+        let rg = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
         println!(
             "  Dos especies DMRG + RG: ΔE_lig={:.4}, ⟨S^z_A S^z_B⟩={:.4}→{:.4}; QED M_P→m_e ratio={:.4} (falla); fuerte γ_*=0,90 δc_IR={:.2e} (γ_min={:.3}) ({:.2} s)",
             rg[0], rg[1], rg[2], rg[5], rg[7], rg[8], t0.elapsed().as_secs_f64()
@@ -295,8 +248,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 8. [Fase 16] Monte Carlo dinámico de conjuntos causales 2D (acción Benincasa–Dowker, Surya 2012) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.causal_set_bd_mc(32, 1800, 16);
-        let r = u.open_quantum_out_slice();
+        let r = u.causal_set_bd_mc(32, 1800, 16);
         println!(
             "  β=0 (variedad 2D): S/N={:.3}, d_MM={:.3}, R={:.3} | β=2,0 (fase ordenada): S/N={:.3}, R={:.3} | β=-0,25 (bipartito): S/N={:.2}, N1/N={:.2} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[5], r[6], r[7], t0.elapsed().as_secs_f64()
@@ -307,8 +259,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 9. [Fase 16] Yang–Mills cuántico SU(2) 3+1D euclídeo (Creutz 1980, baño térmico) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.lattice_su2_4d_mc(6, 30, 50, 16);
-        let r = u.open_quantum_out_slice();
+        let r = u.lattice_su2_4d_mc(6, 30, 50, 16);
         println!(
             "  Malla 6⁴: β=1,0 ⟨P⟩={:.4} (fuerte {:.4}); β=3,0 ⟨P⟩={:.4} (débil {:.4}); confinamiento χ(2,2) β=1,5: {:.3}, β=2,0: {:.3} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[4], r[5], t0.elapsed().as_secs_f64()
@@ -333,8 +284,7 @@ fn main() {
             "  Anisotropía A₂: SC={:.4}, BCC={:.4}, FCC={:.4}, SC+FCC isotrópica={:.2e} (O(k⁴)={:.4}); asim CPT BCC fija={:.3e}",
             m[1], m[2], m[3], m[4], m[10], m[5]
         );
-        let _ = u.real_catalog_lv_likelihood(1500);
-        let r = u.open_quantum_out_slice();
+        let r = u.real_catalog_lv_likelihood(1500);
         println!(
             "  Perfil χ² catálogos (1500 orient.): 95%CL < {:.3e}·ℓ_P, 5σ < {:.3e}·ℓ_P; KM3NeT conservador(110 PeV) < {:.3e}·ℓ_P ({:.2} s)",
             r[0], r[1], r[3], t0.elapsed().as_secs_f64()
@@ -345,8 +295,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 12. [Fase 16] Fermiones quirales en frontera finita (Kaplan–Sen 2024 / Golterman–Shamir 2025) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.chiral_4comp_kaplan_sen_test(14, 0.45);
-        let r = u.open_quantum_out_slice();
+        let r = u.chiral_4comp_kaplan_sen_test(14, 0.45);
         println!(
             "  Losa L=14: ω_borde={:.5} (sin k_x={:.5}), ⟨γ⁵⟩_L={:.4}, ⟨γ⁵⟩_R={:.4} (suma={:.2e}), hueco doblador={:.3}, QCA4(r=1)={:.2} ({:.2} s)",
             r[0], r[1], r[2], r[3], r[4], r[7], r[9], t0.elapsed().as_secs_f64()
@@ -357,8 +306,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 13. [Fase 17 — Estudio 1] Restauración de Lorentz vs hueco de masa en dos especies acopladas (Lanczos exacto + S(q,ω) + DMRG) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.study1_two_species_lorentz_phases(24, 16);
-        let out = u.open_quantum_out_slice();
+        let out = u.study1_two_species_lorentz_phases(24, 16);
         let names = ["Control (g=0)", "1A Dens-Dens (g_z=0.6)", "1B Heisenberg (g=1.4)", "1C Mezcla (g_xy=0.75)"];
         println!("  Media armónica analítica 1C: v_harm = {:.4}", out[1]);
         for (i, name) in names.iter().enumerate() {
@@ -375,8 +323,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 14. [Fase 17 — Estudio 2] Clasificación triple de 8 familias QCA 3+1D + QCA isotrópico n = 4 ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.study2_3d_qca_triple_classification(22);
-        let out = u.open_quantum_out_slice();
+        let out = u.study2_3d_qca_triple_classification(22);
         let names = [
             "0: SC-Weyl-Fijo (2c)",
             "1: SC-Weyl-Pal (2c)",
@@ -401,8 +348,7 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 15. [Fase 17 — Estudio 3] Conjuntos causales dinámicos + materia cuántica (Johnston + Sorkin–Johnston) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.study3_causal_set_matter_backreaction(20, 600, 6);
-        let out = u.open_quantum_out_slice();
+        let out = u.study3_causal_set_matter_backreaction(20, 600, 6);
         println!(
             "  Propagador Johnston vs ½J₀(mτ): err_rms={:.4}; σ_G(cono)={:.4}, σ_G(bulk)={:.4}",
             out[0], out[1], out[2]
@@ -497,7 +443,7 @@ fn main() {
                 tasks.push((n, m, sw));
             }
         }
-        let runs = run_bounded_parallel(&tasks, |idx, &(n, m, sw)| {
+        let runs = par_map_indexed(&tasks, |idx, &(n, m, sw)| {
             run_parallel_tempering_2d(n, &VIA_B_BETAS, sw, m, 0x18B0_9001 ^ (idx as u64 * 104729))
         });
         let mut csv = String::from("N,matter_mode,swap_acc,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
@@ -779,7 +725,7 @@ fn main() {
             (28, 1, 4000),
             (36, 1, 3500),
         ];
-        let wl_runs = run_bounded_parallel(&wl_tasks, |i, &(n, nf, st)| {
+        let wl_runs = par_map_indexed(&wl_tasks, |i, &(n, nf, st)| {
             run_via_b_wang_landau_2d(n, nf, 0.80, st, 0x20B0_7777 ^ (i as u64 * 104729))
         });
         let mut csv_wl = String::from("N,Nf,m_scalar,beta_c_wl,chi_peak_wl,binder_min_wl,latent_heat,barrier_df,dmm_b0,visited_frac\n");
@@ -882,7 +828,7 @@ fn main() {
                 wl_jobs.push((gi, n, nf, st, seed));
             }
         }
-        let wl_all = run_bounded_parallel(&wl_jobs, |_, &(gi, n, nf, st, sd)| {
+        let wl_all = par_map_indexed(&wl_jobs, |_, &(gi, n, nf, st, sd)| {
             (gi, run_via_b_wang_landau_2d(n, nf, 0.80, st, sd))
         });
         let mut csv_ms = String::from("N,Nf,n_seeds,beta_c_mean,beta_c_sem,chi_mean,chi_sem,ds_mean,ds_sem,df_mean,df_sem,dmm0_mean,dmm0_sem,vis_mean\n");
@@ -925,7 +871,7 @@ fn main() {
                 nf_jobs.push((n, nf, sw));
             }
         }
-        let nf_rows = run_bounded_parallel(&nf_jobs, |i, &(n, nf, sw)| {
+        let nf_rows = par_map_indexed(&nf_jobs, |i, &(n, nf, sw)| {
             run_via_b_large_nf_point(n, nf, 0.80, sw, 0x20B6_1111 ^ (i as u64 * 7919))
         });
         let mut csv_nf = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
@@ -943,43 +889,68 @@ fn main() {
         let t0 = Instant::now();
         println!("=== [Fase 14 — Reverse Physics] Carcassi, Aidala et al. (2026) ===");
         let u = get_univ(&mut univ_slot);
-        let _ = u.reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
-        let he = u.open_quantum_out_slice().to_vec();
-        println!(
-            "  1) Límite clásico de alta entropía (arXiv:2411.00972, gato α=1,6, γ_th=0,5, n_th=2,0):"
-        );
-        println!(
-            "     Vacío |S_Wig−S_vN| = {:.4} (exacto 1−ln2 = 0,3069); gato t=0→4: S_vN = {:.2e}→{:.4}, N_W = {:.4}→{:.2e}, |S_Wig−S_vN| = {:.4}, ΔqΔp = {:.3}, tr_err = {:.2e}",
-            he[0], he[3], he[4], he[1], he[2], he[5], he[6], he[7]
-        );
+        let he = u.reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
+        if he.len() < 8 {
+            eprintln!("ERROR: salida incompleta de reverse_physics_high_entropy_limit (len={})", he.len());
+            had_io_err = true;
+        } else {
+            println!(
+                "  1) Límite clásico de alta entropía (arXiv:2411.00972, gato α=1,6, γ_th=0,5, n_th=2,0):"
+            );
+            println!(
+                "     Vacío |S_Wig−S_vN| = {:.4} (exacto 1−ln2 = 0,3069); gato t=0→4: S_vN = {:.2e}→{:.4}, N_W = {:.4}→{:.2e}, |S_Wig−S_vN| = {:.4}, ΔqΔp = {:.3}, tr_err = {:.2e}",
+                he[0], he[3], he[4], he[1], he[2], he[5], he[6], he[7]
+            );
+        }
         let cmp = u.gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
-        println!(
-            "     Matiz 2 modos (Micheli et al., PRD 2026): igual pureza γ_A={:.6} = γ_B={:.6}, pero E_NA={:.4} (entrelazado) vs E_NB={:.4} (separable)",
-            cmp[0], cmp[4], cmp[3], cmp[7]
-        );
+        if cmp.len() < 8 {
+            eprintln!("ERROR: salida incompleta de gaussian_same_purity_comparison (len={})", cmp.len());
+            had_io_err = true;
+        } else {
+            println!(
+                "     Matiz 2 modos (Micheli et al., PRD 2026): igual pureza γ_A={:.6} = γ_B={:.6}, pero E_NA={:.4} (entrelazado) vs E_NB={:.4} (separable)",
+                cmp[0], cmp[4], cmp[3], cmp[7]
+            );
+        }
         let ht = u.reverse_physics_hilbert_topology();
-        let na = ht[0] as usize;
-        let nb = ht[1] as usize;
-        let a0 = &ht[3..10];
-        let af = &ht[3 + 7 * (na - 1)..3 + 7 * na];
-        let b0 = &ht[3 + 7 * na..3 + 7 * (na + 1)];
-        let bf = &ht[3 + 7 * (na + nb - 1)..3 + 7 * (na + nb)];
-        println!(
-            "  2a) Patología L² (ε=0,005 fija, n={:.0}→{:.0}): d_L2={:.4}→{:.4} (F={:.4}), Δ⟨H⟩={:.3}→{:.3}, W1_q={:.4}→{:.4}, d_H1={:.3}→{:.3}",
-            a0[0], af[0], a0[2], af[2], af[3], a0[4], af[4], a0[5], af[5], a0[6], af[6]
-        );
-        println!(
-            "  2b) Patología L² (ε_n=0,2/√n, n={:.0}→{:.0}): d_L2={:.4}→{:.4} (F={:.4}), Δ⟨H⟩={:.3}→{:.3}, W1_q={:.4}→{:.4}, d_H1={:.3}→{:.3} (err_quad={:.2e})",
-            b0[0], bf[0], b0[2], bf[2], bf[3], b0[4], bf[4], b0[5], bf[5], b0[6], bf[6], ht[2]
-        );
-        let _ = u.reverse_physics_lindblad_measurement(2.5, 12.0);
-        let lm = u.open_quantum_out_slice();
-        println!(
-            "  3) Medida no selectiva (Lüders degenerada) como Lindblad: dist_Lüders = {:.2e}, err_coh_deg = {:.2e}, err_Born = {:.2e}, S_vN = {:.2e}→{:.6} (H_Born={:.6}), mono_viol = {:.2e}, S_unit = {:.2e} ({:.2} s)",
-            lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], lm[6], lm[8], t0.elapsed().as_secs_f64()
-        );
+        let (na, nb) = if ht.len() >= 3 && ht[0].is_finite() && ht[1].is_finite() && ht[0] >= 1.0 && ht[1] >= 1.0 {
+            (ht[0] as usize, ht[1] as usize)
+        } else {
+            (0, 0)
+        };
+        let need_ht = na.checked_add(nb).and_then(|s| s.checked_mul(7)).and_then(|k| k.checked_add(3));
+        if na == 0 || nb == 0 || need_ht.is_none_or(|need| ht.len() < need) {
+            eprintln!("ERROR: salida incompleta de reverse_physics_hilbert_topology (len={}, na={}, nb={})", ht.len(), na, nb);
+            had_io_err = true;
+        } else {
+            let a0 = &ht[3..10];
+            let af = &ht[3 + 7 * (na - 1)..3 + 7 * na];
+            let b0 = &ht[3 + 7 * na..3 + 7 * (na + 1)];
+            let bf = &ht[3 + 7 * (na + nb - 1)..3 + 7 * (na + nb)];
+            println!(
+                "  2a) Patología L² (ε=0,005 fija, n={:.0}→{:.0}): d_L2={:.4}→{:.4} (F={:.4}), Δ⟨H⟩={:.3}→{:.3}, W1_q={:.4}→{:.4}, d_H1={:.3}→{:.3}",
+                a0[0], af[0], a0[2], af[2], af[3], a0[4], af[4], a0[5], af[5], a0[6], af[6]
+            );
+            println!(
+                "  2b) Patología L² (ε_n=0,2/√n, n={:.0}→{:.0}): d_L2={:.4}→{:.4} (F={:.4}), Δ⟨H⟩={:.3}→{:.3}, W1_q={:.4}→{:.4}, d_H1={:.3}→{:.3} (err_quad={:.2e})",
+                b0[0], bf[0], b0[2], bf[2], bf[3], b0[4], bf[4], b0[5], bf[5], b0[6], bf[6], ht[2]
+            );
+        }
+        let lm = u.reverse_physics_lindblad_measurement(2.5, 12.0);
+        if lm.len() < 9 {
+            eprintln!("ERROR: salida incompleta de reverse_physics_lindblad_measurement (len={})", lm.len());
+            had_io_err = true;
+        } else {
+            println!(
+                "  3) Medida no selectiva (Lüders degenerada) como Lindblad: dist_Lüders = {:.2e}, err_coh_deg = {:.2e}, err_Born = {:.2e}, S_vN = {:.2e}→{:.6} (H_Born={:.6}), mono_viol = {:.2e}, S_unit = {:.2e} ({:.2} s)",
+                lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], lm[6], lm[8], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
+    if qca_spacetime_lab::via_b_causal_pt::pt_checkpoint_io_error_count() > 0 {
+        had_io_err = true;
+    }
     if had_io_err {
         std::process::exit(1);
     }

@@ -102,6 +102,7 @@ impl QuantumSpacetimeUniverse {
             self.sw = crate::spinor::SpinorWalk::new();
             self.nc = 2;
         }
+        self.sync_engine();
         self.clear();
     }
 
@@ -218,7 +219,21 @@ impl QuantumSpacetimeUniverse {
                 let sn = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
                 let cs = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
                 let alpha = sn.atan2(cs);
-                let m = if sn > 1e-14 { [cr[0] / sn, cr[1] / sn, cr[2] / sn] } else { [0.0, 0.0, 1.0] };
+                let m = if sn > 1e-14 {
+                    [cr[0] / sn, cr[1] / sn, cr[2] / sn]
+                } else if cs < 0.0 {
+                    // Vectores antiparalelos (α = π): elegir cualquier eje unitario perpendicular a n0
+                    let ref_v = if n0[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                    let px = [
+                        n0[1] * ref_v[2] - n0[2] * ref_v[1],
+                        n0[2] * ref_v[0] - n0[0] * ref_v[2],
+                        n0[0] * ref_v[1] - n0[1] * ref_v[0],
+                    ];
+                    let pn = (px[0] * px[0] + px[1] * px[1] + px[2] * px[2]).sqrt().max(1e-30);
+                    [px[0] / pn, px[1] / pn, px[2] / pn]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
                 let (s2, c2) = (0.5 * alpha).sin_cos();
                 let mut u = crate::sun::Mat::zero(2);
                 u.set(0, 0, cx(c2, -s2 * m[2]));

@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; frame-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>QCA Spacetime Lab</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./styles/main.css">
@@ -26,7 +26,7 @@
             investigación (Vías A–C)</button>
         </div>
       </div>
-      <span class="seg" id="lang-seg" title="Language / Idioma">
+      <span class="seg" id="lang-seg" role="group" aria-label="Idioma / Language" title="Language / Idioma">
         <button type="button" data-lang="en" aria-pressed="false">EN</button>
         <button type="button" data-lang="es" aria-pressed="true">ES</button>
       </span>
@@ -42,7 +42,7 @@
     <section id="stage">
       <div id="canvas-wrap">
         <canvas id="view" width="256" height="256" role="img" aria-label="Simulación de campo cuántico en red"></canvas>
-        <canvas id="overlay" role="img" aria-label="Capa de marcadores y trayectorias sobre la simulación"></canvas>
+        <canvas id="overlay" aria-hidden="true"></canvas>
       </div>
       <div id="fatal-banner" class="fatal-banner" role="alert" hidden></div>
       <div id="warnings" role="status" aria-live="polite"></div>
@@ -55,6 +55,10 @@
     </section>
 
     <aside>
+      <div id="aside-busy-bar" class="row row-nowrap" role="status" aria-live="polite" hidden>
+        <span class="hint flex-1" data-i18n="aside_busy_label">Cálculo en curso…</span>
+        <button type="button" id="btn-aside-cancel" class="danger" data-i18n="btn_cancel">Detener</button>
+      </div>
       <details open>
         <summary data-i18n="sum_sim">Simulación</summary>
         <div class="body">
@@ -167,8 +171,8 @@
         <summary>Dirac 3D (§2.16) y cuerda de Higgs (§2.18)</summary>
         <div class="body">
           <div class="row">
-            <label>Orden de los subpasos</label>
-            <span class="seg" id="order-seg">
+            <span class="row-label" id="lbl-order">Orden de los subpasos</span>
+            <span class="seg" id="order-seg" role="group" aria-labelledby="lbl-order">
               <button type="button" data-order="0" class="on" aria-pressed="true">Alternado</button>
               <button type="button" data-order="1" aria-pressed="false">Fijo (x, y, z)</button>
             </span>
@@ -321,7 +325,7 @@
             <label><input type="checkbox" id="kap-fixed" checked> orden fijo</label>
           </div>
           <div class="row">
-            <label>k físico</label>
+            <span class="row-label" id="lbl-kap-k">k físico</span>
             <input id="kap-k1" type="number" value="0.1" step="0.02" class="w-58" aria-label="Momento físico kx">
             <input id="kap-k2" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico ky">
             <input id="kap-k3" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico kz">
@@ -390,7 +394,7 @@
           <div class="row">
             <button type="button" id="btn-anw">Cuantización de Adkins, Nappi y Witten</button>
           </div>
-          <div class="hint" id="anw-out"></div>
+          <div class="hint" id="anw-out" role="status" aria-live="polite"></div>
           <div class="hint">El campo de piones U(x) ∈ SU(2) del modelo de Skyrme (1962): los bariones son solitones
             topológicos y su número es la carga B. Cada paso es una iteración de L-BFGS de la energía (media de
             diferencias hacia delante y hacia atrás); con la derivada centrada, los dameros no cuestan energía y el
@@ -418,7 +422,7 @@
           <div class="row">
             <button type="button" id="btn-chidx">Índice en un flujo (3 cuantos)</button>
           </div>
-          <div class="hint" id="chidx-out"></div>
+          <div class="hint" id="chidx-out" role="status" aria-live="polite"></div>
           <div class="hint">Cuatro pasos de transferencia completa por los enlaces +x, +y, −x y −y devuelven cada
             partícula del interior a su sitio; en un borde falta un enlace y la partícula avanza en un solo sentido
             (Rudner, Lindner, Berg y Levin, 2013). En la alfombra, cada agujero es una frontera con su propio canal
@@ -489,7 +493,7 @@
             </select>
             <button type="button" id="btn-an-unruh" class="primary">Calcular</button>
           </div>
-          <div class="hint" id="an-out"></div>
+          <div class="hint" id="an-out" role="status" aria-live="polite"></div>
           <canvas id="an-canvas" class="plot an-s4" role="img"
             aria-label="Gráfica de ocupaciones de Unruh frente a Fermi–Dirac"></canvas>
           <div class="hint" id="an-help"></div>
@@ -522,8 +526,8 @@
             <label><input type="checkbox" id="pl-right"> R (Z)</label>
           </div>
           <div class="row" id="pl-walk-row">
-            <label>Caminata</label>
-            <span class="seg" id="pl-walk">
+            <span class="row-label" id="lbl-pl-walk">Caminata</span>
+            <span class="seg" id="pl-walk" role="group" aria-labelledby="lbl-pl-walk">
               <button type="button" data-w="0" aria-pressed="false">Convencional</button>
               <button type="button" data-w="1" class="on" aria-pressed="true">Gupta y Short</button>
             </span>
@@ -575,7 +579,7 @@
           <div class="row">
             <button type="button" id="btn-pl" class="primary">Calcular</button>
             <button type="button" id="btn-pl-stop" class="danger" hidden data-i18n="btn_cancel">Detener</button>
-            <span class="hint" id="pl-status"></span>
+            <span class="hint" id="pl-status" role="status" aria-live="polite"></span>
           </div>
           <canvas id="pl-canvas" class="plot" role="img"
             aria-label="Gráfica de resultados del laboratorio de pares"></canvas>
@@ -759,8 +763,8 @@
         <summary data-i18n="sum_tools">Herramientas y vista</summary>
         <div class="body">
           <div class="row">
-            <label data-i18n="lbl_lclick">Botón izquierdo</label>
-            <span class="seg" id="tool-seg">
+            <span class="row-label" id="lbl-lclick" data-i18n="lbl_lclick">Botón izquierdo</span>
+            <span class="seg" id="tool-seg" role="group" aria-labelledby="lbl-lclick">
               <button type="button" data-tool="inject" class="on" aria-pressed="true"
                 data-i18n="btn_inject">Inyectar</button>
               <button type="button" data-tool="inspect" aria-pressed="false"
@@ -796,8 +800,8 @@
             </select>
           </div>
           <div class="row" id="view3d" hidden>
-            <label data-i18n="lbl_view3d">Vista 3D</label>
-            <span class="seg" id="view-seg">
+            <span class="row-label" id="lbl-view3d" data-i18n="lbl_view3d">Vista 3D</span>
+            <span class="seg" id="view-seg" role="group" aria-labelledby="lbl-view3d">
               <button type="button" data-view="0" class="on" aria-pressed="true">MIP</button>
               <button type="button" data-view="1" aria-pressed="false" data-i18n="btn_slice">Corte</button>
             </span>
@@ -1145,12 +1149,12 @@
       <div class="body">
         <div class="lab-grid">
           <div class="card" id="inspector">
-            <h3 data-i18n="h_insp">Solitón inspeccionado</h3>
+            <h2 data-i18n="h_insp">Solitón inspeccionado</h2>
             <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic sobre
               un solitón.</div>
           </div>
           <div class="card">
-            <h3><span data-i18n="h_pop">Población</span> <span class="hint" id="pop-count"></span></h3>
+            <h2><span data-i18n="h_pop">Población</span> <span class="hint" id="pop-count"></span></h2>
             <div class="tablewrap">
               <table id="pop-table">
                 <thead></thead>
@@ -1164,22 +1168,25 @@
               componentes conexas con E &gt; 8·⟨E⟩ y al menos 5 celdas (umbrales orientativos).</div>
           </div>
         </div>
+        <h2 class="sr-only" data-i18n="h_experiments">Experimentos de verificación</h2>
         <div class="hint" data-i18n="exp_intro">Los experimentos se ejecutan con α = 0 y sin tope, como en §3.3, y dejan
           esos valores en los
           controles. Cada uno muestra la predicción, la medida y el veredicto con la tolerancia de §5.</div>
         <div class="exp-toolbar" id="exp-toolbar">
-          <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
-            data-i18n="flt_all">Todos</button>
-          <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
-            data-i18n="flt_research">Investigación: Vías A, B y C (128–139)</button>
-          <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
-            data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
-          <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
-            data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
-          <button type="button" class="filter-btn" data-filter="qft" aria-pressed="false" data-i18n="flt_qft">QFT, Gauge
-            &amp; Tensor Networks</button>
+          <div class="row" role="group" aria-label="Filtrar experimentos por categoría">
+            <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
+              data-i18n="flt_all">Todos</button>
+            <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
+              data-i18n="flt_research">Investigación: Vías A, B y C (128–139)</button>
+            <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
+              data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
+            <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
+              data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
+            <button type="button" class="filter-btn" data-filter="qft" aria-pressed="false" data-i18n="flt_qft">QFT, Gauge
+              &amp; Tensor Networks</button>
+          </div>
           <button type="button" id="btn-exp-cancel" class="danger" hidden data-i18n="btn_cancel">Detener</button>
-          <span class="hint" id="exp-count"></span>
+          <span class="hint" id="exp-count" role="status" aria-live="polite"></span>
           <input type="search" id="exp-search" placeholder="Buscar por número o tema…"
             aria-label="Buscar experimentos por número o tema">
         </div>

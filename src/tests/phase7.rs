@@ -381,8 +381,8 @@ fn t95_third_law() {
     let dens = |b: &[f64]| -> Vec<f64> { (0..b.len() / st).map(|i| b[i * st..(i + 1) * st].iter().map(|v| v * v).sum()).collect() };
     let r1 = dens(&u.sw.parts[0]);
     let r2 = dens(&u.sw.parts[1]);
-    let c1 = u.sw_mean_curvature(&u.sw.parts[0].clone(), 0);
-    let c2 = u.sw_mean_curvature(&u.sw.parts[1].clone(), 0);
+    let c1 = u.part_mean_curvature(0, 0);
+    let c2 = u.part_mean_curvature(1, 0);
     let mut aux = dirac3d(80, 80, 80, 0.8);
     let unit = |r: &[f64]| -> Vec<f64> {
         let t: f64 = r.iter().sum();

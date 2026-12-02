@@ -20,10 +20,14 @@ pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
 
 /// Tiempo de autocorrelación integrado τ_int = ½ + Σ_{t=1}^W ρ(t) mediante ventana automática
 /// de Madras–Sokal (corta cuando t ≥ 6·τ_int o ρ(t) ≤ 0, hasta `n / 3`).
+/// Usa FFT con relleno de ceros O(n log n) para series largas (`n >= 256`) y suma directa para series cortas.
 pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     let n = xs.len();
     if n < 8 {
         return 0.5;
+    }
+    if xs.iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
     }
     let mu = xs.iter().sum::<f64>() / n as f64;
     let c0: f64 = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n as f64;
@@ -32,19 +36,46 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     }
     let max_lag = n / 3;
     let mut tau = 0.5;
-    for lag in 1..=max_lag {
-        let mut num = 0.0;
-        let cnt = n - lag;
-        for i in 0..cnt {
-            num += (xs[i] - mu) * (xs[i + lag] - mu);
+    if n >= 256 {
+        let n_fft = (2 * n).next_power_of_two();
+        let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n_fft];
+        for (i, &x) in xs.iter().enumerate() {
+            buf[i].re = x - mu;
         }
-        let rho = (num / cnt as f64) / c0;
-        if !rho.is_finite() || rho <= 0.0 {
-            break;
+        let mut planner = rustfft::FftPlanner::<f64>::new();
+        planner.plan_fft_forward(n_fft).process(&mut buf);
+        for v in &mut buf {
+            *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
         }
-        tau += rho;
-        if (lag as f64) >= 6.0 * tau {
-            break;
+        planner.plan_fft_inverse(n_fft).process(&mut buf);
+        let inv_nfft = 1.0 / n_fft as f64;
+        for (lag, bin) in buf.iter().enumerate().take(max_lag + 1).skip(1) {
+            let cnt = n - lag;
+            let num = bin.re * inv_nfft;
+            let rho = (num / cnt as f64) / c0;
+            if !rho.is_finite() || rho <= 0.0 {
+                break;
+            }
+            tau += rho;
+            if (lag as f64) >= 6.0 * tau {
+                break;
+            }
+        }
+    } else {
+        for lag in 1..=max_lag {
+            let mut num = 0.0;
+            let cnt = n - lag;
+            for i in 0..cnt {
+                num += (xs[i] - mu) * (xs[i + lag] - mu);
+            }
+            let rho = (num / cnt as f64) / c0;
+            if !rho.is_finite() || rho <= 0.0 {
+                break;
+            }
+            tau += rho;
+            if (lag as f64) >= 6.0 * tau {
+                break;
+            }
         }
     }
     tau.max(0.5)
@@ -91,6 +122,9 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     if n < 4 {
         return (0.0, 0.0, 0.0);
     }
+    if !beta.is_finite() || !s_total.iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     let mu = s_total.iter().sum::<f64>() / n as f64;
     let mut m2 = 0.0;
     let mut m4 = 0.0;
@@ -104,7 +138,13 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     m4 /= n as f64;
     let chi = m2 / n_elem.max(1) as f64;
     let cv = beta * beta * chi;
-    let binder = if m2 > 1e-24 { 1.0 - m4 / (3.0 * m2 * m2) } else { 0.0 };
+    let binder = if !m2.is_finite() || !m4.is_finite() {
+        f64::NAN
+    } else if m2 > 1e-24 {
+        1.0 - m4 / (3.0 * m2 * m2)
+    } else {
+        0.0
+    };
     (chi, cv, binder)
 }
 
@@ -113,6 +153,9 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let n = xs.len().min(ys.len());
     if n < 2 {
         return (0.0, 0.0, 0.0);
+    }
+    if !xs[..n].iter().all(|v| v.is_finite()) || !ys[..n].iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
     }
     let nf = n as f64;
     let mx = xs[..n].iter().sum::<f64>() / nf;
@@ -126,6 +169,9 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
         sxx += dx * dx;
         sxy += dx * dy;
         syy += dy * dy;
+    }
+    if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
     }
     let b = if sxx > 1e-30 { sxy / sxx } else { 0.0 };
     let a = my - b * mx;
@@ -226,7 +272,12 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
                 let s = seg.to_str().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 research path component")
                 })?;
-                if s.is_empty() || s.ends_with(' ') || s.ends_with('.') || is_windows_reserved_name(s) {
+                if s.is_empty()
+                    || s.ends_with(' ')
+                    || s.ends_with('.')
+                    || s.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+                    || is_windows_reserved_name(s)
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unsafe research filename segment '{s}'"),
@@ -277,22 +328,34 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
             "resolved research directory escapes datos_investigacion/",
         ));
     }
-    reject_if_symlink(&p)?;
     let fname = p
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid research file name"))?;
+    let dst = canon_parent.join(fname);
+    reject_if_symlink(&dst)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     let mut last_err = None;
     for attempt in 0..5 {
-        match std::fs::rename(&tmp, &p) {
-            Ok(()) => return Ok(()),
+        match std::fs::rename(&tmp, &dst) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(&canon_parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
             Err(err) => {
                 last_err = Some(err);
                 if attempt < 4 {
@@ -305,16 +368,48 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
+/// Límite máximo de lectura segura (16 MiB) para checkpoints y artefactos en `datos_investigacion/`.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_RESEARCH_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Lectura segura y acotada en tamaño de un archivo o checkpoint en `datos_investigacion/` (solo nativo),
+/// distinguiendo `NotFound` de errores de permisos, desbordamiento de tamaño o UTF-8 inválido.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let p = safe_research_path(rel_path)?;
+    let canon_base = std::fs::canonicalize("datos_investigacion")?;
+    let canon_p = std::fs::canonicalize(&p)?;
+    if !canon_p.starts_with(&canon_base) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolved research file escapes datos_investigacion/",
+        ));
+    }
+    let file = std::fs::File::open(&canon_p)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_RESEARCH_READ_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("research file exceeds {} bytes limit", MAX_RESEARCH_READ_BYTES),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_RESEARCH_READ_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_RESEARCH_READ_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("research file exceeds {} bytes limit", MAX_RESEARCH_READ_BYTES),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Lectura de archivo o checkpoint en `datos_investigacion/` (solo nativo).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_research_file(rel_path: &str) -> Option<String> {
-    let p = safe_research_path(rel_path).ok()?;
-    let canon_base = std::fs::canonicalize("datos_investigacion").ok()?;
-    let canon_p = std::fs::canonicalize(&p).ok()?;
-    if !canon_p.starts_with(&canon_base) {
-        return None;
-    }
-    std::fs::read_to_string(canon_p).ok()
+    read_research_file_result(rel_path).ok()
 }
 
 #[cfg(test)]

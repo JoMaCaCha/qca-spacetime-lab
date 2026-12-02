@@ -277,9 +277,12 @@ impl Ring {
         let dens = self.density();
         let (lo, hi) = if self.d >= 24 { (self.xp + 10, self.xm - 10) } else { (self.xp, self.xm) };
         let inside = self.e[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
+        let half = 15usize
+            .min(self.d.saturating_sub(1) / 2)
+            .min(n.saturating_sub(self.d).saturating_sub(1) / 2) as i64;
         let near = |c: usize| -> f64 {
             let mut s = 0.0;
-            for dx in -15i64..=15 {
+            for dx in -half..=half {
                 let x = (c as i64 + dx).rem_euclid(n as i64) as usize;
                 s += dens[x] - 1.0;
             }
@@ -588,10 +591,15 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
     let odd = node_odd(node);
     let ndirs = ndirs.clamp(1, 256);
     let dirs = fibonacci_dirs(ndirs);
-    let dq = dq.max(1e-5);
-    let nr = (((qmax - qmin) / dq).round().max(1.0) as usize).min(4096);
+    if !(qmin.is_finite() && qmax.is_finite() && dq.is_finite()) || qmax <= qmin {
+        return 0.0;
+    }
+    let span = qmax - qmin;
+    let dq_in = dq.max(1e-5);
+    let nr = ((span / dq_in).round().max(1.0) as usize).min(4096);
+    let dq_eff = span / nr as f64;
     #[cfg(target_arch = "wasm32")]
-    let max_steps = 20_000u32;
+    let max_steps = (40_000_000usize / ndirs.saturating_mul(nr).max(1)).clamp(2, 20_000) as u32;
     #[cfg(not(target_arch = "wasm32"))]
     let max_steps = 200_000u32;
     let steps = steps.min(max_steps);
@@ -612,7 +620,7 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
     let mut occ: Vec<[C64; 4]> = Vec::with_capacity(2);
     for dir in &dirs {
         for ir in 0..nr {
-            let q = qmin + (ir as f64 + 0.5) * dq;
+            let q = qmin + (ir as f64 + 0.5) * dq_eff;
             let k = [k0[0] + q * dir[0], k0[1] + q * dir[1], k0[2] + q * dir[2]];
             let mut pre = [m4_identity(); 2];
             let mut post = [m4_identity(); 2];
@@ -683,7 +691,7 @@ pub fn node_rate(proc_: Process3, node: u32, qmin: f64, qmax: f64, dq: f64, ndir
                 let inside: f64 = (0..dim).map(|r| pv[r].norm_sqr()).sum();
                 nq += 1.0 - inside;
             }
-            let w = 4.0 * PI / ndirs as f64 * q * q * dq / (2.0 * PI).powi(3);
+            let w = 4.0 * PI / ndirs as f64 * q * q * dq_eff / (2.0 * PI).powi(3);
             total += w * nq;
         }
     }
@@ -823,10 +831,13 @@ impl QuantumSpacetimeUniverse {
         let max_t2 = 40_000u32;
         #[cfg(not(target_arch = "wasm32"))]
         let max_t2 = 200_000u32;
-        let t2 = ((3.0 / qe).round() as u32).min(max_t2);
-        let t1 = ((1.5 / qe).round() as u32).min(t2.saturating_sub(1));
+        if 3.0 / qe > max_t2 as f64 {
+            return f64::NAN;
+        }
+        let t2 = (3.0 / qe).round() as u32;
+        let t1 = (1.5 / qe).round() as u32;
         if t2 <= t1 {
-            return 0.0;
+            return f64::NAN;
         }
         let mut qa = 0.0f64;
         let mut n1 = 0.0;
@@ -1078,10 +1089,13 @@ impl QuantumSpacetimeUniverse {
         let max_t2 = 20_000u32;
         #[cfg(not(target_arch = "wasm32"))]
         let max_t2 = 200_000u32;
-        let t2 = ((3.0 / (ge * lmax)).round() as u32).min(max_t2);
-        let t1 = ((1.5 / (ge * lmax)).round() as u32).min(t2.saturating_sub(1));
+        if 3.0 / (ge * lmax) > max_t2 as f64 {
+            return f64::NAN;
+        }
+        let t2 = (3.0 / (ge * lmax)).round() as u32;
+        let t1 = (1.5 / (ge * lmax)).round() as u32;
         if t2 <= t1 {
-            return 0.0;
+            return f64::NAN;
         }
         let count = |sea: &[[[C64; 3]; 2]], th: f64| -> f64 {
             // en el canal i (autovector e_i, autovalor λ_i) el salto a la derecha lleva e^{−iλ_iθ}, que

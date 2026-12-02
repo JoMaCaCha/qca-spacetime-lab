@@ -119,10 +119,15 @@ impl QuantumSpacetimeUniverse {
         }
         let ph = std::mem::take(&mut self.em.ph);
         if dynamic {
+            let has_walls = self.has_walls;
             for y in 0..h {
                 for x in 0..w {
                     let i = y * w + x;
                     let ip = y * w + if x + 1 == w { 0 } else { x + 1 };
+                    if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                        self.em.j[i] = 0.0;
+                        continue;
+                    }
                     let p = &self.buffer_read;
                     let ju = (p[4 * i] as f64).powi(2) + (p[4 * i + 1] as f64).powi(2);
                     let jd = (p[4 * ip + 2] as f64).powi(2) + (p[4 * ip + 3] as f64).powi(2);
@@ -161,13 +166,29 @@ impl QuantumSpacetimeUniverse {
                     dst[i + 3] = s * (ui - di);
                 }
             }
+            if self.has_walls {
+                for c in 0..n {
+                    if self.wall[c] != 0 {
+                        let o = c * 4;
+                        dst[o] = 0.0;
+                        dst[o + 1] = 0.0;
+                        dst[o + 2] = 0.0;
+                        dst[o + 3] = 0.0;
+                    }
+                }
+            }
         }
         if dynamic {
+            let has_walls = self.has_walls;
             for y in 0..h {
                 let yp = if y + 1 == h { 0 } else { y + 1 };
                 for x in 0..w {
                     let i = y * w + x;
                     let ip = yp * w + x;
+                    if has_walls && (self.wall[i] != 0 || self.wall[ip] != 0) {
+                        self.em.j[n + i] = 0.0;
+                        continue;
+                    }
                     let p = &self.buffer_write;
                     let ja = (p[4 * i] as f64).powi(2) + (p[4 * i + 1] as f64).powi(2);
                     let jb = (p[4 * ip + 2] as f64).powi(2) + (p[4 * ip + 3] as f64).powi(2);

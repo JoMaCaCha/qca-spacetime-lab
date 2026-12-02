@@ -157,6 +157,24 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Libera los búferes pesados de U(1) cuando EM queda desactivado sin Higgs ni SM ni fotón oscuro.
+    pub(crate) fn release_em_buffers(&mut self) {
+        self.em.a = Vec::new();
+        self.em.e = Vec::new();
+        self.em.j = Vec::new();
+        self.em.j_ext = Vec::new();
+        self.em.has_j_ext = false;
+        self.em.rho_ext = Vec::new();
+        self.em.has_ext = false;
+        self.em.ph = Vec::new();
+        self.em.ph_valid = false;
+        self.em.absorb = Vec::new();
+        self.em.has_absorb = false;
+        self.em.energy_density = Vec::new();
+        self.em.markers = Vec::new();
+        self.em.cbuf = Vec::new();
+    }
+
     /// Vecino r ± â (usa la tabla precalculada si existe; si no, envuelve directamente en el toro).
     #[inline(always)]
     pub(crate) fn nb(&self, i: usize, axis: usize, dir: i32) -> usize {
@@ -324,12 +342,10 @@ impl QuantumSpacetimeUniverse {
                             let l = 2 * n + (zm * h + y) * w + x;
                             mul(dst, b + 10, src, ((zm * h + y) * w + x) * stride + 10, ph[2 * l], ph[2 * l + 1]);
                         }
-                        if cap > 0.0 {
-                            let mut e = 0.0f32;
-                            for &v in &dst[b..b + stride] {
-                                e += v * v;
-                            }
-                            if e > cap * (1.0 + crate::walk::CAP_TOLERANCE) {
+                        let cap_hi = cap * (1.0 + crate::walk::CAP_TOLERANCE);
+                        if cap > 0.0 && cap_hi.is_finite() && !(self.has_walls && self.wall[i] != 0) {
+                            let e = crate::walk::pair_sum_sq::<NC>(&dst[b..b + stride]);
+                            if e > cap_hi {
                                 self.cap_stack.push_back(i as u32);
                                 self.cap_flag[i] = 1;
                             }
@@ -620,6 +636,9 @@ impl QuantumSpacetimeUniverse {
         }
         let stride = self.stride();
         let b = i * stride;
+        if b + stride > self.buffer_read.len() {
+            return 0.0;
+        }
         let mut e = 0.0f64;
         for &v in &self.buffer_read[b..b + stride] {
             let vf = v as f64;
@@ -783,12 +802,22 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let mode = mode.min(2);
+        if self.higgs.mode >= 2 && mode != 2 {
+            self.set_message("Con el Higgs doblete o adjunto el campo gauge debe permanecer dinámico (modo 2).");
+            return;
+        }
         if mode != 0 {
             self.ensure_em_buffers();
         }
         let q_old = self.em.q;
         if q.is_finite() {
-            self.em.q = q as f64;
+            if self.higgs.mode == 2 {
+                // Mantener la invariante q = g'/2 del doblete electrodébil.
+                self.higgs.gp = (2.0 * q as f64).clamp(-10.0, 10.0);
+                self.em.q = 0.5 * self.higgs.gp;
+            } else {
+                self.em.q = q as f64;
+            }
         }
         // Cambiar q en modo dinámico cambia la ley de Gauss: se corrige E con el campo de Gauss
         // de Δq·(ρ − ⟨ρ⟩) (U(1)) o se toma la nueva referencia (SU(N)), sin tocar B ni la radiación.
@@ -819,6 +848,9 @@ impl QuantumSpacetimeUniverse {
         }
         if mode == 0 {
             self.em.uniform_e = [0.0; 3];
+            if self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active {
+                self.release_em_buffers();
+            }
         }
         if self.em.dp_active {
             self.enforce_dark_photon_cfl();
@@ -1040,7 +1072,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Energía del campo: ½Σ E(t−½)·E(t+½) + κ Σ B²/2 (o la compacta (1 − cos qB)/q²): la energía
-    /// del leapfrog, con E(t+½) = E(t−½) + κ·F/s.
+    /// del leapfrog, con E(t+½) = E(t−½) + κ·F/s. Sin asignaciones temporales.
     pub fn em_energy(&mut self) -> f64 {
         if self.ncol > 1 {
             return self.ym_energy();
@@ -1055,8 +1087,8 @@ impl QuantumSpacetimeUniverse {
         let sync = self.em.mode == 2;
         let q = self.em.q;
         let compact = self.em.compact && q.abs() >= 1e-15;
-        let mut force = if sync { vec![0.0f64; links] } else { Vec::new() };
         let mut b2 = 0.0;
+        let mut ef = 0.0;
         for a in 0..dim {
             let a_off = a * n;
             for b in (a + 1)..dim {
@@ -1068,20 +1100,13 @@ impl QuantumSpacetimeUniverse {
                     b2 += if compact { 2.0 * (1.0 - (q * bb).cos()) / (q * q) } else { bb * bb };
                     if sync {
                         let p = if compact { (q * bb).sin() / q } else { bb };
-                        force[a_off + i] += p;
-                        force[b_off + ia] += p;
-                        force[a_off + ib] -= p;
-                        force[b_off + i] -= p;
+                        ef += p * (self.em.e[a_off + i] + self.em.e[b_off + ia] - self.em.e[a_off + ib] - self.em.e[b_off + i]);
                     }
                 }
             }
         }
-        let e2: f64 = if sync {
-            let ks = self.em.kappa / s;
-            self.em.e.iter().zip(&force).take(links).map(|(&e, &f)| e * (e + ks * f)).sum()
-        } else {
-            self.em.e.iter().take(links).map(|&e| e * e).sum()
-        };
+        let e2_base: f64 = self.em.e.iter().take(links).map(|&e| e * e).sum();
+        let e2 = if sync { e2_base + (self.em.kappa / s) * ef } else { e2_base };
         0.5 * e2 + 0.5 * self.em.kappa * b2
     }
 
@@ -1121,6 +1146,13 @@ impl QuantumSpacetimeUniverse {
             return self.ym.energy_density.as_ptr();
         }
         self.em.energy_density.as_ptr()
+    }
+
+    pub fn field_energy_density_len(&self) -> u32 {
+        if self.ncol > 1 {
+            return self.ym.energy_density.len() as u32;
+        }
+        self.em.energy_density.len() as u32
     }
 
     /// Transformación gauge aleatoria: despacha al grupo activo (SM, TWD, Higgs no abeliano, SU(N) o U(1)).
@@ -1182,7 +1214,7 @@ impl QuantumSpacetimeUniverse {
             self.sw.psi = bufs.remove(0);
             self.sw.parts = bufs;
             self.sw_mirror();
-        } else {
+        } else if self.has_matter_read() {
             let stride = self.stride();
             let namp = self.namp();
             for (i, &ch) in chi.iter().enumerate() {
@@ -1382,6 +1414,10 @@ impl QuantumSpacetimeUniverse {
             self.em.dp_force.resize(links, 0.0);
             self.em.dp_a.fill(0.0);
             self.em.dp_e.fill(0.0);
+        } else {
+            self.em.dp_a = Vec::new();
+            self.em.dp_e = Vec::new();
+            self.em.dp_force = Vec::new();
         }
     }
 

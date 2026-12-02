@@ -43,8 +43,19 @@ type C = Complex<f64>;
 /// Con regulador de red (S(k) = sin k, M(k) = m_f + r(1 − cos k), Ω(q) = √(4 sin²(q/2) + M_φ²), q ∈ [−π, π)):
 ///   los modos UV de la zona de Brillouin rompen los boosts y generan δc² = c_ren² − 1 = O(g_y²) ≠ 0
 ///   de dimensión 4, NO suprimido por ninguna potencia de E/E_P (Collins et al., PRL 2004).
-#[allow(clippy::too_many_arguments)]
-fn one_loop_delta_e2(k: f64, mf: f64, m_phi: f64, g_y: f64, lattice: bool, wilson_r: f64, q_max: f64, nq: usize) -> f64 {
+#[derive(Clone, Copy)]
+struct YukawaLoopParams {
+    mf: f64,
+    m_phi: f64,
+    g_y: f64,
+    lattice: bool,
+    wilson_r: f64,
+    q_max: f64,
+    nq: usize,
+}
+
+fn one_loop_delta_e2(k: f64, p: &YukawaLoopParams) -> f64 {
+    let YukawaLoopParams { mf, m_phi, g_y, lattice, wilson_r, q_max, nq } = *p;
     if nq == 0 || !q_max.is_finite() || q_max <= 0.0 {
         return 0.0;
     }
@@ -94,22 +105,20 @@ pub fn compute_collins_one_loop_lv(mf: f64, m_phi: f64, g_y: f64, wilson_r: f64)
     let g_y = clamp_finite(g_y, 0.0, 2.0, 0.5);
     let wilson_r = clamp_finite(wilson_r, 0.0, 2.0, 1.0);
     let dk = 1e-3;
-    let d2_e2 = |lattice: bool, q_max: f64, nq: usize| -> (f64, f64) {
-        let f0 = one_loop_delta_e2(0.0, mf, m_phi, g_y, lattice, wilson_r, q_max, nq);
-        let fp = one_loop_delta_e2(dk, mf, m_phi, g_y, lattice, wilson_r, q_max, nq);
-        let fm = one_loop_delta_e2(-dk, mf, m_phi, g_y, lattice, wilson_r, q_max, nq);
+    let d2_e2 = |lattice: bool, r: f64, q_max: f64, nq: usize| -> (f64, f64) {
+        let lp = YukawaLoopParams { mf, m_phi, g_y, lattice, wilson_r: r, q_max, nq };
+        let f0 = one_loop_delta_e2(0.0, &lp);
+        let fp = one_loop_delta_e2(dk, &lp);
+        let fm = one_loop_delta_e2(-dk, &lp);
         // ½ d²(ΔE²)/dk²|_{k=0} = δ(c_ren²)
         let dc2 = 0.5 * (fp - 2.0 * f0 + fm) / (dk * dk);
         (dc2, f0)
     };
-    let (dc2_cont_mid, _) = d2_e2(false, 20.0, 2048);
-    let (dc2_cont_hi, dm2_cont) = d2_e2(false, 120.0, 6144);
-    let (dc2_lat, dm2_lat) = d2_e2(true, PI, 1024);
+    let (dc2_cont_mid, _) = d2_e2(false, wilson_r, 20.0, 2048);
+    let (dc2_cont_hi, dm2_cont) = d2_e2(false, wilson_r, 120.0, 6144);
+    let (dc2_lat, dm2_lat) = d2_e2(true, wilson_r, PI, 1024);
     // También probamos con r = 0 (fermión ingenuo con doblador en π) para comparar
-    let f0_r0 = one_loop_delta_e2(0.0, mf, m_phi, g_y, true, 0.0, PI, 1024);
-    let fp_r0 = one_loop_delta_e2(dk, mf, m_phi, g_y, true, 0.0, PI, 1024);
-    let fm_r0 = one_loop_delta_e2(-dk, mf, m_phi, g_y, true, 0.0, PI, 1024);
-    let dc2_lat_r0 = 0.5 * (fp_r0 - 2.0 * f0_r0 + fm_r0) / (dk * dk);
+    let (dc2_lat_r0, _) = d2_e2(true, 0.0, PI, 1024);
     let c_ren_lat = (1.0 + dc2_lat).max(0.0).sqrt();
     let delta_c_species = (c_ren_lat - 1.0).abs();
     // [dc2_cont_hi, dc2_cont_mid, dc2_lat, dc2_lat_r0, delta_c_species, dm2_cont, dm2_lat]

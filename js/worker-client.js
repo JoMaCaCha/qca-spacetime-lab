@@ -26,14 +26,23 @@ export function createWorkerClient({
     }
   }
 
+  function detachAndTerminate(w) {
+    if (!w) return;
+    w.onmessage = null;
+    w.onerror = null;
+    w.onmessageerror = null;
+    try { w.terminate(); } catch (_) { /* ignore */ }
+  }
+
   function scheduleIdleTermination() {
     clearIdleTimer();
     if (!labWorker || workerPending.size > 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
       if (labWorker && workerPending.size === 0) {
-        try { labWorker.terminate(); } catch (_) { /* ignore */ }
+        const w = labWorker;
         labWorker = null;
+        detachAndTerminate(w);
       }
     }, IDLE_TERMINATE_MS);
   }
@@ -46,12 +55,11 @@ export function createWorkerClient({
   }
 
   function teardownWorker(w, err) {
+    detachAndTerminate(w);
+    if (labWorker !== w) return;
     clearIdleTimer();
+    labWorker = null;
     if (err) rejectAllPending(err);
-    if (w) {
-      try { w.terminate(); } catch (_) { /* ignore */ }
-    }
-    if (labWorker === w) labWorker = null;
   }
 
   function ensureWorker() {
@@ -60,8 +68,16 @@ export function createWorkerClient({
     try {
       const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
       w.onmessage = (ev) => {
-        const { id, ok, result, error } = ev.data || {};
+        if (labWorker !== w) return;
+        const { id, ok, fatal, result, error } = ev.data || {};
         const entry = workerPending.get(id);
+        if (fatal) {
+          workerPending.delete(id);
+          const err = new Error(error || 'WebAssembly runtime error in worker');
+          teardownWorker(w, err);
+          if (entry) entry.reject(err);
+          return;
+        }
         if (!entry) return;
         workerPending.delete(id);
         if (ok) entry.resolve(result);
@@ -85,8 +101,9 @@ export function createWorkerClient({
   function cancelActiveWork() {
     clearIdleTimer();
     if (labWorker) {
-      try { labWorker.terminate(); } catch (_) { /* ignore */ }
+      const w = labWorker;
       labWorker = null;
+      detachAndTerminate(w);
     }
     const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     rejectAllPending(new CancelledError(msg));

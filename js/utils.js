@@ -1,20 +1,6 @@
-// Shared DOM, numeric, formatting, and WASM memory utilities (ES module).
+// Shared DOM, numeric, and formatting utilities (ES module).
 
 export const $ = (id) => document.getElementById(id);
-
-export function escapeHtml(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/** Escapes all HTML and restores only bare safe tags (<b>, <code>, <i>) with no attributes. */
-export function formatSafeRichText(s) {
-  return escapeHtml(s).replace(/&lt;(\/?(?:b|code|i))&gt;/g, '<$1>');
-}
 
 /**
  * Safely renders prose containing only simple <b>, <i>, and <code> spans into `el`
@@ -86,28 +72,6 @@ export function setSegActive(buttons, predicate) {
     btn.classList.toggle('on', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
-}
-
-/** Bounds-checked copy of `len` f64 elements from WASM linear memory. */
-export function readF64SliceSafe(memBuf, ptr, len) {
-  if (!Number.isInteger(len) || len < 0 || len > 10_000_000) {
-    throw new RangeError(`Invalid f64 slice length: ${len}`);
-  }
-  if (len === 0) return new Float64Array(0);
-  const bytes = len * 8;
-  if (!Number.isInteger(ptr) || ptr <= 0 || (ptr & 7) !== 0 || ptr + bytes > memBuf.byteLength) {
-    throw new RangeError(`Out-of-bounds WASM f64 read: ptr=${ptr}, bytes=${bytes}, mem=${memBuf.byteLength}`);
-  }
-  return new Float64Array(memBuf, ptr, len).slice();
-}
-
-/**
- * Defensive reader accepting either a direct TypedArray (e.g. Float64Array from Rust Vec<f64>)
- * or a raw WASM `*const f64` pointer with known length `len`.
- */
-export function readF64PtrOrView(wasm, res, len) {
-  if (ArrayBuffer.isView(res)) return res.slice();
-  return readF64SliceSafe(wasm.memory.buffer, res, len);
 }
 
 // ---------------------------------------------------------------- numeric utilities
@@ -282,12 +246,16 @@ export function peakFreq(ys, lo, hi) {
   const n = ys.length;
   if (n < 2) return NaN;
   const mean = ys.reduce((a, b) => a + b, 0) / n;
+  const wy = new Float64Array(n);
+  const invNm1 = (2 * Math.PI) / (n - 1);
+  for (let t = 0; t < n; t++) {
+    wy[t] = (0.5 - 0.5 * Math.cos(invNm1 * t)) * (ys[t] - mean);
+  }
   const pw = (w) => {
     let re = 0;
     let im = 0;
     for (let t = 0; t < n; t++) {
-      const h = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / (n - 1));
-      const y = h * (ys[t] - mean);
+      const y = wy[t];
       re += y * Math.cos(w * t);
       im -= y * Math.sin(w * t);
     }
@@ -447,12 +415,12 @@ export function circularCentroid(ys, L) {
 
 export const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
 
-export const fmt = (x, d = 4) =>
-  (x === undefined || x === null || Number.isNaN(x))
-    ? '—'
-    : (Math.abs(x) >= 1e4 || (Math.abs(x) < 1e-3 && x !== 0))
-      ? x.toExponential(2)
-      : x.toFixed(d);
+export const fmt = (x, d = 4) => {
+  if (typeof x !== 'number' || !Number.isFinite(x)) return '—';
+  return (Math.abs(x) >= 1e4 || (Math.abs(x) < 1e-3 && x !== 0))
+    ? x.toExponential(2)
+    : x.toFixed(d);
+};
 
 export const e3 = (x) => (Number.isFinite(x) ? x.toExponential(2) : '—');
 export const pct = (x) => (Number.isFinite(x) ? `${(100 * x).toFixed(3)} %` : '—');

@@ -21,6 +21,7 @@ pub struct AutoCorr {
     pub spec_f64: Vec<f64>,
     pub spec_count: usize,
     pub bins: usize,
+    pub planner: Option<FftPlanner<f64>>,
 }
 
 impl AutoCorr {
@@ -34,6 +35,7 @@ impl AutoCorr {
             spec_f64: Vec::new(),
             spec_count: 0,
             bins: 0,
+            planner: None,
         }
     }
 
@@ -94,7 +96,7 @@ impl QuantumSpacetimeUniverse {
         if self.nc < 2 || self.buffer_read.len() < n * stride {
             return 0.0;
         }
-        let mut fft = crate::fftn::FftN::<f64>::new(w, h, 1);
+        let mut fft = self.em_fft();
         let m = self.mass as f64;
         let (mut tot, mut plus) = (0.0, 0.0);
         for col in 0..nco {
@@ -122,6 +124,7 @@ impl QuantumSpacetimeUniverse {
                 tot += up[i].norm_sqr() + dn[i].norm_sqr();
             }
         }
+        self.em.fft = Some(fft);
         if tot > 0.0 {
             plus / tot
         } else {
@@ -140,6 +143,9 @@ impl QuantumSpacetimeUniverse {
             self.start_spinor_autocorrelation(seed, 0.0, 0.0, 0.0, 0.0, false);
             return;
         }
+        if !self.has_matter_read() {
+            return;
+        }
         self.autocorr.ensure_buf();
         let n = self.n;
         let namp = self.namp();
@@ -151,10 +157,12 @@ impl QuantumSpacetimeUniverse {
                 *v = rng.gauss() as f32;
             }
         } else {
-            let mut field = std::mem::take(&mut self.buffer_write);
-            if field.len() < 2 * n {
-                field.resize(2 * n, 0.0);
-            }
+            let had_write = self.buffer_write.len() >= 2 * n;
+            let mut field = if had_write {
+                std::mem::take(&mut self.buffer_write)
+            } else {
+                vec![0.0f32; 2 * n]
+            };
             for v in field.iter_mut().take(2 * n) {
                 *v = rng.gauss() as f32;
             }
@@ -174,8 +182,10 @@ impl QuantumSpacetimeUniverse {
                     self.buffer_read[b + 2 * k + 1] = im;
                 }
             }
-            field[..2 * n].fill(0.0);
-            self.buffer_write = field;
+            if had_write {
+                field[..2 * n].fill(0.0);
+                self.buffer_write = field;
+            }
         }
         for i in 0..n {
             if self.has_walls && self.wall[i] != 0 {
@@ -201,6 +211,9 @@ impl QuantumSpacetimeUniverse {
         self.autocorr.ensure_buf();
         if self.sw.active {
             self.sw_mirror();
+        }
+        if !self.has_matter_read() {
+            return;
         }
         let n = self.n * self.stride();
         let norm: f64 = self.buffer_read[..n].iter().map(|v| (*v as f64).powi(2)).sum();
@@ -304,7 +317,7 @@ impl QuantumSpacetimeUniverse {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
             *dst = self.autocorr.c[t] * wv;
         }
-        let mut planner = FftPlanner::<f64>::new();
+        let planner = self.autocorr.planner.get_or_insert_with(FftPlanner::<f64>::new);
         // e^{+iωt}: la transformada inversa sin normalizar
         planner.plan_fft_inverse(l).process(&mut buf);
         self.autocorr.spec_f64.resize(l, 0.0);
@@ -405,7 +418,13 @@ impl QuantumSpacetimeUniverse {
         let sxx = n * (n * n - 1.0) / 12.0;
         let mut acc = 0.0f64;
         let mut sxy = 0.0f64;
+        if !(c[0].re.is_finite() && c[0].im.is_finite()) {
+            return f64::NAN;
+        }
         for t in 1..nt {
+            if !(c[t].re.is_finite() && c[t].im.is_finite()) {
+                return f64::NAN;
+            }
             acc += crate::util::wrap_angle(c[t].arg() - c[t - 1].arg());
             sxy += (t as f64 - mx) * acc;
         }

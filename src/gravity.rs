@@ -112,7 +112,7 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    fn update_phi_minmax(&mut self) {
+    pub(crate) fn update_phi_minmax(&mut self) {
         if self.grav.mode == 0 && !self.grav.has_ext {
             self.grav.phi_min = 0.0;
             self.grav.phi_max = 0.0;
@@ -121,10 +121,13 @@ impl QuantumSpacetimeUniverse {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for i in 0..self.n {
             let p = self.phi_total(i);
-            if p.is_finite() {
-                lo = lo.min(p);
-                hi = hi.max(p);
+            if !p.is_finite() {
+                self.grav.phi_min = f32::NAN;
+                self.grav.phi_max = f32::NAN;
+                return;
             }
+            lo = lo.min(p);
+            hi = hi.max(p);
         }
         self.grav.phi_min = if lo.is_finite() { lo } else { 0.0 };
         self.grav.phi_max = if hi.is_finite() { hi } else { 0.0 };
@@ -166,11 +169,16 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.fft.forward(&mut buf);
+        self.ensure_fft32();
+        if let Some(fft) = self.fft.as_mut() {
+            fft.forward(&mut buf);
+        }
         for (v, k) in buf.iter_mut().zip(self.grav.poisson_kernel.iter()) {
             *v *= *k;
         }
-        self.fft.inverse(&mut buf);
+        if let Some(fft) = self.fft.as_mut() {
+            fft.inverse(&mut buf);
+        }
         if out_ext {
             for (dst, src) in self.grav.phi_ext.iter_mut().zip(buf.iter()).take(n) {
                 *dst += src.re;
@@ -388,9 +396,10 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if gamma.is_finite() {
-            self.grav.gamma = gamma;
+            let g = gamma.clamp(-1.0e4, 1.0e4);
+            self.grav.gamma = g;
             if !self.grav.exp_on {
-                self.grav.gamma0 = gamma;
+                self.grav.gamma0 = g;
             }
         }
         let mode = mode.min(2);
@@ -409,8 +418,12 @@ impl QuantumSpacetimeUniverse {
             self.update_phi_minmax();
         }
         if mode == 0 {
-            self.grav.phi.iter_mut().for_each(|v| *v = 0.0);
-            self.grav.phi_prev.iter_mut().for_each(|v| *v = 0.0);
+            self.grav.phi = Vec::new();
+            self.grav.phi_prev = Vec::new();
+            if !self.grav.has_ext {
+                self.grav.gbuf = Vec::new();
+                self.grav.poisson_kernel = Vec::new();
+            }
             self.update_phi_minmax();
         }
     }
@@ -424,10 +437,10 @@ impl QuantumSpacetimeUniverse {
         self.grav.gamma_eff()
     }
 
-    /// c_g ≤ 1/√dim (se limita) y η ≥ 0; por defecto 0,5 y 0,02.
+    /// c_g < 1/√dim (se limita estrictamente dentro de CFL) y η ≥ 0; por defecto 0,5 y 0,02.
     pub fn set_gravity_speed(&mut self, cg: f32, damping: f32) {
         if cg.is_finite() {
-            self.grav.cg = cg.clamp(0.0, 1.0 / (self.dim as f32).sqrt());
+            self.grav.cg = cg.clamp(0.0, 0.999 / (self.dim as f32).sqrt());
         }
         if damping.is_finite() {
             self.grav.eta = damping.clamp(0.0, 1.0);
@@ -454,10 +467,11 @@ impl QuantumSpacetimeUniverse {
             }
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
             for &p in &self.grav.phi_ext[..self.n] {
-                if p.is_finite() {
-                    lo = lo.min(p);
-                    hi = hi.max(p);
+                if !p.is_finite() {
+                    return f32::NAN;
                 }
+                lo = lo.min(p);
+                hi = hi.max(p);
             }
             return if lo.is_finite() && hi.is_finite() { hi - lo } else { 0.0 };
         }
@@ -558,8 +572,12 @@ impl QuantumSpacetimeUniverse {
 
     /// Quita las fuentes externas congeladas y el campo sinusoidal.
     pub fn clear_external_gravity(&mut self) {
-        self.grav.phi_ext.iter_mut().for_each(|v| *v = 0.0);
+        self.grav.phi_ext = Vec::new();
         self.grav.has_ext = false;
+        if self.grav.mode == 0 {
+            self.grav.gbuf = Vec::new();
+            self.grav.poisson_kernel = Vec::new();
+        }
         self.update_phi_minmax();
     }
 
@@ -572,7 +590,7 @@ impl QuantumSpacetimeUniverse {
     /// Multiplica la amplitud dentro de una esfera por e^{ik·(r − c)} (empuja un solo objeto).
     #[allow(clippy::too_many_arguments)]
     pub fn boost_region(&mut self, cx: f32, cy: f32, cz: f32, radius: f32, kx: f32, ky: f32, kz: f32) {
-        if ![cx, cy, cz, radius, kx, ky, kz].iter().all(|v| v.is_finite()) || radius < 0.0 {
+        if ![cx, cy, cz, radius, kx, ky, kz].iter().all(|v| v.is_finite()) || radius < 0.0 || !self.has_matter_read() {
             return;
         }
         let stride = self.stride();

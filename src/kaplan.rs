@@ -206,6 +206,7 @@ fn mode_stats(v: &[C], ls: usize, k: [f64; 3]) -> (f64, f64, f64, f64) {
     }
     let (mut g, mut h, mut fa, mut fb, mut tot) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let (wa, wb) = (ls / 4, 3 * ls / 4);
+    let half = wall_half_window(ls);
     for s in 0..ls {
         let x = [v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]];
         let n: f64 = x.iter().map(|c| c.norm_sqr()).sum();
@@ -216,15 +217,22 @@ fn mode_stats(v: &[C], ls: usize, k: [f64; 3]) -> (f64, f64, f64, f64) {
         tot += n;
         let da = (s as i64 - wa as i64).abs().min(ls as i64 - (s as i64 - wa as i64).abs());
         let db = (s as i64 - wb as i64).abs().min(ls as i64 - (s as i64 - wb as i64).abs());
-        if da <= 6 {
+        if da <= half {
             fa += n;
         }
-        if db <= 6 {
+        if db <= half {
             fb += n;
         }
     }
     let inv = 1.0 / tot.max(1e-300);
     (g * inv, h * inv, fa * inv, fb * inv)
+}
+
+/// Semianchura de ventana por pared acotada a menos de la mitad de la separación `ls / 2`
+/// para que las ventanas de las paredes A y B nunca se solapen en tiras cortas (`ls < 26`).
+#[inline]
+fn wall_half_window(ls: usize) -> i64 {
+    6.min(((ls / 4) as i64 - 1).max(0))
 }
 
 impl QuantumSpacetimeUniverse {
@@ -380,18 +388,19 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// ⟨γ⁵⟩ de la parte de la norma a menos de 6 celdas de la pared 0 o 1.
+    /// ⟨γ⁵⟩ de la parte de la norma en la ventana disjunta de la pared 0 o 1 (hasta 6 celdas).
     pub fn kaplan_chirality(&self, wall: u32) -> f64 {
         let ls = self.kap.ls;
         if self.kap.psi.len() != 4 * ls {
             return 0.0;
         }
         let w0 = if wall == 0 { ls / 4 } else { 3 * ls / 4 };
+        let half = wall_half_window(ls);
         let g5 = dirac_matrix(0, 3);
         let (mut g, mut tot) = (0.0, 0.0);
         for s in 0..ls {
             let d = (s as i64 - w0 as i64).abs().min(ls as i64 - (s as i64 - w0 as i64).abs());
-            if d > 6 {
+            if d > half {
                 continue;
             }
             let x = [self.kap.psi[4 * s], self.kap.psi[4 * s + 1], self.kap.psi[4 * s + 2], self.kap.psi[4 * s + 3]];
@@ -410,6 +419,11 @@ impl QuantumSpacetimeUniverse {
     /// fracción a menos de 6 celdas de su pared].
     pub fn kaplan_spectrum(&mut self, emax: f32) -> Vec<f64> {
         if self.scenario != 5 || !emax.is_finite() || emax <= 0.0 {
+            return Vec::new();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.kap.ls > 96 {
+            self.set_message("El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 96 celdas.");
             return Vec::new();
         }
         self.kaplan_modes(emax as f64).into_iter().flatten().collect()
@@ -463,18 +477,19 @@ impl QuantumSpacetimeUniverse {
         out
     }
 
-    /// Fracción de la norma a menos de 6 celdas de la pared 0 o 1.
+    /// Fracción de la norma en la ventana disjunta de la pared 0 o 1 (hasta 6 celdas).
     pub fn kaplan_wall_fraction(&self, wall: u32) -> f64 {
         let ls = self.kap.ls;
         if self.kap.psi.len() != 4 * ls {
             return 0.0;
         }
         let w0 = if wall == 0 { ls / 4 } else { 3 * ls / 4 };
+        let half = wall_half_window(ls);
         let (mut a, mut t) = (0.0, 0.0);
         for s in 0..ls {
             let e: f64 = (0..4).map(|c| self.kap.psi[4 * s + c].norm_sqr()).sum();
             let d = (s as i64 - w0 as i64).abs().min(ls as i64 - (s as i64 - w0 as i64).abs());
-            if d <= 6 {
+            if d <= half {
                 a += e;
             }
             t += e;

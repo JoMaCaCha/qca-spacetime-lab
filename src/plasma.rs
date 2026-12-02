@@ -207,6 +207,9 @@ impl QuantumSpacetimeUniverse {
         let mut best = (0.0f64, 1usize);
         for (j, z) in lines[last].iter().enumerate().take(w).skip(1) {
             let p = z.norm_sqr();
+            if !p.is_finite() {
+                return vec![f64::NAN; 3];
+            }
             if p > best.0 {
                 best = (p, j);
             }
@@ -223,6 +226,9 @@ impl QuantumSpacetimeUniverse {
         let mut bw = (0.0f64, 0.0f64);
         for (s, z) in tbuf.iter().enumerate() {
             let mag2 = z.norm_sqr();
+            if !mag2.is_finite() {
+                return vec![f64::NAN; 3];
+            }
             if mag2 > bw.0 {
                 bw = (mag2, crate::fftn::wavenumber(s, n_fft));
             }

@@ -362,6 +362,10 @@ impl QuantumSpacetimeUniverse {
             self.dmass.yukawa = 0;
             return;
         }
+        if self.fl.active {
+            self.fl = crate::flavour::Flavour::new();
+            self.sync_engine();
+        }
         self.dmass_ensure();
         if self.dmass.phi.len() != self.n || self.dmass.yukawa == 0 {
             self.dmass.phi = vec![self.dmass.v; self.n];
@@ -464,7 +468,7 @@ impl QuantumSpacetimeUniverse {
     /// tira (perfil de masa de la fila y, con k_y) con |ω| mínimo y centroide más cercano a x,
     /// por una gaussiana de anchura σ en y.
     pub fn inject_wall_packet(&mut self, x: i32, y: f32, sigma: f32, ky: f32) {
-        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.ncol > 1 || self.w > 256 || self.h == 0 {
+        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active || self.ncol > 1 || self.w > 256 || self.h == 0 {
             return;
         }
         if !(y.is_finite() && sigma.is_finite() && ky.is_finite()) || sigma <= 0.0 {

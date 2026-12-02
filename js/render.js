@@ -1,0 +1,332 @@
+// Layer 5: Canvas rendering, diagnostic charts, vector overlays, and main animation loop.
+
+import {
+  tr,
+} from './i18n.js';
+import {
+  drawAxes,
+  drawAutoSpec,
+} from './plots.js';
+import {
+  S,
+  vctx,
+  overlay,
+  octx,
+  diag,
+  dctx,
+  markDirty,
+  isBusy,
+  f32view,
+  showFatalBanner,
+  ensureViews,
+  resizeDiag,
+  applyPointer,
+} from './state.js';
+import {
+  phase9Frame,
+  phase9Diag,
+} from './pair-lab.js';
+import {
+  phase7Overlay,
+  phase7Frame,
+  phase11Diag,
+  phase11Overlay,
+} from './phases.js';
+import {
+  refreshAnalysis,
+  updateHUD,
+  updateInspector,
+  updatePopulation,
+} from './hud.js';
+
+export function drawDiag() {
+  if (!S.u || !diag || !dctx) return;
+  if (!(diag.width > 0 && diag.height > 0)) {
+    resizeDiag();
+    if (!(diag.width > 0 && diag.height > 0)) return;
+  }
+  const W = diag.width;
+  const H = diag.height;
+  const dpr = window.devicePixelRatio || 1;
+  dctx.clearRect(0, 0, W, H);
+  dctx.font = `${11 * dpr}px system-ui`;
+  const pad = 8 * dpr;
+  const half = Math.max(10, (W - 3 * pad) / 2);
+  const ph = Math.max(10, H - 2 * pad);
+  const topBand = 34 * dpr;
+  const plotH = Math.max(10, ph - topBand);
+
+  drawAxes(dctx, pad, pad, half, ph, tr('diag_ipr_title'));
+  if (S.hist.length > 1) {
+    const ipr = S.hist.map((h) => h.ipr);
+    const ns = S.hist.map((h) => h.n);
+    const imax = Math.max(2, ...ipr) * 1.1;
+    const nmax = Math.max(1, ...ns) * 1.1;
+    const X = (i) => pad + i / (S.hist.length - 1) * half;
+    dctx.strokeStyle = '#6cb6ff';
+    dctx.lineWidth = 1.5 * dpr;
+    dctx.beginPath();
+    ipr.forEach((v, i) => {
+      const y = pad + topBand + (1 - v / imax) * plotH;
+      if (i) dctx.lineTo(X(i), y);
+      else dctx.moveTo(X(i), y);
+    });
+    dctx.stroke();
+    dctx.strokeStyle = '#f0883e';
+    dctx.beginPath();
+    ns.forEach((v, i) => {
+      const y = pad + topBand + (1 - v / nmax) * plotH;
+      if (i) dctx.lineTo(X(i), y);
+      else dctx.moveTo(X(i), y);
+    });
+    dctx.stroke();
+    const iy = pad + topBand + (1 - (1 + 1 / S.nc) / imax) * plotH;
+    dctx.setLineDash([4 * dpr, 4 * dpr]);
+    dctx.strokeStyle = '#555';
+    dctx.beginPath();
+    dctx.moveTo(pad, iy);
+    dctx.lineTo(pad + half, iy);
+    dctx.stroke();
+    dctx.setLineDash([]);
+    const iprLbl = tr('ipr_max') + imax.toFixed(1);
+    const solLbl = tr('sol_max') + Math.round(nmax / 1.1);
+    dctx.fillStyle = '#6cb6ff';
+    dctx.fillText(iprLbl, pad + 6 * dpr, pad + 28 * dpr);
+    dctx.fillStyle = '#f0883e';
+    dctx.fillText(solLbl, pad + 18 * dpr + dctx.measureText(iprLbl).width, pad + 28 * dpr);
+  }
+
+  const x1 = 2 * pad + half;
+  if (phase11Diag(x1, pad, half, ph)) return;
+  if (phase9Diag(x1, pad, half, ph)) return;
+  if (S.autoSpec) {
+    drawAutoSpec(dctx, x1, pad, half, ph, S.autoSpec);
+    return;
+  }
+  drawAxes(dctx, x1, pad, half, ph, tr('diag_pk_title'));
+  const len = S.u.spectrum_len();
+  if (len > 1) {
+    const sp = f32view(S.u.spectrum_ptr(), len);
+    const dk = S.u.spectrum_dk();
+    const kmax = len * dk;
+    let lmin = Infinity;
+    let lmax = -Infinity;
+    const logs = [];
+    for (let b = 1; b < len; b++) {
+      const v = sp[b] > 0 ? Math.log10(sp[b]) : NaN;
+      logs.push(v);
+      if (Number.isFinite(v)) {
+        lmin = Math.min(lmin, v);
+        lmax = Math.max(lmax, v);
+      }
+    }
+    if (Number.isFinite(lmin) && kmax > 0) {
+      if (lmax - lmin < 1) lmax = lmin + 1;
+      dctx.strokeStyle = '#c3e88d';
+      dctx.lineWidth = 1.5 * dpr;
+      dctx.beginPath();
+      let started = false;
+      logs.forEach((v, i) => {
+        if (!Number.isFinite(v)) return;
+        const x = x1 + (i + 1) * dk / kmax * half;
+        const y = pad + ph - (v - lmin) / (lmax - lmin) * Math.max(1, ph - 20 * dpr);
+        if (started) dctx.lineTo(x, y);
+        else { dctx.moveTo(x, y); started = true; }
+      });
+      dctx.stroke();
+    }
+    const rho = S.u.total_norm() / (S.W * S.H * S.D);
+    const gVal = S.u.g();
+    const emax = S.u.e_max();
+    if (gVal > 0 && rho > 0 && kmax > 0) {
+      const ks = Math.sqrt(2 * S.u.effective_mass() * rho * gVal) / (1 + rho / emax);
+      if (Number.isFinite(ks) && ks >= 0 && ks <= kmax) {
+        const x = x1 + ks / kmax * half;
+        dctx.save();
+        dctx.beginPath();
+        dctx.rect(x1, pad, half, ph);
+        dctx.clip();
+        dctx.strokeStyle = '#ff7b72';
+        dctx.lineWidth = 1 * dpr;
+        dctx.beginPath();
+        dctx.moveTo(x, pad + 18 * dpr);
+        dctx.lineTo(x, pad + ph);
+        dctx.stroke();
+        const kLbl = `k* = ${ks.toFixed(3)}`;
+        const lw = dctx.measureText(kLbl).width;
+        const tx = (x + 4 * dpr + lw > x1 + half - 2 * dpr) ? Math.max(x1 + 2 * dpr, x - lw - 4 * dpr) : x + 4 * dpr;
+        dctx.fillStyle = '#ff7b72';
+        dctx.fillText(kLbl, tx, pad + 30 * dpr);
+        dctx.restore();
+      }
+    }
+    dctx.fillStyle = '#8b95a7';
+    dctx.fillText(`k (0 … ${kmax.toFixed(2)})`, x1 + half - 90 * dpr, pad + ph - 4 * dpr);
+  }
+}
+
+export function drawOverlay() {
+  if (!S.u || !overlay || !octx) return;
+  const W = overlay.width;
+  const H = overlay.height;
+  if (!(W > 0 && H > 0)) return;
+  const dpr = window.devicePixelRatio || 1;
+  octx.clearRect(0, 0, W, H);
+  const sx = W / S.W;
+  const sy = H / S.H;
+  if (S.inspectId !== null) {
+    const s = S.sol.find((o) => o.id === S.inspectId);
+    if (s) {
+      const rad = Math.max(6, 2 * s.rg + 2);
+      octx.strokeStyle = '#ffffff';
+      octx.lineWidth = 2 * dpr;
+      octx.beginPath();
+      octx.ellipse((s.x + 0.5) * sx, (s.y + 0.5) * sy, rad * sx, rad * sy, 0, 0, 2 * Math.PI);
+      octx.stroke();
+    }
+  }
+  if (S.u.em_mode() !== 0 && S.u.em_markers_len() > 0) {
+    const nm = S.u.em_markers_len();
+    const mk = f32view(S.u.em_markers_ptr(), 3 * nm);
+    for (let k = 0; k < nm; k++) {
+      const x = mk[3 * k];
+      const y = mk[3 * k + 1];
+      const t = mk[3 * k + 2];
+      octx.lineWidth = 2 * dpr;
+      octx.strokeStyle = Math.abs(t) === 2 ? (t > 0 ? '#ff7b72' : '#6cb6ff') : (t > 0 ? '#f2cc60' : '#8b95a7');
+      octx.beginPath();
+      octx.arc(x * sx, y * sy, 6 * dpr, 0, 2 * Math.PI);
+      octx.stroke();
+    }
+  }
+  if (S.u.higgs_mode() === 1 && S.hvort) {
+    for (const [x, y, q] of S.hvort) {
+      octx.lineWidth = 2 * dpr;
+      octx.strokeStyle = q > 0 ? '#ffffff' : '#000000';
+      octx.beginPath();
+      octx.arc(x * sx, y * sy, 5 * dpr, 0, 2 * Math.PI);
+      octx.stroke();
+    }
+  }
+  if (S.scenario === 1) {
+    for (const [x, y, q] of S.vort) {
+      octx.lineWidth = 2 * dpr;
+      octx.strokeStyle = q > 0 ? '#ffffff' : '#000000';
+      octx.beginPath();
+      octx.arc(x * sx, y * sy, 5 * dpr, 0, 2 * Math.PI);
+      octx.stroke();
+    }
+  }
+  phase7Overlay(sx, sy, dpr);
+  phase11Overlay(sx, sy, dpr);
+  if (S.shiftDrag) {
+    const d = S.shiftDrag;
+    octx.strokeStyle = '#f2cc60';
+    octx.lineWidth = 2 * dpr;
+    octx.beginPath();
+    octx.moveTo(d.x0 * sx, d.y0 * sy);
+    octx.lineTo(d.x1 * sx, d.y1 * sy);
+    octx.stroke();
+  }
+}
+
+
+// ---------------------------------------------------------------- main animation loop (H-3, H-4)
+export function frame(now) {
+  S.rafId = null;
+  if (S.crashed) return;
+  try {
+    if (!S.u) return;
+    const dt = now - S.lastT;
+    S.lastT = now;
+    if (dt >= 0 && dt < 2000) {
+      S.fpsAcc += dt;
+      S.fpsFrames++;
+      if (S.fpsAcc > 500) {
+        S.fps = 1000 * S.fpsFrames / S.fpsAcc;
+        S.fpsAcc = 0;
+        S.fpsFrames = 0;
+      }
+    }
+
+    let advanced = false;
+    if (!isBusy()) {
+      if (applyPointer()) markDirty();
+      if (!S.paused) {
+        S.u.step_n(S.spf);
+        advanced = true;
+        if (S.relaxLeft > 0) {
+          S.relaxLeft -= S.spf;
+          if (S.relaxLeft <= 0) {
+            S.relaxLeft = 0;
+            S.u.set_relaxation(0);
+          }
+        }
+      }
+      phase7Frame(advanced);
+      phase9Frame();
+    }
+
+    const wasDirty = S.dirty;
+    if (advanced || wasDirty) {
+      S.u.render_rgba();
+      ensureViews();
+      vctx.putImageData(S.imageData, 0, 0);
+      drawOverlay();
+      S.dirty = false;
+    }
+
+    S.frame++;
+    if (!isBusy()) {
+      if (advanced || wasDirty) {
+        if (wasDirty || S.frame % 10 === 0) {
+          const changed = refreshAnalysis();
+          updateHUD();
+          if (changed) updateInspector();
+        }
+        if (S.diagDirty || S.frame % 30 === 0) {
+          const step = S.u.time_step();
+          if (step !== S.lastDiagStep || S.diagDirty) {
+            S.u.compute_power_spectrum();
+            drawDiag();
+            S.lastDiagStep = step;
+            S.diagDirty = false;
+          }
+          updatePopulation();
+        }
+      }
+    }
+  } catch (err) {
+    S.crashed = true;
+    S.paused = true;
+    if (S.rafId !== null) {
+      cancelAnimationFrame(S.rafId);
+      S.rafId = null;
+    }
+    console.error('Simulation frame error:', err);
+    showFatalBanner(err);
+    return;
+  }
+
+  if (!S.crashed && !document.hidden) {
+    S.rafId = requestAnimationFrame(frame);
+  }
+}
+
+export function bindVisibilityHandler() {
+  if (typeof document === 'undefined') return;
+  document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (S.rafId !== null) {
+      cancelAnimationFrame(S.rafId);
+      S.rafId = null;
+    }
+  } else if (!S.crashed && S.u && S.rafId === null) {
+    S.lastT = performance.now();
+    S.fpsAcc = 0;
+    S.fpsFrames = 0;
+    markDirty();
+    S.rafId = requestAnimationFrame(frame);
+  }
+});
+}

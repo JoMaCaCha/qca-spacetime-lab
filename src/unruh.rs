@@ -489,7 +489,9 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
         tf_rho[i - 1] + t * (tf_rho[i] - tf_rho[i - 1])
     };
     let mut u: Vec<f64> = rg.iter().map(|&x| (interp_tf(x) + 1e-10).sqrt()).collect();
-    let dt = 5.0;
+    let rho0_est = tf_rho.first().copied().unwrap_or(0.0).max(0.0);
+    let pot_scale = (ga * f(rho0_est)).abs().max(gamma * n_tf / edge.max(1.0)).max(0.2);
+    let dt = (1.0 / pot_scale).clamp(0.05, 5.0);
     let k2m = 1.0 / (2.0 * mass_eff);
     let mut lo = vec![0.0; n];
     let mut di = vec![0.0; n];
@@ -516,6 +518,8 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
     let max_gp_iters = 40_000usize;
     #[cfg(not(target_arch = "wasm32"))]
     let max_gp_iters = 80_000usize;
+    let mut prev_diff = f64::INFINITY;
+    let mut relax = 1.0f64;
     for it in 0..max_gp_iters {
         // Φ(r) = M(<r)/r + ∫_r^∞ 4πρr′dr′
         let mut inner = 0.0;
@@ -531,20 +535,39 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
             phi[i] += outer + 0.5 * own;
             outer += own;
         }
+        // Desplazar el potencial por su mínimo impide overflow en exp(−dt·V) sin alterar la normalización L².
+        let mut pot_min = f64::INFINITY;
         for i in 0..n {
             let rho = u[i] * u[i];
-            rhs_v[i] = u[i] * (-dt * (ga * f(rho) - gamma * phi[i])).exp();
-        }
-        // Thomas (tridiagonal)
-        cp[0] = up[0] / di[0];
-        rhs_v[0] /= di[0];
-        for i in 1..n {
-            let den = di[i] - lo[i] * cp[i - 1];
-            if den.abs() <= 1e-30 {
-                break;
+            let p = ga * f(rho) - gamma * phi[i];
+            rhs_v[i] = p;
+            if p < pot_min {
+                pot_min = p;
             }
-            cp[i] = up[i] / den;
-            rhs_v[i] = (rhs_v[i] - lo[i] * rhs_v[i - 1]) / den;
+        }
+        if !pot_min.is_finite() {
+            break;
+        }
+        for i in 0..n {
+            rhs_v[i] = u[i] * (-dt * (rhs_v[i] - pot_min)).exp();
+        }
+        // Thomas (tridiagonal) con comprobación estricta antes de la sustitución hacia atrás
+        let mut sweep_ok = di[0].abs() > 1e-30 && di[0].is_finite();
+        if sweep_ok {
+            cp[0] = up[0] / di[0];
+            rhs_v[0] /= di[0];
+            for i in 1..n {
+                let den = di[i] - lo[i] * cp[i - 1];
+                if !(den.abs() > 1e-30 && den.is_finite()) {
+                    sweep_ok = false;
+                    break;
+                }
+                cp[i] = up[i] / den;
+                rhs_v[i] = (rhs_v[i] - lo[i] * rhs_v[i - 1]) / den;
+            }
+        }
+        if !sweep_ok {
+            break;
         }
         for i in (0..n - 1).rev() {
             rhs_v[i] -= cp[i] * rhs_v[i + 1];
@@ -554,13 +577,30 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
             break;
         }
         let s = (n_tf / nn).sqrt();
+        let mut raw_diff = 0.0f64;
+        for i in 0..n {
+            raw_diff = raw_diff.max((rhs_v[i] * s - u[i]).abs());
+        }
+        if it > 40 && raw_diff > prev_diff * 1.02 {
+            relax = (relax * 0.7).max(0.15);
+        }
+        prev_diff = raw_diff;
         let mut diff = 0.0f64;
         for i in 0..n {
-            let v = rhs_v[i] * s;
-            diff = diff.max((v - u[i]).abs());
-            u[i] = v;
+            let v_next = (1.0 - relax) * u[i] + relax * (rhs_v[i] * s);
+            diff = diff.max((v_next - u[i]).abs());
+            u[i] = v_next;
         }
-        if it > 200 && diff < 1e-12 {
+        if relax < 1.0 {
+            let nn2: f64 = u.iter().zip(&wv).map(|(a, w)| a * a * w).sum();
+            if nn2 > 1e-300 && nn2.is_finite() {
+                let s2 = (n_tf / nn2).sqrt();
+                for ui in &mut u {
+                    *ui *= s2;
+                }
+            }
+        }
+        if it > 200 && raw_diff < 1e-12 && diff < 1e-12 {
             break;
         }
     }
@@ -657,6 +697,9 @@ impl QuantumSpacetimeUniverse {
         } else {
             f64::NAN
         };
+        if !self.has_matter_read() {
+            return vec![n_tf, edge, rh];
+        }
         let nc = self.nc;
         let stride = self.stride();
         let (cx, cy, cz) = (self.w as f64 / 2.0 - 0.5, self.h as f64 / 2.0 - 0.5, self.d as f64 / 2.0 - 0.5);
@@ -673,10 +716,15 @@ impl QuantumSpacetimeUniverse {
                 let t = if d.abs() > 1e-30 { (r - tr[j - 1]) / d } else { 0.0 };
                 (trho[j - 1] + t * (trho[j] - trho[j - 1])).max(0.0)
             };
+            for k in 0..stride {
+                self.buffer_read[i * stride + k] = 0.0;
+            }
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let a = (rho / nc as f64).sqrt() as f32;
             for k in 0..nc {
                 self.buffer_read[i * stride + 2 * k] = a;
-                self.buffer_read[i * stride + 2 * k + 1] = 0.0;
             }
         }
         self.t = 0;

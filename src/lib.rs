@@ -56,6 +56,7 @@ mod sun;
 mod twd;
 mod unruh;
 mod util;
+pub use util::{par_map, par_map_indexed};
 pub mod via_a_qca4;
 pub mod via_b_causal_pt;
 pub mod via_c_schwinger2f;
@@ -79,6 +80,11 @@ pub(crate) const SOLITON_FIELDS: usize = 12;
 pub(crate) const MAX_CELLS: usize = 1_048_576;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_CELLS: usize = 4_194_304;
+/// Presupuesto máximo de memoria (bytes) para búferes de subsistemas pesados (SU(N), espinores, Higgs).
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_MODE_BYTES: usize = 384 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_MODE_BYTES: usize = 2048 * 1024 * 1024;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -87,9 +93,30 @@ extern "C" {
     fn warn(s: &str);
 }
 
+/// Motor evolutivo exclusivo activo en el universo (reemplaza la cascada de banderas en `step`,
+/// `render_rgba` y `clear`, y gobierna la residencia en memoria de los búferes de materia).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveEngine {
+    Grover,
+    Higgs,
+    Dirac2d,
+    Flavour,
+    Spinor,
+    Light,
+    Kaplan,
+    StandardModel,
+    WilsonDirac3d,
+    Skyrme,
+    Floquet,
+    AnalogStrip,
+    AnalogBatch,
+}
+
 /// El universo: la malla, sus búferes planos y todos los modos.
 #[wasm_bindgen]
 pub struct QuantumSpacetimeUniverse {
+    // --- motor activo ---
+    pub(crate) engine: ActiveEngine,
     // --- geometría ---
     pub(crate) w: usize,
     pub(crate) h: usize,
@@ -140,7 +167,7 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) render_scratch: render::RenderScratch,
     pub(crate) message: String,
     // --- análisis ---
-    pub(crate) fft: fftn::FftN<f32>,
+    pub(crate) fft: Option<fftn::FftN<f32>>,
     pub(crate) cbuf: Vec<Complex<f32>>,
     pub(crate) spectrum: Vec<f32>,
     pub(crate) spectrum_count: Vec<u32>,
@@ -237,6 +264,20 @@ impl QuantumSpacetimeUniverse {
         warn(msg);
     }
 
+    /// Verifica con aritmética comprobada que la reserva estimada no exceda `MAX_MODE_BYTES`.
+    pub(crate) fn check_mode_budget(&mut self, bytes: Option<usize>, label: &str) -> bool {
+        match bytes {
+            Some(b) if b <= MAX_MODE_BYTES => true,
+            _ => {
+                self.set_message(&format!(
+                    "Malla demasiado grande para {label} (excede el presupuesto de memoria de {} MiB).",
+                    MAX_MODE_BYTES / (1024 * 1024)
+                ));
+                false
+            }
+        }
+    }
+
     /// m\* de la banda focalizante: ω(k) ≈ m + |k|²/(2m\*), con m\* = dim·tan m (derivado de la
     /// relación de dispersión exacta de la moneda de Grover; m\* ≈ 1,09 en 2D y ≈ 1,64 en 3D con m = 0,5).
     /// Se acota `m` por debajo de π/2 en f64 para evitar que el redondeo `f32::FRAC_PI_2 > π/2` dé tan(m) < 0.
@@ -282,6 +323,105 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Inicializa perezosamente el planificador FFT 32-bit de la malla (evita coste en `new()`).
+    pub(crate) fn ensure_fft32(&mut self) {
+        if self.fft.is_none() {
+            self.fft = Some(fftn::FftN::new(self.w, self.h, self.d));
+        }
+    }
+
+    /// Determina el motor exclusivo activo a partir del escenario y banderas de subsistema.
+    pub(crate) fn compute_engine(&self) -> ActiveEngine {
+        if self.sm.active {
+            ActiveEngine::StandardModel
+        } else if self.twd.active {
+            ActiveEngine::WilsonDirac3d
+        } else if self.scenario == 8 {
+            ActiveEngine::Skyrme
+        } else if self.scenario == 9 {
+            ActiveEngine::Floquet
+        } else if self.scenario == 10 && self.an.setup == 0 {
+            ActiveEngine::AnalogStrip
+        } else if self.scenario == 10 && matches!(self.an.setup, 1 | 4) {
+            ActiveEngine::AnalogBatch
+        } else if self.higgs.mode != 0 {
+            ActiveEngine::Higgs
+        } else if self.fl.active {
+            ActiveEngine::Flavour
+        } else if self.scenario == 5 {
+            ActiveEngine::Kaplan
+        } else if self.scenario == 4 {
+            ActiveEngine::Light
+        } else if self.sw.active {
+            ActiveEngine::Spinor
+        } else if self.scenario == 2 && self.dim == 2 {
+            ActiveEngine::Dirac2d
+        } else {
+            ActiveEngine::Grover
+        }
+    }
+
+    /// Comprueba si `buffer_read` está dimensionado para el stride actual de la malla.
+    #[inline]
+    pub(crate) fn has_matter_read(&self) -> bool {
+        self.buffer_read.len() >= self.n.saturating_mul(self.stride())
+    }
+
+    /// Asegura o libera los búferes de materia (`buffer_read`, `buffer_write`, `e_eff`) según el
+    /// motor activo para evitar memoria ociosa en escenarios autónomos (SM, Higgs, Twd, Skyrme…).
+    pub(crate) fn ensure_matter_buffers(&mut self, need_read: bool, need_write: bool, need_e_eff: bool) {
+        let len = self.n * 2 * self.nc_max * self.ncol.max(1);
+        if need_read {
+            if self.buffer_read.len() != len {
+                self.buffer_read = vec![0.0; len];
+            }
+        } else {
+            self.buffer_read = Vec::new();
+        }
+        if need_write {
+            if self.buffer_write.len() != len {
+                self.buffer_write = vec![0.0; len];
+            }
+        } else {
+            self.buffer_write = Vec::new();
+        }
+        if need_e_eff {
+            if self.e_eff.len() != self.n {
+                self.e_eff = vec![0.0; self.n];
+            }
+        } else {
+            self.e_eff = Vec::new();
+        }
+    }
+
+    /// Sincroniza `self.engine` tras cualquier cambio de escenario/subsistema y libera búferes ociosos.
+    pub(crate) fn sync_engine(&mut self) {
+        self.engine = self.compute_engine();
+        match self.engine {
+            ActiveEngine::Grover => self.ensure_matter_buffers(true, true, true),
+            ActiveEngine::Dirac2d => {
+                self.ensure_matter_buffers(true, true, false);
+                self.release_cap_buffers();
+            }
+            ActiveEngine::Flavour | ActiveEngine::Spinor => {
+                self.ensure_matter_buffers(true, false, false);
+                self.release_cap_buffers();
+            }
+            ActiveEngine::Higgs
+            | ActiveEngine::Light
+            | ActiveEngine::Kaplan
+            | ActiveEngine::StandardModel
+            | ActiveEngine::WilsonDirac3d
+            | ActiveEngine::Skyrme
+            | ActiveEngine::Floquet
+            | ActiveEngine::AnalogStrip
+            | ActiveEngine::AnalogBatch => {
+                self.ensure_matter_buffers(false, false, false);
+                self.release_cap_buffers();
+            }
+        }
+    }
+
     fn default_capacity_ratio(dim: usize) -> f32 {
         if dim == 3 {
             30.0
@@ -317,12 +457,12 @@ impl QuantumSpacetimeUniverse {
         let e_max = util::clamp_finite32(e_max, 1e-6, 1e12, 1.0);
         let mass = util::clamp_finite32(mass, 0.0, std::f32::consts::FRAC_PI_2, 0.5);
         let g = util::clamp_finite32(g, -10.0, 10.0, 0.0);
-        let fft = fftn::FftN::new(w, h, d);
         let l_min = [w, h, d].into_iter().filter(|&x| x > 1).min().unwrap_or(2);
         let kmax = std::f64::consts::PI * (dim as f64).sqrt();
         let dk = 2.0 * std::f64::consts::PI / l_min as f64;
         let spectrum_len = (kmax / dk).round() as usize + 1;
         let mut u = QuantumSpacetimeUniverse {
+            engine: ActiveEngine::Grover,
             w,
             h,
             d,
@@ -363,7 +503,7 @@ impl QuantumSpacetimeUniverse {
             image: vec![0; w * h * 4],
             render_scratch: render::RenderScratch::new(),
             message: String::new(),
-            fft,
+            fft: None,
             cbuf: Vec::new(),
             spectrum: vec![0.0; spectrum_len],
             spectrum_count: vec![0; spectrum_len],
@@ -403,72 +543,56 @@ impl QuantumSpacetimeUniverse {
         for p in pixels {
             p[3] = 255;
         }
-        // La sombra f64 y búferes del tope se reservan aquí si el tope está activo por defecto y la malla
-        // no es enorme; en universos auxiliares grandes, al activar o disparar el tope.
-        if u.e_cap > 0.0 && n <= 64 * 64 * 64 {
-            u.ensure_cap_shadow();
-        }
+        // La sombra f64 (`cap_shadow`) se reserva perezosamente al dispararse `capacity_pass`.
         u
     }
 
     /// Un paso de la regla del escenario activo.
     pub fn step(&mut self) {
         self.steps_total += 1;
-        if self.sm.active {
-            self.sm_step();
-            return;
-        }
-        if self.twd.active {
-            self.twd_step_universe();
-            return;
-        }
-        if self.scenario == 8 {
-            // una iteración de L-BFGS por paso: la relajación se ve en vivo
-            if self.sky.active {
-                self.skyrme_relax(1);
+        debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before step()");
+        match self.engine {
+            ActiveEngine::StandardModel => self.sm_step(),
+            ActiveEngine::WilsonDirac3d => self.twd_step_universe(),
+            ActiveEngine::Skyrme => {
+                // una iteración de L-BFGS por paso: la relajación se ve en vivo
+                if self.sky.active {
+                    self.skyrme_relax(1);
+                }
+                self.t = self.t.wrapping_add(1);
             }
-            self.t = self.t.wrapping_add(1);
-            return;
-        }
-        if self.scenario == 9 {
-            if self.flq.active {
-                self.flq.period();
+            ActiveEngine::Floquet => {
+                if self.flq.active {
+                    self.flq.period();
+                }
+                self.t = self.t.wrapping_add(1);
             }
-            self.t = self.t.wrapping_add(1);
-            return;
-        }
-        if self.scenario == 10 && self.an.setup == 0 && self.an.strip.is_some() {
-            // la tira (láser) avanza; el Hawking por lotes y el Unruh no usan la malla
-            self.analog_strip_step();
-            return;
-        }
-        if self.higgs.mode != 0 {
-            self.higgs_step();
-            return;
-        }
-        if self.fl.active {
-            self.flavour_step();
-            return;
-        }
-        if self.scenario == 5 {
-            self.kap.step();
-            self.t = self.t.wrapping_add(1);
-            return;
-        }
-        if self.scenario == 4 {
-            self.light_step();
-            return;
-        }
-        if self.sw.active {
-            self.spinor_step();
-            self.after_matter_step();
-            if self.autocorr.active {
-                self.autocorr_record();
+            ActiveEngine::AnalogStrip => {
+                // la tira (láser) avanza; el Hawking por lotes y el Unruh no usan la malla
+                if self.an.strip.is_some() {
+                    self.analog_strip_step();
+                } else {
+                    self.t = self.t.wrapping_add(1);
+                }
             }
-            return;
-        }
-        match self.scenario {
-            2 if self.dim == 2 => {
+            ActiveEngine::AnalogBatch => {
+                self.t = self.t.wrapping_add(1);
+            }
+            ActiveEngine::Higgs => self.higgs_step(),
+            ActiveEngine::Flavour => self.flavour_step(),
+            ActiveEngine::Kaplan => {
+                self.kap.step();
+                self.t = self.t.wrapping_add(1);
+            }
+            ActiveEngine::Light => self.light_step(),
+            ActiveEngine::Spinor => {
+                self.spinor_step();
+                self.after_matter_step();
+                if self.autocorr.active {
+                    self.autocorr_record();
+                }
+            }
+            ActiveEngine::Dirac2d => {
                 if self.ncol > 1 {
                     self.dirac2d_colour_step();
                 } else {
@@ -478,24 +602,26 @@ impl QuantumSpacetimeUniverse {
                 if self.dmass.yukawa == 2 {
                     self.yukawa_step();
                 }
-            }
-            _ if self.ncol > 1 => {
-                if self.nc == 6 {
-                    self.grover_colour_step::<6>()
-                } else {
-                    self.grover_colour_step::<4>()
+                if self.autocorr.active {
+                    self.autocorr_record();
                 }
             }
-            _ => {
-                if self.nc == 6 {
+            ActiveEngine::Grover => {
+                if self.ncol > 1 {
+                    if self.nc == 6 {
+                        self.grover_colour_step::<6>()
+                    } else {
+                        self.grover_colour_step::<4>()
+                    }
+                } else if self.nc == 6 {
                     self.grover_step::<6>()
                 } else {
                     self.grover_step::<4>()
                 }
+                if self.autocorr.active {
+                    self.autocorr_record();
+                }
             }
-        }
-        if self.autocorr.active {
-            self.autocorr_record();
         }
     }
 
@@ -537,6 +663,7 @@ impl QuantumSpacetimeUniverse {
         self.autocorr = spectral::AutoCorr::new();
         self.twd.out.clear();
         self.sky.quant.clear();
+        self.sync_engine();
     }
 
     // ------------------------------------------------------------------ parámetros
@@ -586,8 +713,8 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         self.e_cap = e_cap.clamp(0.0, 1e15);
-        if self.e_cap > 0.0 {
-            self.ensure_cap_shadow();
+        if self.e_cap == 0.0 {
+            self.release_cap_buffers();
         }
     }
 
@@ -649,8 +776,23 @@ impl QuantumSpacetimeUniverse {
                 self.set_message("El escenario del modelo estándar es 3D (§2.21).");
                 return;
             }
+            #[cfg(target_arch = "wasm32")]
+            6 if self.n > 32 * 32 * 32 => {
+                self.set_message("En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.");
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            6 if self.n > 64 * 64 * 64 => {
+                self.set_message("El modelo estándar de 1 generación está limitado a 64³ celdas.");
+                return;
+            }
             7 if self.dim != 3 || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) || !self.d.is_multiple_of(2) => {
                 self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            7 if self.n > 262_144 => {
+                self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
                 return;
             }
             0..=10 => {}
@@ -798,14 +940,14 @@ impl QuantumSpacetimeUniverse {
         self.higgs = higgs::HiggsField::new();
         self.dmass = walls::DiracMass::new();
         self.grav.has_ext = false;
-        self.grav.phi_ext.clear();
+        self.grav.phi_ext = Vec::new();
         self.em.compact = false;
         self.conf_kind = 0;
         if self.ncol > 1 {
             self.resize_colour(1);
         }
-        if self.e_cap > 0.0 && self.n <= 64 * 64 * 64 {
-            self.ensure_cap_shadow();
+        if self.e_cap == 0.0 {
+            self.release_cap_buffers();
         }
         // Limpiar antes de sembrar los escenarios con inicialización propia (6, 7, 8, 9, 10)
         self.sw = spinor::SpinorWalk::new();
@@ -814,6 +956,7 @@ impl QuantumSpacetimeUniverse {
             3 => self.sw_activate(2, true),
             _ => {}
         }
+        self.sync_engine();
         self.clear();
         if self.scenario == 6 {
             self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
@@ -831,6 +974,7 @@ impl QuantumSpacetimeUniverse {
         if self.scenario == 10 {
             self.set_analog_setup(if self.dim == 3 { 3 } else { 0 });
         }
+        self.sync_engine();
     }
 
     pub fn scenario(&self) -> u32 {
@@ -860,6 +1004,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Pone el campo a cero; conserva barreras y muros.
     pub fn clear(&mut self) {
+        self.engine = self.compute_engine();
         self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
         self.buffer_write.iter_mut().for_each(|v| *v = 0.0);
         self.e_eff.iter_mut().for_each(|v| *v = 0.0);
@@ -867,65 +1012,111 @@ impl QuantumSpacetimeUniverse {
         self.theta_ref = 0.0;
         self.sol.reset();
         self.reset_capacity_stats();
-        if self.sw.active {
-            self.sw_clear();
-        }
-        if self.sm.active {
-            self.sm.psi.iter_mut().for_each(|v| *v = 0.0);
-        }
-        if self.twd.active {
-            self.twd.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
-            self.twd.e.iter_mut().for_each(|v| *v = 0.0);
-            self.twd.a.iter_mut().for_each(|v| *v = 0.0);
-            self.twd.g_ref.iter_mut().for_each(|v| *v = 0.0);
-        }
-        if self.fl.active {
-            self.fl.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
-            if self.fl.norms.len() != 3 {
-                self.fl.norms.resize(3, 0.0);
+        match self.engine {
+            ActiveEngine::Spinor => self.sw_clear(),
+            ActiveEngine::StandardModel => {
+                self.sm.psi.iter_mut().for_each(|v| *v = 0.0);
             }
-            self.fl.norms.fill(0.0);
-        }
-        if self.scenario == 4 {
-            for v in self.light.psi.iter_mut() {
-                *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+            ActiveEngine::WilsonDirac3d => {
+                self.twd.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
+                self.twd.e.iter_mut().for_each(|v| *v = 0.0);
+                self.twd.a.iter_mut().for_each(|v| *v = 0.0);
+                self.twd.g_ref.iter_mut().for_each(|v| *v = 0.0);
             }
-            self.light.tracking = false;
-            self.light.rounds = 0;
-        }
-        if self.scenario == 5 {
-            for v in self.kap.psi.iter_mut() {
-                *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+            ActiveEngine::Flavour => {
+                self.fl.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
+                if self.fl.norms.len() != 3 {
+                    self.fl.norms.resize(3, 0.0);
+                }
+                self.fl.norms.fill(0.0);
             }
-            self.kap.t = 0;
-            self.kap.psi0.clear();
-            self.kap.autocorr.clear();
-        }
-        if self.scenario == 8 && self.sky.active {
-            let (chunks, _) = self.sky.psi.as_chunks_mut::<4>();
-            for chunk in chunks {
-                *chunk = [1.0, 0.0, 0.0, 0.0];
+            ActiveEngine::Light => {
+                for v in self.light.psi.iter_mut() {
+                    *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                }
+                self.light.tracking = false;
+                self.light.rounds = 0;
             }
-            self.sky.dens.fill(0.0);
-            self.sky.lbfgs = None;
-            self.sky.energy = 0.0;
-        }
-        if self.scenario == 9 && self.flq.active {
-            for v in self.flq.psi.iter_mut() {
-                *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+            ActiveEngine::Kaplan => {
+                for v in self.kap.psi.iter_mut() {
+                    *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                }
+                self.kap.t = 0;
+                self.kap.psi0.clear();
+                self.kap.autocorr.clear();
             }
-        }
-        if self.scenario == 10 {
-            if let Some(st) = self.an.strip.as_mut() {
-                st.hist.clear();
-                st.hist_rows = 0;
+            ActiveEngine::Skyrme => {
+                if self.sky.active {
+                    let (chunks, _) = self.sky.psi.as_chunks_mut::<4>();
+                    for chunk in chunks {
+                        *chunk = [1.0, 0.0, 0.0, 0.0];
+                    }
+                    self.sky.dens.fill(0.0);
+                    self.sky.lbfgs = None;
+                    self.sky.energy = 0.0;
+                }
             }
-            self.an.map.clear();
-            self.an.map_n = 0;
+            ActiveEngine::Floquet => {
+                if self.flq.active {
+                    for v in self.flq.psi.iter_mut() {
+                        *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                    }
+                }
+            }
+            ActiveEngine::AnalogStrip | ActiveEngine::AnalogBatch => {
+                if let Some(st) = self.an.strip.as_mut() {
+                    st.hist.clear();
+                    st.hist_rows = 0;
+                }
+                self.an.map.clear();
+                self.an.map_n = 0;
+            }
+            ActiveEngine::Grover | ActiveEngine::Dirac2d | ActiveEngine::Higgs => {
+                if self.scenario == 10 {
+                    if let Some(st) = self.an.strip.as_mut() {
+                        st.hist.clear();
+                        st.hist_rows = 0;
+                    }
+                    self.an.map.clear();
+                    self.an.map_n = 0;
+                }
+            }
         }
         self.bos.rec_chalf.clear();
         self.bos.rec_phi.clear();
         self.bos.rec_amp.clear();
+        // Limpiar campos dinámicos de gravedad (evita ondas gravitatorias fantasma tras borrar la materia)
+        if self.grav.mode != 0 {
+            self.grav.phi.fill(0.0);
+            self.grav.phi_prev.fill(0.0);
+            self.grav.phi_min = 0.0;
+            self.grav.phi_max = 0.0;
+            if self.grav.exp_on {
+                self.grav.exp_a = 1.0;
+                self.grav.exp_tau = 0.0;
+                self.grav.exp_stopped = false;
+            }
+            self.update_phi_minmax();
+        }
+        // Resincronizar campos eléctricos y referencias de Gauss con la materia borrada
+        match self.engine {
+            ActiveEngine::StandardModel => {
+                if self.em.e.len() >= self.dim * self.n && self.ym.e.len() >= self.dim * self.n * self.ym.ng {
+                    self.sm_store_gauss_ref();
+                }
+            }
+            ActiveEngine::Higgs => self.higgs_store_gauss_ref(),
+            _ if self.em.mode == 2 => {
+                if self.ncol > 1 {
+                    if self.ym.e.len() >= self.dim * self.n * self.ym.ng {
+                        self.ym_init_gauss();
+                    }
+                } else if self.em.e.len() >= self.dim * self.n {
+                    self.em_init_gauss();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// V = 0 y sin muros.
@@ -960,5 +1151,9 @@ impl QuantumSpacetimeUniverse {
 
     pub fn e_eff_ptr(&self) -> *const f32 {
         self.e_eff.as_ptr()
+    }
+
+    pub fn e_eff_len(&self) -> u32 {
+        self.e_eff.len() as u32
     }
 }

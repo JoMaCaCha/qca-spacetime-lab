@@ -322,6 +322,29 @@ impl Mps {
         }
     }
 
+    /// Normaliza en el sitio derecho `L - 1` (asumiendo sitios `0..L-1` ya isométricos izquierdos
+    /// tras un barrido LR) y barre una sola vez de derecha a izquierda hasta `0`, ahorrando la mitad
+    /// de las SVD frente a `canonicalize_and_normalize()`.
+    pub fn normalize_right_and_sweep_left(&mut self, store_bond_s: bool) -> f64 {
+        if self.l == 0 {
+            return 0.0;
+        }
+        let last = self.l - 1;
+        let norm = self.a[last].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+        let inv = 1.0 / norm;
+        for z in &mut self.a[last] {
+            *z *= inv;
+        }
+        for i in (1..self.l).rev() {
+            self.move_center_left(i, store_bond_s);
+        }
+        let n0 = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+        for z in &mut self.a[0] {
+            *z /= n0;
+        }
+        norm
+    }
+
     /// Normaliza el MPS canónicamente (barrido izquierda → derecha y derecha → izquierda),
     /// actualizando los valores singulares exactos de cada enlace para S_vN.
     pub fn canonicalize_and_normalize(&mut self) -> f64 {
@@ -836,7 +859,6 @@ fn mass_gate(alpha: C, m: f64, site: usize) -> [C; 4] {
 /// Un paso de Strang de 2º orden para el modelo de Schwinger cuántico en MPS con barridos
 /// canónicos alternantes izquierda→derecha y derecha→izquierda para truncado SVD globalmente óptimo:
 /// `alpha = i·dt` (tiempo real) o `alpha = dτ` (enfriamiento en tiempo imaginario).
-#[allow(clippy::too_many_arguments)]
 fn schwinger_step(mps: &mut Mps, alpha: C, w: f64, m: f64, j_coup: f64, q_ext: &[i32], chi_max: usize) {
     let l = mps.l;
     if l < 2 || q_ext.len() < l || chi_max == 0 {
@@ -845,25 +867,31 @@ fn schwinger_step(mps: &mut Mps, alpha: C, w: f64, m: f64, j_coup: f64, q_ext: &
     let half = alpha * 0.5;
     let u_even = xxz_gate(half, w, 0.0);
     let u_odd = xxz_gate(alpha, w, 0.0);
-    // 1. Mitad de masa + barrido canónico de enlaces pares (centro 0 → L − 1)
+    // 1. Mitad de masa + mitad de campo eléctrico (conmutan: [H_m, H_elec] = 0)
     for i in 0..l {
         let g = mass_gate(half, m, i);
         mps.apply_one_site(i, &g);
     }
-    if alpha.re != 0.0 {
-        // En tiempo imaginario mass_gate no es unitaria: restauramos gauge canónico derecho antes de truncar
-        mps.right_canonicalize_to_zero();
-    }
-    mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
-    // 2. Campo eléctrico cuantizado exacto (MPO E_MAX = 4, D = 9) desde gauge canónico derecho (centro 0 → L − 1)
     if j_coup.abs() > 0.0 {
         mps.right_canonicalize_to_zero();
-        mps.apply_schwinger_electric_mpo(alpha * j_coup, q_ext, chi_max, 1e-10);
+        // Barrido 0 → L − 1 (deja centro en L − 1)
+        mps.apply_schwinger_electric_mpo(half * j_coup, q_ext, chi_max, 1e-10);
+        // 2. Núcleo palíndromo Strang O(dt²): even/2 (RL: L−1→0), odd (LR: 0→L−1), even/2 (RL: L−1→0)
+        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10);
+        mps.apply_bond_layer_lr(1, &u_odd, chi_max, 1e-10);
+        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10);
+        // 3. Segunda mitad de campo eléctrico (centro ya está en 0 → L − 1)
+        mps.apply_schwinger_electric_mpo(half * j_coup, q_ext, chi_max, 1e-10);
+    } else {
+        if alpha.re != 0.0 {
+            // En tiempo imaginario mass_gate no es unitaria: restauramos gauge canónico derecho antes de truncar
+            mps.right_canonicalize_to_zero();
+        }
+        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+        mps.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
+        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
     }
-    // 3. Enlaces impares en barrido inverso (centro L − 1 → 0)
-    mps.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
-    // 4. Enlaces pares en barrido directo (centro 0 → L − 1) + mitad de masa
-    mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+    // 4. Segunda mitad de masa
     for i in 0..l {
         let g = mass_gate(half, m, i);
         mps.apply_one_site(i, &g);
@@ -896,11 +924,24 @@ pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize
     (energy, ef.get(mid).copied().unwrap_or(0.0), s_mid)
 }
 
+/// Parámetros de la evolución de rotura de cuerda en el modelo de Schwinger cuántico (MPS).
+#[derive(Clone, Copy)]
+pub struct SchwingerStringConfig {
+    pub l: usize,
+    pub w: f64,
+    pub m: f64,
+    pub j_coup: f64,
+    pub dist: usize,
+    pub chi_max: usize,
+    pub dt: f64,
+    pub steps: usize,
+}
+
 /// Evolución en tiempo real de la rotura cuántica de la cuerda en el modelo de Schwinger (MPS):
 /// parte del estado de cuerda sin romper (vacío de Néel con cargas externas ±1 a distancia `dist`)
 /// y registra en cada paso `[t, E_centro(t), S_vN_centro(t), E_total(t)]`.
-#[allow(clippy::too_many_arguments)]
-pub fn schwinger_string_breaking_mps(l: usize, w: f64, m: f64, j_coup: f64, dist: usize, chi_max: usize, dt: f64, steps: usize) -> Vec<f64> {
+pub fn schwinger_string_breaking_mps(cfg: SchwingerStringConfig) -> Vec<f64> {
+    let SchwingerStringConfig { l, w, m, j_coup, dist, chi_max, dt, steps } = cfg;
     if l < 4 || chi_max == 0 {
         return vec![0.0; 8];
     }
@@ -956,7 +997,7 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
         gs.apply_bond_layer_rl(1, &u_odd_im, chi_max, 1e-10);
         gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
-        gs.canonicalize_and_normalize();
+        gs.normalize_right_and_sweep_left(cool == 49);
     }
     let sz_bg = gs.expect_sz();
     let s_gs = gs.entanglement_entropy(l / 2 - 1);
@@ -978,7 +1019,7 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
         gs.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
         gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
-        gs.canonicalize_and_normalize();
+        gs.normalize_right_and_sweep_left(step == steps);
         let sz = gs.expect_sz();
         let mut num = 0.0;
         let mut den = 0.0;
@@ -1032,9 +1073,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Fase 15 (QFT de muchos cuerpos en 1+1D con MPS): rotura cuántica de la cuerda en tiempo real
     /// del modelo de Schwinger con cargas ±1 a distancia `dist`.
-    /// Devuelve puntero a [E_c0, E_c_min, E_c_fin, S_vN_max, S_vN_fin, E_tot_0, E_tot_fin, n_pts, t, E_c, S_vN, E_tot, …].
+    /// Devuelve `[E_c0, E_c_min, E_c_fin, S_vN_max, S_vN_fin, E_tot_0, E_tot_fin, n_pts, t, E_c, S_vN, E_tot, …]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mps_schwinger_string_breaking(&mut self, l: u32, w: f32, m: f32, j_coup: f32, dist: u32, chi_max: u32, dt: f32, steps: u32) -> *const f64 {
+    pub fn mps_schwinger_string_breaking(&mut self, l: u32, w: f32, m: f32, j_coup: f32, dist: u32, chi_max: u32, dt: f32, steps: u32) -> Vec<f64> {
         let n = (l as usize).clamp(8, 20) & !1;
         let chi = (chi_max as usize).clamp(4, 24);
         let st = (steps as usize).clamp(5, 200);
@@ -1042,8 +1083,16 @@ impl QuantumSpacetimeUniverse {
         let mf = clamp_finite(m as f64, -5.0, 5.0, 0.2);
         let jf = clamp_finite(j_coup as f64, 0.0, 10.0, 0.5);
         let dtf = clamp_finite(dt as f64, 0.01, 0.2, 0.05);
-        self.oq.out = schwinger_string_breaking_mps(n, wf, mf, jf, dist as usize, chi, dtf, st);
-        self.oq.out.as_ptr()
+        schwinger_string_breaking_mps(SchwingerStringConfig {
+            l: n,
+            w: wf,
+            m: mf,
+            j_coup: jf,
+            dist: dist as usize,
+            chi_max: chi,
+            dt: dtf,
+            steps: st,
+        })
     }
 
     /// Fase 15 (MPS interactuante 1+1D): mide la velocidad del cono de luz de una excitación local

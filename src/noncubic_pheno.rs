@@ -346,104 +346,170 @@ pub(crate) fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
     (evals, v)
 }
 
-/// Construye y diagonaliza el hamiltoniano de frontera abierta de **Kaplan y Sen (PRL 132, 141604, 2024)**
-/// en una losa finita de `l_slab` sitios en la 4.ª dimensión espacial (0 < m_bulk < 1):
-///   H(k) = Σ_a sin(k_a) (τ_z ⊗ σ_a) + M₀(k) (τ_x ⊗ I₂) + salto_s (−τ_− en s → s+1, −τ_+ en s+1 → s)
-/// donde M₀(k) = (1 − m_bulk) + Σ_a (1 − cos k_a).
-/// Verifica:
-/// 1) Localización exponencial (1 − m_bulk)^s del modo Weyl levógiro (⟨γ⁵⟩ ≈ +1) en la frontera s = 0
-///    y su compañero dextrógiro (⟨γ⁵⟩ ≈ −1) en s = L − 1 (quiralidad total del contorno = 0, Golterman–Shamir 2025).
-/// 2) Dispersión sin masa ω(k_x) = sin k_x ≈ k_x en el borde y desaparición total de los 7 dobladores
-///    en k = (π, 0, 0) (donde M₀ = 3 − m > 2 sale de la fase topológica).
-/// 3) Compara además el hueco de dobladores de un QCA local de 4 componentes (Wilson–Dirac) en r = 0 frente a r = 1.
-pub fn run_kaplan_sen_and_4comp_qca(l_slab: usize, m_bulk: f64) -> Vec<f64> {
-    let l = l_slab.clamp(8, 20);
-    let m = clamp_finite(m_bulk, 0.15, 0.85, 0.45);
+/// Resultado consolidado de los dos modos Weyl de frontera (izquierdo en `s=0`, derecho en `s=L-1`)
+/// en una losa abierta de Kaplan–Sen de grosor `L`.
+pub(crate) struct KaplanSenEdgeInfo {
+    pub omega_left: f64,
+    pub chi_left: f64,
+    pub chi_right: f64,
+    pub prof_left: Vec<f64>,
+    pub prof_right: Vec<f64>,
+}
+
+/// Construye y diagonaliza el Hamiltoniano de losa abierta de Kaplan–Sen (`dim = 4·l`)
+/// para momento 3D `k` y vector cinético `s_vec` (cúbico estándar o isótropo mejorado).
+pub(crate) fn kaplan_sen_slab_eig(l: usize, m_bulk: f64, k: [f64; 3], s_vec: [f64; 3]) -> (Vec<f64>, Vec<C>) {
     let dim = 4 * l;
-
-    let build_and_diag = |kx: f64, ky: f64, kz: f64| -> (Vec<f64>, Vec<C>) {
-        let mut h = vec![C::new(0.0, 0.0); dim * dim];
-        let m0 = (1.0 - m) + (1.0 - kx.cos()) + (1.0 - ky.cos()) + (1.0 - kz.cos());
-        let (sx, sy, sz) = (kx.sin(), ky.sin(), kz.sin());
-        // σ·s (2×2): [[sz, sx - i sy], [sx + i sy, -sz]]
-        let s2 = [
-            [C::new(sz, 0.0), C::new(sx, -sy)],
-            [C::new(sx, sy), C::new(-sz, 0.0)],
-        ];
-        for s in 0..l {
-            let b = 4 * s;
-            // Bloque τ_z ⊗ (σ·s): +s2 en (0..2), −s2 en (2..4)
+    let mut h = vec![C::new(0.0, 0.0); dim * dim];
+    let m0 = (1.0 - m_bulk) + (1.0 - k[0].cos()) + (1.0 - k[1].cos()) + (1.0 - k[2].cos());
+    let (sx, sy, sz) = (s_vec[0], s_vec[1], s_vec[2]);
+    // σ·s (2×2): [[sz, sx - i sy], [sx + i sy, -sz]]
+    let s2 = [
+        [C::new(sz, 0.0), C::new(sx, -sy)],
+        [C::new(sx, sy), C::new(-sz, 0.0)],
+    ];
+    for s in 0..l {
+        let b = 4 * s;
+        // Bloque τ_z ⊗ (σ·s): +s2 en (0..2), −s2 en (2..4)
+        for r in 0..2 {
+            for c in 0..2 {
+                h[(b + r) * dim + (b + c)] += s2[r][c];
+                h[(b + 2 + r) * dim + (b + 2 + c)] -= s2[r][c];
+            }
+        }
+        // Masa en sitio: M₀ (τ_x ⊗ I₂) acopla (0,1) ↔ (2,3)
+        for r in 0..2 {
+            h[(b + r) * dim + (b + 2 + r)] += C::new(m0, 0.0);
+            h[(b + 2 + r) * dim + (b + r)] += C::new(m0, 0.0);
+        }
+        // Salto abierto s → s+1: −τ_− ⊗ I₂ conecta |L, s+1⟩ con ⟨R, s| (y h.c. |R, s⟩ con ⟨L, s+1|)
+        if s + 1 < l {
+            let bn = 4 * (s + 1);
             for r in 0..2 {
-                for c in 0..2 {
-                    h[(b + r) * dim + (b + c)] += s2[r][c];
-                    h[(b + 2 + r) * dim + (b + 2 + c)] -= s2[r][c];
-                }
+                h[(b + 2 + r) * dim + (bn + r)] -= C::new(1.0, 0.0);
+                h[(bn + r) * dim + (b + 2 + r)] -= C::new(1.0, 0.0);
             }
-            // Masa en sitio: M₀ (τ_x ⊗ I₂) acopla (0,1) ↔ (2,3)
-            for r in 0..2 {
-                h[(b + r) * dim + (b + 2 + r)] += C::new(m0, 0.0);
-                h[(b + 2 + r) * dim + (b + r)] += C::new(m0, 0.0);
-            }
-            // Salto abierto s → s+1: −τ_− ⊗ I₂ conecta |L, s+1⟩ con ⟨R, s| (y h.c. |R, s⟩ con ⟨L, s+1|)
-            if s + 1 < l {
-                let bn = 4 * (s + 1);
-                for r in 0..2 {
-                    h[(b + 2 + r) * dim + (bn + r)] -= C::new(1.0, 0.0);
-                    h[(bn + r) * dim + (b + 2 + r)] -= C::new(1.0, 0.0);
-                }
-            }
-        }
-        hermitian_eig(h, dim)
-    };
-
-    // 1. Espectro y perfil en k = (0,15; 0; 0): los 4 estados más cercanos a 0 son los dos Weyl (2 bordes × 2 signos)
-    let kx0 = 0.15;
-    let (ev0, vec0) = build_and_diag(kx0, 0.0, 0.0);
-    let mut order: Vec<usize> = (0..dim).collect();
-    order.sort_by(|&i, &j| ev0[i].abs().total_cmp(&ev0[j].abs()));
-    // Buscamos entre los 4 modos de borde el que vive en s = 0 (peso mayor en la primera mitad) con ω > 0
-    let mut left_idx = order[0];
-    let mut right_idx = order[0];
-    let mut best_left_w = -1.0;
-    let mut best_right_w = -1.0;
-    for &idx in order.iter().take(4) {
-        let mut wl = 0.0;
-        let mut wr = 0.0;
-        for s in 0..(l / 2) {
-            for c in 0..4 {
-                wl += vec0[(4 * s + c) * dim + idx].norm_sqr();
-            }
-        }
-        for s in (l / 2)..l {
-            for c in 0..4 {
-                wr += vec0[(4 * s + c) * dim + idx].norm_sqr();
-            }
-        }
-        if ev0[idx] > 0.0 && wl > best_left_w {
-            best_left_w = wl;
-            left_idx = idx;
-        }
-        if ev0[idx] > 0.0 && wr > best_right_w {
-            best_right_w = wr;
-            right_idx = idx;
         }
     }
-    let omega_edge = ev0[left_idx].abs();
-    let omega_exact = kx0.sin();
-    // Quiralidad ⟨γ⁵⟩ = Σ_s (|ψ_L|² − |ψ_R|²) en el modo izquierdo y en el derecho
-    let calc_chiral = |idx: usize| -> (f64, Vec<f64>) {
+    hermitian_eig(h, dim)
+}
+
+/// Extrae el par de modos Weyl de frontera (`s=0` y `s=L-1`) con energía positiva mínima.
+/// Si el doblete positivo es degenerado (`|E_0 - E_1| <= 1e-10`), diagonaliza el proyector de la
+/// mitad izquierda `P_L` dentro del doblete para separar las fronteras incluso ante mezcla simétrica.
+pub(crate) fn kaplan_sen_edge_modes(evals: &[f64], vecs: &[C], l: usize) -> KaplanSenEdgeInfo {
+    let dim = 4 * l;
+    let mut pos_order: Vec<usize> = (0..dim).filter(|&i| evals[i] > 0.0).collect();
+    pos_order.sort_by(|&i, &j| evals[i].total_cmp(&evals[j]));
+    let mut order: Vec<usize> = (0..dim).collect();
+    order.sort_by(|&i, &j| evals[i].abs().total_cmp(&evals[j].abs()));
+    let candidates: Vec<usize> = if pos_order.len() >= 2 {
+        pos_order.iter().copied().take(4).collect()
+    } else {
+        order.iter().copied().take(4).collect()
+    };
+
+    let col_vec = |idx: usize| -> Vec<C> { (0..dim).map(|r| vecs[r * dim + idx]).collect() };
+    let half = l / 2;
+
+    // Si los dos modos positivos más bajos son casi degenerados, proyectar P_L en su subespacio 2D
+    let (v_left, v_right, omega_left) = if pos_order.len() >= 2
+        && (evals[pos_order[0]] - evals[pos_order[1]]).abs() <= 1e-10 * (1.0 + evals[pos_order[0]].abs())
+    {
+        let u0 = col_vec(pos_order[0]);
+        let u1 = col_vec(pos_order[1]);
+        let mut p00 = 0.0;
+        let mut p11 = 0.0;
+        let mut p01 = C::new(0.0, 0.0);
+        for s in 0..half {
+            for c in 0..4 {
+                let r = 4 * s + c;
+                p00 += u0[r].norm_sqr();
+                p11 += u1[r].norm_sqr();
+                p01 += u0[r].conj() * u1[r];
+            }
+        }
+        let mag = p01.re.hypot(p01.im);
+        if mag > 1e-14 {
+            let phase = p01 / mag;
+            let diff = 0.5 * (p00 - p11);
+            let rad = diff.hypot(mag);
+            let th = 0.5 * mag.atan2(diff);
+            let (sn, cs) = th.sin_cos();
+            let _ = rad;
+            // Autovectores exactos de [[p00, p01], [p01*, p11]]: λ+ maximiza P_L, λ- minimiza P_L
+            let vl: Vec<C> = (0..dim).map(|r| u0[r] * cs + u1[r] * (phase.conj() * sn)).collect();
+            let vr: Vec<C> = (0..dim).map(|r| u0[r] * (-phase * sn) + u1[r] * cs).collect();
+            (vl, vr, evals[pos_order[0]].abs())
+        } else if p00 >= p11 {
+            (u0, u1, evals[pos_order[0]].abs())
+        } else {
+            (u1, u0, evals[pos_order[1]].abs())
+        }
+    } else {
+        let (mut left_idx, mut right_idx) = (candidates[0], candidates[1.min(candidates.len() - 1)]);
+        let (mut best_l, mut best_r) = (-1.0, -1.0);
+        for &idx in &candidates {
+            let wl: f64 = (0..half).map(|s| (0..4).map(|c| vecs[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
+            let wr: f64 = (half..l).map(|s| (0..4).map(|c| vecs[(4 * s + c) * dim + idx].norm_sqr()).sum::<f64>()).sum();
+            if wl > best_l {
+                best_l = wl;
+                left_idx = idx;
+            }
+            if wr > best_r {
+                best_r = wr;
+                right_idx = idx;
+            }
+        }
+        if left_idx == right_idx && candidates.len() >= 2 {
+            right_idx = if candidates[0] == left_idx { candidates[1] } else { candidates[0] };
+        }
+        (col_vec(left_idx), col_vec(right_idx), evals[left_idx].abs())
+    };
+
+    let calc_chiral = |v: &[C]| -> (f64, Vec<f64>) {
         let mut g5 = 0.0;
         let mut prof = vec![0.0; l];
         for (s, slot) in prof.iter_mut().enumerate() {
-            let p_l = vec0[(4 * s) * dim + idx].norm_sqr() + vec0[(4 * s + 1) * dim + idx].norm_sqr();
-            let p_r = vec0[(4 * s + 2) * dim + idx].norm_sqr() + vec0[(4 * s + 3) * dim + idx].norm_sqr();
+            let p_l = v[4 * s].norm_sqr() + v[4 * s + 1].norm_sqr();
+            let p_r = v[4 * s + 2].norm_sqr() + v[4 * s + 3].norm_sqr();
             g5 += p_l - p_r;
             *slot = p_l + p_r;
         }
         (g5, prof)
     };
-    let (chi_left, prof_left) = calc_chiral(left_idx);
-    let (chi_right, prof_right) = calc_chiral(right_idx);
+    let (chi_left, prof_left) = calc_chiral(&v_left);
+    let (chi_right, prof_right) = calc_chiral(&v_right);
+    KaplanSenEdgeInfo {
+        omega_left,
+        chi_left,
+        chi_right,
+        prof_left,
+        prof_right,
+    }
+}
+
+/// Verifica en una losa abierta de Kaplan–Sen de grosor `l_slab`:
+/// 1) Localización exponencial del modo levógiro (`⟨γ⁵⟩ ≈ +1`) en `s = 0` y su compañero dextrógiro en `s = L − 1`.
+/// 2) Dispersión sin masa `ω(k_x) = sin k_x` en el borde y ausencia de los 7 dobladores en `k = (π, 0, 0)`.
+/// 3) Comparación del hueco de dobladores de un QCA local de 4 componentes (Wilson–Dirac) en `r = 0` frente a `r = 1`.
+pub fn run_kaplan_sen_and_4comp_qca(l_slab: usize, m_bulk: f64) -> Vec<f64> {
+    let l = l_slab.clamp(8, 20);
+    let m = clamp_finite(m_bulk, 0.15, 0.85, 0.45);
+    let build_and_diag = |kx: f64, ky: f64, kz: f64| -> (Vec<f64>, Vec<C>) {
+        kaplan_sen_slab_eig(l, m, [kx, ky, kz], [kx.sin(), ky.sin(), kz.sin()])
+    };
+
+    // 1. Espectro y perfil en k = (0,15; 0; 0): los modos Weyl de las dos fronteras
+    let kx0 = 0.15;
+    let (ev0, vec0) = build_and_diag(kx0, 0.0, 0.0);
+    let edge = kaplan_sen_edge_modes(&ev0, &vec0, l);
+    let omega_edge = edge.omega_left;
+    let omega_exact = kx0.sin();
+    let chi_left = edge.chi_left;
+    let chi_right = edge.chi_right;
+    let prof_left = edge.prof_left;
+    let prof_right = edge.prof_right;
     let net_chirality = chi_left + chi_right;
     // Razón de decaimiento exponencial prof[1]/prof[0] frente a (1 − m)²
     let decay_ratio = prof_left[1] / prof_left[0].max(1e-30);
@@ -502,18 +568,16 @@ impl QuantumSpacetimeUniverse {
 
     /// Fase 16: motor de verosimilitud estadística (perfil χ² minimizado sobre SO(3)) sobre
     /// catálogos reales (GRB Fermi-LAT/MAGIC/LHAASO, Kislat–Krawczynski 2017, IceCube y KM3NeT).
-    /// Devuelve puntero a [dx_95_peor, dx_5sig_peor, dx_95_med, dx_KM3_cons, dx_IceCube, K1_090510, K1_190114C, K1_221009A, K2_221009A, n_pts, log10_x, chi2_peor, chi2_med, …].
-    pub fn real_catalog_lv_likelihood(&mut self, norients: u32) -> *const f64 {
-        self.oq.out = run_real_catalog_lv_likelihood(norients as usize);
-        self.oq.out.as_ptr()
+    /// Devuelve `[dx_95_peor, dx_5sig_peor, dx_95_med, dx_KM3_cons, dx_IceCube, K1_090510, K1_190114C, K1_221009A, K2_221009A, n_pts, log10_x, chi2_peor, chi2_med, …]`.
+    pub fn real_catalog_lv_likelihood(&mut self, norients: u32) -> Vec<f64> {
+        run_real_catalog_lv_likelihood(norients as usize)
     }
 
     /// Fase 16 (Kaplan y Sen, PRL 2024; Golterman y Shamir, 2025): fermión quiral de Weyl aislado
     /// en la frontera abierta de una red finita 4+1D (localización exponencial, desaparición de los
     /// 7 dobladores y suma de quiralidad total = 0 en el contorno cerrado) + QCA 3D de 4 componentes.
-    pub fn chiral_4comp_kaplan_sen_test(&mut self, l_slab: u32, m_bulk: f32) -> *const f64 {
+    pub fn chiral_4comp_kaplan_sen_test(&mut self, l_slab: u32, m_bulk: f32) -> Vec<f64> {
         let m = clamp_finite(m_bulk as f64, 0.15, 0.85, 0.45);
-        self.oq.out = run_kaplan_sen_and_4comp_qca(l_slab as usize, m);
-        self.oq.out.as_ptr()
+        run_kaplan_sen_and_4comp_qca(l_slab as usize, m)
     }
 }

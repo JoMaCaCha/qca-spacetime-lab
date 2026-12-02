@@ -61,31 +61,24 @@ fn mat_mul_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
     out[..n2].fill(cx(0.0, 0.0));
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // SAFETY: `n2 = m * m` no desborda (comprobado con `checked_mul`) y la aserción previa
-        // garantiza `a.len() >= n2`, `b.len() >= n2` y `out.len() >= n2`. Los índices `i, k, j`
-        // recorren `0..m`, por lo que todos los desplazamientos están estrictamente dentro de `0..n2`.
-        // `Complex<f64>` es `#[repr(C)]` de 2 `f64` contiguos (16 bytes), `out` es `&mut [C]` sin
-        // solapamiento con `a`/`b`, y en `wasm32 + simd128` `v128_load`/`v128_store` admiten alineación de 1 byte.
-        unsafe {
-            use core::arch::wasm32::*;
-            for i in 0..m {
-                let out_row = out.as_mut_ptr().add(i * m);
-                for k in 0..m {
-                    let aik = *a.get_unchecked(i * m + k);
-                    if aik.re == 0.0 && aik.im == 0.0 {
-                        continue;
-                    }
-                    let a_re = f64x2_splat(aik.re);
-                    let a_im = f64x2(-aik.im, aik.im);
-                    let b_row = b.as_ptr().add(k * m);
-                    for j in 0..m {
-                        let bj = v128_load(b_row.add(j) as *const v128);
-                        let bj_sw = i64x2_shuffle::<1, 0>(bj, bj);
-                        let dst = out_row.add(j) as *mut v128;
-                        let acc = v128_load(dst);
-                        let prod = f64x2_add(f64x2_mul(a_re, bj), f64x2_mul(a_im, bj_sw));
-                        v128_store(dst, f64x2_add(acc, prod));
-                    }
+        use crate::sun::simd_c64;
+        use core::arch::wasm32::*;
+        for i in 0..m {
+            let out_row = &mut out[i * m..(i + 1) * m];
+            for k in 0..m {
+                let aik = a[i * m + k];
+                if aik.re == 0.0 && aik.im == 0.0 {
+                    continue;
+                }
+                let a_re = f64x2_splat(aik.re);
+                let a_im = f64x2(-aik.im, aik.im);
+                let b_row = &b[k * m..(k + 1) * m];
+                for (dst, bj_ref) in out_row.iter_mut().zip(b_row.iter()) {
+                    let bj = simd_c64::load(bj_ref);
+                    let bj_sw = i64x2_shuffle::<1, 0>(bj, bj);
+                    let acc = simd_c64::load(dst);
+                    let prod = f64x2_add(f64x2_mul(a_re, bj), f64x2_mul(a_im, bj_sw));
+                    simd_c64::store(dst, f64x2_add(acc, prod));
                 }
             }
         }
@@ -157,18 +150,18 @@ impl LindbladScratch {
     }
 }
 
-/// Aplica el disipador de Lindblad γ · (L ρ L† − ½ L†L ρ − ½ ρ L†L) y lo suma a `drho`.
-#[allow(clippy::too_many_arguments)]
-fn add_lindblad_term(
-    rho: &[C],
-    l: &[C],
-    ldag: &[C],
-    ldag_l: &[C],
+/// Operador de salto de Lindblad precomputado `(L, L†, L†L)` con tasa `rate`.
+#[derive(Clone, Copy)]
+struct LindbladJump<'a> {
+    l: &'a [C],
+    ldag: &'a [C],
+    ldag_l: &'a [C],
     rate: f64,
-    m: usize,
-    drho: &mut [C],
-    sc: &mut LindbladScratch,
-) {
+}
+
+/// Aplica el disipador de Lindblad γ · (L ρ L† − ½ L†L ρ − ½ ρ L†L) y lo suma a `drho`.
+fn add_lindblad_term(rho: &[C], jump: LindbladJump<'_>, m: usize, drho: &mut [C], sc: &mut LindbladScratch) {
+    let LindbladJump { l, ldag, ldag_l, rate } = jump;
     if !rate.is_finite() || rate <= 0.0 {
         return;
     }
@@ -186,28 +179,40 @@ fn add_lindblad_term(
     }
 }
 
-/// Busca el máximo de barrera y los dos mínimos de V(φ) = λ(φ² − v²)² − ε·φ.
-fn double_well_extrema(lambda: f64, v: f64, eps: f64) -> (f64, f64, f64) {
+/// Busca el máximo de barrera y los dos mínimos de V(φ) = λ(φ² − v²)² − ε·φ (con 0 ≤ ε < ε_spin).
+/// Devuelve `None` en régimen espinodal (sin doble pozo ni barrera).
+fn double_well_extrema(lambda: f64, v: f64, eps_abs: f64) -> Option<(f64, f64, f64)> {
+    // Límite espinodal exacto: V'(±v/√3) = ∓(8 / 3√3) λ v³
+    let eps_spin = (8.0 / (3.0 * 3.0f64.sqrt())) * lambda * v * v * v;
+    if !(eps_abs.is_finite() && eps_spin.is_finite()) || eps_abs >= 0.999 * eps_spin {
+        return None;
+    }
+    let infl = v / 3.0f64.sqrt();
     let bound = (2.4 * v).max(2.5);
-    let newton = |mut x: f64| -> f64 {
-        for _ in 0..30 {
-            let f = 4.0 * lambda * x * (x * x - v * v) - eps;
-            let fp = 4.0 * lambda * (3.0 * x * x - v * v);
-            if !f.is_finite() || !fp.is_finite() || fp.abs() < 1e-12 {
-                break;
+    let dv = |x: f64| 4.0 * lambda * x * (x * x - v * v) - eps_abs;
+    let bisect = |mut lo: f64, mut hi: f64| -> f64 {
+        let flo = dv(lo);
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            let fmid = dv(mid);
+            if fmid == 0.0 || (hi - lo).abs() <= 1e-14 {
+                return mid;
             }
-            let next = x - f / fp;
-            if !next.is_finite() {
-                break;
+            if (flo <= 0.0 && fmid <= 0.0) || (flo >= 0.0 && fmid >= 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
-            x = next.clamp(-bound, bound);
         }
-        x
+        0.5 * (lo + hi)
     };
-    let phi_f = newton(-v);
-    let phi_b = newton(0.0);
-    let phi_t = newton(v);
-    (phi_f, phi_b, phi_t)
+    let phi_f = bisect(-bound, -infl);
+    let phi_b = bisect(-infl, infl);
+    let phi_t = bisect(infl, bound);
+    if !(phi_f < phi_b && phi_b < phi_t) {
+        return None;
+    }
+    Some((phi_f, phi_b, phi_t))
 }
 
 #[inline]
@@ -216,10 +221,23 @@ fn double_well_v(phi: f64, lambda: f64, v: f64, eps: f64) -> f64 {
     lambda * d * d - eps * phi
 }
 
-/// Integrador clásico RK4 en el pozo doble con energía inicial `e0` (en el falso vacío).
+/// Configuración del modelo de pozo doble asimétrico V(φ) = λ(φ² − v²)² − ε·φ bajo decoherencia Lindblad.
+#[derive(Clone, Copy)]
+pub struct DoubleWellConfig {
+    pub lambda: f64,
+    pub v: f64,
+    pub eps: f64,
+    pub hbar: f64,
+    pub gamma_dec: f64,
+    pub monitor_kind: u32,
+    pub t_max: f64,
+    pub steps: usize,
+}
+
+/// Integrador clásico RK4 en el pozo doble con energía inicial `e_init` (en el falso vacío).
 /// Devuelve 1.0 si la trayectoria llega a cruzar la barrera `phi_b`, 0.0 si queda atrapada.
-#[allow(clippy::too_many_arguments)]
-fn classical_double_well_crosses(lambda: f64, v: f64, eps: f64, phi_f: f64, phi_b: f64, e_init: f64, t_max: f64, steps: usize) -> f64 {
+fn classical_double_well_crosses(cfg: &DoubleWellConfig, phi_f: f64, phi_b: f64, e_init: f64, steps: usize) -> f64 {
+    let (lambda, v, eps, t_max) = (cfg.lambda, cfg.v, cfg.eps, cfg.t_max);
     let vf = double_well_v(phi_f, lambda, v, eps);
     let p0 = (2.0 * (e_init - vf).max(0.0)).sqrt();
     let mut phi = phi_f;
@@ -247,22 +265,27 @@ fn classical_double_well_crosses(lambda: f64, v: f64, eps: f64, phi_f: f64, phi_
 
 /// Evolución Lindblad del pozo doble asimétrico en la base truncada de M autoestados de H.
 /// `monitor_kind`: 0 = desfase en posición L = √(2γ)·φ; 1 = monitor frío proyectado por debajo de la barrera.
-#[allow(clippy::too_many_arguments)]
-pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma_dec: f64, monitor_kind: u32, t_max: f64, steps: usize) -> Vec<f64> {
-    let lambda = clamp_finite(lambda, 0.05, 5.0, 0.5);
-    let v = clamp_finite(v, 0.5, 3.0, 1.0);
-    let eps = clamp_finite(eps, -1.0, 1.0, 0.0);
-    let hbar = clamp_finite(hbar, 0.1, 2.0, 0.5);
-    let gamma_dec = clamp_finite(gamma_dec, 0.0, 50.0, 0.0);
-    let t_max = clamp_finite(t_max, 0.5, 100.0, 10.0);
-    let steps = steps.clamp(50, 8000);
+pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
+    let lambda = clamp_finite(cfg.lambda, 0.05, 5.0, 0.5);
+    let v = clamp_finite(cfg.v, 0.5, 3.0, 1.0);
+    // Simetría exacta φ ↔ −φ: V(φ; −ε) = V(−φ; +ε); fijamos el falso vacío canónicamente en φ < φ_B
+    let eps = clamp_finite(cfg.eps, -1.0, 1.0, 0.0).abs();
+    let hbar = clamp_finite(cfg.hbar, 0.1, 2.0, 0.5);
+    let gamma_dec = clamp_finite(cfg.gamma_dec, 0.0, 50.0, 0.0);
+    let monitor_kind = cfg.monitor_kind;
+    let t_max = clamp_finite(cfg.t_max, 0.5, 100.0, 10.0);
+    let steps = cfg.steps.clamp(50, 8000);
+    let norm_cfg = DoubleWellConfig { lambda, v, eps, hbar, gamma_dec, monitor_kind, t_max, steps };
 
     let n_grid = 64usize;
     let m_trunc = 20usize;
     let l_box = (2.4 * v).max(2.5);
     let dx = 2.0 * l_box / (n_grid + 1) as f64;
     let xs: Vec<f64> = (0..n_grid).map(|i| -l_box + (i + 1) as f64 * dx).collect();
-    let (phi_f, phi_b, _phi_t) = double_well_extrema(lambda, v, eps);
+    let Some((phi_f, phi_b, _phi_t)) = double_well_extrema(lambda, v, eps) else {
+        // Régimen espinodal (|ε| ≥ ε_spin): no existe barrera ni falso vacío metaestable
+        return vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0.0];
+    };
     let v_barrier = double_well_v(phi_b, lambda, v, eps);
 
     // Hamiltoniano 1D simétrico (diferencias finitas de 2º orden con Dirichlet en ±L)
@@ -304,7 +327,7 @@ pub fn run_false_vacuum_lockdown(lambda: f64, v: f64, eps: f64, hbar: f64, gamma
         *c *= inv_n;
     }
     let e_init: f64 = (0..m).map(|a| c0[a] * c0[a] * evals[a]).sum();
-    let cl_cross = classical_double_well_crosses(lambda, v, eps, phi_f, phi_b, e_init, t_max, steps.max(400));
+    let cl_cross = classical_double_well_crosses(&norm_cfg, phi_f, phi_b, e_init, steps.max(400));
 
     // Operadores en la base truncada M × M: proyector de vacío verdadero P_true y operador de salto L
     // (real simétrico en esta base).
@@ -601,39 +624,46 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
     (grid, neg, w_min, int_w, s_wig_pos)
 }
 
+/// Configuración del oscilador cuántico abierto en base de Fock (función de Wigner).
+#[derive(Clone, Copy)]
+pub struct WignerOscConfig {
+    pub omega: f64,
+    pub xi: f64,
+    pub g3: f64,
+    pub g4: f64,
+    pub gamma_phi: f64,
+    pub gamma_th: f64,
+    pub n_th: f64,
+    pub init_kind: u32,
+    pub alpha0: f64,
+    pub t_max: f64,
+    pub steps: usize,
+    pub grid_n: usize,
+    pub lim: f64,
+}
+
 /// Evolución Lindblad en base de Fock (N_F = 24) con compresión ξ, no linealidad g₃ q³ + g₄ q⁴,
 /// desfase γ_φ D[q] y baño térmico γ_th [(n_th+1) D[a] + n_th D[a†]].
 /// `init_kind`: 0 = vacío |0⟩, 1 = coherente |α₀⟩, 2 = gato de Schrödinger (|α₀⟩ + |−α₀⟩)/√N.
-#[allow(clippy::too_many_arguments)]
-pub fn run_wigner_open_oscillator(
-    omega: f64,
-    xi: f64,
-    g3: f64,
-    g4: f64,
-    gamma_phi: f64,
-    gamma_th: f64,
-    n_th: f64,
-    init_kind: u32,
-    alpha0: f64,
-    t_max: f64,
-    steps: usize,
-    grid_n: usize,
-    lim: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let omega = clamp_finite(omega, 0.0, 20.0, 1.0);
-    let xi = clamp_finite(xi, -5.0, 5.0, 0.0);
-    let g3 = clamp_finite(g3, -2.0, 2.0, 0.0);
-    let g4 = clamp_finite(g4, -2.0, 2.0, 0.0);
-    let gamma_phi = clamp_finite(gamma_phi, 0.0, 20.0, 0.0);
-    let gamma_th = clamp_finite(gamma_th, 0.0, 20.0, 0.0);
-    let n_th = clamp_finite(n_th, 0.0, 20.0, 0.0);
-    let alpha0 = clamp_finite(alpha0, -4.0, 4.0, 0.0);
-    let t_max = clamp_finite(t_max, 0.0, 40.0, 1.0);
-    let steps = steps.clamp(1, 4000);
-    let grid_n = grid_n.clamp(16, 96);
-    let lim = clamp_finite(lim, 2.0, 8.0, 4.0);
+pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) {
+    let omega = clamp_finite(cfg.omega, 0.0, 20.0, 1.0);
+    let xi = clamp_finite(cfg.xi, -5.0, 5.0, 0.0);
+    let g3 = clamp_finite(cfg.g3, -2.0, 2.0, 0.0);
+    let g4 = clamp_finite(cfg.g4, -2.0, 2.0, 0.0);
+    let gamma_phi = clamp_finite(cfg.gamma_phi, 0.0, 20.0, 0.0);
+    let gamma_th = clamp_finite(cfg.gamma_th, 0.0, 20.0, 0.0);
+    let n_th = clamp_finite(cfg.n_th, 0.0, 10.0, 0.0);
+    let init_kind = cfg.init_kind;
+    let alpha0 = clamp_finite(cfg.alpha0, -4.0, 4.0, 0.0);
+    let t_max = clamp_finite(cfg.t_max, 0.0, 40.0, 1.0);
+    let steps = cfg.steps.clamp(1, 4000);
+    let grid_n = cfg.grid_n.clamp(16, 96);
+    let lim = clamp_finite(cfg.lim, 2.0, 8.0, 4.0);
 
-    let nf = 24usize;
+    #[cfg(target_arch = "wasm32")]
+    let nf: usize = if n_th > 3.0 || alpha0.abs() > 2.5 { 32 } else { 24 };
+    #[cfg(not(target_arch = "wasm32"))]
+    let nf: usize = if n_th > 3.0 || alpha0.abs() > 2.5 { 40 } else { 24 };
     let nf2 = nf * nf;
     let inv_s2 = 1.0 / 2.0f64.sqrt();
     let mut a_op = vec![cx(0.0, 0.0); nf2];
@@ -766,9 +796,9 @@ pub fn run_wigner_open_oscillator(
                 let comm = t1 - t2;
                 *d = cx(comm.im, -comm.re);
             }
-            add_lindblad_term(r, &q_op, &q_op, &q2, gamma_phi, nf, dr, &mut sc);
-            add_lindblad_term(r, &a_op, &adag_op, &n_op, gamma_th * (n_th + 1.0), nf, dr, &mut sc);
-            add_lindblad_term(r, &adag_op, &a_op, &a_adag, gamma_th * n_th, nf, dr, &mut sc);
+            add_lindblad_term(r, LindbladJump { l: &q_op, ldag: &q_op, ldag_l: &q2, rate: gamma_phi }, nf, dr, &mut sc);
+            add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &adag_op, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) }, nf, dr, &mut sc);
+            add_lindblad_term(r, LindbladJump { l: &adag_op, ldag: &a_op, ldag_l: &a_adag, rate: gamma_th * n_th }, nf, dr, &mut sc);
         };
 
         let mut tmp = vec![cx(0.0, 0.0); nf2];
@@ -776,6 +806,7 @@ pub fn run_wigner_open_oscillator(
         let mut total_substeps = 0usize;
         let mut h = dt_outer / n_sub_init as f64;
         let mut stop_integration = false;
+        let mut truncated = false;
 
         for outer in 0..n_outer {
             if stop_integration {
@@ -785,6 +816,7 @@ pub fn run_wigner_open_oscillator(
             let mut halvings = 0usize;
             while t_in + 1e-14 * dt_outer < dt_outer {
                 if total_substeps >= MAX_TOTAL_SUBSTEPS {
+                    truncated = true;
                     stop_integration = true;
                     break;
                 }
@@ -850,12 +882,16 @@ pub fn run_wigner_open_oscillator(
                 } else {
                     halvings += 1;
                     if halvings > 12 {
+                        truncated = true;
                         stop_integration = true;
                         break;
                     }
                     h *= 0.5;
                 }
             }
+        }
+        if truncated {
+            return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
         }
     }
 
@@ -968,8 +1004,8 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
 
     let mut rhs_into = |r: &[C], dr: &mut [C]| {
         dr.fill(cx(0.0, 0.0));
-        add_lindblad_term(r, &a_op, &adag_op, &n_op, gamma_th * (n_th + 1.0), nf, dr, &mut sc);
-        add_lindblad_term(r, &adag_op, &a_op, &a_adag, gamma_th * n_th, nf, dr, &mut sc);
+        add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &adag_op, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) }, nf, dr, &mut sc);
+        add_lindblad_term(r, LindbladJump { l: &adag_op, ldag: &a_op, ldag_l: &a_adag, rate: gamma_th * n_th }, nf, dr, &mut sc);
     };
 
     let mut records: Vec<[f64; 9]> = Vec::with_capacity(times.len());
@@ -1266,7 +1302,7 @@ pub fn run_reverse_physics_lindblad_measurement(gamma: f64, t_max: f64) -> Vec<f
 
     let mut rhs_into = |r: &[C], dr: &mut [C]| {
         dr.fill(cx(0.0, 0.0));
-        add_lindblad_term(r, &a_op, &a_op, &a2_op, gamma, m, dr, &mut sc);
+        add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &a_op, ldag_l: &a2_op, rate: gamma }, m, dr, &mut sc);
     };
 
     let s_vn_init = von_neumann_entropy_hermitian(&rho, m);
@@ -1362,24 +1398,16 @@ pub fn run_reverse_physics_lindblad_measurement(gamma: f64, t_max: f64) -> Vec<f
     out
 }
 
-impl QuantumSpacetimeUniverse {
-    /// Acceso seguro en Rust nativo al último vector de salida de los módulos de investigación
-    /// (evita `std::slice::from_raw_parts` en `qsu_cli` y pruebas nativas).
-    pub fn open_quantum_out_slice(&self) -> &[f64] {
-        &self.oq.out
-    }
-}
-
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 14 (Christie et al., JCAP 2026): túnel de falso vacío en pozo doble asimétrico
     /// V(φ) = λ(φ² − v²)² − ε·φ bajo decoherencia de Lindblad.
     /// `monitor_kind`: 0 = desfase lineal sin corte IR (L = √(2γ)·φ, incluye calentamiento térmico a γ alto);
     /// 1 = entorno frío con corte IR por debajo de la barrera (L = √(2γ)·Π_sub φ Π_sub, bloqueo de Zenón puro).
-    /// Devuelve puntero a [p_true_final, p_true_max, p_true_mean, purity_final, max_trace_err,
-    /// e_init, v_barrier, classical_crosses, e_final, n_pts, t0, p0, pur0, …].
+    /// Devuelve `[p_true_final, p_true_max, p_true_mean, purity_final, max_trace_err,
+    /// e_init, v_barrier, classical_crosses, e_final, n_pts, t0, p0, pur0, …]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn false_vacuum_lockdown(&mut self, lambda: f32, v: f32, eps: f32, hbar: f32, gamma_dec: f32, monitor_kind: u32, t_max: f32, steps: u32) -> *const f64 {
+    pub fn false_vacuum_lockdown(&mut self, lambda: f32, v: f32, eps: f32, hbar: f32, gamma_dec: f32, monitor_kind: u32, t_max: f32, steps: u32) -> Vec<f64> {
         let lam = clamp_finite(lambda as f64, 0.05, 5.0, 0.5);
         let vv = clamp_finite(v as f64, 0.5, 3.0, 1.0);
         let ee = clamp_finite(eps as f64, -1.0, 1.0, 0.0);
@@ -1387,12 +1415,20 @@ impl QuantumSpacetimeUniverse {
         let gd = clamp_finite(gamma_dec as f64, 0.0, 50.0, 0.0);
         let tm = clamp_finite(t_max as f64, 0.5, 100.0, 10.0);
         let st = (steps as usize).clamp(50, 8000);
-        self.oq.out = run_false_vacuum_lockdown(lam, vv, ee, hb, gd, monitor_kind, tm, st);
-        self.oq.out.as_ptr()
+        run_false_vacuum_lockdown(DoubleWellConfig {
+            lambda: lam,
+            v: vv,
+            eps: ee,
+            hbar: hb,
+            gamma_dec: gd,
+            monitor_kind,
+            t_max: tm,
+            steps: st,
+        })
     }
 
-    /// Longitud del último vector devuelto por `false_vacuum_lockdown`, `wigner_open_oscillator`
-    /// o los diagnósticos de Reverse Physics almacenados en `self.oq.out`.
+    /// Longitud del búfer legado `self.oq.out` (mantenido por compatibilidad; los métodos por lotes
+    /// ya devuelven `Vec<f64>` directamente).
     pub fn open_quantum_out_len(&self) -> u32 {
         self.oq.out.len() as u32
     }
@@ -1400,7 +1436,7 @@ impl QuantumSpacetimeUniverse {
     /// Fase 14 (Ireland y Vennin, JCAP 2026; Carcassi et al., 2026): oscilador abierto en base de
     /// Fock con compresión ξ, no gaussianidad g₃ q³ + g₄ q⁴, desfase γ_φ y baño térmico (γ_th, n_th).
     /// `init_kind`: 0 = vacío, 1 = coherente |α₀⟩, 2 = gato (|α₀⟩ + |−α₀⟩)/√N.
-    /// Devuelve puntero a `[w_neg, w_min, purity, var_q, var_p, w_norm, trace_err, edge_prob,
+    /// Devuelve `[w_neg, w_min, purity, var_q, var_p, w_norm, trace_err, edge_prob,
     /// mean_n, s_vn, s_wig_pos]` y guarda la rejilla 2D de W(q, p) en `wigner_grid_ptr`.
     #[allow(clippy::too_many_arguments)]
     pub fn wigner_open_oscillator(
@@ -1418,37 +1454,34 @@ impl QuantumSpacetimeUniverse {
         steps: u32,
         grid_n: u32,
         lim: f32,
-    ) -> *const f64 {
+    ) -> Vec<f64> {
         let gn = (grid_n as usize).clamp(16, 96);
         let lm = clamp_finite(lim as f64, 2.0, 8.0, 4.0);
-        let (summary, grid) = run_wigner_open_oscillator(
-            clamp_finite(omega as f64, 0.0, 20.0, 1.0),
-            clamp_finite(xi as f64, -5.0, 5.0, 0.0),
-            clamp_finite(g3 as f64, -2.0, 2.0, 0.0),
-            clamp_finite(g4 as f64, -2.0, 2.0, 0.0),
-            clamp_finite(gamma_phi as f64, 0.0, 20.0, 0.0),
-            clamp_finite(gamma_th as f64, 0.0, 20.0, 0.0),
-            clamp_finite(n_th as f64, 0.0, 20.0, 0.0),
+        let (summary, grid) = run_wigner_open_oscillator(WignerOscConfig {
+            omega: clamp_finite(omega as f64, 0.0, 20.0, 1.0),
+            xi: clamp_finite(xi as f64, -5.0, 5.0, 0.0),
+            g3: clamp_finite(g3 as f64, -2.0, 2.0, 0.0),
+            g4: clamp_finite(g4 as f64, -2.0, 2.0, 0.0),
+            gamma_phi: clamp_finite(gamma_phi as f64, 0.0, 20.0, 0.0),
+            gamma_th: clamp_finite(gamma_th as f64, 0.0, 20.0, 0.0),
+            n_th: clamp_finite(n_th as f64, 0.0, 20.0, 0.0),
             init_kind,
-            clamp_finite(alpha0 as f64, -4.0, 4.0, 0.0),
-            clamp_finite(t_max as f64, 0.0, 40.0, 1.0),
-            (steps as usize).clamp(1, 4000),
-            gn,
-            lm,
-        );
-        self.oq.out = summary;
+            alpha0: clamp_finite(alpha0 as f64, -4.0, 4.0, 0.0),
+            t_max: clamp_finite(t_max as f64, 0.0, 40.0, 1.0),
+            steps: (steps as usize).clamp(1, 4000),
+            grid_n: gn,
+            lim: lm,
+        });
         self.oq.wigner = grid;
         self.oq.wigner_n = gn;
         self.oq.wigner_lim = lm;
-        self.oq.out.as_ptr()
+        summary
     }
 
     /// Diagnóstico de Reverse Physics (Carcassi, Landini y Aidala, arXiv:2411.00972):
     /// barrido del límite clásico de alta entropía sobre un gato de Schrödinger en baño térmico.
-    /// Devuelve puntero a `self.oq.out` (longitud dada por `open_quantum_out_len()`).
-    pub fn reverse_physics_high_entropy_limit(&mut self, alpha0: f32, gamma_th: f32, n_th: f32) -> *const f64 {
-        self.oq.out = run_reverse_physics_high_entropy_limit(alpha0 as f64, gamma_th as f64, n_th as f64);
-        self.oq.out.as_ptr()
+    pub fn reverse_physics_high_entropy_limit(&mut self, alpha0: f32, gamma_th: f32, n_th: f32) -> Vec<f64> {
+        run_reverse_physics_high_entropy_limit(alpha0 as f64, gamma_th as f64, n_th as f64)
     }
 
     /// Diagnóstico de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
@@ -1460,10 +1493,8 @@ impl QuantumSpacetimeUniverse {
     /// Diagnóstico de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
     /// medida proyectiva no selectiva con degeneración (regla de Lüders) como equilibración de
     /// Lindblad frente al control unitario reversible.
-    /// Devuelve puntero a `self.oq.out` (longitud dada por `open_quantum_out_len()`).
-    pub fn reverse_physics_lindblad_measurement(&mut self, gamma: f32, t_max: f32) -> *const f64 {
-        self.oq.out = run_reverse_physics_lindblad_measurement(gamma as f64, t_max as f64);
-        self.oq.out.as_ptr()
+    pub fn reverse_physics_lindblad_measurement(&mut self, gamma: f32, t_max: f32) -> Vec<f64> {
+        run_reverse_physics_lindblad_measurement(gamma as f64, t_max as f64)
     }
 
     /// Puntero a la última rejilla 2D de W(q, p) (grid_n × grid_n, filas en p y columnas en q).

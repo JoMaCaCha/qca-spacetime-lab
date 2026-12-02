@@ -239,7 +239,7 @@ fn fib_dirs(n: usize) -> Vec<[f64; 3]> {
 /// Estado del escenario 7 en la malla del universo.
 pub struct Twd {
     pub active: bool,
-    pub gates: TwdGates,
+    pub gates: Option<TwdGates>,
     pub q: f64,
     pub dynamic: bool,
     pub psi: Vec<C>,
@@ -258,7 +258,7 @@ impl Twd {
     pub fn new() -> Self {
         Twd {
             active: false,
-            gates: TwdGates::new(0.1, 1.0, 0.3),
+            gates: None,
             q: 0.0,
             dynamic: false,
             psi: Vec::new(),
@@ -277,6 +277,7 @@ impl Twd {
 impl QuantumSpacetimeUniverse {
     fn twd_ready(&self) -> bool {
         self.twd.active
+            && self.twd.gates.is_some()
             && self.twd.psi.len() == 4 * self.n
             && self.twd.e.len() == 3 * self.n
             && self.twd.a.len() == 3 * self.n
@@ -308,17 +309,23 @@ impl QuantumSpacetimeUniverse {
         let mut psi = std::mem::take(&mut self.twd.psi);
         let mut cur = std::mem::take(&mut self.twd.j);
         cur.fill(0.0);
-        let m = self.twd.gates.m;
-        twd_step(&mut psi, &bx, &self.twd.gates, m, ph_slice, if self.twd.dynamic { Some(&mut cur) } else { None });
+        let Some(gates) = self.twd.gates.as_ref() else {
+            self.twd.psi = psi;
+            self.twd.ph_buf = ph;
+            self.twd.j = cur;
+            return;
+        };
+        let m = gates.m;
+        let dt = gates.dt;
+        twd_step(&mut psi, &bx, gates, m, ph_slice, if self.twd.dynamic { Some(&mut cur) } else { None });
         self.twd.psi = psi;
         self.twd.ph_buf = ph;
         if self.twd.dynamic {
-            let dt = self.twd.gates.dt;
             for (ev, &cv) in self.twd.e.iter_mut().zip(&cur) {
                 *ev -= q * cv;
             }
-            // Subpasos de Maxwell para cumplir la condición CFL 3D: dt_sub < 1/√3
-            let s = ((dt * 3.0_f64.sqrt()).ceil() as usize).max(1);
+            // Subpasos de Maxwell estrictamente dentro de la condición CFL 3D: dt_sub < 1/√3
+            let s = ((dt * 3.0_f64.sqrt()).floor() as usize + 1).max(1);
             let dt_sub = dt / s as f64;
             let mut plaq = std::mem::take(&mut self.twd.plaq_buf);
             if plaq.len() != 3 * n {
@@ -405,7 +412,7 @@ impl QuantumSpacetimeUniverse {
         if dt > 0.5 {
             self.set_message("dt > 0,5: las cuasi-energías de los dobladores se acercan a ±π (pseudo-dobladores); el motor necesita dt ≲ 0,5.");
         }
-        self.twd.gates = TwdGates::new(m, r, dt);
+        self.twd.gates = Some(TwdGates::new(m, r, dt));
         self.twd.q = q;
         self.twd.dynamic = field_dynamic && q != 0.0;
         self.twd.psi = vec![cx(0.0, 0.0); 4 * n];
@@ -418,6 +425,7 @@ impl QuantumSpacetimeUniverse {
         self.twd.force_buf.clear();
         self.twd.active = true;
         self.t = 0;
+        self.sync_engine();
     }
 
     /// Paquete gaussiano de la banda positiva del Wilson–Dirac continuo en k₀ (P₊ aplicado a (1, 0, 0,
@@ -436,7 +444,9 @@ impl QuantumSpacetimeUniverse {
             clamp_finite(kz as f64, -1e6, 1e6, 0.0),
         ];
         let amount = clamp_finite(amount as f64, 0.0, 1e6, 1.0);
-        let gm = &self.twd.gates;
+        let Some(gm) = self.twd.gates.as_ref() else {
+            return;
+        };
         let mw = gm.m + gm.r * k.iter().map(|v| 1.0 - v.cos()).sum::<f64>();
         let beta = dirac_matrix(2, 3);
         let mut hk = m4_zero();
@@ -558,7 +568,14 @@ impl QuantumSpacetimeUniverse {
     /// Cuasi-energías por paso (32, ordenadas) del operador en la celda de 2×2×2 con momento de celda
     /// K; `simple` = orden sin simetrizar.
     pub fn twd_cell_spectrum(&self, kx: f32, ky: f32, kz: f32, simple: bool) -> Vec<f64> {
-        let g = &self.twd.gates;
+        let default_g;
+        let g = match self.twd.gates.as_ref() {
+            Some(g) => g,
+            None => {
+                default_g = TwdGates::new(0.1, 1.0, 0.3);
+                &default_g
+            }
+        };
         let bx = cell_box([
             clamp_finite(kx as f64, -1e6, 1e6, 0.0),
             clamp_finite(ky as f64, -1e6, 1e6, 0.0),
@@ -572,13 +589,13 @@ impl QuantumSpacetimeUniverse {
 
     /// Energías del Wilson–Dirac continuo en el momento por sitio k (las dos ramas, por espín).
     pub fn twd_wilson_dirac_energy(&self, kx: f32, ky: f32, kz: f32) -> f64 {
-        let g = &self.twd.gates;
+        let (m, r) = self.twd.gates.as_ref().map(|g| (g.m, g.r)).unwrap_or((0.1, 1.0));
         let k = [
             clamp_finite(kx as f64, -1e6, 1e6, 0.0),
             clamp_finite(ky as f64, -1e6, 1e6, 0.0),
             clamp_finite(kz as f64, -1e6, 1e6, 0.0),
         ];
-        let mw = g.m + g.r * k.iter().map(|v| 1.0 - v.cos()).sum::<f64>();
+        let mw = m + r * k.iter().map(|v| 1.0 - v.cos()).sum::<f64>();
         (mw * mw + k.iter().map(|v| v.sin().powi(2)).sum::<f64>()).sqrt()
     }
 
@@ -595,7 +612,11 @@ impl QuantumSpacetimeUniverse {
         }
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.1);
         let gates = TwdGates::new(mf, 1.0, dt);
-        let steps = ((t_phys as f64 / dt).round() as usize).clamp(1, 50_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = 6_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 50_000usize;
+        let steps = ((t_phys as f64 / dt).round() as usize).clamp(1, max_steps);
         let kres = ((0.5 * mh).powi(2) - mf * mf).sqrt();
         let dk = 0.06_f64.min((kres - 0.002).max(0.0));
         if dk <= 0.0 {
@@ -702,11 +723,11 @@ impl QuantumSpacetimeUniverse {
         let t_phys = clamp_finite(t_phys as f64, 0.0, 50_000.0, 200.0);
         let gates = TwdGates::new(m, 1.0, dt);
         #[cfg(target_arch = "wasm32")]
-        let nc = (cells as usize).clamp(1, 12);
+        let nc = (cells as usize).clamp(1, 8);
         #[cfg(not(target_arch = "wasm32"))]
         let nc = (cells as usize).clamp(1, 32);
         #[cfg(target_arch = "wasm32")]
-        let max_steps = (2_000_000usize / (nc * nc * nc).max(1)).clamp(1, 50_000);
+        let max_steps = (300_000usize / (nc * nc * nc).max(1)).clamp(1, 10_000);
         #[cfg(not(target_arch = "wasm32"))]
         let max_steps = 50_000usize;
         let steps = ((t_phys / dt).round() as usize).clamp(0, max_steps);
@@ -787,16 +808,20 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         #[cfg(target_arch = "wasm32")]
-        let l = ((l as usize).clamp(2, 8) & !1).max(2);
+        let l = ((l as usize).clamp(2, 6) & !1).max(2);
         #[cfg(not(target_arch = "wasm32"))]
         let l = ((l as usize).clamp(2, 16) & !1).max(2);
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.2);
         let qe = q_e as f64;
         let gates = TwdGates::new(m as f64, 1.0, dt);
         let qb = 2.0 * PI * flux as f64 / (l * l) as f64;
-        let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, 20_000);
         #[cfg(target_arch = "wasm32")]
-        let nzz = (nz as usize).clamp(1, (1024 / (l * l)).clamp(1, 64));
+        let max_steps = 600usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 20_000usize;
+        let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, max_steps);
+        #[cfg(target_arch = "wasm32")]
+        let nzz = (nz as usize).clamp(1, (576 / (l * l)).clamp(1, 24));
         #[cfg(not(target_arch = "wasm32"))]
         let nzz = (nz as usize).clamp(1, 64);
         let mut sectors: Vec<(TwdBox, Vec<Vec<C>>)> = Vec::new();

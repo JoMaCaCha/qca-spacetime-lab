@@ -78,6 +78,8 @@ pub struct Sm {
     /// Campo externo opcional de bosón Z' con cambio de sabor b_L ↔ s_L (Fase 14, BSM).
     pub zp_active: bool,
     pub zp_axis: usize,
+    pub zp_theta_bs: f64,
+    pub zp_theta_mu: f64,
     pub zp_u_d: [C; 9],
     pub zp_u_l: [C; 9],
 }
@@ -124,6 +126,8 @@ impl Sm {
             zcell: Vec::new(),
             zp_active: false,
             zp_axis: 2,
+            zp_theta_bs: 0.0,
+            zp_theta_mu: 0.0,
             zp_u_d: [cx(0.0, 0.0); 9],
             zp_u_l: [cx(0.0, 0.0); 9],
         }
@@ -188,7 +192,6 @@ fn rot_integrals(mu: f64) -> (f64, f64, f64, f64, f64) {
 
 /// Rotación de Yukawa de un par (D doblete, S singlete) con Φ efectivo (Φ o Φ̃) fijo y el empuje
 /// sobre Π: devuelve (D, S) nuevos y suma −y·∫∂E/∂Φ* a `dpi`.
-#[allow(clippy::too_many_arguments)]
 fn yukawa_pair(d: [C; 2], s0: C, y: f64, phi: [C; 2], tilde: bool, dpi: &mut [C; 2], push: bool) -> ([C; 2], C) {
     let phie = if tilde { [phi[1].conj(), -phi[0].conj()] } else { phi };
     let nrm = (phie[0].norm_sqr() + phie[1].norm_sqr()).sqrt();
@@ -927,6 +930,7 @@ impl QuantumSpacetimeUniverse {
         self.t = 0;
         self.render_mode = 0;
         self.sm_store_gauss_ref();
+        self.sync_engine();
     }
 
     /// Yukawas (masas y·v en el vacío): en cada generación los mismos (0 = sin masa).
@@ -943,24 +947,28 @@ impl QuantumSpacetimeUniverse {
             self.sm_set_sector(sec, y);
         }
         self.sm_refresh_ckm();
+        self.sm_refresh_zprime();
     }
 
     /// §2.22: tres generaciones con matrices de Yukawa complejas 3×3 (18 f32: re, im por filas). Se
-    /// guarda su SVD para el paso.
+    /// guarda su SVD para el paso. Valida los tres sectores por adelantado para evitar actualizaciones parciales.
     pub fn set_yukawa_matrices_sm(&mut self, y_e: &[f32], y_d: &[f32], y_u: &[f32]) {
         self.message.clear();
         if !self.sm.active || self.sm.ng != 3 {
             self.set_message("Las matrices de Yukawa necesitan el escenario 6 con tres generaciones.");
             return;
         }
-        for (sec, ym) in [y_e, y_d, y_u].into_iter().enumerate() {
-            if ym.len() < 18 || !ym[..18].iter().all(|v| v.is_finite()) {
-                continue;
-            }
+        let sectors = [y_e, y_d, y_u];
+        if sectors.iter().any(|ym| ym.len() < 18 || !ym[..18].iter().all(|v| v.is_finite())) {
+            self.set_message("Las matrices de Yukawa deben tener 18 f32 finitos por sector (e, d, u).");
+            return;
+        }
+        for (sec, ym) in sectors.into_iter().enumerate() {
             let y: Vec<C> = (0..9).map(|k| cx(ym[2 * k] as f64, ym[2 * k + 1] as f64)).collect();
             self.sm_set_sector(sec, y);
         }
         self.sm_refresh_ckm();
+        self.sm_refresh_zprime();
     }
 
     /// Matrices de Yukawa aleatorias W·diag(y)·V† con W y V unitarias de la semilla dada y los valores
@@ -1511,15 +1519,36 @@ impl QuantumSpacetimeUniverse {
     pub fn set_sm_zprime_field(&mut self, axis: u32, theta_bs: f32, theta_mu: f32) {
         if !self.sm.active || self.sm.ng != 3 || !(theta_bs.is_finite() && theta_mu.is_finite()) {
             self.sm.zp_active = false;
+            self.sm.zp_theta_bs = 0.0;
+            self.sm.zp_theta_mu = 0.0;
             return;
         }
         let tbs = theta_bs as f64;
         let tmu = theta_mu as f64;
         if tbs == 0.0 && tmu == 0.0 {
             self.sm.zp_active = false;
+            self.sm.zp_theta_bs = 0.0;
+            self.sm.zp_theta_mu = 0.0;
             return;
         }
         self.sm.zp_axis = (axis as usize).min(self.dim - 1);
+        self.sm.zp_theta_bs = tbs;
+        self.sm.zp_theta_mu = tmu;
+        self.sm.zp_active = true;
+        self.sm_refresh_zprime();
+    }
+
+    /// Recomputa las matrices `zp_u_d` y `zp_u_l` en la base de sabor actual `W_d`/`W_e` cuando Z' está activo.
+    fn sm_refresh_zprime(&mut self) {
+        if !self.sm.zp_active {
+            return;
+        }
+        if !self.sm.active || self.sm.ng != 3 || self.sm.wm[0].len() < 9 || self.sm.wm[1].len() < 9 {
+            self.sm.zp_active = false;
+            return;
+        }
+        let tbs = self.sm.zp_theta_bs;
+        let tmu = self.sm.zp_theta_mu;
         // En base de masas de d_L: U_mass = exp(−i θ_bs σ_x^{(1,2)}) mezclando s (1) y b (2)
         let (sn, cs) = tbs.sin_cos();
         let u_mass_d = [
@@ -1559,7 +1588,6 @@ impl QuantumSpacetimeUniverse {
         };
         self.sm.zp_u_d = rotate_flav(&self.sm.wm[1], &u_mass_d);
         self.sm.zp_u_l = rotate_flav(&self.sm.wm[0], &u_mass_l);
-        self.sm.zp_active = true;
     }
 
     /// Inyecta un autoestado de masa (generación `mass_gen` ∈ 0..ng) de un quark o leptón levógiro

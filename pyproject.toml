@@ -3,7 +3,7 @@ name = "qca-spacetime-lab"
 version = "1.1.2"
 description = "Independent Python/SciPy verification, publication figure generation, and video production pipelines for QCA Spacetime Lab."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [
   { name = "Johan Manuel Cabrera Chavarro", email = "johan.m.cabrera.ch@gmail.com" },
@@ -25,13 +25,16 @@ DOI = "https://doi.org/10.5281/zenodo.24450503"
 
 [project.optional-dependencies]
 ci = [
-  "numpy==1.26.4",
-  "scipy==1.13.1",
-  "matplotlib==3.8.4",
+  "numpy==2.5.5",
+  "scipy==1.18.1",
+  "matplotlib==3.11.2",
+]
+dev = [
+  "scipy-stubs==1.18.1.1",
 ]
 video = [
-  "numpy>=1.26.4",
-  "pillow>=10.0.0",
+  "numpy>=2.0.0",
+  "pillow>=13.0.0",
   "playwright>=1.45.0",
   "edge-tts>=6.1.12",
 ]

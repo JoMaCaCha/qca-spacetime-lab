@@ -1,0 +1,244 @@
+//! Tests de la Fase 22 (`t205`–`t212`) — Suite de regresión de endurecimiento P0:
+//! - Rechazo temprano en `set_scenario(6)` sin desincronizar `nc`/`scenario` y guarda de `matter_color(1)` (`P0-2`).
+//! - Cero tunelación a través de muros duros de 1 celda con tope de energía `e_cap` activo en U(1) y sin EM (`P0-4`).
+//! - Bloqueo de mutadores bosónicos y acoplamientos electrodébiles con el Modelo Estándar activo (`P0-6`, `P0-7`).
+//! - Invariante `em.mode` / `higgs.gp = 2*em.q` y limpieza completa en `set_higgs(0)` y `set_adjoint_higgs` (`P0-5`, `P0-6`).
+//! - Limpieza de `fl.active` al activar color Dirac o Yukawa y guarda de `flavour_mirror` (`P0-6`).
+//! - Sanitización NaN/Inf en FFI de `higgs.rs`, wrap sin pánico en `monopole_flux` y `higgs_min_abs_near` vacío (`P0-7`).
+//! - Tope de `sw.parts` (16), ahorro de buffers EM en `sw_alloc` y presupuesto `MAX_MODE_BYTES` (`P0-5`).
+//! - Acotamiento seguro de `weyl_adiabatic_branch` y limpieza de `set_uniform_colour_b` (`P0-6`, `P0-8`).
+
+use crate::QuantumSpacetimeUniverse;
+
+#[test]
+fn t205_scenario6_early_rejection_and_render_mode_guard() {
+    // 1. Malla 3D > 64³ (80³ = 512_000 celdas) debe rechazar escenario 6 ANTES de mutar scenario/nc.
+    let mut u = QuantumSpacetimeUniverse::new(80, 80, 80, 0.5, 0.0, 1.0);
+    assert_eq!(u.scenario(), 0);
+    assert_eq!(u.channels(), 6);
+    u.set_scenario(6);
+    let msg = u.take_message();
+    assert!(!msg.is_empty(), "set_scenario(6) en 80³ debe emitir aviso de rechazo");
+    assert_eq!(u.scenario(), 0, "scenario no debe mutar al rechazarse el escenario 6");
+    assert_eq!(u.channels(), 6, "nc no debe cambiar a 1 al rechazarse el escenario 6");
+    assert!(!u.sm.active, "sm.active debe seguir en false tras rechazo");
+    // render_mode(1) (flujo) no debe entrar en pánico tras el rechazo.
+    u.set_render_mode(1);
+    u.render_rgba();
+
+    // 2. Render modo 1 en escenario con nc < 4 (Weyl, nc = 2) tampoco debe entrar en pánico.
+    let mut uw = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    uw.set_scenario(3);
+    assert_eq!(uw.channels(), 2);
+    uw.set_render_mode(1);
+    uw.render_rgba();
+}
+
+#[test]
+fn t206_hard_wall_no_tunneling_under_energy_cap() {
+    for em_mode in [0u32, 2u32] {
+        let mut u = QuantumSpacetimeUniverse::new(32, 16, 1, 0.5, 0.0, 1.0);
+        if em_mode == 2 {
+            u.set_em(2, 0.4, 0.25);
+        }
+        u.set_capacity(0.5);
+        // Dos muros verticales de 1 celda en x = 0 y x = 16 dividen el toro en [1..15] y [17..31].
+        u.add_wall(0, 0, 0, 1, 16, 1);
+        u.add_wall(16, 0, 0, 1, 16, 1);
+        // Paquete muy por encima del tope e_cap = 0.5 pegado al muro x = 16 (en x = 14).
+        u.inject_energy_blob(14, 8, 0, 1.5, 60.0);
+        u.step_n(30);
+
+        let mut right_energy = 0.0f64;
+        for y in 0..16 {
+            for x in 17..32 {
+                right_energy += u.density(y * 32 + x) as f64;
+            }
+        }
+        assert!(
+            right_energy == 0.0,
+            "em_mode={em_mode}: energía tuneló a través de muro duro de 1 celda bajo e_cap: {right_energy}"
+        );
+        assert!(u.total_norm().is_finite() && u.total_norm() > 0.0);
+    }
+}
+
+#[test]
+fn t207_sm_guards_against_boson_and_ew_coupling_corruption() {
+    let mut u = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u.set_scenario(6);
+    u.set_scenario_sm(1, true, true, 0.65, 0.35, 0.5);
+    assert!(u.sm.active);
+    u.seed_sm_random(0.2, 42);
+    u.step_n(3);
+    let g_before = u.sm_gauss_residuals();
+    assert!(g_before.iter().all(|v| v.is_finite() && *v < 1e-10), "Gauss SM inicial: {g_before:?}");
+
+    // Mutadores de bosons.rs y set_electroweak_couplings deben rechazarse limpiamente con SM activo.
+    u.set_higgs_oscillation(0.2, 0.01, 7);
+    assert!(!u.take_message().is_empty(), "set_higgs_oscillation debe rechazarse en SM");
+    u.seed_gauge_mode(0, 1, 0.3);
+    assert!(!u.take_message().is_empty(), "seed_gauge_mode debe rechazarse en SM");
+    u.set_w_condensate(0.3, 1, 0.05);
+    assert!(!u.take_message().is_empty(), "set_w_condensate debe rechazarse en SM");
+    u.set_uniform_em_b(1, 0.05);
+    assert!(!u.take_message().is_empty(), "set_uniform_em_b debe rechazarse en SM");
+    u.set_electroweak_couplings(0.9, 0.6);
+    assert!(!u.take_message().is_empty(), "set_electroweak_couplings debe rechazarse en SM");
+
+    // El estado SM y su ley de Gauss deben permanecer intactos tras las llamadas rechazadas.
+    u.step_n(3);
+    let g_after = u.sm_gauss_residuals();
+    assert!(g_after.iter().all(|v| v.is_finite() && *v < 1e-10), "Gauss SM corrompida: {g_after:?}");
+}
+
+#[test]
+fn t208_higgs_em_invariants_and_full_teardown() {
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u.set_capacity(0.5);
+    u.set_higgs(2, 1.0, 0.2);
+    assert_eq!(u.higgs.mode, 2);
+    assert_eq!(u.ncol, 2);
+    assert_eq!(u.em.mode, 2);
+    assert_eq!(u.e_cap, 0.0, "Higgs modo 2 debe poner e_cap = 0");
+
+    // Apagar EM (modo != 2) con Higgs modo >= 2 debe rechazarse.
+    u.set_em(0, 0.1, 0.25);
+    assert!(!u.take_message().is_empty(), "set_em(0) debe rechazarse con Higgs modo 2");
+    assert_eq!(u.em.mode, 2);
+
+    // Cambiar q en modo 2 sincroniza higgs.gp = 2 * em.q.
+    u.set_em(2, 0.3, 0.25);
+    assert!((u.higgs.gp - 2.0 * u.em.q).abs() < 1e-12);
+
+    // Apagar Higgs (modo 0) debe liberar buffers, volver a ncol = 1 y apagar em.mode.
+    u.set_higgs(0, 0.0, 0.0);
+    assert_eq!(u.higgs.mode, 0);
+    assert!(u.higgs.phi.is_empty() && u.higgs.pi.is_empty());
+    assert_eq!(u.ncol, 1);
+    assert_eq!(u.em.mode, 0);
+    assert!(!u.bos.record);
+
+    // Higgs adjunto también debe anular e_cap.
+    let mut u3 = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u3.set_capacity(0.4);
+    u3.set_adjoint_higgs(0.7, 1.0, 0.1);
+    assert_eq!(u3.higgs.mode, 3);
+    assert_eq!(u3.e_cap, 0.0, "Higgs adjunto debe poner e_cap = 0");
+}
+
+#[test]
+fn t209_flavour_state_guards_on_colour_and_yukawa() {
+    // 1. Activar color Dirac tras mezcla de sabores desactiva fl.active sin corromper stride.
+    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u.set_scenario(2);
+    u.set_flavour_mixing(&[0.1, 0.25], &[0.4], 0.0);
+    assert!(u.fl.active);
+    u.inject_flavour_packet(8.0, 2.0, 0.5, 0);
+    u.set_dirac_colour(2);
+    assert!(!u.fl.active, "set_dirac_colour(2) debe desactivar fl.active");
+    u.step_n(4);
+    assert!(u.total_norm().is_finite());
+
+    // 2. Activar Yukawa tras mezcla de sabores desactiva fl.active; inject_wall_packet con fl.active se ignora.
+    let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u2.set_scenario(2);
+    u2.set_flavour_mixing(&[0.1, 0.25], &[0.4], 0.0);
+    assert!(u2.fl.active);
+    u2.inject_wall_packet(8, 8.0, 2.0, 0.3);
+    assert_eq!(u2.total_norm(), 0.0, "inject_wall_packet no debe inyectar cuando fl.active está activo");
+    u2.set_yukawa(1, 0.5, 1.0, 0.3);
+    assert!(!u2.fl.active, "set_yukawa debe desactivar fl.active");
+    u2.step_n(2);
+    assert!(u2.total_norm().is_finite());
+}
+
+#[test]
+fn t210_higgs_ffi_nan_inf_and_monopole_flux_hardening() {
+    let mut u = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u.set_adjoint_higgs(0.7, 1.0, 0.1);
+    u.seed_higgs_random(0.5, 0.1, 123);
+    let e0 = u.higgs_energy();
+    let g0 = u.higgs_gauss_residuals();
+    assert!(e0.is_finite() && g0[0] < 1e-10);
+
+    // Invocar los métodos FFI de higgs.rs con NaN/Inf no debe contaminar el estado ni entrar en pánico.
+    assert_eq!(u.higgs_energy_in_sphere(f32::NAN, 3.0, 3.0, 2.0), 0.0);
+    assert_eq!(u.higgs_energy_in_sphere(3.0, 3.0, 3.0, -1.0), 0.0);
+    u.seed_higgs_random(f32::NAN, 0.1, 1);
+    u.add_higgs_noise(f32::INFINITY, 2);
+    u.seed_higgs_wave(0, 1, f32::NAN);
+    u.imprint_higgs_vortex(f32::NAN, 3.0, 1, 1.0);
+    u.pin_higgs_cells(f32::NAN, 3.0, 3.0, 1.0);
+    u.pin_higgs_phase(f32::INFINITY, 3.0, 1.0);
+    assert!(u.higgs_radial_profile(f32::NAN, 3.0, 3.0).is_empty());
+    u.set_higgs_abs(3, 3, 3, f32::NAN);
+    u.boost_higgs_region(1, 1, 4, 4, f32::NAN, 0.0);
+    u.seed_thooft_polyakov(f32::NAN, 3.0, 3.0);
+    u.seed_monopole_pair(f32::INFINITY, 3.0, 3.0, 2.0);
+    assert_eq!(u.higgs_bogomolny_ratio(f32::NAN, 3.0, 3.0, 1.0, 2.0), 0.0);
+    u.seed_vacuum_bubble(f32::NAN, 3.0, 3.0, 1.0, 0.5);
+
+    let e1 = u.higgs_energy();
+    let g1 = u.higgs_gauss_residuals();
+    assert!(e1.is_finite() && (e1 - e0).abs() < 1e-12, "FFI con NaN mutó la energía: {e0} -> {e1}");
+    assert!(g1[0].is_finite() && g1[0] < 1e-10, "FFI con NaN rompió ley de Gauss: {g1:?}");
+
+    // monopole_flux con coordenadas extremas ±1e20 no debe sufrir overflow ni pánico.
+    let flux = u.monopole_flux(1e20, -1e20, 1e20, 2);
+    assert!(flux.is_finite(), "monopole_flux devolvió valor no finito: {flux}");
+    assert_eq!(u.monopole_flux(f32::NAN, 0.0, 0.0, 2), 0.0);
+
+    // higgs_min_abs_near con bola vacía (radio 0 fuera de sitio entero) devuelve NaN en el mínimo.
+    let empty_min = u.higgs_min_abs_near(0.5, 0.5, 0.5, 0.0);
+    assert_eq!(empty_min.len(), 4);
+    assert!(empty_min[3].is_nan(), "bola vacía en higgs_min_abs_near debe devolver NaN: {empty_min:?}");
+    let nan_min = u.higgs_min_abs_near(f32::NAN, 0.0, 0.0, 2.0);
+    assert!(nan_min[3].is_nan());
+}
+
+#[test]
+fn t211_spinor_parts_cap_em_lazy_alloc_and_memory_budget() {
+    // 1. sw_alloc no asigna buffers EM si em.mode == 0, y sw.parts se acota a 16.
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u.set_scenario(2);
+    assert!(u.sw.active);
+    assert!(u.em.a.is_empty(), "sw_alloc no debe asignar buffers EM cuando em.mode == 0");
+    u.set_packet_parts(true);
+    for k in 0..20 {
+        u.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.1 * (k as f32), 0.0, 0.0, 1, 0);
+    }
+    assert_eq!(u.part_count(), 16, "sw.parts debe estar acotado a un máximo de 16 paquetes");
+
+    // 2. Presupuesto MAX_MODE_BYTES: SU(3) en 128³ (~2.9 GiB > 2 GiB nativo) debe rechazarse sin mutar ncol.
+    let mut big = QuantumSpacetimeUniverse::new(128, 128, 128, 0.5, 0.0, 1.0);
+    assert_eq!(big.gauge_group(), 1);
+    big.set_gauge_group(3);
+    assert_eq!(big.gauge_group(), 1, "set_gauge_group(3) en 128³ debe rechazarse por presupuesto de memoria");
+    assert!(!big.take_message().is_empty(), "El rechazo por presupuesto de memoria debe informar al usuario");
+}
+
+#[test]
+fn t212_weyl_adiabatic_branch_bounds_and_colour_b_cleanup() {
+    // 1. weyl_adiabatic_branch con rango enorme en malla pequeña termina rápido y finito;
+    //    con NaN o malla grande (2N > 1024) devuelve vacío sin OOM.
+    let mut u = QuantumSpacetimeUniverse::new(4, 4, 1, 0.0, 0.0, 1.0);
+    u.set_scenario(3);
+    let br = u.weyl_adiabatic_branch(-1e6, 1e6, 0.5, 0.0);
+    assert!(!br.is_empty() && br.iter().all(|v| v.is_finite()));
+    let br_nan = u.weyl_adiabatic_branch(f32::NAN, 1.0, 0.1, 0.0);
+    assert!(br_nan.is_empty());
+
+    let mut u_big = QuantumSpacetimeUniverse::new(32, 32, 1, 0.0, 0.0, 1.0);
+    u_big.set_scenario(3);
+    assert!(u_big.weyl_adiabatic_branch(0.0, 1.0, 0.2, 0.0).is_empty());
+
+    // 2. set_uniform_colour_b libera buffers de Higgs previos y anula e_cap.
+    let mut u3 = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u3.set_higgs(2, 1.0, 0.1);
+    u3.set_capacity(0.5);
+    u3.set_uniform_colour_b(1, 0.05);
+    assert!(u3.higgs.phi.is_empty() && u3.higgs.mode == 0);
+    assert_eq!(u3.e_cap, 0.0);
+    assert!(u3.charged_gluon_energy().is_finite());
+}

@@ -79,16 +79,17 @@ impl QuantumSpacetimeUniverse {
             sr += re;
             si += im;
         }
-        if e <= 0.0 {
-            return (0.0, 0.0, 0.0);
-        }
-        let eff = e_eff_sat(e, self.e_max);
-        let v = (eff / self.e_max).clamp(0.0, 1.0).powf(self.brightness_gamma);
+        let v = if e > 0.0 {
+            let eff = e_eff_sat(e, self.e_max);
+            (eff / self.e_max).clamp(0.0, 1.0).powf(self.brightness_gamma)
+        } else {
+            0.0
+        };
         match self.render_mode {
             2 if self.grav.mode != 0 || self.grav.has_ext => {
-                // Φ normalizado: azul (bajo) → rojo (pozos), con curvas de nivel cada 10 %
+                // Φ normalizado: azul (bajo) → rojo (pozos), con curvas de nivel cada 10 % (visible incluso en vacío)
                 let (lo, hi) = (self.grav.phi_min, self.grav.phi_max);
-                let range = if hi > lo { hi - lo } else { 1.0 };
+                let range = if hi > lo && hi.is_finite() && lo.is_finite() { hi - lo } else { 1.0 };
                 let t = ((self.phi_total(i) - lo) / range).clamp(0.0, 1.0);
                 let hue = (1.0 - t) * 4.2;
                 let frac = (t * 10.0).fract();
@@ -96,16 +97,21 @@ impl QuantumSpacetimeUniverse {
                 let vv = if frac < 0.06 { vv * 0.45 } else { vv };
                 hsv_to_rgb(hue, 0.85, vv)
             }
-            5 if nco > 1 => self.colour_charge_rgb(i, v),
-            4 if nco > 1 && self.em.mode != 0 => {
+            4 if nco > 1 && self.em.mode != 0 && i < self.ym.elec_density.len() && i < self.ym.mag_density.len() => {
                 let el = self.ym.elec_density[i];
                 let mg = self.ym.mag_density[i];
-                let tot = (el + mg).max(1e-30);
-                let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
+                let tot = el + mg;
                 let base = 0.25 * v;
-                (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
+                if tot <= 0.0 {
+                    (base, base, base)
+                } else {
+                    let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
+                    (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
+                }
             }
-            1 => {
+            _ if e <= 0.0 => (0.0, 0.0, 0.0),
+            5 if nco > 1 => self.colour_charge_rgb(i, v),
+            1 if self.nc >= 4 => {
                 // J = (|ψ_E|² − |ψ_W|², |ψ_S|² − |ψ_N|²)
                 let pw = |k: usize| {
                     let mut s = 0.0;
@@ -164,6 +170,11 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let stride = self.stride();
         let gauge = self.render_mode == 4 && self.em.mode != 0 && nco == 1;
+        let ym_gauge = self.render_mode == 4 && self.em.mode != 0 && nco > 1;
+        if ym_gauge {
+            self.compute_colour_field_densities();
+            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
+        }
         let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };
         let mut emax = 0.0f32;
         for i in 0..n {
@@ -199,6 +210,17 @@ impl QuantumSpacetimeUniverse {
             let rgb = if self.render_mode == 3 {
                 let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
                 hsv_to_rgb(sx.atan2(sz), sat, v)
+            } else if ym_gauge && i < self.ym.elec_density.len() && i < self.ym.mag_density.len() {
+                let el = self.ym.elec_density[i];
+                let mg = self.ym.mag_density[i];
+                let tot = el + mg;
+                let base = 0.25 * v;
+                if tot <= 0.0 {
+                    (base, base, base)
+                } else {
+                    let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
+                    (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
+                }
             } else if self.render_mode == 5 && nco > 1 {
                 self.colour_charge_rgb(i, v)
             } else {
@@ -245,6 +267,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn render_spinor(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
+        if self.e_eff.len() != self.n {
+            self.e_eff.resize(self.n, 0.0);
+        }
         let mut emax = 0.0f32;
         for i in 0..self.n {
             let e = self.spinor_cell(i).0;
@@ -333,6 +358,9 @@ impl QuantumSpacetimeUniverse {
         const COLS: [(f32, f32, f32); 7] = [(0.2, 0.9, 0.3), (0.25, 0.45, 1.0), (0.2, 0.9, 0.95), (1.0, 0.25, 0.2), (1.0, 0.6, 0.1), (0.95, 0.3, 0.9), (0.95, 0.9, 0.2)];
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
+        if self.e_eff.len() != self.n {
+            self.e_eff.resize(self.n, 0.0);
+        }
         let mut emax = 0.0f32;
         for i in 0..self.n {
             let e: f64 = (0..5).map(|f| self.sm_field_density(i, f)).sum();
@@ -397,6 +425,9 @@ impl QuantumSpacetimeUniverse {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let n = self.n;
+        if self.e_eff.len() != n {
+            self.e_eff.resize(n, 0.0);
+        }
         let mut emax = 0.0f32;
         for i in 0..n {
             let e: f64 = (0..4).map(|a| self.twd.psi[4 * i + a].norm_sqr()).sum();
@@ -844,11 +875,19 @@ impl QuantumSpacetimeUniverse {
         best_cell[..wh].fill(0);
         best_v[..wh].fill(0.0);
         any_wall[..wh].fill(false);
+        let ym_mip = self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 && self.ym.energy_density.len() == self.n;
+        let grav_mip = self.render_mode == 2 && (self.grav.mode != 0 || self.grav.has_ext);
         for z in 0..d {
             let plane = z * wh;
             for px in 0..wh {
                 let c = plane + px;
-                let e = self.density(c);
+                let e = if ym_mip {
+                    self.density(c) + self.ym.energy_density[c]
+                } else if grav_mip {
+                    self.density(c) + 1e-3 * self.phi_total(c).abs()
+                } else {
+                    self.density(c)
+                };
                 if e > best_e[px] {
                     best_e[px] = e;
                     best_cell[px] = c;
@@ -879,55 +918,55 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// Dibuja el estado actual en el búfer RGBA (W × H; en 3D, MIP o corte).
     pub fn render_rgba(&mut self) {
-        if self.scenario == 10 && matches!(self.an.setup, 0 | 1 | 4) {
-            self.render_analog();
-            return;
-        }
-        if self.scenario == 8 && self.sky.active {
-            self.render_skyrme();
-            return;
-        }
-        if self.scenario == 9 && self.flq.active {
-            self.render_floquet();
-            return;
-        }
-        if self.twd.active {
-            self.render_twd();
-            return;
-        }
-        if self.sm.active {
-            self.render_sm();
-            return;
-        }
-        if self.higgs.mode != 0 {
-            self.render_higgs();
-            return;
-        }
-        if self.scenario == 5 {
-            self.render_kaplan();
-            return;
-        }
-        if self.scenario == 4 {
-            self.render_light();
-            return;
-        }
-        if self.sw.active {
-            self.render_spinor();
-            return;
-        }
-        if self.scenario == 2 && self.dim == 2 {
-            self.render_dirac2d();
-            return;
-        }
-        // e_eff al día solo para la vista volumétrica (view == 2): no recalcular la MIP 2D redundante
-        if self.view == 2 {
-            for i in 0..self.n {
-                let e = self.density(i);
-                self.e_eff[i] = e_eff_sat(e, self.e_max);
+        debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before render_rgba()");
+        match self.engine {
+            crate::ActiveEngine::AnalogStrip | crate::ActiveEngine::AnalogBatch => self.render_analog(),
+            crate::ActiveEngine::Skyrme => {
+                if self.sky.active {
+                    self.render_skyrme();
+                } else {
+                    for p in self.image.as_chunks_mut::<4>().0 {
+                        p[0] = 0;
+                        p[1] = 0;
+                        p[2] = 0;
+                        p[3] = 255;
+                    }
+                }
             }
-            return;
+            crate::ActiveEngine::Floquet => {
+                if self.flq.active {
+                    self.render_floquet();
+                } else {
+                    for p in self.image.as_chunks_mut::<4>().0 {
+                        p[0] = 0;
+                        p[1] = 0;
+                        p[2] = 0;
+                        p[3] = 255;
+                    }
+                }
+            }
+            crate::ActiveEngine::WilsonDirac3d => self.render_twd(),
+            crate::ActiveEngine::StandardModel => self.render_sm(),
+            crate::ActiveEngine::Higgs => self.render_higgs(),
+            crate::ActiveEngine::Kaplan => self.render_kaplan(),
+            crate::ActiveEngine::Light => self.render_light(),
+            crate::ActiveEngine::Spinor => self.render_spinor(),
+            crate::ActiveEngine::Dirac2d | crate::ActiveEngine::Flavour => self.render_dirac2d(),
+            crate::ActiveEngine::Grover => {
+                // e_eff al día solo para la vista volumétrica (view == 2): no recalcular la MIP 2D redundante
+                if self.view == 2 {
+                    if self.e_eff.len() != self.n {
+                        self.e_eff.resize(self.n, 0.0);
+                    }
+                    for i in 0..self.n {
+                        let e = self.density(i);
+                        self.e_eff[i] = e_eff_sat(e, self.e_max);
+                    }
+                    return;
+                }
+                self.render_matter();
+            }
         }
-        self.render_matter();
     }
 }
 

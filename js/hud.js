@@ -1,0 +1,377 @@
+// Layer 4: Live telemetry HUD, soliton analysis, particle inspector, and population table.
+
+import {
+  $,
+  readFinite,
+  readInt,
+  minImage,
+  fmt,
+  e3,
+} from './utils.js';
+import {
+  getLang,
+  tr,
+} from './i18n.js';
+import {
+  drawHistogram,
+} from './plots.js';
+import {
+  PL,
+  S,
+  f32view,
+  registerHudUpdater,
+  U,
+  refreshVortices,
+} from './state.js';
+import {
+  phase9HUD,
+} from './pair-lab.js';
+import {
+  phase7Analysis,
+  phase7HUD,
+  phase8Analysis,
+  phase8HUD,
+  phase8Warnings,
+  phase10Analysis,
+  phase10HUD,
+  phase10Warnings,
+  phase11Analysis,
+  phase11HUD,
+  phase11Warnings,
+} from './phases.js';
+
+export function refreshAnalysis(force = false) {
+  if (!S.u) return false;
+  const t = S.u.time_step();
+  const stepChanged = force || t !== S.lastAnalysedStep;
+  if (!stepChanged) return false;
+  S.lastAnalysedStep = t;
+
+  if (phase8Analysis(stepChanged) || phase10Analysis(stepChanged) || phase11Analysis(stepChanged)) return true;
+  if (S.u.higgs_mode() !== 0) {
+    S.hvort = [];
+    if (S.u.higgs_mode() === 1) {
+      const n = Math.min(S.u.higgs_vortex_count(), 4096);
+      const d = f32view(S.u.higgs_vortices_ptr(), 3 * n);
+      for (let k = 0; k < n; k++) S.hvort.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]);
+    }
+    S.hist.push({ t, ipr: 0, n: S.hvort.length });
+    if (S.hist.length > 600) S.hist.shift();
+    S.sol = [];
+    S.solCount = 0;
+    S.solVersion++;
+    return true;
+  }
+  if (phase7Analysis(stepChanged)) return true;
+  if (S.scenario === 2 && S.wallX != null) {
+    const yc = S.u.centroid_window(1, S.wallX, S.H / 2, 0, Math.max(S.W, S.H), 1);
+    if (S.wallTrack && t > S.wallTrack.t) {
+      S.wallTrack.v = minImage(yc - S.wallTrack.y, S.H) / (t - S.wallTrack.t);
+    }
+    S.wallTrack = { t, y: yc, v: S.wallTrack ? S.wallTrack.v : NaN };
+  }
+  if (S.scenario === 1) {
+    refreshVortices();
+    S.hist.push({ t, ipr: S.u.ipr(), n: S.vort.length });
+    if (S.hist.length > 600) S.hist.shift();
+    S.sol = [];
+    S.solCount = 0;
+    S.solVersion++;
+    return true;
+  }
+  if (S.scenario === 2) {
+    S.hist.push({ t, ipr: S.u.ipr(), n: 0 });
+    if (S.hist.length > 600) S.hist.shift();
+    S.sol = [];
+    S.solCount = 0;
+    S.solVersion++;
+    return true;
+  }
+  const n = S.u.analyze_solitons();
+  S.solCount = n;
+  const st = f32view(S.u.soliton_stats_ptr(), n * 12);
+  S.sol = [];
+  for (let i = 0; i < n; i++) {
+    const o = i * 12;
+    const id = st[o];
+    if (!S.firstSeen.has(id)) S.firstSeen.set(id, t);
+    S.sol.push({
+      id,
+      N: st[o + 1],
+      x: st[o + 2],
+      y: st[o + 3],
+      z: st[o + 4],
+      vx: st[o + 5],
+      vy: st[o + 6],
+      vz: st[o + 7],
+      rg: st[o + 8],
+      peak: st[o + 9],
+      omega: st[o + 10],
+      type: st[o + 11],
+      age: t - S.firstSeen.get(id),
+    });
+  }
+  if (S.firstSeen.size > 4000) {
+    const keep = new Set(S.sol.map((s) => s.id));
+    for (const k of S.firstSeen.keys()) if (!keep.has(k)) S.firstSeen.delete(k);
+  }
+  S.hist.push({ t, ipr: S.u.ipr(), n });
+  if (S.hist.length > 600) S.hist.shift();
+  S.solVersion++;
+  return true;
+}
+
+export function updateHUD() {
+  const u = S.u;
+  if (!u) return;
+  const curStep = u.time_step();
+  const m = u.mass();
+  const g = u.g();
+  const emax = u.e_max();
+  const cap = u.capacity();
+  const ipr = S.hist.length ? S.hist[S.hist.length - 1].ipr : u.ipr();
+  const iprInf = 1 + 1 / S.nc;
+  const ratio = m > 0 ? g * emax / m : Infinity;
+  const thalf = ratio > 0 && Number.isFinite(ratio) ? 1e3 * Math.pow(1 / ratio, 2.8) : Infinity;
+  const lines = [
+    `${S.dim}D  ${S.dim === 3 ? `${S.W}×${S.H}×${S.D}` : `${S.W}×${S.H}`}   ${S.paused ? '—' : S.fps.toFixed(0)} FPS   t = ${U.time(curStep)}   ${S.paused ? tr('paused_tag') : ''}`,
+    `norma 𝒩 = ${U.norm(u.total_norm())}   E máx = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   tope activo en ${(100 * u.capacity_activity()).toFixed(1)} % de los pasos`,
+    `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${iprInf.toFixed(2)})`,
+    `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
+  ];
+  if (S.scenario === 1) {
+    const spont = Math.max(0, S.vort.length - S.vortImprinted);
+    lines[2] = `vórtices = ${S.vort.length} (imprimidos ${S.vortImprinted}, espontáneos ${spont})   carga topológica total = ${S.vortCharge}`;
+    lines.push(`superfluido: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (el sonido hace de "luz" con velocidad c_s)`);
+  }
+  if (S.scenario === 2) {
+    lines[2] = `Dirac 2D: norma = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`;
+    lines[3] = `m = ${U.energy(m)} (masa ${U.mass(m)})   c = 1 celda/paso   ω(k = 0) = m`;
+    lines[1] = 'paquetes de norma 1 (una partícula cada uno)';
+  }
+  const hm = S.scenario === 6 ? 0 : u.higgs_mode();
+  if (hm !== 0) {
+    const ms = u.higgs_masses();
+    const ge = u.higgs_gauss_residuals();
+    lines[1] = `Higgs ${['', 'abeliano U(1)', 'electrodébil SU(2)×U(1)', "adjunto SU(2) ('t Hooft–Polyakov)"][hm]}: la materia está en pausa   energía = ${fmt(u.higgs_energy(), 4)}   residuo de Gauss = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`;
+    if (hm === 1) {
+      const r = ms[0] > 0 ? ms[1] / ms[0] : NaN;
+      const reg = !Number.isFinite(r) ? '—' : Math.abs(r - 1) < 0.02 ? 'punto de Bogomolny' : r < 1 ? 'tipo I' : 'tipo II';
+      lines[2] = `m_γ = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   m_H/m_γ = ${fmt(r, 3)} (${reg})   λ_L = ${U.len(ms[2])}   ξ_H = ${U.len(ms[3])}   vórtices = ${(S.hvort || []).length}`;
+    } else if (hm === 2) {
+      lines[2] = `M_W = ${fmt(ms[0], 4)}   M_Z = ${fmt(ms[1], 4)}   cos θ_W = M_W/M_Z = ${fmt(ms[2], 4)}   m_H = ${fmt(ms[3], 4)}   el fotón no tiene masa`;
+    } else {
+      const c = S.W / 2 - 0.5;
+      const R = Math.max(4, Math.floor(S.W / 2) - 5);
+      const hg = readFinite('s-hg', 0.5, 0.05, 1);
+      const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(c, c, c, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
+      lines[2] = `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`;
+    }
+    lines[3] = `c = √κ = ${fmt(Math.sqrt(u.em_kappa()), 3)}   s = ${u.field_substeps()}   ${$('chk-compact').checked ? 'energía magnética compacta' : 'energía magnética no compacta'}${S.relaxLeft > 0 ? `   relajando (η = 0,02, quedan ${S.relaxLeft} pasos)` : ''}`;
+  }
+  if (S.scenario === 2 && S.wallX != null) {
+    lines.push(`pared en x = ${fmt(S.wallX, 1)}: fracción de la norma a menos de 8 celdas = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   velocidad a lo largo de ella = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} celdas/paso`);
+  }
+  if (u.em_mode() !== 0 && hm === 0 && S.scenario !== 6) {
+    const res = u.gauss_residual();
+    const rms = u.em_e_rms();
+    let el = `U(1) ${u.em_mode() === 1 ? 'estático' : 'dinámico'}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   residuo de Gauss = ${e3(res)}   energía del campo = ${e3(u.em_energy())}   E rms = ${e3(rms)}`;
+    if (S.scenario === 2 && S.dim === 2 && u.gauge_group() === 1) {
+      const bp = u.dirac_band_population();
+      el += `   población de la banda +1 = ${bp < 0 ? '— (A no uniforme)' : fmt(bp, 4)}`;
+    }
+    if (u.gauge_group() > 1) {
+      el = el.replace('U(1)', `SU(${u.gauge_group()})`) + `   energía por enlace = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`;
+    }
+    lines.push(el);
+    if (curStep !== S.lastEmRmsStep) {
+      S.lastEmRmsStep = curStep;
+      S.emRmsHist = S.emRmsHist || [];
+      S.emRmsHist.push(rms);
+      if (S.emRmsHist.length > 30) S.emRmsHist.shift();
+    }
+  }
+  const gmode = u.gravity_mode();
+  const gravRatio = gmode !== 0 && m > 0 ? u.gravity_gamma() * u.gravity_phi_range() / m : NaN;
+  if (gmode !== 0) {
+    const ge = u.gravity_gamma();
+    const dphi = u.gravity_phi_range();
+    let gl = `gravedad ${gmode === 1 ? 'estática' : `onda (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`;
+    if (u.scale_factor() !== 1 || $('chk-exp').checked) {
+      gl += `   a(τ) = ${fmt(u.scale_factor(), 3)}   γ_ef·(max Φ − min Φ) = ${fmt(ge * dphi, 4)} rad${u.expansion_stopped() ? ' (expansión detenida)' : ''}`;
+    }
+    lines.push(gl);
+  }
+  phase7HUD(lines);
+  phase8HUD(lines);
+  phase9HUD(lines);
+  phase10HUD(lines);
+  phase11HUD(lines);
+
+  const hudText = lines.join('\n');
+  if (hudText !== S.lastHudText) {
+    S.lastHudText = hudText;
+    $('hud').textContent = hudText;
+  }
+
+  const warn = [];
+  if (gmode !== 0 && Number.isFinite(gravRatio) && gravRatio > 0.05) {
+    warn.push(['w-warn', `γ·ΔΦ/m = ${fmt(gravRatio, 3)} > 0,05: la fase gravitatoria por paso deja de ser pequeña frente a m y el sistema se calienta (§2.6).`]);
+  }
+  if (gmode !== 0 && u.expansion_stopped()) {
+    warn.push(['w-warn', 'La expansión se ha detenido: a llegó a su máximo o γ_ef·(max Φ − min Φ) dejó de ser pequeña frente a m.']);
+  }
+  if (S.scenario === 0 && Number.isFinite(ratio) && ratio > 0.4) {
+    warn.push(['w-warn', `Zona de calentamiento: g·E_max/m = ${ratio.toFixed(2)} > 0,4. Los solitones se forman y se funden; con ≳ 0,9 todo vuelve al ruido (§3, punto 1).`]);
+  }
+  const capRatio = readFinite('s-cap', 20, 0, 60);
+  if (capRatio > 0 && capRatio < 15) {
+    warn.push(['w-warn', 'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).']);
+  }
+  if (S.dim === 3 && ipr > 5 && S.solCount === 0) {
+    warn.push(['w-warn', 'IPR alto sin solitones: en 3D la norma acaba en miles de picos de una celda ("breathers" de larga vida, §3.1). Cuenta solitones, no te fíes del IPR.']);
+  }
+  if (S.scenario === 0 && ipr > 0 && ipr < iprInf + 0.15 && curStep > 500) {
+    warn.push(['w-info', 'El IPR está en el valor de temperatura infinita: el sistema se ha termalizado.']);
+  }
+  if (S.labRunning) {
+    warn.push(['w-info', 'Experimento en curso: α = 0 y sin tope, como en §3.3.']);
+  }
+  if (S.scenario === 1 && S.vort.length > S.vortImprinted) {
+    warn.push(['w-warn', 'Han aparecido vórtices espontáneos: el fondo empieza a "hervir" (resonancia paramétrica de Floquet, §2.7). Fuera de esta ventana el escenario deja de ser un superfluido limpio.']);
+  }
+  if (u.em_mode() === 2 && S.emRmsHist && S.emRmsHist.length >= 30) {
+    const h = S.emRmsHist;
+    const r = h[h.length - 1] / Math.max(1e-300, h[0]);
+    if (r > 20 && h.every((v, i) => i === 0 || v >= h[i - 1] * 0.98)) {
+      warn.push(['w-warn', 'El rms de E crece de forma exponencial: un medio cargado, denso y extenso es inestable a escala de red (resonancia con los fotones de la red, §3.16).']);
+    }
+  }
+  if (u.em_mode() !== 0 && S.scenario === 0 && u.gauge_group() === 1 && hm === 0) {
+    warn.push(['w-info', 'En el escenario materia el fotón viaja a c_γ = √κ (0,5·c por defecto), no a c (§1.1).']);
+  }
+  if (u.gauge_group() > 1 && S.bath && u.field_substeps() === 1) {
+    warn.push(['w-warn', 'Baño de gluones con s = 1: el integrador se calienta (otro calentamiento de Floquet, §2.11). Usa s ≥ 2.']);
+  }
+  if (u.gauge_group() > 1 && S.scenario === 0) {
+    warn.push(['w-info', 'Con SU(N) el tope está desactivado: ninguna corriente en los enlaces compensa el reparto (§2.5).']);
+  }
+  if (u.gauge_group() > 1 && readInt('color-mode', 0, 0, 6) === 5) {
+    warn.push(['w-info', 'El color mostrado depende del gauge (se dibuja en el gauge temporal que parte de U = 1); solo |ρ| es invariante (§4.4).']);
+  }
+  if (hm !== 0) {
+    warn.push(['w-info', 'El campo de Higgs se pone a mano (v, λ y los acoplamientos son parámetros, como en el modelo estándar) y la materia queda en pausa mientras está activo (§2.12).']);
+  }
+  phase8Warnings(warn);
+  phase10Warnings(warn);
+  phase11Warnings(warn);
+  if (S.toast) {
+    const level = S.toastLevel === 'w-warn' ? 'w-warn' : 'w-info';
+    warn.push([level, S.toast]);
+  }
+
+  const warnKey = warn.map(([c, t]) => `${c}:${t}`).join('\0');
+  if (warnKey !== S.lastWarnKey) {
+    S.lastWarnKey = warnKey;
+    const nodes = warn.map(([c, t]) => {
+      const div = document.createElement('div');
+      div.className = c;
+      div.textContent = t;
+      return div;
+    });
+    $('warnings').replaceChildren(...nodes);
+  }
+}
+
+
+// ---------------------------------------------------------------- particle inspector & population table
+export function updateInspector() {
+  const el = $('insp-body');
+  if (!el || S.inspectId === null || !S.u) return;
+  const s = S.sol.find((o) => o.id === S.inspectId);
+  if (!s) {
+    const span = document.createElement('span');
+    span.className = 'hint';
+    span.textContent = tr('insp_missing', S.inspectId);
+    el.replaceChildren(span);
+    return;
+  }
+  const v = Math.hypot(s.vx, s.vy, s.vz);
+  const cap = S.u.capacity();
+  const types = tr('sol_types');
+  const rows = [
+    [tr('insp_id'), String(Math.round(s.id))],
+    [tr('insp_mass'), U.norm(s.N)],
+    [tr('insp_pos'), `(${s.x.toFixed(1)}, ${s.y.toFixed(1)}${S.dim === 3 ? ', ' + s.z.toFixed(1) : ''}) ${tr('units_cells')}`],
+    [tr('insp_vel'), U.vel(v)],
+    [tr('insp_rg'), U.len(s.rg)],
+    [tr('insp_peak'), `${fmt(s.peak, 3)} ${cap > 0 ? `(E_cap = ${fmt(cap, 1)})` : `(${tr('no_cap')})`}`],
+    [tr('insp_omega'), Number.isFinite(s.omega) ? U.energy(s.omega) + (S.units === 'lattice' ? ` = ħω ${fmt(s.omega, 4)} E_P = ${(s.omega * PL.EP_GeV).toExponential(3)} GeV` : '') : '—'],
+    [tr('insp_type'), types[s.type] ?? '—'],
+    [tr('insp_age'), U.time(s.age)],
+  ];
+  const kv = document.createElement('div');
+  kv.className = 'kv';
+  for (const [label, val] of rows) {
+    const dk = document.createElement('div');
+    dk.textContent = label;
+    const dv = document.createElement('div');
+    dv.textContent = val;
+    kv.append(dk, dv);
+  }
+  el.replaceChildren(kv);
+}
+
+export function updatePopulation(force = false) {
+  const table = $('pop-table');
+  if (!table) return;
+  const lang = getLang();
+  const cols = tr('pop_cols').filter((c) => S.dim === 3 || c[0] !== 'z');
+  const headSig = `${S.dim}|${S.sortKey}|${S.sortDir}|${lang}`;
+  if (force || headSig !== S.popHeadSig) {
+    S.popHeadSig = headSig;
+    const thead = table.querySelector('thead');
+    const trEl = document.createElement('tr');
+    for (const [k, label] of cols) {
+      const th = document.createElement('th');
+      const isSorted = S.sortKey === k;
+      th.setAttribute('aria-sort', isSorted ? (S.sortDir > 0 ? 'ascending' : 'descending') : 'none');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sort-btn';
+      btn.dataset.k = k;
+      btn.textContent = `${label}${isSorted ? (S.sortDir > 0 ? ' ▲' : ' ▼') : ''}`;
+      th.append(btn);
+      trEl.append(th);
+    }
+    thead.replaceChildren(trEl);
+  }
+
+  const popSig = `${S.solVersion}|${S.dim}|${S.sortKey}|${S.sortDir}|${S.units}|${lang}`;
+  if (!force && popSig === S.popSig) return;
+  S.popSig = popSig;
+
+  const types = tr('sol_types');
+  const rows = S.sol.map((s) => ({ ...s, v: Math.hypot(s.vx, s.vy, s.vz) }));
+  rows.sort((a, b) => S.sortDir * ((a[S.sortKey] ?? 0) - (b[S.sortKey] ?? 0)));
+  const frag = document.createDocumentFragment();
+  for (const s of rows.slice(0, 200)) {
+    const trEl = document.createElement('tr');
+    for (const [k] of cols) {
+      const td = document.createElement('td');
+      let v = s[k];
+      if (k === 'type') v = types[v] ?? '—';
+      else if (k === 'id' || k === 'age') v = String(Math.round(v));
+      else v = fmt(v, k === 'N' ? 1 : 3);
+      td.textContent = String(v);
+      trEl.append(td);
+    }
+    frag.append(trEl);
+  }
+  table.querySelector('tbody').replaceChildren(frag);
+  $('pop-count').textContent = `(${S.sol.length})`;
+  drawHistogram($('hist'), S.sol);
+}
+
+
+registerHudUpdater(updateHUD);

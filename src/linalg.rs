@@ -2,7 +2,6 @@
 //! - Descomposición de Schur / autovalores (`eig`, `eigvals`), hermítica (`hermitian_eigvals`) y Jacobi simétrica (`jacobi_symmetric`).
 //! - SVD de Jacobi en búferes planos (`svd_real_tall`, `svd_complex_tall`) con protección ante `NaN` y completado isométrico DGKS.
 //! - Orthonormalización DGKS (`orthonormalize_columns`), eliminación densa con Ridge (`solve_linear_dense`), exponencial matricial (`expm_c64`) y álgebra 2×2 (`M2`).
-#![allow(dead_code)]
 
 use rustfft::num_complex::Complex;
 
@@ -39,16 +38,6 @@ pub fn m2_mul(a: &M2, b: &M2) -> M2 {
 #[inline(always)]
 pub fn m2_dag(a: &M2) -> M2 {
     [a[0].conj(), a[2].conj(), a[1].conj(), a[3].conj()]
-}
-
-#[inline(always)]
-pub fn m2_add(a: &M2, b: &M2) -> M2 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
-}
-
-#[inline(always)]
-pub fn m2_scale(a: &M2, s: C) -> M2 {
-    [a[0] * s, a[1] * s, a[2] * s, a[3] * s]
 }
 
 #[inline(always)]
@@ -166,7 +155,7 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
         let mut iter = 0usize;
         let mut total = 0usize;
         let mut rots: Vec<(C, C, f64)> = Vec::with_capacity(n);
-        while hi > 0 && total < 100 * n {
+        while hi > 0 && total < 200 * n {
             let mut lo = hi;
             let mut non_finite = false;
             while lo > 0 {
@@ -251,6 +240,11 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
             }
             for i in lo..=hi {
                 a[idx(i, i)] += mu;
+            }
+        }
+        if hi > 0 {
+            for i in 0..=hi {
+                a[idx(i, i)] = Complex::new(f64::NAN, f64::NAN);
             }
         }
     }
@@ -369,13 +363,20 @@ pub fn hermitian_eigvals(mut a: Vec<C>, n: usize) -> Vec<f64> {
     }
     let mut d: Vec<f64> = (0..n).map(|i| a[idx(i, i)].re).collect();
     let mut e: Vec<f64> = (0..n).map(|i| if i + 1 < n { a[idx(i + 1, i)].re.hypot(a[idx(i + 1, i)].im) } else { 0.0 }).collect();
+    let global_scale = d
+        .iter()
+        .chain(e.iter())
+        .map(|v| v.abs())
+        .filter(|v| v.is_finite())
+        .fold(0.0f64, f64::max);
+    let global_floor = 1e-15 * global_scale;
     for l in 0..n {
         let mut iter = 0;
         loop {
             let mut m = l;
             while m + 1 < n {
                 let dd = d[m].abs() + d[m + 1].abs();
-                if !dd.is_finite() || e[m].abs() <= 1e-15 * dd {
+                if !dd.is_finite() || e[m].abs() <= 1e-15 * dd.max(global_scale) || e[m].abs() <= global_floor {
                     break;
                 }
                 m += 1;
@@ -384,7 +385,7 @@ pub fn hermitian_eigvals(mut a: Vec<C>, n: usize) -> Vec<f64> {
                 break;
             }
             iter += 1;
-            if iter > 60 || e[l].abs() < 1e-300 {
+            if iter > 60 || e[l].abs() <= global_floor.max(1e-300) {
                 break;
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
@@ -661,11 +662,14 @@ pub fn complete_complex_isometry(u: &mut [C], m: usize, k: usize, rank: usize) {
 /// SVD delgada real `A = U · diag(S) · V^T` para matriz `m × n` (fila mayor) con `m >= n`,
 /// usando Jacobi unilateral en búferes planos contiguos y protección ante `NaN` en el ordenamiento.
 pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    if m == 0 || n == 0 || a.len() < m * n {
+    let Some(mn) = m.checked_mul(n) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if m == 0 || n == 0 || a.len() < mn {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     if m < n {
-        let mut at = vec![0.0; n * m];
+        let mut at = vec![0.0; mn];
         for i in 0..m {
             for j in 0..n {
                 at[j * m + i] = a[i * n + j];
@@ -687,17 +691,33 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
         }
         return (u, s, v_tr);
     }
-    // Column-major flat buffers: col j lives at [j*m .. (j+1)*m]
-    let mut cols = vec![0.0f64; n * m];
-    for i in 0..m {
-        for j in 0..n {
-            let val = a[i * n + j];
-            cols[j * m + i] = if val.is_finite() { val } else { 0.0 };
-        }
-    }
+    let max_abs = a[..mn]
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| v.abs())
+        .fold(0.0f64, f64::max);
     let mut vcols = vec![0.0f64; n * n];
     for j in 0..n {
         vcols[j * n + j] = 1.0;
+    }
+    if max_abs == 0.0 {
+        let mut u = vec![0.0; mn];
+        complete_real_isometry(&mut u, m, n, 0);
+        return (u, vec![0.0; n], vcols);
+    }
+    let (inv_scale, scale_back) = if !(1e-50..=1e50).contains(&max_abs) {
+        let exp = (((max_abs.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-900, 900);
+        (2.0f64.powi(-exp), 2.0f64.powi(exp))
+    } else {
+        (1.0, 1.0)
+    };
+    // Column-major flat buffers pre-escalados por potencia exacta de 2 (0 ULP) si max_abs es extremo
+    let mut cols = vec![0.0f64; mn];
+    for i in 0..m {
+        for j in 0..n {
+            let val = a[i * n + j];
+            cols[j * m + i] = if val.is_finite() { val * inv_scale } else { 0.0 };
+        }
     }
 
     for _ in 0..60 {
@@ -714,7 +734,7 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
                     aqq += xq * xq;
                     apq += xp * xq;
                 }
-                if apq.abs() <= 1e-14 * (app * aqq).sqrt().max(1e-300) {
+                if apq.abs() <= 1e-14 * (app.sqrt() * aqq.sqrt()).max(1e-300) {
                     continue;
                 }
                 converged = false;
@@ -757,14 +777,16 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
     order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
 
     let k = n;
+    let s_max = norms[order[0]];
+    let rank_tol = 1e-15 * s_max;
     let mut u = vec![0.0; m * k];
     let mut s = vec![0.0; k];
     let mut vt = vec![0.0; k * n];
     let mut rank = 0usize;
     for (idx, &col) in order.iter().enumerate() {
         let sig = norms[col];
-        s[idx] = sig;
-        if sig > 1e-15 {
+        s[idx] = sig * scale_back;
+        if sig > rank_tol && sig > 0.0 {
             let inv = 1.0 / sig;
             let dst_col = rank;
             for i in 0..m {
@@ -785,11 +807,14 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
 /// SVD delgada compleja `A = U · diag(S) · V†` para matriz `m × n` (fila mayor),
 /// usando Jacobi unilateral en búferes planos contiguos y protección ante `NaN`.
 pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C>) {
-    if m == 0 || n == 0 || a.len() < m * n {
+    let Some(mn) = m.checked_mul(n) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if m == 0 || n == 0 || a.len() < mn {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     if m < n {
-        let mut ah = vec![cz(); n * m];
+        let mut ah = vec![cz(); mn];
         for i in 0..m {
             for j in 0..n {
                 ah[j * m + i] = a[i * n + j].conj();
@@ -811,16 +836,32 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
         }
         return (u, s, v_dag);
     }
-    let mut cols = vec![cz(); n * m];
-    for i in 0..m {
-        for j in 0..n {
-            let z = a[i * n + j];
-            cols[j * m + i] = if z.re.is_finite() && z.im.is_finite() { z } else { cz() };
-        }
-    }
+    let max_abs = a[..mn]
+        .iter()
+        .filter(|z| z.re.is_finite() && z.im.is_finite())
+        .map(|z| z.re.abs().max(z.im.abs()))
+        .fold(0.0f64, f64::max);
     let mut vcols = vec![cz(); n * n];
     for j in 0..n {
         vcols[j * n + j] = Complex::new(1.0, 0.0);
+    }
+    if max_abs == 0.0 {
+        let mut u = vec![cz(); mn];
+        complete_complex_isometry(&mut u, m, n, 0);
+        return (u, vec![0.0; n], vcols);
+    }
+    let (inv_scale, scale_back) = if !(1e-50..=1e50).contains(&max_abs) {
+        let exp = (((max_abs.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-900, 900);
+        (2.0f64.powi(-exp), 2.0f64.powi(exp))
+    } else {
+        (1.0, 1.0)
+    };
+    let mut cols = vec![cz(); mn];
+    for i in 0..m {
+        for j in 0..n {
+            let z = a[i * n + j];
+            cols[j * m + i] = if z.re.is_finite() && z.im.is_finite() { z * inv_scale } else { cz() };
+        }
     }
 
     for _ in 0..60 {
@@ -839,7 +880,7 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
                     apq += xp.conj() * xq;
                 }
                 let mag = apq.re.hypot(apq.im);
-                if mag <= 1e-14 * (app * aqq).sqrt().max(1e-300) {
+                if mag <= 1e-14 * (app.sqrt() * aqq.sqrt()).max(1e-300) {
                     continue;
                 }
                 converged = false;
@@ -885,14 +926,16 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
     order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
 
     let k = n;
+    let s_max = norms[order[0]];
+    let rank_tol = 1e-15 * s_max;
     let mut u = vec![cz(); m * k];
     let mut s = vec![0.0; k];
     let mut vdag = vec![cz(); k * n];
     let mut rank = 0usize;
     for (idx, &col) in order.iter().enumerate() {
         let sig = norms[col];
-        s[idx] = sig;
-        if sig > 1e-15 {
+        s[idx] = sig * scale_back;
+        if sig > rank_tol && sig > 0.0 {
             let inv = 1.0 / sig;
             let dst_col = rank;
             for i in 0..m {
@@ -1012,6 +1055,335 @@ pub fn solve_linear_dense(mut g: Vec<f64>, mut h: Vec<f64>, ridge: f64) -> Optio
         x[r] = s / diag;
     }
     Some(x)
+}
+
+/// Factorización de Cholesky in-place sobre el triángulo inferior de una matriz simétrica definida
+/// positiva `mat` (`n × n`, row-major) devolviendo `½ ln det(M) = Σ ln L_{ii}` o `NaN` si algún
+/// elemento diagonal no es finito.
+pub fn cholesky_half_log_det_lower(mat: &mut [f64], n: usize) -> f64 {
+    if n == 0 || mat.len() < n * n {
+        return 0.0;
+    }
+    let mut log_det_half = 0.0;
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = mat[i * n + j];
+            for k in 0..j {
+                sum -= mat[i * n + k] * mat[j * n + k];
+            }
+            if i == j {
+                if !sum.is_finite() {
+                    return f64::NAN;
+                }
+                let diag = sum.max(1e-30).sqrt();
+                mat[i * n + i] = diag;
+                log_det_half += diag.ln();
+            } else {
+                mat[i * n + j] = sum / mat[j * n + j];
+            }
+        }
+    }
+    log_det_half
+}
+
+/// Diagonaliza una matriz tridiagonal real simétrica pequeña (`diag = alphas`, `subdiag = betas`)
+/// mediante `jacobi_symmetric`. Devuelve `(autovalores ascendentes, autovectores como columnas)`.
+pub fn diag_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let m = alphas.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if m == 1 {
+        return (vec![alphas[0]], vec![vec![1.0]]);
+    }
+    let mut tmat = vec![0.0; m * m];
+    for i in 0..m {
+        tmat[i * m + i] = alphas[i];
+        if i + 1 < m && i < betas.len() {
+            let bi = betas[i];
+            tmat[i * m + i + 1] = bi;
+            tmat[(i + 1) * m + i] = bi;
+        }
+    }
+    jacobi_symmetric(&tmat, m)
+}
+
+/// Reortogonalización Gram–Schmidt modificada real con segunda pasada DGKS (`||w_after|| < 0.7 ||w_before||`).
+pub fn reorth_real_dgks(w: &mut [f64], basis: &[Vec<f64>]) -> f64 {
+    let n_before = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    for vk in basis {
+        let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+        for (wi, &vi) in w.iter_mut().zip(vk) {
+            *wi -= dot * vi;
+        }
+    }
+    let mut n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if n_after < 0.7 * n_before {
+        for vk in basis {
+            let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+            for (wi, &vi) in w.iter_mut().zip(vk) {
+                *wi -= dot * vi;
+            }
+        }
+        n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    }
+    n_after
+}
+
+/// Reortogonalización Gram–Schmidt modificada compleja con segunda pasada DGKS.
+pub fn reorth_complex_dgks(w: &mut [C], basis: &[Vec<C>]) -> f64 {
+    let n_before = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    for vk in basis {
+        let mut dot = cz();
+        for (&vi, &wi) in vk.iter().zip(w.iter()) {
+            dot += vi.conj() * wi;
+        }
+        for (wi, &vi) in w.iter_mut().zip(vk) {
+            *wi -= vi * dot;
+        }
+    }
+    let mut n_after = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    if n_after < 0.7 * n_before {
+        for vk in basis {
+            let mut dot = cz();
+            for (&vi, &wi) in vk.iter().zip(w.iter()) {
+                dot += vi.conj() * wi;
+            }
+            for (wi, &vi) in w.iter_mut().zip(vk) {
+                *wi -= vi * dot;
+            }
+        }
+        n_after = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    }
+    n_after
+}
+
+fn coprime_stride(dim: usize) -> usize {
+    if dim <= 1 {
+        return 1;
+    }
+    let gcd = |mut a: usize, mut b: usize| -> usize {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        a
+    };
+    for s in [11usize, 13, 17, 7, 5, 3, 1] {
+        let r = s % dim;
+        if r != 0 && gcd(r, dim) == 1 {
+            return r;
+        }
+    }
+    1
+}
+
+/// Vector de reinicio determinista ortogonal a `basis` cuando Lanczos alcanza un subespacio invariante.
+/// Usa paso coprimo con `dim` para garantizar cobertura de coordenadas aunque `11 | dim`.
+pub fn lanczos_restart_vec(dim: usize, step: usize, basis: &[Vec<f64>]) -> Option<Vec<f64>> {
+    if dim == 0 {
+        return None;
+    }
+    let stride = coprime_stride(dim);
+    let n_probes = dim.min(32);
+    for attempt in 0..(2 + n_probes) {
+        let mut cand = vec![0.0; dim];
+        if attempt < 2 {
+            for (i, x) in cand.iter_mut().enumerate() {
+                *x = (((i.wrapping_mul(17 + attempt * 6) + attempt * 31 + step * 13 + 5) % 29) as f64) - 14.0;
+            }
+        } else {
+            let idx = (step.wrapping_mul(7) + (attempt - 2).wrapping_mul(stride)) % dim;
+            cand[idx] = 1.0;
+        }
+        let nrm = reorth_real_dgks(&mut cand, basis);
+        if nrm.is_finite() && nrm > 1e-10 {
+            let inv = 1.0 / nrm;
+            for x in &mut cand {
+                *x *= inv;
+            }
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Eigensolucionador Lanczos real para el estado fundamental con DGKS 2-pasadas y reinicio ortogonal.
+pub fn lanczos_real_ground<F>(dim: usize, init: &[f64], max_iter: usize, mut matvec: F) -> (f64, Vec<f64>)
+where
+    F: FnMut(&[f64], &mut [f64]),
+{
+    if dim == 0 {
+        return (0.0, Vec::new());
+    }
+    let kmax = max_iter.min(dim).max(1);
+    let mut v0 = if init.len() == dim {
+        init.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect::<Vec<f64>>()
+    } else {
+        vec![0.0; dim]
+    };
+    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !n0.is_finite() || n0 < 1e-15 {
+        for (i, x) in v0.iter_mut().enumerate() {
+            *x = ((i * 7 + 3) % 13) as f64 - 6.0;
+        }
+    }
+    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+    for x in &mut v0 {
+        *x /= n0;
+    }
+    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
+    vs.push(v0);
+    let mut alphas = Vec::with_capacity(kmax);
+    let mut betas = Vec::with_capacity(kmax);
+    let mut w = vec![0.0; dim];
+
+    for j in 0..kmax {
+        w.fill(0.0);
+        matvec(&vs[j], &mut w);
+        let alpha: f64 = vs[j].iter().zip(&w).map(|(a, b)| a * b).sum();
+        if !alpha.is_finite() {
+            break;
+        }
+        alphas.push(alpha);
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= alpha * vi;
+        }
+        if j > 0 {
+            let bp = betas[j - 1];
+            if bp != 0.0 {
+                for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                    *wi -= bp * vi;
+                }
+            }
+        }
+        let beta = reorth_real_dgks(&mut w, &vs);
+        if j + 1 == kmax {
+            break;
+        }
+        if !beta.is_finite() || beta < 1e-12 {
+            if let Some(cand) = lanczos_restart_vec(dim, j, &vs) {
+                betas.push(0.0);
+                vs.push(cand);
+            } else {
+                break;
+            }
+        } else {
+            betas.push(beta);
+            let inv = 1.0 / beta;
+            vs.push(w.iter().map(|x| x * inv).collect());
+        }
+    }
+
+    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
+    if evals.is_empty() || vecs.is_empty() {
+        let mut e0_vec = vec![0.0; dim];
+        e0_vec[0] = 1.0;
+        return (alphas.first().copied().unwrap_or(0.0), e0_vec);
+    }
+    let mut out = vec![0.0; dim];
+    for (&yk, vk) in vecs[0].iter().zip(&vs) {
+        for (oi, &vi) in out.iter_mut().zip(vk) {
+            *oi += yk * vi;
+        }
+    }
+    let nrm = out.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if nrm.is_finite() && nrm > 1e-30 {
+        for x in &mut out {
+            *x /= nrm;
+        }
+    } else {
+        out.fill(0.0);
+        out[0] = 1.0;
+    }
+    (evals[0], out)
+}
+
+/// Construye la tridiagonal de Krylov real (sin reinicio, DGKS 2-pasadas) a partir de `v0` unitario.
+pub fn lanczos_real_tridiag<F>(v0: &[f64], max_iter: usize, mut matvec: F) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>)
+where
+    F: FnMut(&[f64], &mut [f64]),
+{
+    let dim = v0.len();
+    if dim == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let kmax = max_iter.min(dim).max(1);
+    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
+    vs.push(v0.to_vec());
+    let mut alphas = Vec::with_capacity(kmax);
+    let mut betas = Vec::with_capacity(kmax);
+    let mut w = vec![0.0; dim];
+    for j in 0..kmax {
+        w.fill(0.0);
+        matvec(&vs[j], &mut w);
+        let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x * y).sum();
+        if !a.is_finite() {
+            break;
+        }
+        alphas.push(a);
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= a * vi;
+        }
+        if j > 0 {
+            let bp = betas[j - 1];
+            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                *wi -= bp * vi;
+            }
+        }
+        let b = reorth_real_dgks(&mut w, &vs);
+        if !b.is_finite() || b < 1e-12 || j + 1 == kmax {
+            break;
+        }
+        betas.push(b);
+        let inv = 1.0 / b;
+        vs.push(w.iter().map(|x| x * inv).collect());
+    }
+    (alphas, betas, vs)
+}
+
+/// Construye la tridiagonal de Krylov compleja hermítica (sin reinicio, DGKS 2-pasadas) a partir de `v0` unitario.
+pub fn lanczos_complex_tridiag<F>(v0: &[C], max_iter: usize, mut matvec: F) -> (Vec<f64>, Vec<f64>, Vec<Vec<C>>)
+where
+    F: FnMut(&[C], &mut [C]),
+{
+    let dim = v0.len();
+    if dim == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let kmax = max_iter.min(dim).max(1);
+    let mut vs: Vec<Vec<C>> = Vec::with_capacity(kmax);
+    vs.push(v0.to_vec());
+    let mut alphas = Vec::with_capacity(kmax);
+    let mut betas = Vec::with_capacity(kmax);
+    let mut w = vec![cz(); dim];
+    for j in 0..kmax {
+        w.fill(cz());
+        matvec(&vs[j], &mut w);
+        let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x.re * y.re + x.im * y.im).sum();
+        if !a.is_finite() {
+            break;
+        }
+        alphas.push(a);
+        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+            *wi -= vi * a;
+        }
+        if j > 0 {
+            let bp = betas[j - 1];
+            for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                *wi -= vi * bp;
+            }
+        }
+        let b = reorth_complex_dgks(&mut w, &vs);
+        if !b.is_finite() || b < 1e-12 || j + 1 == kmax {
+            break;
+        }
+        betas.push(b);
+        let inv = 1.0 / b;
+        vs.push(w.iter().map(|&z| z * inv).collect());
+    }
+    (alphas, betas, vs)
 }
 
 #[cfg(test)]

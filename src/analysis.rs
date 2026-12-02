@@ -110,6 +110,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn density(&self, i: usize) -> f32 {
         let stride = self.stride();
         let b = i * stride;
+        if b + stride > self.buffer_read.len() {
+            return 0.0;
+        }
         let mut e = 0.0f32;
         for k in 0..stride {
             let v = self.buffer_read[b + k];
@@ -476,7 +479,12 @@ impl QuantumSpacetimeUniverse {
                     if a >= self.dim || nb[a] <= 1 {
                         return (0, 0);
                     }
-                    let dr = (max_r / bw[a]).floor() as i32 + 1;
+                    let ratio = if max_r.is_finite() && bw[a] > 0.0 {
+                        (max_r / bw[a]).clamp(0.0, nb[a] as f64)
+                    } else {
+                        nb[a] as f64
+                    };
+                    let dr = ratio.floor() as i32 + 1;
                     if 2 * dr + 1 >= nb[a] as i32 {
                         (0, nb[a] as i32 - 1)
                     } else {
@@ -589,6 +597,9 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// 𝒩 = Σ_r E (acumulada en f64).
     pub fn total_norm(&self) -> f64 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let stride = self.stride();
         let mut s = 0.0f64;
         for i in 0..self.n {
@@ -607,7 +618,7 @@ impl QuantumSpacetimeUniverse {
     pub fn max_density(&self) -> f32 {
         let mut m = 0.0f32;
         for i in 0..self.n {
-            m = m.max(self.density(i));
+            m = crate::util::max_propagating_nan_f32(m, self.density(i));
         }
         m
     }
@@ -645,6 +656,9 @@ impl QuantumSpacetimeUniverse {
 
     /// P = Σ_canales Σ_k k·|ψ̂(k)|² / N_celdas, con k ∈ [−π, π) (FFT).
     pub fn total_momentum(&mut self, axis: u32) -> f64 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let a = (axis as usize).min(self.dim - 1);
         let stride = self.stride();
         let mut total = 0.0f64;
@@ -658,12 +672,15 @@ impl QuantumSpacetimeUniverse {
             _ => d,
         };
         let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
+        self.ensure_fft32();
         let mut buf = std::mem::take(&mut self.cbuf);
         for k in 0..self.nc * self.ncol {
             for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
                 *slot = Complex::new(self.buffer_read[i * stride + 2 * k], self.buffer_read[i * stride + 2 * k + 1]);
             }
-            self.fft.forward(&mut buf);
+            if let Some(fft) = self.fft.as_mut() {
+                fft.forward(&mut buf);
+            }
             for z in 0..d {
                 for y in 0..h {
                     let row = (z * h + y) * w;
@@ -716,6 +733,11 @@ impl QuantumSpacetimeUniverse {
         self.sol.stats.as_ptr()
     }
 
+    /// Longitud en `f32` de la porción activa de `soliton_stats_ptr` (`12 * soliton_count()`).
+    pub fn soliton_stats_len(&self) -> u32 {
+        (self.sol.count.saturating_mul(12)).min(self.sol.stats.len()) as u32
+    }
+
     /// Índice del solitón que contiene la celda, o −1.
     pub fn soliton_at(&self, x: i32, y: i32, z: i32) -> i32 {
         if self.sol.labels.len() != self.n {
@@ -742,11 +764,14 @@ impl QuantumSpacetimeUniverse {
         if self.cbuf.len() != self.n {
             self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
         }
+        self.ensure_fft32();
         let mut buf = std::mem::take(&mut self.cbuf);
         for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
             *slot = Complex::new((self.density(i) as f64 * inv - 1.0) as f32, 0.0);
         }
-        self.fft.forward(&mut buf);
+        if let Some(fft) = self.fft.as_mut() {
+            fft.forward(&mut buf);
+        }
         let l_min = self.spectrum_l_min();
         let dk = 2.0 * PI / l_min as f64;
         let (w, h, d) = (self.w, self.h, self.d);
@@ -900,13 +925,16 @@ impl QuantumSpacetimeUniverse {
         let mut peak_e = 0.0f32;
         for i in 0..n {
             let ef = self.density(i);
-            peak_e = peak_e.max(ef);
+            peak_e = crate::util::max_propagating_nan_f32(peak_e, ef);
             let e = ef as f64;
             sum_e += e;
             sum_e2 += e * e;
         }
-        let ipr = if sum_e > 0.0 && sum_e.is_finite() { (n as f64) * sum_e2 / (sum_e * sum_e) } else { 0.0 };
-        if !peak_e.is_finite() || peak_e <= 1e-12 {
+        if !peak_e.is_finite() || !sum_e.is_finite() || !sum_e2.is_finite() {
+            return vec![f64::NAN; 7];
+        }
+        let ipr = if sum_e > 0.0 { (n as f64) * sum_e2 / (sum_e * sum_e) } else { 0.0 };
+        if peak_e <= 1e-12 {
             return vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ipr];
         }
         let mean = sum_e / n.max(1) as f64;

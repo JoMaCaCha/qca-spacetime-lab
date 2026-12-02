@@ -2,7 +2,6 @@
 //! entradas (fila mayor), cuaterniones de SU(2) compartidos (`Quat`), generadores T^c = σ^c/2 o λ^c/2
 //! con Tr(T^a·T^b) = ½·δ_ab, y la exponencial exacta exp(−iθ·T): cerrada en SU(2) y por
 //! Cayley–Hamilton en SU(3) (Morningstar y Peardon, 2004).
-#![allow(dead_code)]
 
 use rustfft::num_complex::Complex;
 
@@ -11,6 +10,14 @@ pub type C = Complex<f64>;
 /// SU(2) como cuaternión: U = u₀·1 + i·(u₁σ₁ + u₂σ₂ + u₃σ₃). Las sumas de matrices de SU(2) siguen
 /// teniendo esa forma, el producto cuesta 16 multiplicaciones reales y Im Tr(T^c·M) = m_c.
 pub type Quat = [f64; 4];
+
+// Garantías de diseño en tiempo de compilación usadas por las cargas/almacenes SIMD128 de `C` y `Quat`.
+const _: () = {
+    assert!(core::mem::size_of::<C>() == 16);
+    assert!(core::mem::offset_of!(C, re) == 0);
+    assert!(core::mem::offset_of!(C, im) == 8);
+    assert!(core::mem::size_of::<Quat>() == 32);
+};
 
 #[inline(always)]
 pub fn quat_load(m: &[f64]) -> Quat {
@@ -36,15 +43,21 @@ pub fn quat_conj(q: &Quat) -> Quat {
 
 #[inline(always)]
 pub fn quat_reunitarize(q: &mut Quat) {
-    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    if n2 > 1e-300 && n2.is_finite() {
-        let inv = 1.0 / n2.sqrt();
-        for v in q.iter_mut() {
-            *v *= inv;
+    let scale = q[0].abs().max(q[1].abs()).max(q[2].abs()).max(q[3].abs());
+    if scale.is_finite() && scale > 0.0 {
+        let inv_s = 1.0 / scale;
+        let (q0, q1, q2, q3) = (q[0] * inv_s, q[1] * inv_s, q[2] * inv_s, q[3] * inv_s);
+        let n2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+        if n2 > 0.0 && n2.is_finite() {
+            let inv_n = 1.0 / n2.sqrt();
+            q[0] = q0 * inv_n;
+            q[1] = q1 * inv_n;
+            q[2] = q2 * inv_n;
+            q[3] = q3 * inv_n;
+            return;
         }
-    } else {
-        *q = [1.0, 0.0, 0.0, 0.0];
     }
+    *q = [1.0, 0.0, 0.0, 0.0];
 }
 
 #[inline(always)]
@@ -66,11 +79,16 @@ pub fn quat_exp_minus_i(theta: &[f64]) -> Quat {
 #[inline(always)]
 pub fn quat_mul(a: &Quat, b: &Quat) -> Quat {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `a` y `b` son `[f64; 4]` (32 bytes); `v128_load`/`v128_store` en wasm32 admiten alineación de 1 byte y acceden dentro de 0..32 bytes.
-    unsafe {
+    {
         use core::arch::wasm32::*;
-        let b01 = v128_load(b.as_ptr() as *const v128);
-        let b23 = v128_load(b.as_ptr().add(2) as *const v128);
+        // SAFETY: `b` es `[f64; 4]` (32 bytes verificados por aserción `const`); `v128_load` en wasm32
+        // admite alineación de 1 byte y lee 16 bytes en `b[0..2]` y `b[2..4]`.
+        let (b01, b23) = unsafe {
+            (
+                v128_load(b.as_ptr() as *const v128),
+                v128_load(b.as_ptr().add(2) as *const v128),
+            )
+        };
         let b10 = i64x2_shuffle::<1, 0>(b01, b01);
         let b32 = i64x2_shuffle::<1, 0>(b23, b23);
         let sign_lo = u64x2(0x8000_0000_0000_0000, 0);
@@ -88,8 +106,11 @@ pub fn quat_mul(a: &Quat, b: &Quat) -> Quat {
             f64x2_add(f64x2_mul(a2, b01), f64x2_mul(a3, v128_xor(b10, sign_lo))),
         );
         let mut out = [0.0f64; 4];
-        v128_store(out.as_mut_ptr() as *mut v128, lo);
-        v128_store(out.as_mut_ptr().add(2) as *mut v128, hi);
+        // SAFETY: `out` es `[f64; 4]` (32 bytes); los dos `v128_store` escriben `out[0..2]` y `out[2..4]`.
+        unsafe {
+            v128_store(out.as_mut_ptr() as *mut v128, lo);
+            v128_store(out.as_mut_ptr().add(2) as *mut v128, hi);
+        }
         out
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -113,29 +134,29 @@ fn c(re: f64, im: f64) -> C {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod simd_c64 {
+pub(crate) mod simd_c64 {
     use super::C;
     use core::arch::wasm32::*;
 
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`; `Complex<f64>` tiene diseño `#[repr(C)]` de 16 bytes `[re, im]`.
+    /// Carga segura de `Complex<f64>` (16 bytes `[re, im]`, diseño verificado por aserción `const`).
     #[inline(always)]
-    pub unsafe fn load(z: &C) -> v128 {
-        v128_load(z as *const C as *const v128)
+    pub(crate) fn load(z: &C) -> v128 {
+        // SAFETY: `&C` apunta a 16 bytes legibles con `offset_of!(C, re) == 0`, `offset_of!(C, im) == 8`;
+        // en wasm32+simd128 `v128_load` admite alineación de 1 byte.
+        unsafe { v128_load(z as *const C as *const v128) }
     }
 
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`; `dst` apunta a 16 bytes válidos de `Complex<f64>`.
+    /// Almacén seguro en `Complex<f64>` (16 bytes `[re, im]`, diseño verificado por aserción `const`).
     #[inline(always)]
-    pub unsafe fn store(dst: &mut C, v: v128) {
-        v128_store(dst as *mut C as *mut v128, v);
+    pub(crate) fn store(dst: &mut C, v: v128) {
+        // SAFETY: `&mut C` apunta a 16 bytes escribibles exclusivos de `Complex<f64>`;
+        // en wasm32+simd128 `v128_store` admite alineación de 1 byte.
+        unsafe { v128_store(dst as *mut C as *mut v128, v) }
     }
 
     /// Acumula a·b en (p1, p2): resultado final es p1 + flip_lo(p2).
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`.
     #[inline(always)]
-    pub unsafe fn mac_ab(a: v128, b: v128, b_sw: v128, p1: &mut v128, p2: &mut v128) {
+    pub(crate) fn mac_ab(a: v128, b: v128, b_sw: v128, p1: &mut v128, p2: &mut v128) {
         let a_re = i64x2_shuffle::<0, 0>(a, a);
         let a_im = i64x2_shuffle::<1, 1>(a, a);
         *p1 = f64x2_add(*p1, f64x2_mul(a_re, b));
@@ -143,28 +164,22 @@ mod simd_c64 {
     }
 
     /// Convierte (p1, p2) en [p1.0 − p2.0, p1.1 + p2.1] (para Σ a·b).
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`.
     #[inline(always)]
-    pub unsafe fn finish_ab(p1: v128, p2: v128) -> v128 {
+    pub(crate) fn finish_ab(p1: v128, p2: v128) -> v128 {
         let sign_lo = u64x2(0x8000_0000_0000_0000, 0);
         f64x2_add(p1, v128_xor(p2, sign_lo))
     }
 
     /// Convierte (p1, p2) en [p1.0 + p2.0, p1.1 − p2.1] (para Σ a*·b).
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`.
     #[inline(always)]
-    pub unsafe fn finish_conj_a(p1: v128, p2: v128) -> v128 {
+    pub(crate) fn finish_conj_a(p1: v128, p2: v128) -> v128 {
         let sign_hi = u64x2(0, 0x8000_0000_0000_0000);
         f64x2_add(p1, v128_xor(p2, sign_hi))
     }
 
     /// Producto complejo único a·b.
-    /// # Safety
-    /// Requiere `target_feature = "simd128"`.
     #[inline(always)]
-    pub unsafe fn cmul(a: v128, b: v128) -> v128 {
+    pub(crate) fn cmul(a: v128, b: v128) -> v128 {
         let a_re = i64x2_shuffle::<0, 0>(a, a);
         let a_im = i64x2_shuffle::<1, 1>(a, a);
         let b_sw = i64x2_shuffle::<1, 0>(b, b);
@@ -177,8 +192,7 @@ mod simd_c64 {
 #[inline]
 fn mul_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `N <= 3` y todos los índices `i*3+j < 9` acceden dentro de `[C; 9]` con SIMD128 habilitado.
-    unsafe {
+    {
         use core::arch::wasm32::*;
         let mut r = [c(0.0, 0.0); 9];
         let mut bv = [f64x2_splat(0.0); 9];
@@ -225,8 +239,7 @@ fn mul_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
 #[inline]
 fn dag_mul_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `N <= 3` y todos los índices `< 9` son válidos en `[C; 9]` con SIMD128 habilitado.
-    unsafe {
+    {
         use core::arch::wasm32::*;
         let mut r = [c(0.0, 0.0); 9];
         let mut bv = [f64x2_splat(0.0); 9];
@@ -273,8 +286,7 @@ fn dag_mul_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
 #[inline]
 fn mul_dag_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `N <= 3` y todos los índices `< 9` son válidos en `[C; 9]` con SIMD128 habilitado.
-    unsafe {
+    {
         use core::arch::wasm32::*;
         let mut r = [c(0.0, 0.0); 9];
         let mut av = [f64x2_splat(0.0); 9];
@@ -321,8 +333,7 @@ fn mul_dag_n<const N: usize>(a: &[C; 9], b: &[C; 9]) -> [C; 9] {
 #[inline(always)]
 fn apply_n<const N: usize>(a: &[C; 9], v: &[C; 3]) -> [C; 3] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `N <= 3` y todos los accesos a `a` (`[C; 9]`), `v` y `r` (`[C; 3]`) están dentro de rango.
-    unsafe {
+    {
         use core::arch::wasm32::*;
         let mut r = [c(0.0, 0.0); 3];
         let mut vv = [f64x2_splat(0.0); 3];
@@ -359,8 +370,7 @@ fn apply_n<const N: usize>(a: &[C; 9], v: &[C; 3]) -> [C; 3] {
 #[inline(always)]
 fn apply_dag_n<const N: usize>(a: &[C; 9], v: &[C; 3]) -> [C; 3] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    // SAFETY: `N <= 3` y todos los accesos a `a` (`[C; 9]`), `v` y `r` (`[C; 3]`) están dentro de rango.
-    unsafe {
+    {
         use core::arch::wasm32::*;
         let mut r = [c(0.0, 0.0); 3];
         let mut vv = [f64x2_splat(0.0); 3];
@@ -502,8 +512,7 @@ impl Mat {
     pub fn add(&self, o: &Mat) -> Mat {
         let mut r = *self;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        // SAFETY: `self.a`, `o.a` y `r.a` tienen longitud fija 9; SIMD128 habilitado.
-        unsafe {
+        {
             use core::arch::wasm32::*;
             for i in 0..9 {
                 let s = f64x2_add(simd_c64::load(&self.a[i]), simd_c64::load(&o.a[i]));
@@ -523,8 +532,7 @@ impl Mat {
     pub fn scale(&self, s: C) -> Mat {
         let mut r = *self;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        // SAFETY: `self.a` y `r.a` tienen longitud fija 9; SIMD128 habilitado.
-        unsafe {
+        {
             let sv = simd_c64::load(&s);
             for i in 0..9 {
                 simd_c64::store(&mut r.a[i], simd_c64::cmul(simd_c64::load(&self.a[i]), sv));
@@ -591,6 +599,27 @@ impl Mat {
             return;
         }
         for i in 0..n {
+            // Reescalar la fila antes de sumar cuadrados para evitar desbordamiento/subdesbordamiento y aislar NaN/Inf.
+            let mut row_scale = 0.0f64;
+            let mut row_finite = true;
+            for j in 0..n {
+                let z = self.a[i * 3 + j];
+                if !z.re.is_finite() || !z.im.is_finite() {
+                    row_finite = false;
+                    break;
+                }
+                row_scale = row_scale.max(z.re.abs()).max(z.im.abs());
+            }
+            if !row_finite || !row_scale.is_finite() || row_scale == 0.0 {
+                for j in 0..n {
+                    self.a[i * 3 + j] = c(0.0, 0.0);
+                }
+            } else {
+                let inv_s = 1.0 / row_scale;
+                for j in 0..n {
+                    self.a[i * 3 + j] *= inv_s;
+                }
+            }
             for k in 0..i {
                 let mut d = c(0.0, 0.0);
                 for j in 0..n {
@@ -605,7 +634,7 @@ impl Mat {
             for j in 0..n {
                 nn += self.a[i * 3 + j].norm_sqr();
             }
-            if nn > 1e-300 {
+            if nn.is_finite() && nn > 1e-300 {
                 let inv = 1.0 / nn.sqrt();
                 for j in 0..n {
                     self.a[i * 3 + j] *= inv;
@@ -630,7 +659,7 @@ impl Mat {
                     for j in 0..n {
                         bn += self.a[i * 3 + j].norm_sqr();
                     }
-                    if bn > 1e-300 {
+                    if bn.is_finite() && bn > 1e-300 {
                         let inv = 1.0 / bn.sqrt();
                         for j in 0..n {
                             self.a[i * 3 + j] *= inv;
@@ -647,11 +676,14 @@ impl Mat {
             }
         }
         let det = self.det();
-        if det.norm_sqr() > 1e-300 {
+        let dn2 = det.norm_sqr();
+        if det.re.is_finite() && det.im.is_finite() && dn2.is_finite() && dn2 > 1e-300 {
             let ph = C::from_polar(1.0, -det.arg() / n as f64);
             for v in &mut self.a {
                 *v *= ph;
             }
+        } else {
+            *self = Mat::identity(n);
         }
     }
 
@@ -836,12 +868,39 @@ impl Algebra {
     }
 }
 
-/// exp(iQ) para Q hermítica de traza nula 3×3 (fórmula de Morningstar y Peardon).
+/// exp(iQ) para Q hermítica de traza nula 3×3 (fórmula de Morningstar y Peardon con
+/// escalado y cuadratura para normas grandes y respaldo seguro ante entradas no finitas).
 pub fn exp_i_hermitian3(q: &Mat) -> Mat {
+    let mut max_abs = 0.0f64;
+    for &z in &q.a {
+        if !z.re.is_finite() || !z.im.is_finite() {
+            return Mat::identity(3);
+        }
+        max_abs = max_abs.max(z.re.abs()).max(z.im.abs());
+    }
+    if max_abs == 0.0 {
+        return Mat::identity(3);
+    }
+    if max_abs > 4.0 {
+        let s = (max_abs / 4.0).log2().ceil().max(1.0) as i32;
+        let scaled = q.scale(c(2.0_f64.powi(-s), 0.0));
+        let mut u = exp_i_hermitian3_bounded(&scaled);
+        for _ in 0..s {
+            u = u.mul(&u);
+        }
+        if s > 8 {
+            u.reunitarize();
+        }
+        return u;
+    }
+    exp_i_hermitian3_bounded(q)
+}
+
+fn exp_i_hermitian3_bounded(q: &Mat) -> Mat {
     let q2 = q.mul(q);
     let c0_raw = q.det().re;
     let c1 = 0.5 * q2.trace().re;
-    if !c1.is_finite() || c1 < 1e-30 {
+    if !c0_raw.is_finite() || !c1.is_finite() || c1 < 1e-30 {
         let mut m = Mat::identity(3);
         for i in 0..9 {
             m.a[i] += q.a[i] * c(0.0, 1.0) - q2.a[i] * 0.5;
@@ -872,6 +931,9 @@ pub fn exp_i_hermitian3(q: &Mat) -> Mat {
     let h1 = e2iu * (2.0 * u) - emiu * c(2.0 * u * cw, -(3.0 * u * u - w * w) * xi0);
     let h2 = e2iu - emiu * c(cw, 3.0 * u * xi0);
     let den = 9.0 * u * u - w * w;
+    if !den.is_finite() || den.abs() < 1e-300 {
+        return Mat::identity(3);
+    }
     let (mut f0, mut f1, mut f2) = (h0 / den, h1 / den, h2 / den);
     if neg {
         f0 = f0.conj();

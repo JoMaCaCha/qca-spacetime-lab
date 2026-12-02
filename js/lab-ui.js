@@ -1,0 +1,381 @@
+// Layer 6: Experiment registry, filter/search UI, result tables, runner, and EN/ES language switching.
+
+import {
+  $,
+  setSafeRichText,
+  CancelledError,
+  setSegActive,
+  nextFrame,
+} from './utils.js';
+import {
+  I18N_EN,
+  HEADER_SUB_TEXT,
+  EXP_EN,
+  getLang,
+  setLangState,
+  tr,
+} from './i18n.js';
+import {
+  drawPlot,
+} from './plots.js';
+import {
+  registerExperiments,
+} from './experiments.js';
+import {
+  Universe,
+  SM_SPECIES,
+  S,
+  markDirty,
+  isBusy,
+  resetPlLabBuffers,
+  plLab,
+  f32view,
+  f64view,
+  yieldFrame,
+  runInWorker,
+  unitsHint,
+  updateSeedPlaceholder,
+} from './state.js';
+import {
+  sliderSet,
+  applyGroupUI,
+  setGravUI,
+  syncControlsFromUniverse,
+  setBusy,
+  createUniverse,
+  scenarioUniverse,
+} from './universe.js';
+import {
+  nodeLabel,
+  nodeOdd,
+  schPred,
+  higgsPred,
+  wPred,
+  zPred,
+  decayRate,
+  colourDir,
+  cubicInv,
+  shellPower,
+  resonantShells,
+} from './pair-lab.js';
+import {
+  analogConfigure,
+} from './phases.js';
+import {
+  updateHUD,
+  updateInspector,
+  updatePopulation,
+} from './hud.js';
+import {
+  drawDiag,
+} from './render.js';
+
+// ---------------------------------------------------------------- experiments registry & UI
+export const EXP = [];
+let expFilter = 'all';
+export const EXP_GROUPS = {
+  research: new Set([128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139]),
+  lorentz: new Set([109, 117, 119, 121, 126, 127, 129, 131, 134, 137]),
+  gravity: new Set([7, 8, 9, 10, 11, 12, 49, 50, 52, 62, 77, 101, 102, 103, 104, 105, 106, 107, 118, 124, 125, 130, 132, 135, 138]),
+  qft: new Set([81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110, 111, 112, 114, 115, 116, 122, 123, 128, 133, 136, 139, 140]),
+};
+
+export function addExperiment(def) {
+  EXP.push(def);
+}
+
+export function redrawVisibleExperimentPlots() {
+  for (const [id, out] of S.lastExpResults.entries()) {
+    if (!out || !out.plot) continue;
+    const card = $('exp-' + id);
+    if (!card || card.hidden) continue;
+    drawPlot($('plot-' + id), out.plot);
+  }
+}
+
+export function applyExperimentFilter() {
+  const q = ($('exp-search')?.value || '').trim().toLowerCase();
+  let shown = 0;
+  for (const e of EXP) {
+    const card = $('exp-' + e.id);
+    if (!card) continue;
+    const inGroup = expFilter === 'all' || (EXP_GROUPS[expFilter] && EXP_GROUPS[expFilter].has(e.id));
+    const en = EXP_EN[e.id];
+    const hay = `${e.id} ${e.title} ${e.desc} ${en ? en.title + ' ' + en.desc : ''}`.toLowerCase();
+    const inSearch = !q || hay.includes(q);
+    const vis = inGroup && inSearch;
+    card.hidden = !vis;
+    if (vis) shown++;
+  }
+  const countEl = $('exp-count');
+  if (countEl) countEl.textContent = tr('showing', shown, EXP.length);
+  redrawVisibleExperimentPlots();
+}
+
+export function setExperimentFilter(name) {
+  expFilter = name;
+  setSegActive(document.querySelectorAll('#exp-toolbar .filter-btn'), (b) => b.dataset.filter === name);
+  applyExperimentFilter();
+}
+
+export function renderExperiments() {
+  const container = $('exps');
+  if (!container) return;
+  const frag = document.createDocumentFragment();
+  for (const e of EXP) {
+    const card = document.createElement('div');
+    card.className = 'exp';
+    card.id = `exp-${e.id}`;
+
+    const h3 = document.createElement('h3');
+    h3.textContent = `${e.id}. ${e.title}`;
+
+    const desc = document.createElement('div');
+    desc.className = 'desc';
+    setSafeRichText(desc, e.desc);
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.exp = String(e.id);
+    btn.className = 'primary';
+    btn.textContent = tr('exp_run');
+    btn.addEventListener('click', () => runExperiment(e.id));
+    const st = document.createElement('span');
+    st.className = 'hint';
+    st.id = `exp-st-${e.id}`;
+    st.setAttribute('role', 'status');
+    st.setAttribute('aria-live', 'polite');
+    row.append(btn, st);
+
+    const pr = document.createElement('progress');
+    pr.className = 'progress';
+    pr.id = `exp-pr-${e.id}`;
+    pr.value = 0;
+    pr.max = 100;
+
+    const res = document.createElement('div');
+    res.className = 'res';
+    res.id = `exp-res-${e.id}`;
+
+    card.append(h3, desc, row, pr, res);
+    frag.append(card);
+  }
+  container.replaceChildren(frag);
+}
+
+export function renderResult(container, out) {
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const htr = document.createElement('tr');
+  for (const hKey of ['th_qty', 'th_pred', 'th_meas', 'th_verdict']) {
+    const th = document.createElement('th');
+    th.textContent = tr(hKey);
+    htr.append(th);
+  }
+  thead.append(htr);
+
+  const tbody = document.createElement('tbody');
+  for (const r of out.rows || []) {
+    const trEl = document.createElement('tr');
+    for (const val of [r.label, r.pred, r.meas]) {
+      const td = document.createElement('td');
+      td.textContent = String(val ?? '—');
+      trEl.append(td);
+    }
+    const vtd = document.createElement('td');
+    const span = document.createElement('span');
+    if (r.ok === null || r.ok === undefined) {
+      span.className = 'na';
+      span.textContent = tr('verdict_na');
+    } else if (r.ok) {
+      span.className = 'ok';
+      span.textContent = tr('verdict_ok');
+    } else {
+      span.className = 'ko';
+      span.textContent = tr('verdict_ko');
+    }
+    vtd.append(span);
+    trEl.append(vtd);
+    tbody.append(trEl);
+  }
+  table.append(thead, tbody);
+
+  const frag = document.createDocumentFragment();
+  frag.append(table);
+
+  if (out.plot) {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'plot';
+    canvas.id = `plot-${out.id}`;
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', tr('plot_aria', out.id));
+    frag.append(canvas);
+  }
+  if (out.note) {
+    const note = document.createElement('div');
+    note.className = 'hint mt-4';
+    setSafeRichText(note, out.note);
+    frag.append(note);
+  }
+  container.replaceChildren(frag);
+}
+
+export async function runExperiment(id) {
+  if (!S.u || S.crashed || isBusy()) return;
+  const e = EXP.find((x) => x.id === id);
+  if (!e) return;
+  S.labRunning = true;
+  S.activeExpId = id;
+  S.cancelRequested = false;
+  setBusy(true, 'exp');
+
+  const st = $('exp-st-' + id);
+  const pr = $('exp-pr-' + id);
+  const res = $('exp-res-' + id);
+  res.replaceChildren();
+  pr.value = 0;
+  st.textContent = tr('exp_running');
+
+  const ctx = {
+    progress(f, text) {
+      if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+      pr.value = Math.min(100, Math.max(0, 100 * f));
+      if (text) st.textContent = text;
+    },
+    universe(grid) {
+      if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+      createUniverse(grid);
+      S.u.set_neighbor_coupling(0);
+      S.u.set_capacity(0);
+      sliderSet('s-alpha', 0);
+      sliderSet('s-cap', 0);
+      return S.u;
+    },
+    async run(n, per = 8, each) {
+      let done = 0;
+      let k = per;
+      if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+      while (done < n) {
+        if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+        const t0 = performance.now();
+        const kk = Math.min(k, n - done);
+        for (let i = 0; i < kk; i++) {
+          S.u.step();
+          done++;
+          if (each) each(done);
+        }
+        const dt = performance.now() - t0;
+        if (dt > 0) k = Math.max(1, Math.min(4 * per + 64, Math.round(kk * 40 / dt)));
+        markDirty();
+        await nextFrame();
+        if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+      }
+    },
+  };
+
+  try {
+    const out = await e.run(ctx);
+    S.lastExpResults.set(id, out);
+    renderResult(res, out);
+    st.textContent = tr('exp_done');
+    pr.value = 100;
+    if (out.plot) drawPlot($('plot-' + id), out.plot);
+  } catch (err) {
+    if (err instanceof CancelledError) {
+      st.textContent = tr('exp_cancelled');
+      pr.value = 0;
+    } else {
+      console.error(err);
+      st.textContent = `${tr('exp_error')} ${err && err.message ? err.message : err}`;
+    }
+  } finally {
+    S.labRunning = false;
+    S.activeExpId = null;
+    resetPlLabBuffers();
+    syncControlsFromUniverse();
+    setBusy(false);
+  }
+}
+
+// ---------------------------------------------------------------- language switching (L-2, H-6)
+export function updatePauseLabel() {
+  const b = $('btn-pause');
+  if (!b) return;
+  b.textContent = S.paused ? tr('resume') : tr('pause');
+}
+
+export function applyLang(lang) {
+  const cur = setLangState(lang);
+  document.documentElement.lang = cur;
+  setSegActive(document.querySelectorAll('#lang-seg button'), (b) => b.dataset.lang === cur);
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    if (!el.dataset.es) el.dataset.es = el.textContent;
+    const k = el.dataset.i18n;
+    el.textContent = (cur === 'en' && I18N_EN[k]) ? I18N_EN[k] : el.dataset.es;
+  });
+  setSafeRichText($('header-subtitle'), HEADER_SUB_TEXT[cur]);
+  updateSeedPlaceholder();
+  if ($('exp-search')) $('exp-search').placeholder = tr('exp_search');
+  updatePauseLabel();
+  unitsHint();
+  for (const e of EXP) {
+    const card = $('exp-' + e.id);
+    if (!card) continue;
+    const en = EXP_EN[e.id];
+    const h3 = card.querySelector('h3');
+    const desc = card.querySelector('.desc');
+    const btn = card.querySelector('button[data-exp]');
+    if (h3) h3.textContent = `${e.id}. ${(cur === 'en' && en) ? en.title : e.title}`;
+    if (desc) setSafeRichText(desc, (cur === 'en' && en) ? en.desc : e.desc);
+    if (btn) btn.textContent = tr('exp_run');
+    const prev = S.lastExpResults.get(e.id);
+    const resEl = $('exp-res-' + e.id);
+    if (prev && resEl) {
+      renderResult(resEl, prev);
+      if (prev.plot) drawPlot($('plot-' + e.id), prev.plot);
+    }
+  }
+  if ($('en-legacy-note')) $('en-legacy-note').hidden = cur !== 'en';
+  applyExperimentFilter();
+  if (S.u) {
+    S.lastHudText = '';
+    updateHUD();
+    updateInspector();
+    updatePopulation(true);
+    drawDiag();
+  }
+}
+
+export function initExperiments() {
+  registerExperiments({
+    Universe,
+    S,
+    addExperiment,
+    sliderSet,
+    scenarioUniverse,
+    f32view,
+    f64view,
+    applyGroupUI,
+    plLab,
+    runInWorker,
+    analogConfigure,
+    setGravUI,
+    SM_SPECIES,
+    nodeLabel,
+    nodeOdd,
+    schPred,
+    higgsPred,
+    wPred,
+    zPred,
+    decayRate,
+    colourDir,
+    cubicInv,
+    shellPower,
+    resonantShells,
+    yieldFrame,
+  });
+  renderExperiments();
+  applyLang(getLang());
+}

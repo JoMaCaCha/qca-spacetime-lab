@@ -2,164 +2,11 @@
 //! (Bethe y carga central CFT de Calabrese–Cardy) y estudio del flujo RG de restauración de Lorentz
 //! en teorías de dos especies acopladas (Collins et al., 2004 frente a Chadha y Nielsen, 1983).
 
-use crate::linalg::{jacobi_symmetric, svd_real_tall};
+use crate::linalg::{lanczos_real_ground, svd_real_tall};
 use crate::util::{clamp_finite, par_map};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
-
-// ------------------------------------------------------------------ Álgebra lineal real de precisión (SVD + Lanczos)
-
-/// Autovalor y autovector mínimo de una matriz tridiagonal real simétrica T (diag `a`, subdiag `b`).
-fn tridiag_ground_state(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
-    let n = a.len();
-    if n == 0 {
-        return (0.0, Vec::new());
-    }
-    if n == 1 {
-        return (a[0], vec![1.0]);
-    }
-    let mut mat = vec![0.0; n * n];
-    for i in 0..n {
-        mat[i * n + i] = a[i];
-        if i + 1 < n {
-            let bi = b[i];
-            mat[i * n + i + 1] = bi;
-            mat[(i + 1) * n + i] = bi;
-        }
-    }
-    let (vals, vecs) = jacobi_symmetric(&mat, n);
-    if vals.is_empty() || vecs.is_empty() {
-        return (a[0], vec![1.0; n]);
-    }
-    (vals[0], vecs[0].clone())
-}
-
-/// Reortogonaliza `w` contra `basis` mediante Gram–Schmidt modificado con segunda pasada DGKS
-/// cuando `||w_after|| < 0.7 * ||w_before||`. Devuelve `||w||_2`.
-fn reorthogonalize_dgks(w: &mut [f64], basis: &[Vec<f64>]) -> f64 {
-    let n_before = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-    for vk in basis {
-        let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
-        for (wi, &vi) in w.iter_mut().zip(vk) {
-            *wi -= dot * vi;
-        }
-    }
-    let mut n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if n_after < 0.7 * n_before {
-        for vk in basis {
-            let dot: f64 = vk.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
-            for (wi, &vi) in w.iter_mut().zip(vk) {
-                *wi -= dot * vi;
-            }
-        }
-        n_after = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-    }
-    n_after
-}
-
-/// Eigensolucionador de Lanczos para el estado fundamental de un operador hermítico real `matvec`.
-fn lanczos_ground<F>(dim: usize, init: &[f64], max_iter: usize, mut matvec: F) -> (f64, Vec<f64>)
-where
-    F: FnMut(&[f64], &mut [f64]),
-{
-    if dim == 0 {
-        return (0.0, Vec::new());
-    }
-    let kmax = max_iter.min(dim).max(1);
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
-    let mut v0 = if init.len() == dim {
-        init.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect::<Vec<f64>>()
-    } else {
-        vec![0.0; dim]
-    };
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if !n0.is_finite() || n0 < 1e-15 {
-        for (i, x) in v0.iter_mut().enumerate() {
-            *x = ((i * 7 + 3) % 13) as f64 - 6.0;
-        }
-    }
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in &mut v0 {
-        *x /= n0;
-    }
-    vs.push(v0);
-
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![0.0; dim];
-
-    for j in 0..kmax {
-        w.fill(0.0);
-        matvec(&vs[j], &mut w);
-        let alpha: f64 = vs[j].iter().zip(&w).map(|(a, b)| a * b).sum();
-        alphas.push(alpha);
-        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
-            *wi -= alpha * vi;
-        }
-        if j > 0 {
-            let bp = betas[j - 1];
-            if bp != 0.0 {
-                for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
-                    *wi -= bp * vi;
-                }
-            }
-        }
-        // Reortogonalización completa con segunda pasada DGKS
-        let beta = reorthogonalize_dgks(&mut w, &vs);
-        if j + 1 == kmax {
-            break;
-        }
-        if !beta.is_finite() || beta < 1e-12 {
-            // Reinicio ortogonal determinista ante subespacio invariante (bloque tridiagonal con β = 0)
-            let mut restarted = false;
-            let n_probes = dim.min(32);
-            for attempt in 0..(2 + n_probes) {
-                let mut cand = vec![0.0; dim];
-                if attempt < 2 {
-                    for (i, x) in cand.iter_mut().enumerate() {
-                        *x = (((i.wrapping_mul(17 + attempt * 6) + attempt * 31 + j * 13 + 5) % 29) as f64) - 14.0;
-                    }
-                } else {
-                    let idx = (j * 7 + (attempt - 2) * 11) % dim;
-                    cand[idx] = 1.0;
-                }
-                let nrm = reorthogonalize_dgks(&mut cand, &vs);
-                if nrm.is_finite() && nrm > 1e-10 {
-                    let inv = 1.0 / nrm;
-                    for x in &mut cand {
-                        *x *= inv;
-                    }
-                    betas.push(0.0);
-                    vs.push(cand);
-                    restarted = true;
-                    break;
-                }
-            }
-            if !restarted {
-                break;
-            }
-        } else {
-            betas.push(beta);
-            let inv = 1.0 / beta;
-            let next: Vec<f64> = w.iter().map(|x| x * inv).collect();
-            vs.push(next);
-        }
-    }
-
-    let (e0, y) = tridiag_ground_state(&alphas, &betas);
-    let mut out = vec![0.0; dim];
-    for (k, &yk) in y.iter().enumerate() {
-        for (oi, &vi) in out.iter_mut().zip(&vs[k]) {
-            *oi += yk * vi;
-        }
-    }
-    let nrm = out.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in &mut out {
-        *x /= nrm;
-    }
-    (e0, out)
-}
 
 // ------------------------------------------------------------------ MPO disperso real y DMRG de dos sitios
 
@@ -574,22 +421,19 @@ impl HeffScratch {
     }
 }
 
+/// Entornos, tensores MPO y dimensiones de enlace para aplicar $H_{\text{eff}}$ de dos sitios.
+struct TwoSiteHeffCtx<'a> {
+    l_env: &'a [f64],
+    r_env: &'a [f64],
+    w0: &'a [(usize, usize, usize, usize, f64)],
+    w1: &'a [(usize, usize, usize, usize, f64)],
+    dw: [usize; 3],
+    d: [usize; 2],
+}
+
 /// Aplica el hamiltoniano efectivo de dos sitios H_eff(site, site+1) sobre Θ(l, s0, s1, r) en O(D·χ³).
-#[allow(clippy::too_many_arguments)]
-fn apply_two_site_heff(
-    theta: &[f64],
-    out: &mut [f64],
-    l_env: &[f64],
-    r_env: &[f64],
-    w0: &[(usize, usize, usize, usize, f64)],
-    w1: &[(usize, usize, usize, usize, f64)],
-    dw_l: usize,
-    dw_m: usize,
-    dw_r: usize,
-    dl: usize,
-    dr: usize,
-    scratch: &mut HeffScratch,
-) {
+fn apply_two_site_heff(theta: &[f64], out: &mut [f64], ctx: &TwoSiteHeffCtx<'_>, scratch: &mut HeffScratch) {
+    let TwoSiteHeffCtx { l_env, r_env, w0, w1, dw: [dw_l, dw_m, dw_r], d: [dl, dr] } = *ctx;
     // Paso 1: T1[wl, lp, s0, s1, r] = Σ_l L[wl, lp, l] · Θ[l, s0, s1, r]
     HeffScratch::reset(&mut scratch.t1, dw_l * dl * 4 * dr);
     let t1 = &mut scratch.t1;
@@ -711,8 +555,16 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         let dw_l = dw_at(i);
         let dw_m = dw_at(i + 1);
         let dw_r = dw_at(i + 2);
-        let (e0, theta_opt) = lanczos_ground(dl * 4 * dr, &theta0, 14, |x, y| {
-            apply_two_site_heff(x, y, &l_envs[i], &r_envs[i + 2], &mpo.entries[i], &mpo.entries[i + 1], dw_l, dw_m, dw_r, dl, dr, scratch);
+        let heff_ctx = TwoSiteHeffCtx {
+            l_env: &l_envs[i],
+            r_env: &r_envs[i + 2],
+            w0: &mpo.entries[i],
+            w1: &mpo.entries[i + 1],
+            dw: [dw_l, dw_m, dw_r],
+            d: [dl, dr],
+        };
+        let (e0, theta_opt) = lanczos_real_ground(dl * 4 * dr, &theta0, 14, |x, y| {
+            apply_two_site_heff(x, y, &heff_ctx, scratch);
         });
         let rows = dl * 2;
         let cols = 2 * dr;
@@ -775,18 +627,27 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         let chi_cap = if sw == 0 { (chi_max / 2).max(8).min(chi_max) } else { chi_max };
         for i in 0..(l - 1) {
             let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, true, chi_cap);
-            if e < e_best {
+            if e.is_finite() && e < e_best {
                 e_best = e;
             }
         }
         for i in (0..(l - 1)).rev() {
             let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, false, chi_cap);
-            if e < e_best {
+            if e.is_finite() && e < e_best {
                 e_best = e;
             }
         }
     }
-    (e_best, mps)
+    // Energía variacional exacta ⟨ψ|H|ψ⟩ del MPS truncado final en forma canónica derecha
+    let e_var = update_right_env(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1)[0];
+    let e_out = if e_var.is_finite() {
+        e_var
+    } else if e_best.is_finite() {
+        e_best
+    } else {
+        0.0
+    };
+    (e_out, mps)
 }
 
 /// Calcula la correlación de peldaño ⟨S^z_{2r} S^z_{2r+1}⟩ y la velocidad/mezcla de especies en el
@@ -1107,25 +968,23 @@ impl QuantumSpacetimeUniverse {
     /// Fase 16 (DMRG variacional de dos sitios con Lanczos): escalado al continuo en la cadena
     /// crítica interactuante XXZ (Δ = 1/2, L = 16, 24, 32, 48) frente a la energía exacta de Bethe
     /// (−3/8 = −0,375000) y extracción de la carga central CFT de Calabrese–Cardy (c = 1).
-    /// Devuelve puntero a [e_inf, e_bethe, err_rel, c_cft, S_centro, e16, e24, e32, e48, n_pts, ell, S, chord, …].
-    pub fn dmrg_xxz_cft_scaling(&mut self, chi_max: u32, sweeps: u32) -> *const f64 {
+    /// Devuelve `[e_inf, e_bethe, err_rel, c_cft, S_centro, e16, e24, e32, e48, n_pts, ell, S, chord, …]`.
+    pub fn dmrg_xxz_cft_scaling(&mut self, chi_max: u32, sweeps: u32) -> Vec<f64> {
         let chi = (chi_max as usize).clamp(12, 64);
         let sw = (sweeps as usize).clamp(2, 8);
-        self.oq.out = run_dmrg_xxz_cft_scaling(chi, sw);
-        self.oq.out.as_ptr()
+        run_dmrg_xxz_cft_scaling(chi, sw)
     }
 
     /// Fase 16 (Collins et al. 2004 frente a Chadha y Nielsen 1983): DMRG de dos especies acopladas
     /// en 1+1D + integración exacta del flujo RG desde M_P hasta m_e en QED débil frente a sector fuerte.
-    /// Devuelve puntero a [dE_lig, zz_libre, zz_acopl, S_libre, S_acopl, ratio_QED, ratio_QED_exact, dc_fuerte_IR, gamma_min, n_pts, log10_mu, log10_dc_QED, log10_dc_fuerte, …].
-    pub fn two_species_lorentz_rg_study(&mut self, n_rungs: u32, v_a: f32, v_b: f32, g_ab: f32, chi_max: u32) -> *const f64 {
-        self.oq.out = run_two_species_lorentz_rg(
+    /// Devuelve `[dE_lig, zz_libre, zz_acopl, S_libre, S_acopl, ratio_QED, ratio_QED_exact, dc_fuerte_IR, gamma_min, n_pts, log10_mu, log10_dc_QED, log10_dc_fuerte, …]`.
+    pub fn two_species_lorentz_rg_study(&mut self, n_rungs: u32, v_a: f32, v_b: f32, g_ab: f32, chi_max: u32) -> Vec<f64> {
+        run_two_species_lorentz_rg(
             n_rungs as usize,
             clamp_finite(v_a as f64, 0.2, 2.0, 1.0),
             clamp_finite(v_b as f64, 0.2, 2.0, 0.5),
             clamp_finite(g_ab as f64, 0.0, 3.0, 0.5),
             chi_max as usize,
-        );
-        self.oq.out.as_ptr()
+        )
     }
 }
