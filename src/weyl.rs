@@ -180,9 +180,8 @@ impl QuantumSpacetimeUniverse {
         });
         let namp = 2;
         // FFT en z de cada (x, y, componente)
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        let fwd = planner.plan_fft_forward(d);
-        let inv = planner.plan_fft_inverse(d);
+        let fwd = crate::fftn::plan_fft_forward_f64(d);
+        let inv = crate::fftn::plan_fft_inverse_f64(d);
         let mut spec: Vec<Vec<Complex<f64>>> = vec![vec![cx(0.0, 0.0); d]; plane * namp];
         for p in 0..plane {
             for c in 0..namp {
@@ -591,5 +590,69 @@ impl QuantumSpacetimeUniverse {
             acc += di * dx * dx;
         }
         (acc / tot).sqrt()
+    }
+
+    /// Versión sin estado (segura para Web Worker) de `weyl_nodes`: evalúa nodos de la variante indicada.
+    pub fn weyl_nodes_for(&self, variant: u32, seeds: u32, seed: u32) -> Vec<f64> {
+        let mut u = QuantumSpacetimeUniverse::new(4, 4, 1, 0.0, 0.0, 1.0);
+        u.set_scenario(3);
+        u.set_weyl_variant(variant);
+        u.weyl_nodes(seeds, seed)
+    }
+
+    /// Versión sin estado (segura para Web Worker) de `weyl_winding`: calcula W₃ para la variante indicada.
+    pub fn weyl_winding_for(&self, variant: u32, grid: u32, half_zone: bool) -> f64 {
+        let mut u = QuantumSpacetimeUniverse::new(4, 4, 1, 0.0, 0.0, 1.0);
+        u.set_scenario(3);
+        u.set_weyl_variant(variant);
+        u.weyl_winding(grid, half_zone)
+    }
+
+    /// Versión sin estado (segura para Web Worker) de la autocorrelación 2D en un corte `k_z` de Weyl.
+    /// Devuelve pares `[ω, S(ω)]` como `Vec<f64>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weyl_branch_autocorr_2d(&self, w: u32, h: u32, variant: u32, n_flux: i32, kz: f32, steps: u32, seed: u32) -> Vec<f64> {
+        if !kz.is_finite() {
+            return Vec::new();
+        }
+        let ww = w.clamp(4, 64) as usize;
+        let hh = h.clamp(4, 64) as usize;
+        let st = steps.clamp(1, 16_384);
+        let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
+        u.set_scenario(3);
+        u.set_weyl_variant(variant);
+        u.set_weyl_kz(kz);
+        u.set_em(1, 1.0, 0.5);
+        u.set_uniform_magnetic_field(n_flux);
+        u.start_spinor_autocorrelation(seed, 0.0, 0.0, 0.0, 0.0, false);
+        u.step_n(st);
+        let nb = u.autocorrelation_spectrum() as usize;
+        u.autocorr.spec.iter().take(2 * nb).map(|&v| v as f64).collect()
+    }
+
+    /// Versión sin estado (segura para Web Worker) de `weyl_adiabatic_branch` en malla 2D `w × h`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weyl_adiabatic_branch_2d(&self, w: u32, h: u32, variant: u32, n_flux: i32, kz0: f32, kz1: f32, dk: f32, eps0: f32) -> Vec<f64> {
+        let ww = w.clamp(4, 32) as usize;
+        let hh = h.clamp(4, 32) as usize;
+        let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
+        u.set_scenario(3);
+        u.set_weyl_variant(variant);
+        u.set_em(1, 1.0, 0.5);
+        u.set_uniform_magnetic_field(n_flux);
+        u.weyl_adiabatic_branch(kz0, kz1, dk, eps0)
+    }
+
+    /// Versión sin estado (segura para Web Worker) de `weyl_pump_run` en malla 2D `w × h`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weyl_pump_run_2d(&self, w: u32, h: u32, variant: u32, n_flux: i32, kz0: f32, rate: f32, steps: u32, every: u32) -> Vec<f64> {
+        let ww = w.clamp(4, 32) as usize;
+        let hh = h.clamp(4, 32) as usize;
+        let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
+        u.set_scenario(3);
+        u.set_weyl_variant(variant);
+        u.set_em(1, 1.0, 0.5);
+        u.set_uniform_magnetic_field(n_flux);
+        u.weyl_pump_run(kz0, rate, steps, every)
     }
 }

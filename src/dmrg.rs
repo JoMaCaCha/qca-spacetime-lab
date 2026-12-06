@@ -893,15 +893,17 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
     let nr = n_rungs.clamp(6, 16);
     let chi = chi_max.clamp(12, 48);
     // 1. DMRG desacoplado (g_AB = 0) frente a acoplado (g_AB > 0)
+    // Corte entre peldaños (enlace impar 2*(nr/2)-1) para evitar partir un peldaño cuando nr es impar
+    let mid_cut = (2 * (nr / 2)).saturating_sub(1);
     let mpo_free = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, 0.0);
     let (e_free, mps_free) = run_dmrg(&mpo_free, chi, 4, 1602);
     let zz_free = measure_rung_zz_mean(&mps_free);
-    let s_free = mps_free.entanglement_entropy(nr - 1);
+    let s_free = mps_free.entanglement_entropy(mid_cut);
 
     let mpo_coup = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, g_ab);
     let (e_coup, mps_coup) = run_dmrg(&mpo_coup, chi, 4, 1603);
     let zz_coup = measure_rung_zz_mean(&mps_coup);
-    let s_coup = mps_coup.entanglement_entropy(nr - 1);
+    let s_coup = mps_coup.entanglement_entropy(mid_cut);
 
     // Energía de ligadura / hibridación por peldaño (e_coup < e_free cuando g_AB > 0 forma singletes entre especies)
     let de_bind = (e_free - e_coup) / nr as f64;

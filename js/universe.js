@@ -12,7 +12,7 @@ import {
   viewCanvas,
   markDirty,
   isBusy,
-  showFatalBanner,
+  haltWithFatalError,
   showToast,
   U,
   setCanvasAspect,
@@ -39,6 +39,10 @@ export function setBusy(on, source = null) {
   if (!on) S.cancelRequested = false;
 
   document.querySelectorAll('button[data-exp]').forEach((b) => {
+    b.disabled = on;
+  });
+
+  document.querySelectorAll('#lang-seg button').forEach((b) => {
     b.disabled = on;
   });
 
@@ -74,13 +78,13 @@ export function setBusy(on, source = null) {
     plStop.hidden = !(on && source === 'pl');
   }
 
-  if (!on && S.u) {
+  if (!on && S.u && !S.crashed) {
     const sc = S.scenario;
-    $('s-m').disabled = sc >= 3;
-    $('s-g').disabled = sc >= 2;
-    $('s-emax').disabled = sc >= 2;
-    $('s-alpha').disabled = sc >= 2;
-    $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
+    if ($('s-m')) $('s-m').disabled = sc >= 3;
+    if ($('s-g')) $('s-g').disabled = sc >= 2;
+    if ($('s-emax')) $('s-emax').disabled = sc >= 2;
+    if ($('s-alpha')) $('s-alpha').disabled = sc >= 2;
+    if ($('s-cap')) $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
     if (sc === 0) higgsUI(S.u.higgs_mode());
   }
   markDirty();
@@ -138,41 +142,63 @@ export function createUniverse(grid, opts = {}) {
     try { S.u.free(); } catch (_) { /* ignore */ }
     S.u = null;
   }
+  const makeUniverse = typeof opts.factory === 'function'
+    ? opts.factory
+    : (w, h, dep, m, g, e) => new Universe(w, h, dep, m, g, e);
+  const restoreFallback = () => {
+    try {
+      const fb = DEF[2];
+      S.u = makeUniverse(128, 128, 1, fb.m, fb.g, fb.emax);
+      Object.assign(S, {
+        W: S.u.width(),
+        H: S.u.height(),
+        D: S.u.depth(),
+        dim: S.u.dim(),
+        nc: S.u.channels(),
+        grid: '2d-128',
+        memBuf: null,
+      });
+      if (viewCanvas) {
+        viewCanvas.width = S.W;
+        viewCanvas.height = S.H;
+      }
+      setCanvasAspect(S.W, S.H);
+    } catch (fallbackErr) {
+      haltWithFatalError(fallbackErr);
+    }
+  };
   let activeGrid = grid;
   let activeDim = reqDim;
   let d = DEF[activeDim];
   let fellBack = false;
   try {
-    S.u = new Universe(reqW, reqH, reqD, d.m, d.g, d.emax);
+    S.u = makeUniverse(reqW, reqH, reqD, d.m, d.g, d.emax);
   } catch (err) {
     console.error(`Failed to allocate Universe(${reqW}x${reqH}x${reqD}):`, err);
+    const isTrap = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
+    if (isTrap) {
+      haltWithFatalError(err);
+      throw err;
+    }
+    if (opts.strict) {
+      // Restore a safe interactive 128² fallback if WASM is still healthy, but still reject the
+      // strict caller (experiments) so it never runs with a silently mismatched grid geometry.
+      restoreFallback();
+      throw err;
+    }
     if (grid !== '2d-128') {
       try {
         activeGrid = '2d-128';
         activeDim = 2;
         d = DEF[2];
-        S.u = new Universe(128, 128, 1, d.m, d.g, d.emax);
+        S.u = makeUniverse(128, 128, 1, d.m, d.g, d.emax);
         fellBack = true;
       } catch (fallbackErr) {
-        S.u = null;
-        S.crashed = true;
-        S.paused = true;
-        if (S.rafId !== null) {
-          cancelAnimationFrame(S.rafId);
-          S.rafId = null;
-        }
-        showFatalBanner(fallbackErr);
+        haltWithFatalError(fallbackErr);
         throw fallbackErr;
       }
     } else {
-      S.u = null;
-      S.crashed = true;
-      S.paused = true;
-      if (S.rafId !== null) {
-        cancelAnimationFrame(S.rafId);
-        S.rafId = null;
-      }
-      showFatalBanner(err);
+      haltWithFatalError(err);
       throw err;
     }
   }
@@ -180,6 +206,12 @@ export function createUniverse(grid, opts = {}) {
   const W = S.u.width();
   const H = S.u.height();
   const D = S.u.depth();
+  if (opts.strict && (W !== reqW || H !== reqH || D !== reqD)) {
+    try { S.u.free(); } catch (_) { /* ignore */ }
+    S.u = null;
+    restoreFallback();
+    throw new RangeError(`Requested grid ${reqW}×${reqH}×${reqD} was clamped to ${W}×${H}×${D}`);
+  }
   const dim = S.u.dim();
   const nc = S.u.channels();
   Object.assign(S, { W, H, D, dim, nc, grid: activeGrid });
@@ -230,8 +262,8 @@ export function createUniverse(grid, opts = {}) {
 }
 
 /** Creates a universe and enters a scenario with default parameters, without seeding. */
-export function scenarioUniverse(grid, sc) {
-  createUniverse(grid);
+export function scenarioUniverse(grid, sc, opts = {}) {
+  createUniverse(grid, { ...opts, strict: opts.strict ?? Boolean(S.labRunning) });
   S.u.set_scenario(sc);
   const actualSc = S.u.scenario();
   S.scenario = actualSc;
@@ -245,7 +277,7 @@ export function scenarioUniverse(grid, sc) {
   $('color-mode').value = String(d.color);
   S.u.set_render_mode(d.color);
   emDefaults();
-  scenarioPanels(sc);
+  scenarioPanels(actualSc);
   markDirty();
   return S.u;
 }
@@ -336,8 +368,11 @@ export function applyGroupUI() {
   const n = S.u.gauge_group();
   S.ncol = n;
   $('sun-tools').hidden = n === 1 || S.scenario !== 0;
+  if ($('row-inj-colour')) {
+    $('row-inj-colour').hidden = !(n > 1 && (S.scenario === 0 || S.scenario === 2));
+  }
   colourOptions(n);
-  $('s-cap').disabled = n > 1 && S.scenario === 0;
+  if (!isBusy()) $('s-cap').disabled = n > 1 && S.scenario === 0;
   if (n > 1) sliderSet('s-spf', 1);
   if (n > 1 && S.scenario === 0) {
     sliderSet('s-subs', 2);
@@ -356,9 +391,12 @@ export function higgsUI(mode) {
   $('row-hq').hidden = mode !== 1;
   $('row-hg').hidden = mode < 2;
   $('row-hgp').hidden = mode !== 2;
-  $('btn-hflux').disabled = mode !== 1 && mode !== 2;
-  $('btn-mpair').disabled = mode !== 1 || S.dim !== 3;
-  $('btn-hedgehog').disabled = mode !== 3;
+  if (!isBusy()) {
+    if ($('btn-higgs-apply')) $('btn-higgs-apply').disabled = mode === 0;
+    $('btn-hflux').disabled = mode !== 1 && mode !== 2;
+    $('btn-mpair').disabled = mode !== 1 || S.dim !== 3;
+    $('btn-hedgehog').disabled = mode !== 3;
+  }
   $('ew-boson-tools').hidden = mode !== 2;
 }
 
@@ -507,10 +545,15 @@ export function scenarioPanels(sc) {
   $('p-walls').hidden = !(sc === 2 && !d3);
   $('dirac-colour-tools').hidden = sc !== 2;
   $('row-group').hidden = sc !== 0;
-  $('s-m').disabled = sc >= 3;
-  $('s-g').disabled = sc >= 2;
-  $('s-emax').disabled = sc >= 2;
-  $('s-alpha').disabled = sc >= 2;
+  if ($('row-inj-colour')) {
+    $('row-inj-colour').hidden = !(S.ncol > 1 && (sc === 0 || sc === 2));
+  }
+  if (!isBusy()) {
+    $('s-m').disabled = sc >= 3;
+    $('s-g').disabled = sc >= 2;
+    $('s-emax').disabled = sc >= 2;
+    $('s-alpha').disabled = sc >= 2;
+  }
   S.flavourOn = false;
   S.autoSpec = null;
   S.autoCollect = 0;

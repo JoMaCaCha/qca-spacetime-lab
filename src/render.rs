@@ -57,6 +57,15 @@ impl RenderScratch {
     }
 }
 
+#[inline(always)]
+fn put_pixel_in(img: &mut [u8], px: usize, rgb: (f32, f32, f32)) {
+    let o = px * 4;
+    img[o] = (rgb.0.clamp(0.0, 1.0) * 255.0) as u8;
+    img[o + 1] = (rgb.1.clamp(0.0, 1.0) * 255.0) as u8;
+    img[o + 2] = (rgb.2.clamp(0.0, 1.0) * 255.0) as u8;
+    img[o + 3] = 255;
+}
+
 impl Default for RenderScratch {
     fn default() -> Self {
         Self::new()
@@ -320,7 +329,7 @@ impl QuantumSpacetimeUniverse {
                         hsv_to_rgb(sx.atan2(sz), sat, v)
                     }
                     5 if self.ncol > 1 => self.colour_charge_rgb(cell, v),
-                    4 if self.ncol > 1 && self.em.mode != 0 => {
+                    4 if self.ncol > 1 && self.em.mode != 0 && cell < self.ym.elec_density.len() && cell < self.ym.mag_density.len() => {
                         let el = self.ym.elec_density[cell];
                         let mg = self.ym.mag_density[cell];
                         let tot = (el + mg).max(1e-30);
@@ -422,6 +431,9 @@ impl QuantumSpacetimeUniverse {
     /// Escenario 7 (§2.25): brillo = |ψ|² (MIP o corte), tono = fase de Σψ; con el U(1) dinámico, la
     /// energía eléctrica de fondo en azul tenue.
     fn render_twd(&mut self) {
+        let Some(twd) = self.scenario_state.twd() else {
+            return;
+        };
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let n = self.n;
@@ -430,7 +442,7 @@ impl QuantumSpacetimeUniverse {
         }
         let mut emax = 0.0f32;
         for i in 0..n {
-            let e: f64 = (0..4).map(|a| self.twd.psi[4 * i + a].norm_sqr()).sum();
+            let e: f64 = (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum();
             self.e_eff[i] = e as f32;
             emax = emax.max(e as f32);
         }
@@ -453,54 +465,61 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let z_slice = self.slice.min(d - 1);
+        let gamma = self.brightness_gamma;
+        let img = &mut self.image;
         for y in 0..h {
             for x in 0..w {
                 let px = y * w + x;
                 let cell = if use_mip {
                     self.render_scratch.best_cell[px]
                 } else {
-                    self.idx(x, y, z_slice)
+                    (z_slice * h + y) * w + x
                 };
-                let v = (self.e_eff[cell] * inv).clamp(0.0, 1.0).powf(self.brightness_gamma);
-                let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| self.twd.psi[4 * cell + a]).sum();
+                let v = (self.e_eff[cell] * inv).clamp(0.0, 1.0).powf(gamma);
+                let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| twd.psi[4 * cell + a]).sum();
                 let mut rgb = hsv_to_rgb(s.im.atan2(s.re) as f32, 0.8, v);
-                if self.twd.dynamic {
-                    let e2: f64 = (0..3).map(|a| self.twd.e[a * n + cell].powi(2)).sum();
+                if twd.dynamic {
+                    let e2: f64 = (0..3).map(|a| twd.e[a * n + cell].powi(2)).sum();
                     let t = ((e2.sqrt() * 4.0) as f32).min(1.0) * 0.4;
                     rgb = (rgb.0, rgb.1 + 0.3 * t * (1.0 - v), rgb.2 + t * (1.0 - v));
                 }
-                self.put_pixel(px, rgb);
+                put_pixel_in(img, px, rgb);
             }
         }
     }
 
     /// Escenario 8 (§2.26): MIP de la densidad de energía de Skyrme (o corte central), escalada a la imagen.
     fn render_skyrme(&mut self) {
+        let Some(sky) = self.scenario_state.skyrme() else {
+            return;
+        };
         let (w, h) = (self.w, self.h);
-        let n = self.sky.n;
-        if n == 0 || self.sky.dens.len() != n * n * n {
+        let n = sky.n;
+        if n == 0 || sky.dens.len() != n * n * n {
             return;
         }
-        let dmax = self.sky.dens.iter().copied().fold(1e-30f32, f32::max);
+        let dmax = sky.dens.iter().copied().fold(1e-30f32, f32::max);
         let n2 = n * n;
         let mut mip = std::mem::take(&mut self.render_scratch.best_e);
         if mip.len() < n2 {
             mip.resize(n2, 0.0);
         }
         if self.view == 1 {
-            let plane = (n / 2) * n2;
-            mip[..n2].copy_from_slice(&self.sky.dens[plane..plane + n2]);
+            let z = if self.d > 1 { (self.slice * n / self.d).min(n - 1) } else { n / 2 };
+            let plane = z * n2;
+            mip[..n2].copy_from_slice(&sky.dens[plane..plane + n2]);
         } else {
             mip[..n2].fill(0.0);
             for z in 0..n {
                 let plane = z * n2;
-                for (m, &v) in mip[..n2].iter_mut().zip(&self.sky.dens[plane..plane + n2]) {
+                for (m, &v) in mip[..n2].iter_mut().zip(&sky.dens[plane..plane + n2]) {
                     if v > *m {
                         *m = v;
                     }
                 }
             }
         }
+        let img = &mut self.image;
         for y in 0..h {
             let sy = y * n / h;
             let srow = sy * n;
@@ -509,7 +528,7 @@ impl QuantumSpacetimeUniverse {
                 let val = mip[srow + sx];
                 let v = (val / dmax).clamp(0.0, 1.0).powf(0.6);
                 let rgb = (0.05 + 0.95 * v, 0.05 + 0.6 * v * v, 0.12 + 0.3 * v * (1.0 - v));
-                self.put_pixel(y * w + x, rgb);
+                put_pixel_in(img, y * w + x, rgb);
             }
         }
         self.render_scratch.best_e = mip;
@@ -573,24 +592,28 @@ impl QuantumSpacetimeUniverse {
     }
 
     fn render_floquet(&mut self) {
+        let Some(flq) = self.scenario_state.floquet() else {
+            return;
+        };
         let (w, h) = (self.w, self.h);
-        let l = self.flq.l;
+        let l = flq.l;
         if l == 0 {
             return;
         }
-        let pmax = self.flq.psi.iter().map(|z| z.norm_sqr()).fold(1e-30, f64::max);
+        let pmax = flq.psi.iter().map(|z| z.norm_sqr()).fold(1e-30, f64::max);
+        let img = &mut self.image;
         for y in 0..h {
             for x in 0..w {
                 let (sx, sy) = (x * l / w, l - 1 - y * l / h);
                 let i = sy * l + sx;
-                let rgb = if !self.flq.mask[i] {
+                let rgb = if !flq.mask[i] {
                     (0.12, 0.12, 0.14)
                 } else {
-                    let v = ((self.flq.psi[i].norm_sqr() / pmax) as f32).sqrt();
+                    let v = ((flq.psi[i].norm_sqr() / pmax) as f32).sqrt();
                     let base = if (sx + sy).is_multiple_of(2) { 0.03 } else { 0.06 };
                     (base + 0.95 * v, base + 0.75 * v, base + 0.25 * v)
                 };
-                self.put_pixel(y * w + x, rgb);
+                put_pixel_in(img, y * w + x, rgb);
             }
         }
     }
@@ -598,24 +621,29 @@ impl QuantumSpacetimeUniverse {
     /// Escenario luz (§4.4): brillo = |ψ|² (normalizado al máximo del frame) sobre un fondo teñido
     /// con n(r) − 1 (azul más intenso cerca de la masa). La trayectoria la dibuja JS encima.
     fn render_light(&mut self) {
+        let Some(light) = self.scenario_state.light() else {
+            return;
+        };
         let n = self.w * self.h;
-        if self.light.psi.len() != 2 * n {
+        if light.psi.len() != 2 * n {
             return;
         }
         let mut emax = 0.0f64;
         for i in 0..n {
-            emax = emax.max(self.light.psi[i].norm_sqr() + self.light.psi[n + i].norm_sqr());
+            emax = emax.max(light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr());
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
-        let c0 = self.light.theta0.cos();
+        let c0 = light.theta0.cos();
+        let gamma = self.brightness_gamma;
+        let img = &mut self.image;
         for i in 0..n {
-            let e = (self.light.psi[i].norm_sqr() + self.light.psi[n + i].norm_sqr()) * inv;
-            let v = (e as f32).powf(self.brightness_gamma);
-            let nn = c0 / self.light.cs[0][i].max(1e-12) - 1.0;
+            let e = (light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr()) * inv;
+            let v = (e as f32).powf(gamma);
+            let nn = c0 / light.cs[0][i].max(1e-12) - 1.0;
             let tint = ((nn.max(0.0) / 0.05).sqrt().min(1.0)) as f32;
             let base = (0.02, 0.03 + 0.10 * tint, 0.05 + 0.35 * tint);
             let rgb = (base.0 + v * 0.95, base.1 + v * 0.85, base.2 + v * 0.55);
-            self.put_pixel(i, rgb);
+            put_pixel_in(img, i, rgb);
         }
     }
 
@@ -623,8 +651,11 @@ impl QuantumSpacetimeUniverse {
     /// barra con la altura de |ψ(s)|² (normalizada al máximo) y el color de ⟨γ⁵⟩ local (rojo +1,
     /// azul −1). El fondo se tiñe con el signo de m(s) y las dos paredes se marcan con líneas.
     fn render_kaplan(&mut self) {
+        let Some(kap) = self.scenario_state.kaplan() else {
+            return;
+        };
         let (w, h) = (self.w, self.h);
-        let ls = self.kap.ls;
+        let ls = kap.ls;
         if ls == 0 {
             return;
         }
@@ -633,14 +664,15 @@ impl QuantumSpacetimeUniverse {
             dens.resize(ls, 0.0);
         }
         for (s, dst) in dens.iter_mut().enumerate() {
-            *dst = (0..4).map(|c| self.kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum();
+            *dst = (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum();
         }
         let dmax = dens.iter().copied().fold(1e-300, f64::max);
         let g5 = crate::spinor::dirac_matrix(0, 3);
+        let img = &mut self.image;
         for x in 0..w {
             let s = (x * ls / w).min(ls - 1);
-            let col = if self.kap.psi.len() == 4 * ls {
-                let v = [self.kap.psi[4 * s], self.kap.psi[4 * s + 1], self.kap.psi[4 * s + 2], self.kap.psi[4 * s + 3]];
+            let col = if kap.psi.len() == 4 * ls {
+                let v = [kap.psi[4 * s], kap.psi[4 * s + 1], kap.psi[4 * s + 2], kap.psi[4 * s + 3]];
                 let gv = crate::spinor::m4_apply(&g5, &v);
                 let g: f64 = (0..4).map(|c| (v[c].conj() * gv[c]).re).sum();
                 (g / dens[s].max(1e-300)) as f32
@@ -648,7 +680,7 @@ impl QuantumSpacetimeUniverse {
                 0.0
             };
             let height = ((dens[s] / dmax).sqrt() * h as f64 * 0.9) as usize;
-            let m = self.kap.mass_at(s);
+            let m = kap.mass_at(s);
             let wall = s == ls / 4 || s == 3 * ls / 4;
             for y in 0..h {
                 let from_bottom = h - 1 - y;
@@ -663,7 +695,7 @@ impl QuantumSpacetimeUniverse {
                 } else {
                     (0.14, 0.09, 0.03)
                 };
-                self.put_pixel(y * w + x, rgb);
+                put_pixel_in(img, y * w + x, rgb);
             }
         }
         self.render_scratch.kap_dens = dens;
@@ -922,7 +954,7 @@ impl QuantumSpacetimeUniverse {
         match self.engine {
             crate::ActiveEngine::AnalogStrip | crate::ActiveEngine::AnalogBatch => self.render_analog(),
             crate::ActiveEngine::Skyrme => {
-                if self.sky.active {
+                if self.scenario_state.skyrme().is_some_and(|s| s.active) {
                     self.render_skyrme();
                 } else {
                     for p in self.image.as_chunks_mut::<4>().0 {
@@ -934,7 +966,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             crate::ActiveEngine::Floquet => {
-                if self.flq.active {
+                if self.scenario_state.floquet().is_some_and(|f| f.active) {
                     self.render_floquet();
                 } else {
                     for p in self.image.as_chunks_mut::<4>().0 {

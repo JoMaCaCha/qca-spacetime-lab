@@ -9,6 +9,9 @@ import {
   e3,
 } from './utils.js';
 import {
+  bi,
+} from './i18n.js';
+import {
   drawAxes,
 } from './plots.js';
 import {
@@ -136,31 +139,75 @@ export function phase7HUD(lines) {
   const sc = S.scenario;
   if (sc === 2 && S.dim === 3) {
     const g = u.gauge_group();
-    lines[1] = `Dirac 3D (4 componentes${g > 1 ? ` × ${g} colores, SU(${g})` : ''}): orden ${u.dirac_order_fixed() ? 'fijo (x, y, z)' : 'alternado'}   norma = ${fmt(u.spinor_norm(), 6)}`;
-    lines[2] = `⟨Σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroide = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}, ${fmt(u.part_centroid(ALL, 2), 1)})`;
-    lines[3] = `m = ${U.energy(u.mass())}   c = 1 celda/paso   ω(k = 0) = m${S.bandPop !== undefined && g === 1 && !S.stringOn ? `   población de la banda +1 (FFT, con A = 0) = ${fmt(S.bandPop, 4)}` : ''}`;
+    lines[1] = bi(
+      `Dirac 3D (4 componentes${g > 1 ? ` × ${g} colores, SU(${g})` : ''}): orden ${u.dirac_order_fixed() ? 'fijo (x, y, z)' : 'alternado'}   norma = ${fmt(u.spinor_norm(), 6)}`,
+      `Dirac 3D (4 components${g > 1 ? ` × ${g} colors, SU(${g})` : ''}): ${u.dirac_order_fixed() ? 'fixed (x, y, z)' : 'alternating'} order   norm = ${fmt(u.spinor_norm(), 6)}`,
+    );
+    lines[2] = bi(
+      `⟨Σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroide = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}, ${fmt(u.part_centroid(ALL, 2), 1)})`,
+      `⟨Σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroid = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}, ${fmt(u.part_centroid(ALL, 2), 1)})`,
+    );
+    lines[3] = bi(
+      `m = ${U.energy(u.mass())}   c = 1 celda/paso   ω(k = 0) = m${S.bandPop !== undefined && g === 1 && !S.stringOn ? `   población de la banda +1 (FFT, con A = 0) = ${fmt(S.bandPop, 4)}` : ''}`,
+      `m = ${U.energy(u.mass())}   c = 1 cell/step   ω(k = 0) = m${S.bandPop !== undefined && g === 1 && !S.stringOn ? `   +1 band population (FFT, A = 0) = ${fmt(S.bandPop, 4)}` : ''}`,
+    );
   }
   if (sc === 3) {
-    lines[1] = `Weyl (2 componentes, ${['orden fijo', 'orden alternado', 'bombeos de Higashikawa'][u.weyl_variant()]})${S.dim === 2 ? `   k_z = ${fmt(u.weyl_kz(), 3)}` : ''}   norma = ${fmt(u.spinor_norm(), 6)}`;
-    lines[2] = `⟨σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroide = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}${S.dim === 3 ? ', ' + fmt(u.part_centroid(ALL, 2), 1) : ''})`;
-    lines[3] = `sin masa: h = σ·k cerca de k = 0 (c = 1)${S.autoCollect > 0 ? `   autocorrelación: ${u.autocorrelation_length()} / 4096 pasos` : ''}`;
+    const wv = bi(
+      ['orden fijo', 'orden alternado', 'bombeos de Higashikawa'][u.weyl_variant()],
+      ['fixed order', 'alternating order', 'Higashikawa spin-pumps'][u.weyl_variant()],
+    );
+    lines[1] = bi(
+      `Weyl (2 componentes, ${wv})${S.dim === 2 ? `   k_z = ${fmt(u.weyl_kz(), 3)}` : ''}   norma = ${fmt(u.spinor_norm(), 6)}`,
+      `Weyl (2 components, ${wv})${S.dim === 2 ? `   k_z = ${fmt(u.weyl_kz(), 3)}` : ''}   norm = ${fmt(u.spinor_norm(), 6)}`,
+    );
+    lines[2] = bi(
+      `⟨σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroide = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}${S.dim === 3 ? ', ' + fmt(u.part_centroid(ALL, 2), 1) : ''})`,
+      `⟨σ⟩ = (${fmt(u.spinor_spin(0), 3)}, ${fmt(u.spinor_spin(1), 3)}, ${fmt(u.spinor_spin(2), 3)})   centroid = (${fmt(u.part_centroid(ALL, 0), 1)}, ${fmt(u.part_centroid(ALL, 1), 1)}${S.dim === 3 ? ', ' + fmt(u.part_centroid(ALL, 2), 1) : ''})`,
+    );
+    lines[3] = bi(
+      `sin masa: h = σ·k cerca de k = 0 (c = 1)${S.autoCollect > 0 ? `   autocorrelación: ${u.autocorrelation_length()} / 4096 pasos` : ''}`,
+      `massless: h = σ·k near k = 0 (c = 1)${S.autoCollect > 0 ? `   autocorrelation: ${u.autocorrelation_length()} / 4096 steps` : ''}`,
+    );
   }
   if (sc === 4) {
-    lines[1] = `Luz: ${u.light_rounds()} rondas (4 pasos de caminata cada una)   c₀ = cos θ₀/2 = ${fmt(Math.cos(0.3) / 2, 4)} celdas/paso`;
-    lines[2] = `centroide (sin envolver) = (${fmt(u.light_centroid(0), 1)}, ${fmt(u.light_centroid(1), 1)})   n en el centroide = ${fmt(u.light_index_at(((Math.round(u.light_centroid(0)) % S.W) + S.W) % S.W, ((Math.round(u.light_centroid(1)) % S.H) + S.H) % S.H), 4)}`;
-    lines[3] = 'fermión sin masa en la métrica óptica ds² = dt² − n(r)²·dx² (no es conformemente plana)';
+    lines[1] = bi(
+      `Luz: ${u.light_rounds()} rondas (4 pasos de caminata cada una)   c₀ = cos θ₀/2 = ${fmt(Math.cos(0.3) / 2, 4)} celdas/paso`,
+      `Light: ${u.light_rounds()} rounds (4 walk steps each)   c₀ = cos θ₀/2 = ${fmt(Math.cos(0.3) / 2, 4)} cells/step`,
+    );
+    const nAt = fmt(u.light_index_at(((Math.round(u.light_centroid(0)) % S.W) + S.W) % S.W, ((Math.round(u.light_centroid(1)) % S.H) + S.H) % S.H), 4);
+    lines[2] = bi(
+      `centroide (sin envolver) = (${fmt(u.light_centroid(0), 1)}, ${fmt(u.light_centroid(1), 1)})   n en el centroide = ${nAt}`,
+      `centroid (unwrapped) = (${fmt(u.light_centroid(0), 1)}, ${fmt(u.light_centroid(1), 1)})   n at centroid = ${nAt}`,
+    );
+    lines[3] = bi(
+      'fermión sin masa en la métrica óptica ds² = dt² − n(r)²·dx² (no es conformemente plana)',
+      'massless fermion in optical metric ds² = dt² − n(r)²·dx² (not conformally flat)',
+    );
   }
   if (sc === 5) {
-    lines[1] = `Kaplan 4+1D: tira de L_s = ${u.kaplan_length()} en la quinta dirección, k físico = (${$('kap-k1').value}, ${$('kap-k2').value}, ${$('kap-k3').value}), m₀ = ±${$('kap-m').value}`;
-    lines[2] = `⟨γ⁵⟩ en la pared A = ${fmt(u.kaplan_chirality(0), 3)} (norma ${fmt(u.kaplan_wall_fraction(0), 3)})   en la pared B = ${fmt(u.kaplan_chirality(1), 3)} (norma ${fmt(u.kaplan_wall_fraction(1), 3)})`;
-    lines[3] = 'cada pared atrapa un Weyl: levógiro en A, dextrógiro en B (velocidad cos m₀)';
+    lines[1] = bi(
+      `Kaplan 4+1D: tira de L_s = ${u.kaplan_length()} en la quinta dirección, k físico = (${$('kap-k1').value}, ${$('kap-k2').value}, ${$('kap-k3').value}), m₀ = ±${$('kap-m').value}`,
+      `Kaplan 4+1D: 5th-dim strip L_s = ${u.kaplan_length()}, physical k = (${$('kap-k1').value}, ${$('kap-k2').value}, ${$('kap-k3').value}), m₀ = ±${$('kap-m').value}`,
+    );
+    lines[2] = bi(
+      `⟨γ⁵⟩ en la pared A = ${fmt(u.kaplan_chirality(0), 3)} (norma ${fmt(u.kaplan_wall_fraction(0), 3)})   en la pared B = ${fmt(u.kaplan_chirality(1), 3)} (norma ${fmt(u.kaplan_wall_fraction(1), 3)})`,
+      `⟨γ⁵⟩ on wall A = ${fmt(u.kaplan_chirality(0), 3)} (norm ${fmt(u.kaplan_wall_fraction(0), 3)})   on wall B = ${fmt(u.kaplan_chirality(1), 3)} (norm ${fmt(u.kaplan_wall_fraction(1), 3)})`,
+    );
+    lines[3] = bi(
+      'cada pared atrapa un Weyl: levógiro en A, dextrógiro en B (velocidad cos m₀)',
+      'each wall traps a Weyl mode: left-handed on A, right-handed on B (speed cos m₀)',
+    );
   }
   if (sc === 2 && S.dim === 2 && readInt('nord-kind', 0, 0, 2) !== 0 && S.nordHist.length > 10) {
     const h = S.nordHist;
     const f = quad3(h.map((p) => p[0] - h[0][0]), h.map((p) => p[1]));
     const x = h[h.length - 1][1];
     const om = (x0) => u.conformal_omega_at(x0, S.H / 2);
-    lines.push(`Nordström: Φ en el paquete = ${fmt(om(x) - 1, 4)}   aceleración medida = ${fmt(2 * f.c2, 3)}   −∂Φ/∂x = ${fmt(-(om(x + 1) - om(x - 1)) / 2, 3)} celdas/paso²`);
+    lines.push(bi(
+      `Nordström: Φ en el paquete = ${fmt(om(x) - 1, 4)}   aceleración medida = ${fmt(2 * f.c2, 3)}   −∂Φ/∂x = ${fmt(-(om(x + 1) - om(x - 1)) / 2, 3)} celdas/paso²`,
+      `Nordström: Φ at packet = ${fmt(om(x) - 1, 4)}   measured acceleration = ${fmt(2 * f.c2, 3)}   −∂Φ/∂x = ${fmt(-(om(x + 1) - om(x - 1)) / 2, 3)} cells/step²`,
+    ));
   }
 }
 
@@ -313,13 +360,23 @@ export function phase8HUD(lines) {
     const c = S.smCfg;
     const gr = u.sm_gauss_residuals();
     const s2 = c.gp * c.gp / (c.g * c.g + c.gp * c.gp);
-    lines[1] = `Modelo estándar clásico: ${c.ng} ${c.ng > 1 ? 'generaciones' : 'generación'}${c.quarks ? ' con quarks' : ', solo leptones'}   normas: ${SM_SPECIES.map((s, i) => `${s} ${fmt(u.species_norm(i), 3)}`).join('  ')}`;
+    const spNorms = SM_SPECIES.map((s, i) => `${s} ${fmt(u.species_norm(i), 3)}`).join('  ');
+    lines[1] = bi(
+      `Modelo estándar clásico: ${c.ng} ${c.ng > 1 ? 'generaciones' : 'generación'}${c.quarks ? ' con quarks' : ', solo leptones'}   normas: ${spNorms}`,
+      `Classical Standard Model: ${c.ng} ${c.ng > 1 ? 'generations' : 'generation'}${c.quarks ? ' with quarks' : ', leptons only'}   norms: ${spNorms}`,
+    );
     const gs = (x, why) => (Number.isNaN(x) ? `— (${why})` : x.toExponential(2));
     const ms = Array.from(u.sm_masses()).map((x) => fmt(x, 3));
     lines[2] = Number.isNaN(gr[1])
-      ? 'residuos de Gauss: — (bosones fijos: campos externos)'
-      : `residuos de Gauss: SU(3) ${gs(gr[0], 'color fijo')}   SU(2) ${gs(gr[1], '')}   U(1)_Y ${gs(gr[2], '')}`;
-    lines[3] = `g = ${fmt(c.g, 2)}   g′ = ${fmt(c.gp, 2)} (sin²θ_W = ${fmt(s2, 4)})   g_s = ${fmt(c.gs, 2)}   v = 1   masas y·v: e ${ms.slice(0, c.ng).join(', ')}; d ${ms.slice(c.ng, 2 * c.ng).join(', ')}; u ${ms.slice(2 * c.ng).join(', ')}; ν sin masa`;
+      ? bi('residuos de Gauss: — (bosones fijos: campos externos)', 'Gauss residuals: — (fixed gauge bosons: external fields)')
+      : bi(
+        `residuos de Gauss: SU(3) ${gs(gr[0], 'color fijo')}   SU(2) ${gs(gr[1], '')}   U(1)_Y ${gs(gr[2], '')}`,
+        `Gauss residuals: SU(3) ${gs(gr[0], 'fixed color')}   SU(2) ${gs(gr[1], '')}   U(1)_Y ${gs(gr[2], '')}`,
+      );
+    lines[3] = bi(
+      `g = ${fmt(c.g, 2)}   g′ = ${fmt(c.gp, 2)} (sin²θ_W = ${fmt(s2, 4)})   g_s = ${fmt(c.gs, 2)}   v = 1   masas y·v: e ${ms.slice(0, c.ng).join(', ')}; d ${ms.slice(c.ng, 2 * c.ng).join(', ')}; u ${ms.slice(2 * c.ng).join(', ')}; ν sin masa`,
+      `g = ${fmt(c.g, 2)}   g′ = ${fmt(c.gp, 2)} (sin²θ_W = ${fmt(s2, 4)})   g_s = ${fmt(c.gs, 2)}   v = 1   masses y·v: e ${ms.slice(0, c.ng).join(', ')}; d ${ms.slice(c.ng, 2 * c.ng).join(', ')}; u ${ms.slice(2 * c.ng).join(', ')}; ν massless`,
+    );
     if (c.ng === 3) {
       const v = u.ckm();
       lines.push(`|V_CKM| = [${[0, 1, 2].map((i) => [0, 1, 2].map((j) => fmt(v[3 * i + j], 4)).join(' ')).join(' | ')}]   J = ${fmt(v[9], 6)}`);
@@ -328,13 +385,19 @@ export function phase8HUD(lines) {
   if (S.scenario === 2 && S.dim === 2 && S.flavourOn) {
     const n = u.flavour_norms();
     const nf = readInt('fl-n', 0, 0, 3);
-    lines.push(`sabores: e ${fmt(n[0], 4)}   μ ${fmt(n[1], 4)}${nf === 3 ? `   τ ${fmt(n[2], 4)}` : ''}${nf === 3 ? `   J = ${fmt(u.flavour_jarlskog(), 4)}` : ''}`);
+    lines.push(bi(
+      `sabores: e ${fmt(n[0], 4)}   μ ${fmt(n[1], 4)}${nf === 3 ? `   τ ${fmt(n[2], 4)}` : ''}${nf === 3 ? `   J = ${fmt(u.flavour_jarlskog(), 4)}` : ''}`,
+      `flavors: e ${fmt(n[0], 4)}   μ ${fmt(n[1], 4)}${nf === 3 ? `   τ ${fmt(n[2], 4)}` : ''}${nf === 3 ? `   J = ${fmt(u.flavour_jarlskog(), 4)}` : ''}`,
+    ));
   }
 }
 
 export function phase8Warnings(warn) {
   if (S.scenario === 6) {
-    warn.push(['w-info', 'Teoría clásica de campos: un campo por especie, sin estadística de Fermi ni creación de pares. Los dobladores de la red también se acoplan a los W, así que la teoría gauge quiral no es exacta en la red, y la anomalía (cuántica) no se simula (§2.21).']);
+    warn.push(['w-info', bi(
+      'Teoría clásica de campos: un campo por especie, sin estadística de Fermi ni creación de pares. Los dobladores de la red también se acoplan a los W, así que la teoría gauge quiral no es exacta en la red, y la anomalía (cuántica) no se simula (§2.21).',
+      'Classical field theory: one field per species, no Fermi statistics or pair creation. Lattice doublers also couple to W bosons, so chiral gauge symmetry is not exact on the lattice and quantum anomalies are not simulated (§2.21).',
+    )]);
   }
 }
 
@@ -402,28 +465,60 @@ export function phase10HUD(lines) {
   const u = S.u;
   const sc = S.scenario;
   if (sc === 7) {
-    lines[1] = `Dirac 3D sin dobladores (Wilson–Dirac, r = 1): m = ${$('s-twm').value}, dt = ${$('s-twdt').value} (avanza dt celdas por paso), q = ${$('s-twq').value}   norma = ${fmt(u.twd_norm(), 9)}`;
-    lines[2] = $('twd-dyn').checked && readFinite('s-twq', 0, 0, 2) > 0 ? `U(1) dinámico: residuo de Gauss ${e3(u.twd_gauss_residual())}` : 'sin campo (o fondo fijo)';
-    lines[3] = 'un solo Dirac en K = 0; dobladores con la masa de Wilson m + 2r·(número de componentes π)';
+    lines[1] = bi(
+      `Dirac 3D sin dobladores (Wilson–Dirac, r = 1): m = ${$('s-twm').value}, dt = ${$('s-twdt').value} (avanza dt celdas por paso), q = ${$('s-twq').value}   norma = ${fmt(u.twd_norm(), 9)}`,
+      `Doubler-free 3D Dirac (Wilson–Dirac, r = 1): m = ${$('s-twm').value}, dt = ${$('s-twdt').value} (advances dt cells per step), q = ${$('s-twq').value}   norm = ${fmt(u.twd_norm(), 9)}`,
+    );
+    lines[2] = $('twd-dyn').checked && readFinite('s-twq', 0, 0, 2) > 0
+      ? bi(`U(1) dinámico: residuo de Gauss ${e3(u.twd_gauss_residual())}`, `dynamic U(1): Gauss residual ${e3(u.twd_gauss_residual())}`)
+      : bi('sin campo (o fondo fijo)', 'no field (or fixed background)');
+    lines[3] = bi(
+      'un solo Dirac en K = 0; dobladores con la masa de Wilson m + 2r·(número de componentes π)',
+      'single Dirac mode at K = 0; doublers lifted by Wilson mass m + 2r·(number of π components)',
+    );
   }
   if (sc === 8) {
-    lines[1] = `Skyrme: iteración ${u.time_step()} de L-BFGS, malla ${u.skyrme_grid()}³   E/12π² por barión = ${fmt(u.skyrme_energy(), 5)} (cota de Faddeev–Bogomolny: 1)`;
+    lines[1] = bi(
+      `Skyrme: iteración ${u.time_step()} de L-BFGS, malla ${u.skyrme_grid()}³   E/12π² por barión = ${fmt(u.skyrme_energy(), 5)} (cota de Faddeev–Bogomolny: 1)`,
+      `Skyrme: L-BFGS iteration ${u.time_step()}, ${u.skyrme_grid()}³ grid   E/12π² per baryon = ${fmt(u.skyrme_energy(), 5)} (Faddeev–Bogomolny bound: 1)`,
+    );
     if (S.frame % 30 === 0 || S.skyB === undefined) S.skyB = u.skyrme_charge();
-    lines[2] = `carga bariónica B = ${fmt(S.skyB, 4)}   ${$('sky-cen').checked ? 'derivada centrada: los dameros no cuestan energía' : 'media de las diferencias hacia delante y hacia atrás'}`;
-    lines[3] = 'unidades de Manton: energía F_π/(4e), longitud 2/(eF_π)';
+    lines[2] = bi(
+      `carga bariónica B = ${fmt(S.skyB, 4)}   ${$('sky-cen').checked ? 'derivada centrada: los dameros no cuestan energía' : 'media de las diferencias hacia delante y hacia atrás'}`,
+      `baryon charge B = ${fmt(S.skyB, 4)}   ${$('sky-cen').checked ? 'centered derivative: checkerboards cost zero energy' : 'average of forward and backward differences'}`,
+    );
+    lines[3] = bi(
+      'unidades de Manton: energía F_π/(4e), longitud 2/(eF_π)',
+      'Manton units: energy F_π/(4e), length 2/(eF_π)',
+    );
   }
   if (sc === 9) {
     const m = u.floquet_max_site();
-    lines[1] = `Floquet anómalo: ${u.floquet_size()}×${u.floquet_size()}, período ${u.time_step()}   sitio más probable (${m[0]}, ${m[1]}) con ${fmt(m[2], 4)}   norma ${fmt(m[3], 6)}`;
-    lines[2] = 'interior: cada partícula vuelve a su sitio tras cuatro pasos; borde: avanza 2 celdas por período en un solo sentido';
+    lines[1] = bi(
+      `Floquet anómalo: ${u.floquet_size()}×${u.floquet_size()}, período ${u.time_step()}   sitio más probable (${m[0]}, ${m[1]}) con ${fmt(m[2], 4)}   norma ${fmt(m[3], 6)}`,
+      `Anomalous Floquet: ${u.floquet_size()}×${u.floquet_size()}, period ${u.time_step()}   peak site (${m[0]}, ${m[1]}) at ${fmt(m[2], 4)}   norm ${fmt(m[3], 6)}`,
+    );
+    lines[2] = bi(
+      'interior: cada partícula vuelve a su sitio tras cuatro pasos; borde: avanza 2 celdas por período en un solo sentido',
+      'bulk: every particle returns to its site after 4 steps; edge: chiral transport of 2 cells per period',
+    );
     lines[3] = '';
   }
 }
 
 export function phase10Warnings(warn) {
-  if (S.scenario === 7) warn.push(['w-info', 'No es una caminata de tipo luz: avanza dt celdas por paso. El término de Wilson mezcla L y R, así que no sirve para el acoplamiento quiral del W (§2.25).']);
-  if (S.scenario === 8) warn.push(['w-info', 'Teoría efectiva de piones (Skyrme), no QCD: los quarks y los gluones no aparecen y el campo de piones se pone a mano (§2.26).']);
-  if (S.scenario === 9) warn.push(['w-info', 'La quiralidad nace del forzamiento y vive en las fronteras; el compañero de quiralidad contraria está en la otra frontera (§2.27).']);
+  if (S.scenario === 7) warn.push(['w-info', bi(
+    'No es una caminata de tipo luz: avanza dt celdas por paso. El término de Wilson mezcla L y R, así que no sirve para el acoplamiento quiral del W (§2.25).',
+    'Not a lightlike walk: advances dt cells per step. The Wilson term mixes L and R, so it cannot directly model chiral W couplings (§2.25).',
+  )]);
+  if (S.scenario === 8) warn.push(['w-info', bi(
+    'Teoría efectiva de piones (Skyrme), no QCD: los quarks y los gluones no aparecen y el campo de piones se pone a mano (§2.26).',
+    'Effective pion theory (Skyrme), not QCD: quarks and gluons do not appear and the pion field is put in by hand (§2.26).',
+  )]);
+  if (S.scenario === 9) warn.push(['w-info', bi(
+    'La quiralidad nace del forzamiento y vive en las fronteras; el compañero de quiralidad contraria está en la otra frontera (§2.27).',
+    'Chirality emerges from periodic driving and lives on boundaries; the opposite-chirality partner resides on the opposite edge (§2.27).',
+  )]);
 }
 
 // ---------------------------------------------------------------- Phase 11: Analog gravity
@@ -539,37 +634,76 @@ export function phase11HUD(lines) {
   const a = S.an;
   if (a.setup <= 1 && a.info) {
     const i = a.info;
-    lines[1] = `${a.setup === 0 ? 'Láser de agujero negro' : 'Hawking espontáneo (por lotes)'}: tira de ${i[0]} × 1, m = ${fmt(i[12], 3)} (m* = ${fmt(i[13], 3)}), k₀ = ${fmt(i[14], 4)}   v = ${fmt(i[1], 5)}   c_s = ${fmt(i[2], 5)} y ${fmt(i[3], 5)}   Mach ${fmt(i[4], 3)} (subsónica) y ${fmt(i[5], 3)} (supersónica)`;
-    lines[2] = `ξ = ${fmt(i[6], 3)} y ${fmt(i[7], 3)}   horizontes: negro en x = ${fmt(i[8], 2)}, blanco en x = ${fmt(i[9], 2)}   tasa paramétrica del fondo: ${e3(i[15])} y ${e3(i[16])} por paso`;
+    lines[1] = bi(
+      `${a.setup === 0 ? 'Láser de agujero negro' : 'Hawking espontáneo (por lotes)'}: tira de ${i[0]} × 1, m = ${fmt(i[12], 3)} (m* = ${fmt(i[13], 3)}), k₀ = ${fmt(i[14], 4)}   v = ${fmt(i[1], 5)}   c_s = ${fmt(i[2], 5)} y ${fmt(i[3], 5)}   Mach ${fmt(i[4], 3)} (subsónica) y ${fmt(i[5], 3)} (supersónica)`,
+      `${a.setup === 0 ? 'Black-hole laser' : 'Spontaneous Hawking (batch)'}: ${i[0]} × 1 strip, m = ${fmt(i[12], 3)} (m* = ${fmt(i[13], 3)}), k₀ = ${fmt(i[14], 4)}   v = ${fmt(i[1], 5)}   c_s = ${fmt(i[2], 5)} & ${fmt(i[3], 5)}   Mach ${fmt(i[4], 3)} (subsonic) & ${fmt(i[5], 3)} (supersonic)`,
+    );
+    lines[2] = bi(
+      `ξ = ${fmt(i[6], 3)} y ${fmt(i[7], 3)}   horizontes: negro en x = ${fmt(i[8], 2)}, blanco en x = ${fmt(i[9], 2)}   tasa paramétrica del fondo: ${e3(i[15])} y ${e3(i[16])} por paso`,
+      `ξ = ${fmt(i[6], 3)} & ${fmt(i[7], 3)}   horizons: black at x = ${fmt(i[8], 2)}, white at x = ${fmt(i[9], 2)}   background parametric rate: ${e3(i[15])} & ${e3(i[16])} per step`,
+    );
     lines[3] = a.setup === 0
-      ? `paso ${fmt(u.strip_time(), 0)}: desviación del fondo ‖ψ − e^{iφ}ψ₀‖ = ${e3(u.background_deviation())} (‖ψ₀‖ = ${fmt(Math.sqrt(i[11]), 2)}); crece a la tasa del BdG (≈ 2,85·10⁻⁴ por paso)`
-      : `mapa ${u.hawking_map_size() ? `de ${u.hawking_map_size()}² filas en el paso ${a.mapT}${a.lobe ? `; lóbulo: v_d = ${fmt(a.lobe[0], 4)}, ξG/ρ̄ = ${e3(a.lobe[1])}` : ''}` : 'sin calcular: pulsa «Calcular el mapa»'}`;
+      ? bi(
+        `paso ${fmt(u.strip_time(), 0)}: desviación del fondo ‖ψ − e^{iφ}ψ₀‖ = ${e3(u.background_deviation())} (‖ψ₀‖ = ${fmt(Math.sqrt(i[11]), 2)}); crece a la tasa del BdG (≈ 2,85·10⁻⁴ por paso)`,
+        `step ${fmt(u.strip_time(), 0)}: background deviation ‖ψ − e^{iφ}ψ₀‖ = ${e3(u.background_deviation())} (‖ψ₀‖ = ${fmt(Math.sqrt(i[11]), 2)}); grows at BdG rate (≈ 2.85e-4 per step)`,
+      )
+      : bi(
+        `mapa ${u.hawking_map_size() ? `de ${u.hawking_map_size()}² filas en el paso ${a.mapT}${a.lobe ? `; lóbulo: v_d = ${fmt(a.lobe[0], 4)}, ξG/ρ̄ = ${e3(a.lobe[1])}` : ''}` : 'sin calcular: pulsa «Calcular el mapa»'}`,
+        `map ${u.hawking_map_size() ? `${u.hawking_map_size()}² rows at step ${a.mapT}${a.lobe ? `; lobe: v_d = ${fmt(a.lobe[0], 4)}, ξG/ρ̄ = ${e3(a.lobe[1])}` : ''}` : 'not computed yet: click "Compute map"'}`,
+      );
   }
   if ((a.setup === 2 || a.setup === 3) && a.fluid) {
     const f = a.fluid;
-    lines[1] = `superfluido: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   cuanto de circulación 2π/m* = ${fmt(f[6], 3)}   tasa paramétrica del fondo: ${Number.isFinite(f[7]) ? e3(f[7]) + ' por paso' : 'calculando…'}`;
+    lines[1] = bi(
+      `superfluido: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   cuanto de circulación 2π/m* = ${fmt(f[6], 3)}   tasa paramétrica del fondo: ${Number.isFinite(f[7]) ? e3(f[7]) + ' por paso' : 'calculando…'}`,
+      `superfluid: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   circulation quantum 2π/m* = ${fmt(f[6], 3)}   background parametric rate: ${Number.isFinite(f[7]) ? e3(f[7]) + ' per step' : 'computing…'}`,
+    );
     if (a.setup === 2) {
       const n = a.a.length;
       const q = n ? a.a[n - 1] : NaN;
       const dp = n ? a.b[n - 1] : NaN;
-      lines[2] = `disco de R = ${fmt(Math.min(76, S.W / 2 - 2), 1)} = ${fmt(Math.min(76, S.W / 2 - 2) / f[4], 2)}ξ   ergorregión r_e = ${a.re ? fmt(a.re[0], 3) + 'ξ' : '…'}   BdG radial: Im ω = ${a.re ? fmt(a.re[1], 4) + '·ρ̄f′ = ' + e3(a.re[1] * f[3] * Math.abs(f[2]) / (1 + f[3]) ** 2) + ' por paso' : '…'}`;
-      lines[3] = `cuadrupolo del núcleo ${e3(q)}   dipolo/cuadrupolo ${e3(dp / q)}   vórtices ${S.vort.length}`;
+      lines[2] = bi(
+        `disco de R = ${fmt(Math.min(76, S.W / 2 - 2), 1)} = ${fmt(Math.min(76, S.W / 2 - 2) / f[4], 2)}ξ   ergorregión r_e = ${a.re ? fmt(a.re[0], 3) + 'ξ' : '…'}   BdG radial: Im ω = ${a.re ? fmt(a.re[1], 4) + '·ρ̄f′ = ' + e3(a.re[1] * f[3] * Math.abs(f[2]) / (1 + f[3]) ** 2) + ' por paso' : '…'}`,
+        `disk R = ${fmt(Math.min(76, S.W / 2 - 2), 1)} = ${fmt(Math.min(76, S.W / 2 - 2) / f[4], 2)}ξ   ergoregion r_e = ${a.re ? fmt(a.re[0], 3) + 'ξ' : '…'}   radial BdG: Im ω = ${a.re ? fmt(a.re[1], 4) + '·ρ̄f′ = ' + e3(a.re[1] * f[3] * Math.abs(f[2]) / (1 + f[3]) ** 2) + ' per step' : '…'}`,
+      );
+      lines[3] = bi(
+        `cuadrupolo del núcleo ${e3(q)}   dipolo/cuadrupolo ${e3(dp / q)}   vórtices ${S.vort.length}`,
+        `core quadrupole ${e3(q)}   dipole/quadrupole ${e3(dp / q)}   vortices ${S.vort.length}`,
+      );
     } else {
       const l = a.linfo || [];
-      lines[2] = `líneas de vórtice: ${l[0] ?? '…'} componentes, ${l[1] ?? '…'} puntos (subcelda), ${l[2] ?? '…'} fuera de las dos mayores   distancia mínima δ = ${l.length ? fmt(l[3], 3) : '…'} (0 = unidas)`;
-      lines[3] = 'vista MIP de |ψ|²: las líneas se dibujan encima, un color por componente';
+      lines[2] = bi(
+        `líneas de vórtice: ${l[0] ?? '…'} componentes, ${l[1] ?? '…'} puntos (subcelda), ${l[2] ?? '…'} fuera de las dos mayores   distancia mínima δ = ${l.length ? fmt(l[3], 3) : '…'} (0 = unidas)`,
+        `vortex lines: ${l[0] ?? '…'} components, ${l[1] ?? '…'} points (sub-cell), ${l[2] ?? '…'} outside the two largest   min distance δ = ${l.length ? fmt(l[3], 3) : '…'} (0 = joined)`,
+      );
+      lines[3] = bi(
+        'vista MIP de |ψ|²: las líneas se dibujan encima, un color por componente',
+        'MIP view of |ψ|²: vortex lines overlaid, one color per component',
+      );
     }
   }
   if (a.setup === 4) {
-    lines[1] = 'Unruh de fermiones con el mar lleno: no usa la malla (panel de gravedad análoga y laboratorio de pares)';
-    lines[2] = 'Wilson–Dirac 1D (r = 1, m = 0), cadena infinita por una integral en k (8192 puntos); generador con pesos x(ℓ − x)/ℓ';
-    lines[3] = 'T = 1/2π (Bisognano–Wichmann): cerca de cada borde, el generador es el de Rindler';
+    lines[1] = bi(
+      'Unruh de fermiones con el mar lleno: no usa la malla (panel de gravedad análoga y laboratorio de pares)',
+      'Fermion Unruh effect with filled Dirac sea: does not use the main grid (analog gravity panel & pair lab)',
+    );
+    lines[2] = bi(
+      'Wilson–Dirac 1D (r = 1, m = 0), cadena infinita por una integral en k (8192 puntos); generador con pesos x(ℓ − x)/ℓ',
+      '1D Wilson–Dirac (r = 1, m = 0), infinite chain via k-integral (8192 pts); entanglement generator with weights x(ℓ − x)/ℓ',
+    );
+    lines[3] = bi(
+      'T = 1/2π (Bisognano–Wichmann): cerca de cada borde, el generador es el de Rindler',
+      'T = 1/2π (Bisognano–Wichmann): near each boundary the generator approaches the Rindler boost',
+    );
   }
 }
 
 export function phase11Warnings(warn) {
   if (S.scenario !== 10) return;
-  warn.push(['w-info', 'Gravedad análoga: la cinemática de campos en una métrica efectiva que fija el flujo, como en los experimentos con átomos fríos; no son las ecuaciones de Einstein y los horizontes no tienen entropía de Bekenstein–Hawking. Que la analogía funcione no prueba que el vacío sea un superfluido (§2.28).']);
+  warn.push(['w-info', bi(
+    'Gravedad análoga: la cinemática de campos en una métrica efectiva que fija el flujo, como en los experimentos con átomos fríos; no son las ecuaciones de Einstein y los horizontes no tienen entropía de Bekenstein–Hawking. Que la analogía funcione no prueba que el vacío sea un superfluido (§2.28).',
+    'Analog gravity: field kinematics in a flow-fixed effective metric, as in ultracold-atom experiments; not Einstein’s equations, and horizons carry no Bekenstein–Hawking entropy. The analogy working does not imply the vacuum is a superfluid (§2.28).',
+  )]);
 }
 
 export function phase11Diag(x1, y0, w, h) {
@@ -764,13 +898,9 @@ export function scenarioSeed(sc) {
 
 export function applyScenario(sc, keepGrid = false) {
   if (!S.u) return false;
-  if (sc !== 10) {
-    clearAnalogTimer();
-    S.an = null;
-  }
   if (sc === 4 && S.dim !== 2) { createUniverse('2d-700x400x1'); $('grid').value = S.grid; }
   if (sc === 6 && (S.dim !== 3 || S.W > 32)) { createUniverse('3d-24'); $('grid').value = S.grid; }
-  if (sc === 7 && (S.dim !== 3 || S.W % 2 || S.H % 2 || S.D % 2)) { createUniverse('3d-24'); $('grid').value = S.grid; }
+  if (sc === 7 && (S.dim !== 3 || S.W % 2 || S.H % 2 || S.D % 2 || S.W * S.H * S.D > 262144)) { createUniverse('3d-24'); $('grid').value = S.grid; }
   if (sc === 10 && !keepGrid) analogEnsureGrid();
   S.u.set_scenario(sc);
   const msg = S.u.take_message();
@@ -778,6 +908,10 @@ export function applyScenario(sc, keepGrid = false) {
     showToast(msg, 'w-warn');
     $('scenario').value = String(S.scenario);
     return false;
+  }
+  if (sc !== 10) {
+    clearAnalogTimer();
+    S.an = null;
   }
   S.scenario = sc;
   $('scenario').value = String(sc);

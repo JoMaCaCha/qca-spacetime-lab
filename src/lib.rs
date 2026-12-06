@@ -112,6 +112,90 @@ pub(crate) enum ActiveEngine {
     AnalogBatch,
 }
 
+/// Estado exclusivo de escenarios autónomos cuya evolución reemplaza a la malla base.
+/// Garantiza por construcción (tipo suma) que solo un escenario autónomo reside en memoria a la vez.
+pub(crate) enum ScenarioState {
+    Base,
+    Light(Box<light::Light>),
+    Kaplan(Box<kaplan::Kaplan>),
+    WilsonDirac3d(Box<twd::Twd>),
+    Skyrme(Box<skyrme::Skyrme>),
+    Floquet(Box<floquet::Floquet>),
+}
+
+impl ScenarioState {
+    #[inline]
+    pub(crate) fn light(&self) -> Option<&light::Light> {
+        match self {
+            Self::Light(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn light_mut(&mut self) -> Option<&mut light::Light> {
+        match self {
+            Self::Light(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn kaplan(&self) -> Option<&kaplan::Kaplan> {
+        match self {
+            Self::Kaplan(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn kaplan_mut(&mut self) -> Option<&mut kaplan::Kaplan> {
+        match self {
+            Self::Kaplan(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn twd(&self) -> Option<&twd::Twd> {
+        match self {
+            Self::WilsonDirac3d(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn twd_mut(&mut self) -> Option<&mut twd::Twd> {
+        match self {
+            Self::WilsonDirac3d(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn skyrme(&self) -> Option<&skyrme::Skyrme> {
+        match self {
+            Self::Skyrme(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn skyrme_mut(&mut self) -> Option<&mut skyrme::Skyrme> {
+        match self {
+            Self::Skyrme(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn floquet(&self) -> Option<&floquet::Floquet> {
+        match self {
+            Self::Floquet(s) => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn floquet_mut(&mut self) -> Option<&mut floquet::Floquet> {
+        match self {
+            Self::Floquet(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// El universo: la malla, sus búferes planos y todos los modos.
 #[wasm_bindgen]
 pub struct QuantumSpacetimeUniverse {
@@ -196,10 +280,8 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) sw: spinor::SpinorWalk,
     /// Norma de los paquetes de Dirac 3D que se inyecten (`set_packet_norm`).
     pub(crate) packet_norm: f64,
-    // --- escenario Kaplan (§2.20): tira 1D en la quinta dirección a momento físico fijo ---
-    pub(crate) kap: kaplan::Kaplan,
-    // --- escenario luz (§2.19): velocidad de la luz local ---
-    pub(crate) light: light::Light,
+    // --- estado exclusivo de escenarios autónomos (luz, Kaplan, Wilson–Dirac 3D, Skyrme, Floquet) ---
+    pub(crate) scenario_state: ScenarioState,
     // --- potencial conforme de la caminata de Dirac 2D (§2.15): m(r) = m₀·Ω(r) ---
     pub(crate) conf_kind: u32,
     pub(crate) conf_amp: f64,
@@ -214,12 +296,9 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) pairs: pairs::PairLab,
     // --- producción clásica de bosones (§2.24) ---
     pub(crate) bos: bosons::Bosons,
-    // --- escenario 7: motor 3D sin dobladores (§2.25) ---
-    pub(crate) twd: twd::Twd,
-    // --- escenario 8: skyrmiones (§2.26) ---
-    pub(crate) sky: skyrme::Skyrme,
-    // --- escenario 9: Floquet anómalo (§2.27) ---
-    pub(crate) flq: floquet::Floquet,
+    // --- búferes de salida por lotes independientes del escenario activo (TWD homogéneo y Skyrme ANW) ---
+    pub(crate) twd_out: Vec<f64>,
+    pub(crate) sky_quant: Vec<f64>,
     // --- escenario 10: gravedad análoga (§2.28) ---
     pub(crate) an: analog::Analog,
     // --- fase 14: sistemas cuánticos abiertos de pocos modos (falso vacío y Wigner) ---
@@ -334,7 +413,7 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn compute_engine(&self) -> ActiveEngine {
         if self.sm.active {
             ActiveEngine::StandardModel
-        } else if self.twd.active {
+        } else if self.scenario_state.twd().is_some_and(|t| t.active) {
             ActiveEngine::WilsonDirac3d
         } else if self.scenario == 8 {
             ActiveEngine::Skyrme
@@ -429,6 +508,221 @@ impl QuantumSpacetimeUniverse {
             20.0
         }
     }
+
+    /// Núcleo interno de `set_scenario`: cuando `init_defaults == false`, omite la inicialización
+    /// por defecto de escenarios con configuración propia (6/7) para evitar dobles asignaciones 3D.
+    pub(crate) fn set_scenario_core(&mut self, scenario: u32, init_defaults: bool) {
+        self.message.clear();
+        match scenario {
+            1 if self.dim != 2 => {
+                self.set_message("El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).");
+                return;
+            }
+            4 if self.dim != 2 => {
+                self.set_message("El escenario luz es solo 2D (§2.19).");
+                return;
+            }
+            6 if self.dim != 3 => {
+                self.set_message("El escenario del modelo estándar es 3D (§2.21).");
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            6 if self.n > 32 * 32 * 32 => {
+                self.set_message("En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.");
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            6 if self.n > 64 * 64 * 64 => {
+                self.set_message("El modelo estándar de 1 generación está limitado a 64³ celdas.");
+                return;
+            }
+            7 if self.dim != 3 || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) || !self.d.is_multiple_of(2) => {
+                self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            7 if self.n > 262_144 => {
+                self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
+                return;
+            }
+            0..=10 => {}
+            _ => {
+                self.set_message(&format!("El escenario {scenario} aún no existe en esta versión."));
+                return;
+            }
+        }
+        self.conf_kind = 0;
+        match scenario {
+            0 => {
+                self.scenario = 0;
+                self.nc = self.nc_max;
+                self.set_mass(0.5);
+                self.g = 0.1;
+                self.e_max = 1.0;
+                self.alpha = 0.5;
+                self.e_cap = Self::default_capacity_ratio(self.dim) * self.e_max;
+                self.render_mode = 0;
+            }
+            1 => {
+                self.scenario = 1;
+                self.nc = self.nc_max;
+                self.set_mass(0.5);
+                self.g = -0.03;
+                self.e_max = 1.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.set_gravity(0, self.grav.gamma);
+                self.render_mode = 0;
+            }
+            2 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.scenario = 2;
+                self.nc = if self.dim == 3 { 4 } else { 2 };
+                self.set_mass(0.1);
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 3;
+            }
+            4 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
+                self.scenario = 4;
+                self.nc = 2;
+                self.set_mass(0.0);
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 0;
+                self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
+                self.light_alloc();
+            }
+            5 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
+                self.scenario = 5;
+                self.nc = self.nc_max;
+                self.render_mode = 0;
+                let kap = kaplan::Kaplan::new();
+                let (l, m0, k, f) = (kap.ls as u32, kap.m0 as f32, kap.k, kap.fixed);
+                self.scenario_state = ScenarioState::Kaplan(Box::new(kap));
+                self.set_scenario_kaplan(l, m0, k[0] as f32, k[1] as f32, k[2] as f32, f);
+            }
+            7 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
+                self.scenario = 7;
+                self.nc = 4;
+                self.set_mass(0.0);
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 0;
+            }
+            8 | 9 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
+                self.scenario = scenario;
+                self.nc = self.nc_max;
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 0;
+            }
+            6 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.scenario = 6;
+                self.nc = 2;
+                self.set_mass(0.0);
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 0;
+            }
+            10 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
+                self.scenario = 10;
+                self.nc = self.nc_max;
+                self.set_mass(if self.dim == 3 { 0.5 } else { 1.4 });
+                self.g = if self.dim == 3 { -0.03 } else { -0.00303 };
+                self.e_max = 1.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 0;
+            }
+            3 => {
+                self.set_gravity(0, self.grav.gamma);
+                self.scenario = 3;
+                self.nc = 2;
+                self.set_mass(0.0);
+                self.g = 0.0;
+                self.alpha = 0.0;
+                self.e_cap = 0.0;
+                self.render_mode = 3;
+            }
+            _ => unreachable!(),
+        }
+        // Cada escenario empieza sin color (U(1)) y sin Higgs; el color se elige después con
+        // set_gauge_group (materia) o set_dirac_colour (Dirac).
+        if self.sm.active {
+            // el modelo estándar deja el U(1)_Y y el SU(2) dinámicos: se vuelve a un campo vacío
+            self.em = em::EmField::new(self.w, self.h, self.d);
+            self.ym = yangmills::YmField::new(1, self.dim, 0);
+            self.ncol = 1;
+        }
+        self.sm = sm::Sm::new();
+        self.fl = flavour::Flavour::new();
+        if !matches!(self.scenario, 4 | 5) {
+            self.scenario_state = ScenarioState::Base;
+        }
+        self.an = analog::Analog::new();
+        self.pairs = pairs::PairLab::new();
+        self.bos = bosons::Bosons::new();
+        self.oq = open_quantum::OpenQuantum::new();
+        self.autocorr = spectral::AutoCorr::new();
+        self.modes = condensate::ModeCapture::new();
+        self.higgs = higgs::HiggsField::new();
+        self.dmass = walls::DiracMass::new();
+        self.grav.has_ext = false;
+        self.grav.phi_ext = Vec::new();
+        self.em.compact = false;
+        self.conf_kind = 0;
+        if self.ncol > 1 {
+            self.resize_colour(1);
+        }
+        if self.e_cap == 0.0 {
+            self.release_cap_buffers();
+        }
+        // Limpiar antes de sembrar los escenarios con inicialización propia (6, 7, 8, 9, 10)
+        self.sw = spinor::SpinorWalk::new();
+        match self.scenario {
+            2 if self.dim == 3 => self.sw_activate(4, false),
+            3 => self.sw_activate(2, true),
+            _ => {}
+        }
+        self.sync_engine();
+        self.clear();
+        if init_defaults {
+            if self.scenario == 6 {
+                self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+            }
+            if self.scenario == 7 {
+                self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false);
+            }
+            if self.scenario == 8 {
+                self.skyrme_init(1, 0.2, 5.0);
+            }
+            if self.scenario == 9 {
+                self.floquet_anomalous_init(0, 20, 0.0);
+                self.floquet_inject(0, 11);
+            }
+            if self.scenario == 10 {
+                self.set_analog_setup(if self.dim == 3 { 3 } else { 0 });
+            }
+        }
+        self.sync_engine();
+    }
 }
 
 #[wasm_bindgen]
@@ -522,8 +816,7 @@ impl QuantumSpacetimeUniverse {
             modes: condensate::ModeCapture::new(),
             sw: spinor::SpinorWalk::new(),
             packet_norm: 1.0,
-            kap: kaplan::Kaplan::new(),
-            light: light::Light::new(),
+            scenario_state: ScenarioState::Base,
             conf_kind: 0,
             conf_amp: 0.0,
             conf_pos: [0.0; 2],
@@ -533,9 +826,8 @@ impl QuantumSpacetimeUniverse {
             sm: sm::Sm::new(),
             pairs: pairs::PairLab::new(),
             bos: bosons::Bosons::new(),
-            twd: twd::Twd::new(),
-            sky: skyrme::Skyrme::new(),
-            flq: floquet::Floquet::new(),
+            twd_out: Vec::new(),
+            sky_quant: Vec::new(),
             an: analog::Analog::new(),
             oq: open_quantum::OpenQuantum::new(),
         };
@@ -556,14 +848,16 @@ impl QuantumSpacetimeUniverse {
             ActiveEngine::WilsonDirac3d => self.twd_step_universe(),
             ActiveEngine::Skyrme => {
                 // una iteración de L-BFGS por paso: la relajación se ve en vivo
-                if self.sky.active {
+                if self.scenario_state.skyrme().is_some_and(|s| s.active) {
                     self.skyrme_relax(1);
                 }
                 self.t = self.t.wrapping_add(1);
             }
             ActiveEngine::Floquet => {
-                if self.flq.active {
-                    self.flq.period();
+                if let Some(flq) = self.scenario_state.floquet_mut() {
+                    if flq.active {
+                        flq.period();
+                    }
                 }
                 self.t = self.t.wrapping_add(1);
             }
@@ -581,7 +875,9 @@ impl QuantumSpacetimeUniverse {
             ActiveEngine::Higgs => self.higgs_step(),
             ActiveEngine::Flavour => self.flavour_step(),
             ActiveEngine::Kaplan => {
-                self.kap.step();
+                if let Some(kap) = self.scenario_state.kaplan_mut() {
+                    kap.step();
+                }
                 self.t = self.t.wrapping_add(1);
             }
             ActiveEngine::Light => self.light_step(),
@@ -661,8 +957,8 @@ impl QuantumSpacetimeUniverse {
         self.an = analog::Analog::new();
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
-        self.twd.out.clear();
-        self.sky.quant.clear();
+        self.twd_out = Vec::new();
+        self.sky_quant = Vec::new();
         self.sync_engine();
     }
 
@@ -762,219 +1058,7 @@ impl QuantumSpacetimeUniverse {
     /// 2 = Dirac (§2.8, 2D con 2 componentes), 3 = Weyl, 4 = luz, 5 = Kaplan, 6 = modelo estándar. Reconfigura n_c, la moneda y los valores por
     /// defecto, y limpia el campo. Los escenarios que aún no existen se rechazan con un mensaje.
     pub fn set_scenario(&mut self, scenario: u32) {
-        self.message.clear();
-        match scenario {
-            1 if self.dim != 2 => {
-                self.set_message("El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).");
-                return;
-            }
-            4 if self.dim != 2 => {
-                self.set_message("El escenario luz es solo 2D (§2.19).");
-                return;
-            }
-            6 if self.dim != 3 => {
-                self.set_message("El escenario del modelo estándar es 3D (§2.21).");
-                return;
-            }
-            #[cfg(target_arch = "wasm32")]
-            6 if self.n > 32 * 32 * 32 => {
-                self.set_message("En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.");
-                return;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            6 if self.n > 64 * 64 * 64 => {
-                self.set_message("El modelo estándar de 1 generación está limitado a 64³ celdas.");
-                return;
-            }
-            7 if self.dim != 3 || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) || !self.d.is_multiple_of(2) => {
-                self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
-                return;
-            }
-            #[cfg(target_arch = "wasm32")]
-            7 if self.n > 262_144 => {
-                self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
-                return;
-            }
-            0..=10 => {}
-            _ => {
-                self.set_message(&format!("El escenario {scenario} aún no existe en esta versión."));
-                return;
-            }
-        }
-        self.conf_kind = 0;
-        match scenario {
-            0 => {
-                self.scenario = 0;
-                self.nc = self.nc_max;
-                self.set_mass(0.5);
-                self.g = 0.1;
-                self.e_max = 1.0;
-                self.alpha = 0.5;
-                self.e_cap = Self::default_capacity_ratio(self.dim) * self.e_max;
-                self.render_mode = 0;
-            }
-            1 => {
-                self.scenario = 1;
-                self.nc = self.nc_max;
-                self.set_mass(0.5);
-                self.g = -0.03;
-                self.e_max = 1.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.set_gravity(0, self.grav.gamma);
-                self.render_mode = 0;
-            }
-            2 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.scenario = 2;
-                self.nc = if self.dim == 3 { 4 } else { 2 };
-                self.set_mass(0.1);
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 3;
-            }
-            4 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
-                self.scenario = 4;
-                self.nc = 2;
-                self.set_mass(0.0);
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 0;
-                self.light = light::Light::new();
-                self.light_alloc();
-            }
-            5 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
-                self.scenario = 5;
-                self.nc = self.nc_max;
-                self.render_mode = 0;
-                self.kap = kaplan::Kaplan::new();
-                let (l, m0, k, f) = (self.kap.ls as u32, self.kap.m0 as f32, self.kap.k, self.kap.fixed);
-                self.set_scenario_kaplan(l, m0, k[0] as f32, k[1] as f32, k[2] as f32, f);
-            }
-            7 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
-                self.scenario = 7;
-                self.nc = 4;
-                self.set_mass(0.0);
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 0;
-            }
-            8 | 9 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
-                self.scenario = scenario;
-                self.nc = self.nc_max;
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 0;
-            }
-            6 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.scenario = 6;
-                self.nc = 2;
-                self.set_mass(0.0);
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 0;
-            }
-            10 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
-                self.scenario = 10;
-                self.nc = self.nc_max;
-                self.set_mass(if self.dim == 3 { 0.5 } else { 1.4 });
-                self.g = if self.dim == 3 { -0.03 } else { -0.00303 };
-                self.e_max = 1.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 0;
-            }
-            3 => {
-                self.set_gravity(0, self.grav.gamma);
-                self.scenario = 3;
-                self.nc = 2;
-                self.set_mass(0.0);
-                self.g = 0.0;
-                self.alpha = 0.0;
-                self.e_cap = 0.0;
-                self.render_mode = 3;
-            }
-            _ => unreachable!(),
-        }
-        // Cada escenario empieza sin color (U(1)) y sin Higgs; el color se elige después con
-        // set_gauge_group (materia) o set_dirac_colour (Dirac).
-        if self.sm.active {
-            // el modelo estándar deja el U(1)_Y y el SU(2) dinámicos: se vuelve a un campo vacío
-            self.em = em::EmField::new(self.w, self.h, self.d);
-            self.ym = yangmills::YmField::new(1, self.dim, 0);
-            self.ncol = 1;
-        }
-        self.sm = sm::Sm::new();
-        self.fl = flavour::Flavour::new();
-        self.twd = twd::Twd::new();
-        self.sky = skyrme::Skyrme::new();
-        self.flq = floquet::Floquet::new();
-        self.an = analog::Analog::new();
-        if self.scenario != 4 {
-            self.light = light::Light::new();
-        }
-        if self.scenario != 5 {
-            self.kap = kaplan::Kaplan::new();
-        }
-        self.pairs = pairs::PairLab::new();
-        self.bos = bosons::Bosons::new();
-        self.oq = open_quantum::OpenQuantum::new();
-        self.autocorr = spectral::AutoCorr::new();
-        self.modes = condensate::ModeCapture::new();
-        self.higgs = higgs::HiggsField::new();
-        self.dmass = walls::DiracMass::new();
-        self.grav.has_ext = false;
-        self.grav.phi_ext = Vec::new();
-        self.em.compact = false;
-        self.conf_kind = 0;
-        if self.ncol > 1 {
-            self.resize_colour(1);
-        }
-        if self.e_cap == 0.0 {
-            self.release_cap_buffers();
-        }
-        // Limpiar antes de sembrar los escenarios con inicialización propia (6, 7, 8, 9, 10)
-        self.sw = spinor::SpinorWalk::new();
-        match self.scenario {
-            2 if self.dim == 3 => self.sw_activate(4, false),
-            3 => self.sw_activate(2, true),
-            _ => {}
-        }
-        self.sync_engine();
-        self.clear();
-        if self.scenario == 6 {
-            self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
-        }
-        if self.scenario == 7 {
-            self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false);
-        }
-        if self.scenario == 8 {
-            self.skyrme_init(1, 0.2, 5.0);
-        }
-        if self.scenario == 9 {
-            self.floquet_anomalous_init(0, 20, 0.0);
-            self.floquet_inject(0, 11);
-        }
-        if self.scenario == 10 {
-            self.set_analog_setup(if self.dim == 3 { 3 } else { 0 });
-        }
-        self.sync_engine();
+        self.set_scenario_core(scenario, true);
     }
 
     pub fn scenario(&self) -> u32 {
@@ -1018,10 +1102,12 @@ impl QuantumSpacetimeUniverse {
                 self.sm.psi.iter_mut().for_each(|v| *v = 0.0);
             }
             ActiveEngine::WilsonDirac3d => {
-                self.twd.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
-                self.twd.e.iter_mut().for_each(|v| *v = 0.0);
-                self.twd.a.iter_mut().for_each(|v| *v = 0.0);
-                self.twd.g_ref.iter_mut().for_each(|v| *v = 0.0);
+                if let Some(twd) = self.scenario_state.twd_mut() {
+                    twd.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
+                    twd.e.iter_mut().for_each(|v| *v = 0.0);
+                    twd.a.iter_mut().for_each(|v| *v = 0.0);
+                    twd.g_ref.iter_mut().for_each(|v| *v = 0.0);
+                }
             }
             ActiveEngine::Flavour => {
                 self.fl.psi.iter_mut().for_each(|v| *v = rustfft::num_complex::Complex::new(0.0, 0.0));
@@ -1031,35 +1117,43 @@ impl QuantumSpacetimeUniverse {
                 self.fl.norms.fill(0.0);
             }
             ActiveEngine::Light => {
-                for v in self.light.psi.iter_mut() {
-                    *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                if let Some(light) = self.scenario_state.light_mut() {
+                    for v in light.psi.iter_mut() {
+                        *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                    }
+                    light.tracking = false;
+                    light.rounds = 0;
                 }
-                self.light.tracking = false;
-                self.light.rounds = 0;
             }
             ActiveEngine::Kaplan => {
-                for v in self.kap.psi.iter_mut() {
-                    *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                if let Some(kap) = self.scenario_state.kaplan_mut() {
+                    for v in kap.psi.iter_mut() {
+                        *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                    }
+                    kap.t = 0;
+                    kap.psi0.clear();
+                    kap.autocorr.clear();
                 }
-                self.kap.t = 0;
-                self.kap.psi0.clear();
-                self.kap.autocorr.clear();
             }
             ActiveEngine::Skyrme => {
-                if self.sky.active {
-                    let (chunks, _) = self.sky.psi.as_chunks_mut::<4>();
-                    for chunk in chunks {
-                        *chunk = [1.0, 0.0, 0.0, 0.0];
+                if let Some(sky) = self.scenario_state.skyrme_mut() {
+                    if sky.active {
+                        let (chunks, _) = sky.psi.as_chunks_mut::<4>();
+                        for chunk in chunks {
+                            *chunk = [1.0, 0.0, 0.0, 0.0];
+                        }
+                        sky.dens.fill(0.0);
+                        sky.lbfgs = None;
+                        sky.energy = 0.0;
                     }
-                    self.sky.dens.fill(0.0);
-                    self.sky.lbfgs = None;
-                    self.sky.energy = 0.0;
                 }
             }
             ActiveEngine::Floquet => {
-                if self.flq.active {
-                    for v in self.flq.psi.iter_mut() {
-                        *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                if let Some(flq) = self.scenario_state.floquet_mut() {
+                    if flq.active {
+                        for v in flq.psi.iter_mut() {
+                            *v = rustfft::num_complex::Complex::new(0.0, 0.0);
+                        }
                     }
                 }
             }

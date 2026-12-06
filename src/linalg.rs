@@ -8,6 +8,8 @@ use rustfft::num_complex::Complex;
 pub type C = Complex<f64>;
 /// Matriz compleja 2×2 en orden fila mayor `[m00, m01, m10, m11]`.
 pub type M2 = [C; 4];
+/// Matriz compleja 2×2 en representación bidimensional `[[m00, m01], [m10, m11]]`.
+pub type M2x2 = [[C; 2]; 2];
 
 /// Autovalores y autovectores (normalizados) de una matriz n×n (fila mayor).
 pub struct Eigen {
@@ -48,6 +50,21 @@ pub fn m2_apply(a: &M2, v: [C; 2]) -> [C; 2] {
 #[inline(always)]
 pub fn m2_trace(a: &M2) -> C {
     a[0] + a[3]
+}
+
+/// Producto matricial complejo 2×2 (`[[C; 2]; 2]`).
+#[inline(always)]
+pub fn m2x2_mul(a: &M2x2, b: &M2x2) -> M2x2 {
+    [
+        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
+    ]
+}
+
+/// Adjunta hermítica 2×2 (`[[C; 2]; 2]`).
+#[inline(always)]
+pub fn m2x2_dag(a: &M2x2) -> M2x2 {
+    [[a[0][0].conj(), a[1][0].conj()], [a[0][1].conj(), a[1][1].conj()]]
 }
 
 /// Autovalores y autovectores de `a` (n×n, fila mayor). `a` se destruye.
@@ -993,10 +1010,11 @@ pub fn orthonormalize_columns(vecs: &[Vec<C>], tol: f64) -> Vec<Vec<C>> {
 /// validando finitud y umbral de pivote relativo para evitar pivotes `NaN` o casi singulares.
 pub fn solve_linear_dense(mut g: Vec<f64>, mut h: Vec<f64>, ridge: f64) -> Option<Vec<f64>> {
     let n = h.len();
-    if n == 0 || g.len() < n * n {
+    let n2 = n.checked_mul(n)?;
+    if n == 0 || g.len() < n2 {
         return None;
     }
-    if !g[..n * n].iter().all(|v| v.is_finite()) || !h.iter().all(|v| v.is_finite()) {
+    if !g[..n2].iter().all(|v| v.is_finite()) || !h.iter().all(|v| v.is_finite()) {
         return None;
     }
     let mut scale = 0.0f64;
@@ -1061,7 +1079,10 @@ pub fn solve_linear_dense(mut g: Vec<f64>, mut h: Vec<f64>, ridge: f64) -> Optio
 /// positiva `mat` (`n × n`, row-major) devolviendo `½ ln det(M) = Σ ln L_{ii}` o `NaN` si algún
 /// elemento diagonal no es finito.
 pub fn cholesky_half_log_det_lower(mat: &mut [f64], n: usize) -> f64 {
-    if n == 0 || mat.len() < n * n {
+    let Some(n2) = n.checked_mul(n) else {
+        return f64::NAN;
+    };
+    if n == 0 || mat.len() < n2 {
         return 0.0;
     }
     let mut log_det_half = 0.0;
@@ -1072,10 +1093,10 @@ pub fn cholesky_half_log_det_lower(mat: &mut [f64], n: usize) -> f64 {
                 sum -= mat[i * n + k] * mat[j * n + k];
             }
             if i == j {
-                if !sum.is_finite() {
+                if !sum.is_finite() || sum <= 0.0 {
                     return f64::NAN;
                 }
-                let diag = sum.max(1e-30).sqrt();
+                let diag = sum.sqrt();
                 mat[i * n + i] = diag;
                 log_det_half += diag.ln();
             } else {
@@ -1096,7 +1117,10 @@ pub fn diag_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<Vec<f64
     if m == 1 {
         return (vec![alphas[0]], vec![vec![1.0]]);
     }
-    let mut tmat = vec![0.0; m * m];
+    let Some(m2) = m.checked_mul(m) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut tmat = vec![0.0; m2];
     for i in 0..m {
         tmat[i * m + i] = alphas[i];
         if i + 1 < m && i < betas.len() {

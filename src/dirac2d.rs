@@ -15,19 +15,17 @@ use wasm_bindgen::prelude::*;
 
 pub type C64 = Complex<f64>;
 
-/// Matriz 2×2 compleja.
-pub type M2 = [[C64; 2]; 2];
+/// Matriz 2×2 compleja (alias unificado de `linalg::M2x2`).
+pub type M2 = crate::linalg::M2x2;
 
 #[inline]
 pub fn c(re: f64, im: f64) -> C64 {
     Complex::new(re, im)
 }
 
+#[inline(always)]
 pub fn mat2_mul(a: &M2, b: &M2) -> M2 {
-    [
-        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
-        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
-    ]
+    crate::linalg::m2x2_mul(a, b)
 }
 
 /// Operador del paso de Dirac 2D en Fourier, U(k) = M(m)·T_y(k_y)·T_x(k_x).

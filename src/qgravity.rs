@@ -114,17 +114,12 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
 
 #[inline(always)]
 fn q_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
+    crate::sun::quat_mul_hamilton(&a, &b)
 }
 
 #[inline(always)]
 fn q_dag(a: [f64; 4]) -> [f64; 4] {
-    [a[0], -a[1], -a[2], -a[3]]
+    crate::sun::quat_conj(&a)
 }
 
 #[inline(always)]

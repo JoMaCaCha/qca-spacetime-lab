@@ -18,6 +18,12 @@ function validateMemRead(memBuf, ptr, len, elemBytes) {
   return true;
 }
 
+/** Bounds-checked Uint8ClampedArray view into WASM linear memory (e.g. RGBA framebuffer). */
+export function readU8ClampedView(memBuf, ptr, len) {
+  if (!validateMemRead(memBuf, ptr, len, 1)) return new Uint8ClampedArray(0);
+  return new Uint8ClampedArray(memBuf, ptr, len);
+}
+
 /** Bounds- and 4-byte-alignment-checked Float32Array view into WASM linear memory. */
 export function readF32View(memBuf, ptr, len) {
   if (!validateMemRead(memBuf, ptr, len, 4)) return new Float32Array(0);

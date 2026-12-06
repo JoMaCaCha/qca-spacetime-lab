@@ -232,8 +232,8 @@ addExperiment({
   async run(ctx) {
     const u = plLab(), rows = [], ph = higgsPred(0.05, 0.2, 1e-4), pw = wPred(0.2, 1e-4);
     const hn = [0, 32, 40, 42, 1, 21, 33], wn = [0, 32, 1, 21], hr = [], wr = [];
-    for (const [j, n] of hn.entries()) { hr.push(decayRate(u, 0, n, 0.05, 0.2, 1e-4) / ph); ctx.progress((j + 1) / (hn.length + wn.length), `Higgs, nodo ${nodeLabel(n)}`); await nextFrame(); }
-    for (const [j, n] of wn.entries()) { wr.push(decayRate(u, 1, n, 0, 0.2, 1e-4) / pw); ctx.progress((hn.length + j + 1) / (hn.length + wn.length), `W, nodo ${nodeLabel(n)}`); await nextFrame(); }
+    for (const [j, n] of hn.entries()) { hr.push((await decayRate(u, 0, n, 0.05, 0.2, 1e-4)) / ph); ctx.progress((j + 1) / (hn.length + wn.length), `Higgs, nodo ${nodeLabel(n)}`); await nextFrame(); }
+    for (const [j, n] of wn.entries()) { wr.push((await decayRate(u, 1, n, 0, 0.2, 1e-4)) / pw); ctx.progress((hn.length + j + 1) / (hn.length + wn.length), `W, nodo ${nodeLabel(n)}`); await nextFrame(); }
     hn.forEach((n, i) => rows.push({ label: `Higgs → f f̄, nodo ${nodeLabel(n)} (cuasi-energía ${nodeOdd(n) ? 'π' : '0'})`, pred: nodeOdd(n) ? 'sin masa: no se acopla al Higgs (< 0,01 × Γ·n; ref. 0,001)' : `Γ·n = m_H²δm²β³/(16π) = ${e3(ph)} (ref. 1,000–1,003 con la ventana estrecha)`, meas: `${fmt(hr[i], 4)} × Γ·n`, ok: nodeOdd(n) ? hr[i] < 0.01 : Math.abs(hr[i] - 1) < 0.03 }));
     wn.forEach((n, i) => rows.push({ label: `W¹ → ℓν, nodo ${nodeLabel(n)} (cuasi-energía ${nodeOdd(n) ? 'π' : '0'})`, pred: `M²θ₀²/(96π) = ${e3(pw)} en todos los nodos (ref. 1,011)`, meas: `${fmt(wr[i], 4)} × Γ·n`, ok: Math.abs(wr[i] - 1) < 0.03 }));
     const h0 = hr.filter((_, i) => !nodeOdd(hn[i])), mh = h0.reduce((a, b) => a + b, 0) / h0.length, mw = wr.reduce((a, b) => a + b, 0) / wr.length;
@@ -286,7 +286,8 @@ addExperiment({
   async run(ctx) {
     const u = plLab(), rows = [], p = zPred(0.2, 1e-4), nodes = [0, 32, 1, 21];
     for (const [j, n] of nodes.entries()) {
-      const l = decayRate(u, 2, n, 0, 0.2, 1e-4) / p, r = decayRate(u, 3, n, 0, 0.2, 1e-4) / p;
+      const l = (await decayRate(u, 2, n, 0, 0.2, 1e-4)) / p;
+      const r = (await decayRate(u, 3, n, 0, 0.2, 1e-4)) / p;
       rows.push({ label: `nodo ${nodeLabel(n)}`, pred: `M²φ₀²/(48π) = ${e3(p)} para L y para R (ref. 1,009)`, meas: `L ${fmt(l, 4)}, R ${fmt(r, 4)}`, ok: Math.abs(l - 1) < 0.03 && Math.abs(r - 1) < 0.03 });
       ctx.progress((j + 1) / nodes.length); await nextFrame();
     }

@@ -22,6 +22,8 @@ export function registerHiggsWalls(api, helpers) {
     sliderSet,
     scenarioUniverse,
     f32view,
+    runInWorker,
+    yieldFrame: nextFrame,
   } = api;
   const { auxUniverse, MS2, emOn } = helpers;
 
@@ -222,26 +224,32 @@ addExperiment({
 addExperiment({
   id: 43, title: 'Un modo quiral por pared', desc: 'Espectro exacto del paso en una tira de W = 96 con m = ±0,3 (paredes en x = 24 y 72), calculado aparte para cada k_y sin simulación; después, un paquete en cada pared de 128² (σ = 8). Rama ω = ∓cos(m)·k_y, perfil e^{−κ|x|} con κ = atanh(sin m), y dos paquetes en sentidos opuestos.',
   async run(ctx) {
-    const u0 = scenarioUniverse('2d-128', 2); u0.set_mass(0.3); sliderSet('s-m', 0.3);
     const kys = Array.from({ length: 41 }, (_, i) => -0.6 + 1.2 * i / 40), br = [[], []], bulk = [];
-    for (const ky of kys) {
+    for (const [idx, ky] of kys.entries()) {
       // solo los estados por debajo del borde del volumen a este k_y y localizados en una pared
       const edge = Math.acos(Math.sqrt((Math.cos(0.3) * Math.cos(ky)) ** 2 + (Math.sin(0.3) * Math.sin(ky)) ** 2));
-      const st = u0.dirac_strip_modes(96, 0.3, -0.3, 48, ky, 0.95 * edge, 8);
+      const st = await runInWorker('dirac_strip_modes', [96, 0.3, -0.3, 48, ky, 0.95 * edge, 8]);
       for (let s = 0; s < st.length; s += 4) { if (st[s + 3] < 0.5) continue; const w = Math.abs(minImage(st[s + 1] - 24, 96)) < 10 ? 0 : 1; br[w].push([ky, st[s]]); }
-      const sp = u0.dirac_strip_spectrum(96, 0.3, 0.3, 0, ky); bulk.push(sp.reduce((a, w) => Math.min(a, Math.abs(w)), Infinity));
+      const sp = await runInWorker('dirac_strip_spectrum', [96, 0.3, 0.3, 0, ky]);
+      bulk.push(sp.reduce((a, w) => Math.min(a, Math.abs(w)), Infinity));
+      ctx.progress(0.4 * (idx + 1) / kys.length, `espectro k_y = ${fmt(ky, 2)}`);
+      await nextFrame();
     }
     const fitV = (pts) => linFit(pts.filter(p => Math.abs(p[0]) < 0.2).map(p => p[0]), pts.filter(p => Math.abs(p[0]) < 0.2).map(p => p[1])).b;
     const v0 = fitV(br[0]), v1 = fitV(br[1]);
-    const one = [0, 0.2].every(ky => { const st = u0.dirac_strip_modes(96, 0.3, -0.3, 48, ky, 0.27, 8); return st.length === 8; });
-    const st0 = u0.dirac_strip_modes(96, 0.3, -0.3, 48, 0.05, 0.27, 8);
+    let one = true;
+    for (const ky of [0, 0.2]) {
+      const st = await runInWorker('dirac_strip_modes', [96, 0.3, -0.3, 48, ky, 0.27, 8]);
+      if (st.length !== 8) one = false;
+    }
+    const st0 = await runInWorker('dirac_strip_modes', [96, 0.3, -0.3, 48, 0.05, 0.27, 8]);
     const decay = (st0[2] + st0[6]) / 2;
     const vs = [];
     for (const [j, x] of [[0, 64], [1, 0]]) {
-      const u = scenarioUniverse('2d-128', 2); u.set_mass(0.3); u.set_domain_walls(0.3); u.inject_wall_packet(x, 64, 8, 0);
+      const u = scenarioUniverse('2d-128', 2); u.set_mass(0.3); sliderSet('s-m', 0.3); u.set_domain_walls(0.3); u.inject_wall_packet(x, 64, 8, 0);
       $('color-mode').value = '3'; u.set_render_mode(3);
       let y0 = u.centroid_window(1, x, 64, 0, 200, 1), acc = 0, last = y0; const ts = [], ys = [];
-      await ctx.run(160, 4, d => { const y = u.centroid_window(1, x, 64, 0, 200, 1); acc += minImage(y - last, 128); last = y; if (d % 4 === 0) { ts.push(d); ys.push(acc); } ctx.progress((j + d / 160) / 2); });
+      await ctx.run(160, 4, d => { const y = u.centroid_window(1, x, 64, 0, 200, 1); acc += minImage(y - last, 128); last = y; if (d % 4 === 0) { ts.push(d); ys.push(acc); } ctx.progress(0.4 + 0.6 * (j + d / 160) / 2); });
       vs.push(linFit(ts, ys).b);
     }
     return {
@@ -316,7 +324,7 @@ addExperiment({
 });
 
 addExperiment({
-  id: 46, title: 'Límite de la red: un campo a lo largo de la pared', desc: 'Paredes m = ±0,3 en 128², U(1) estático con q·E = 4·10⁻³ a lo largo de la pared, 750 pasos. Fracción de la norma en la pared frente a q·E·t. Se muestra sin veredicto de física: es un efecto de la red.',
+  id: 46, title: 'Límite de la red: un campo a lo largo de la pared', desc: 'Paredes m = ±0,3 en 128², U(1) estático con q·E = 4·10⁻³ a lo largo de la pared, 1200 pasos. Fracción de la norma en la pared frente a q·E·t. Se muestra sin veredicto de física: es un efecto de la red.',
   async run(ctx) {
     const u = scenarioUniverse('2d-128', 2); u.set_mass(0.3); u.set_domain_walls(0.3); u.set_field_substeps(2); emOn(u, 1, 1, 1, 2); u.inject_wall_packet(64, 64, 8, 0); u.set_uniform_electric_field(0, 4e-3, 0);
     $('color-mode').value = '3'; u.set_render_mode(3);
@@ -422,7 +430,7 @@ addExperiment({
     const lam = (r) => r * r * 0.045 / 4, ds = [4, 6, 8, 12, 16], cases = [[2, 'tipo II'], [1, 'Bogomolny'], [0.7, 'tipo I']];
     const total = cases.length * (ds.length + 1); let k = 0;
     const profileOf = async (L) => { const u = gaugeUniverse(ctx, '2d-96', 0.3); u.set_higgs(1, 1, L); u.imprint_higgs_vortex(24.5, 48.5, 1, 1.5); u.imprint_higgs_vortex(72.5, 48.5, -1, 1.5); u.set_relaxation(0.05); await ctx.run(3000, 200, d => ctx.progress((k + d / 3000) / total)); k++; const p = u.higgs_radial_profile(24.5, 48.5, 20); const out = []; for (let i = 0; i < p.length; i += 2) out.push([p[i], p[i + 1]]); return out; };
-    const g = (prof, r) => { if (r <= prof[0][0]) return prof[0][1]; for (let i = 1; i < prof.length; i++) if (r <= prof[i][0]) { const t = (r - prof[i - 1][0]) / (prof[i][0] - prof[i - 1][0]); return prof[i - 1][1] * (1 - t) + prof[i][1] * t; } return 1; };
+    const g = (prof, r) => { if (!prof.length) return 1; if (r <= prof[0][0]) return prof[0][1]; for (let i = 1; i < prof.length; i++) if (r <= prof[i][0]) { const t = (r - prof[i - 1][0]) / (prof[i][0] - prof[i - 1][0]); return prof[i - 1][1] * (1 - t) + prof[i][1] * t; } return 1; };
     const pair = async (L, d, prof, release) => {
       const u = gaugeUniverse(ctx, '2d-96', 0.3); u.set_higgs(1, 1, L); const cores = [[48.5 - d / 2, 24.5, 1], [48.5 + d / 2, 24.5, 1], [24.5, 72.5, -1], [72.5, 72.5, -1]];
       cores.forEach(([x, y, w]) => u.imprint_higgs_vortex(x, y, w, 1.5));
@@ -435,7 +443,7 @@ addExperiment({
     const res = {}, rows = [];
     for (const [r, lab] of cases) {
       const prof = await profileOf(lam(r)); const es = []; let moved = false;
-      for (const d of ds) { const p = await pair(lam(r), d, prof, r === 1); es.push(p.e); if (r === 1 && Math.abs(p.xs[1] - p.xs[0] - d) > 0.5) moved = true; }
+      for (const d of ds) { const p = await pair(lam(r), d, prof, r === 1); es.push(p.e); if (r === 1 && (p.xs.length !== 2 || Math.abs(Math.abs(minImage(p.xs[1] - p.xs[0], 96)) - d) > 0.5)) moved = true; }
       res[lab] = es.map(e => e - es[es.length - 1]);
       if (r === 1) rows.push({ label: 'Bogomolny: E(d) − E(16), núcleos sueltos', pred: '≈ 0 a toda distancia: |E(4) − E(16)| < 0,005 (ref. −0,0021, −0,0014, −0,0006); no se mueven', meas: `${res[lab].slice(0, 4).map(v => fmt(v, 4)).join(', ')}${moved ? ' (¡se movieron!)' : ''}`, ok: Math.abs(res[lab][0]) < 0.005 && !moved });
       if (r === 2) rows.push({ label: 'tipo II: E(d) − E(16)', pred: 'decrece con d (repulsión), > 0,1 con d = 4 (ref. +0,200, +0,114, +0,054)', meas: res[lab].slice(0, 4).map(v => fmt(v, 4)).join(', '), ok: res[lab][0] > 0.1 });
@@ -518,7 +526,7 @@ addExperiment({
     const out = []; let j = 0; const trajs = [];
     for (const [lam, b, v, lab] of runs) {
       if (!profiles[lam]) { const p = gaugeUniverse(ctx, '2d-96', 0.3); p.set_higgs(1, 1, lam); p.imprint_higgs_vortex(24.5, 48.5, 1, 1.5); p.imprint_higgs_vortex(72.5, 48.5, -1, 1.5); p.set_relaxation(0.05); await ctx.run(3000, 300); const r = p.higgs_radial_profile(24.5, 48.5, 20); profiles[lam] = []; for (let i = 0; i < r.length; i += 2) profiles[lam].push([r[i], r[i + 1]]); }
-      const prof = profiles[lam], g = (r) => { if (r <= prof[0][0]) return prof[0][1]; for (let i = 1; i < prof.length; i++) if (r <= prof[i][0]) { const t = (r - prof[i - 1][0]) / (prof[i][0] - prof[i - 1][0]); return prof[i - 1][1] * (1 - t) + prof[i][1] * t; } return 1; };
+      const prof = profiles[lam], g = (r) => { if (!prof.length) return 1; if (r <= prof[0][0]) return prof[0][1]; for (let i = 1; i < prof.length; i++) if (r <= prof[i][0]) { const t = (r - prof[i - 1][0]) / (prof[i][0] - prof[i - 1][0]); return prof[i - 1][1] * (1 - t) + prof[i][1] * t; } return 1; };
       const u = gaugeUniverse(ctx, '2d-192', 0.3); u.set_higgs(1, 1, lam);
       const cores = [[84.5, 96.5 - b / 2, 1], [108.5, 96.5 + b / 2, 1], [84.5, 0.5, -1], [108.5, 0.5, -1]];
       cores.forEach(([x, y, w]) => u.imprint_higgs_vortex(x, y, w, 1.5));

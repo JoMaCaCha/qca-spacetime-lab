@@ -76,6 +76,44 @@ export const I18N_EN = {
   flt_qft: 'QFT, Gauge & Tensor Networks',
   btn_cancel: 'Stop',
   aside_busy_label: 'Computation running…',
+  sum_vortex: 'Vortices (§2.7)',
+  sum_dirac: 'Dirac: spin-½ (§2.8)',
+  sum_dirac3d: 'Dirac 3D (§2.16) & Higgs string (§2.18)',
+  sum_weyl: 'Weyl: chirality (§2.17)',
+  sum_nord: 'Nordström gravity (§2.15)',
+  sum_light: 'Light: local speed of light (§2.19)',
+  sum_kaplan: 'Kaplan 4+1D (§2.20)',
+  sum_twd: 'Doubler-free 3D Dirac (§2.25)',
+  sum_sky: 'Skyrmions (§2.26)',
+  sum_flq: 'Anomalous Floquet (§2.27)',
+  sum_analog: 'Analog gravity (§2.28)',
+  sum_sm: 'Classical Standard Model (§2.21–§2.22)',
+  sum_flavour: 'Flavors & mixing (§2.22)',
+  sum_walls: 'Domain walls & Yukawa (§2.13)',
+  btn_higgs_apply: 'Apply parameters',
+  btn_sm_apply: 'Apply (resets state)',
+  btn_apply: 'Apply',
+  btn_load: 'Load',
+  btn_compute: 'Compute',
+  btn_clear_em: 'Clear fields',
+  btn_relax: 'Relax',
+  lbl_inj_colour: 'Packet / quark color',
+  lbl_pl_cdir: 'Color direction',
+};
+
+export const I18N_ARIA_EN = {
+  aria_view: 'Lattice quantum field simulation',
+  aria_hud: 'Simulation telemetry',
+  aria_diag: 'Diagnostic plots: IPR(t), soliton count, and density power spectrum P(k)',
+  aria_hist: 'Soliton population mass histogram N',
+  aria_exp_filter: 'Filter experiments by category',
+  aria_exp_search: 'Search experiments by number or topic',
+  aria_an_canvas: 'Unruh occupation vs. Fermi–Dirac plot',
+  aria_pl_canvas: 'Pair laboratory results plot',
+  aria_kap_kx: 'Physical momentum kx',
+  aria_kap_ky: 'Physical momentum ky',
+  aria_kap_kz: 'Physical momentum kz',
+  aria_sm_qcol: 'Quark color',
 };
 
 export const HEADER_SUB_TEXT = {
@@ -88,11 +126,11 @@ export const EXP_EN = {
   129: { title: 'Study 2: Classification of 8 3+1D QCA families & isotropic n = 4 QCA', desc: 'Open question #2: Exhaustive classification of 8 local unitary 3+1D QCA families (SC, BCC, FCC; 2, 4, and 6 components) under CPT-evenness, doubler freedom, and O(k²Δx²) isotropy, plus our palindromic 4-component SC+FCC Wilson–Dirac construction (r = 2/√3) with exact n = 4 Lorentz invariance.' },
   130: { title: 'Study 3: Dynamic 2D causal sets coupled to quantum scalar matter', desc: 'Open question #3: Verifies Johnston’s exact discrete retarded propagator G_R against ½J₀(mτ) on 2D Minkowski sprinklings and couples N_f = 0, 1, 2 quantum scalar fields via the 1-loop Sorkin–Johnston spectral action S_mat = ½ ln det(I + ΔᵀΔ) inside the 2D Benincasa–Dowker path integral.' },
   131: { title: 'Pathway A: Real-space 3+1D n = 4 QCA (exact U(1), S₂ vs S₄) & Yee-4 photon', desc: 'Strictly local 6³ real-space circuit of Iso-SC+FCC Wilson–Dirac with symmetric L-path U(1) Peierls links: checks unitarity, local gauge invariance, and exact Gauss’s law; compares S₂ vs S₄ via exact 32×32 Bloch matrix; audits 5 3+1D photon QCAs (Mlodinow–Brun 2025, Bisio et al. 2016, Eon et al. 2023, and Yee-4 S₄).' },
-  132: { title: 'Pathway B: 2D causal-set Parallel Tempering (Sorkin–Johnston vs Ising)', desc: '12-replica Parallel Tempering across the Surya phase transition (N = 20–48 in qsu_cli), comparing pure 2D causal-set gravity, 1-loop Sorkin–Johnston quantum matter (N_f = 1, 2), and classical link-Ising matter with block-bootstrap error bars and Madras–Sokal autocorrelation times.' },
+  132: { title: 'Pathway B: 2D causal-set Parallel Tempering (Sorkin–Johnston vs Ising)', desc: '12-replica Parallel Tempering across the Surya phase transition (N = 16, 22 in WASM; up to N = 64 with 20 adaptive replicas in qsu_cli via-b-fss), comparing pure 2D causal-set gravity, 1-loop Sorkin–Johnston quantum matter (N_f = 1, 2), and classical link-Ising matter with block-bootstrap error bars and Madras–Sokal autocorrelation times.' },
   133: { title: 'Pathway C: IR Lorentz restoration via U(1) gauge confinement (2-flavor Schwinger)', desc: 'Couples two species (v_A = 1.0, v_B = 0.45) with exact U(1)_A × U(1)_B conservation to a shared quantum electric field J Σ E_r²: exact Lanczos shows velocity locking toward √(v_A v_B) for all J > 0, validated against U(1)-block DMRG with exact un-truncated D = 7 MPO.' },
   134: { title: 'Pathway A (Chiral 4+1D): Isotropic n = 4 Weyl modes in Kaplan–Sen slab', desc: 'Embeds Iso-SC+FCC and Symanzik-4 kernels into a 4+1D open Kaplan–Sen slab (L_s = 14): cuts boundary Weyl O(k²) anisotropy by > 4,000× with zero doublers while preserving exact Golterman–Shamir opposite-boundary chirality cancellation.' },
-  135: { title: 'Pathway B (Adaptive PT + FSS): 20-replica scaling to N = 64', desc: 'Adaptive 20-replica Parallel Tempering (Katzgraber–Trebst) and finite-size scaling N ∈ {20, 28, 36, 48, 64}: pure gravity and Sorkin–Johnston (N_f = 1, 2) converge to d_MM(∞) = 2.00, while classical link-Ising collapses to d_∞ ≈ 1.61.' },
-  136: { title: 'Pathway C (Continuum + CFT + BKT): Constant-M_S L scaling & 3+1D QED contrast', desc: 'Constant physical Schwinger-mass trajectory (J = 8/N_r² → √(v_A v_B)), Calabrese–Cardy central-charge halving up to L = 64, strong-coupling lattice BKT Néel gap induced by Δ_eff = (v_A² + v_B²)/(2 v_A v_B) > 1, and contrast with 3+1D perturbative Coulomb QED RG.' },
+  135: { title: 'Pathway B (Adaptive PT + FSS): 20-replica Katzgraber–Trebst scaling', desc: 'Adaptive 20-replica Parallel Tempering (Katzgraber–Trebst) and finite-size scaling over N ∈ {16, 22, 28} in WASM (up to N ∈ {20, 28, 36, 48, 64} with JSON checkpoints in qsu_cli via-b-fss): fits χ_peak(N) ∝ N^γ and extrapolates d_MM(∞), comparing pure gravity and Sorkin–Johnston (N_f = 1, 2 → 2.00) against classical link-Ising collapse.' },
+  136: { title: 'Pathway C (Continuum & CFT): v_IR → √(v_A v_B), DMRG up to N_r = 24 & 3+1D Coulomb', desc: 'Constant physical Schwinger-mass trajectory (M_S·L = const, J = 8/N_r² for N_r ∈ {6, 8, 10} → √(v_A v_B)), multi-size Calabrese–Cardy central-charge halving over N_r ∈ {8, 12, 16, 24} in WASM (up to N_r = 32, L = 64 in qsu_cli via-c-scaling), and explicit contrast with 3+1D perturbative Coulomb QED RG.' },
   137: { title: 'Pathway A (Real-Space Yee-4 S₄): 6³ coupled QED & 16³ oblique birefringence', desc: 'Couples Iso-SC+FCC S₄ fermion to the local fourth-order symplectic Maxwell Hamiltonian Yee-4 S₄ in real 3D 6³ (Gauss = 8.18e-16) and propagates polarized waves in 16³: 4,341× better isotropy than Yee-2 and 16,571× less 45° oblique birefringence than Mlodinow–Brun (2025).' },
   138: { title: 'Pathway B (Multicanonical Wang–Landau): 1st-order barrier, mass m & large-N_f FSS', desc: 'Flatness-controlled Wang–Landau + frozen-g(S) multicanonical production directly measures latent heat Δs and free-energy barrier ΔF > 0 across the Surya transition, verifies near-massless stability (m = 0.05), and maps the large-N_f = 8 finite-size crossover.' },
   139: { title: 'Pathway C (Real-Time 2-site U(1)-TDVP + BKT): Light-cone synchronization & Néel phase', desc: 'Evolves local U(1)_A × U(1)_B-conserving density wavepackets in real time via complex 2-site U(1)-TDVP on the exact D = 7 MPO (L = 20 in WASM; L = 32 in qsu_cli), showing 5–8× light-cone synchronization at J = 0.50 and mapping the strong-coupling BKT Néel phase.' },
@@ -157,6 +195,7 @@ export const UI_TEXT = {
     sol_max: 'solitones máx ',
     computing: 'calculando…',
     plot_aria: (id) => `Gráfica del experimento ${id}`,
+    exp_progress_aria: (id) => `Progreso del experimento ${id}`,
     plot_min: 'mín',
     unruh_xlabel: 'ω/T del generador',
     unruh_ylabel: 'ocupación n',
@@ -218,6 +257,7 @@ export const UI_TEXT = {
     sol_max: 'solitons max ',
     computing: 'computing…',
     plot_aria: (id) => `Experiment ${id} plot`,
+    exp_progress_aria: (id) => `Experiment ${id} progress`,
     plot_min: 'min',
     unruh_xlabel: 'generator ω/T',
     unruh_ylabel: 'occupation n',
@@ -246,4 +286,8 @@ export function tr(key, ...args) {
   const dict = UI_TEXT[currentLang] || UI_TEXT.es;
   const val = dict[key] ?? UI_TEXT.es[key];
   return typeof val === 'function' ? val(...args) : val;
+}
+
+export function bi(es, en) {
+  return currentLang === 'en' ? en : es;
 }

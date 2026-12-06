@@ -37,17 +37,18 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     let max_lag = n / 3;
     let mut tau = 0.5;
     if n >= 256 {
-        let n_fft = (2 * n).next_power_of_two();
+        let Some(n_fft) = n.checked_mul(2).and_then(usize::checked_next_power_of_two) else {
+            return f64::NAN;
+        };
         let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n_fft];
         for (i, &x) in xs.iter().enumerate() {
             buf[i].re = x - mu;
         }
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        planner.plan_fft_forward(n_fft).process(&mut buf);
+        crate::fftn::plan_fft_forward_f64(n_fft).process(&mut buf);
         for v in &mut buf {
             *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
         }
-        planner.plan_fft_inverse(n_fft).process(&mut buf);
+        crate::fftn::plan_fft_inverse_f64(n_fft).process(&mut buf);
         let inv_nfft = 1.0 / n_fft as f64;
         for (lag, bin) in buf.iter().enumerate().take(max_lag + 1).skip(1) {
             let cnt = n - lag;
@@ -256,10 +257,14 @@ fn reject_if_symlink(path: &std::path::Path) -> std::io::Result<()> {
 fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
     use std::path::{Component, Path, PathBuf};
     let rel = Path::new(rel_path);
-    if rel_path.is_empty() || rel_path.contains('\0') || rel.is_absolute() {
+    if rel_path.is_empty()
+        || rel_path.contains('\\')
+        || rel_path.chars().any(|c| c.is_control())
+        || rel.is_absolute()
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "research path must be a non-empty relative path",
+            "research path must be a non-empty relative path without backslashes or control characters",
         ));
     }
     let base = PathBuf::from("datos_investigacion");
@@ -275,7 +280,7 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
                 if s.is_empty()
                     || s.ends_with(' ')
                     || s.ends_with('.')
-                    || s.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+                    || s.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
                     || is_windows_reserved_name(s)
                 {
                     return Err(std::io::Error::new(

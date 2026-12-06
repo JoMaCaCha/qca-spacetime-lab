@@ -1,5 +1,5 @@
-//! Tests de la Fase 25 (`t229`–`t235`) — Suite de regresión de las mejoras P3 y cobertura
-//! exhaustiva de la superficie `#[wasm_bindgen]` de `QuantumSpacetimeUniverse`:
+//! Tests de la Fase 25 (`t229`–`t236`) — Suite de regresión de las mejoras P3, endurecimiento P0
+//! y cobertura exhaustiva de la superficie `#[wasm_bindgen]` de `QuantumSpacetimeUniverse`:
 //! - `ActiveEngine` y liberación real de búferes ociosos en motores autónomos (`lib.rs`, `render.rs`).
 //! - Los 7 casos borde medios de la auditoría (`rng`, `sun`, `higgs`, `pairs`, `kaplan`, `skyrme`, `sm`)
 //!   y motores numéricos consolidados (`par_map_indexed`, `kaplan_sen_edge_modes`).
@@ -453,4 +453,367 @@ fn t235_wasm_coverage_analog_unruh_floquet_open_quantum() {
     assert_eq!(w.len(), 11);
     assert_eq!(uo.wigner_grid_size(), 16);
     assert!(!uo.wigner_grid_ptr().is_null());
+}
+
+#[test]
+fn t236_p0_cross_engine_ffi_safety_parser_dos_and_chiral_cap() {
+    use crate::floquet::chiral_counts;
+    use crate::via_b_causal_pt::parse_pt_checkpoint_json;
+
+    // 1. Matriz FFI cross-engine: los 9 motores autónomos (buffer_read vacío) no deben hacer panic
+    //    al invocar mutadores de materia/barreras (`add_wall`, `mask_near_dirac_wall`, `add_field_from`).
+    let check_autonomous = |u: &mut QuantumSpacetimeUniverse, other: &QuantumSpacetimeUniverse, label: &str| {
+        assert!(!u.has_matter_read(), "{label} debería liberar buffer_read");
+        assert!(!other.has_matter_read(), "{label} (par) debería liberar buffer_read");
+        u.add_wall(1, 1, 0, 2, 2, 1);
+        u.mask_near_dirac_wall(2);
+        u.inject_wall_packet(4, 4.0, 2.0, 0.1);
+        u.imprint_vortex(4.0, 4.0, 1);
+        u.add_field_from(other, 0, 0, 0, 0.0);
+    };
+
+    // 1a. Motores autónomos 2D: Higgs, Light (4), Kaplan (5), Skyrme (8), Floquet (9), AnalogStrip (10/0), AnalogBatch (10/1)
+    let mut uh1 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let mut uh2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    uh1.set_em(2, 0.2, 0.25);
+    uh1.set_higgs(1, 1.0, 0.04);
+    uh2.set_em(2, 0.2, 0.25);
+    uh2.set_higgs(1, 1.0, 0.04);
+    check_autonomous(&mut uh1, &uh2, "Higgs");
+
+    for sc in [4u32, 5, 8, 9, 10] {
+        let mut u1 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+        let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+        u1.set_scenario(sc);
+        u2.set_scenario(sc);
+        check_autonomous(&mut u1, &u2, &format!("scenario {sc}"));
+        if sc == 10 {
+            u1.set_analog_setup(1);
+            u2.set_analog_setup(1);
+            check_autonomous(&mut u1, &u2, "AnalogBatch");
+        }
+    }
+
+    // 1b. Motores autónomos 3D: StandardModel (6) y WilsonDirac3d (7)
+    for sc in [6u32, 7] {
+        let mut u1 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, 0.0, 1.0);
+        let mut u2 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, 0.0, 1.0);
+        u1.set_scenario(sc);
+        u2.set_scenario(sc);
+        check_autonomous(&mut u1, &u2, &format!("3D scenario {sc}"));
+    }
+
+    // 2. Parser JSON estricto de checkpoints PT: escapes truncados, strings sin cerrar y UTF-8 tras `\`
+    let valid = r#"{
+      "note": "ok\"val\\esc",
+      "n_elem": 2,
+      "matter_mode": 0,
+      "rng_seed": 42,
+      "betas": [0.0, 0.15],
+      "perms": [[0, 1], [1, 0]],
+      "spins": [[1, -1], [-1, 1]]
+    }"#;
+    assert!(parse_pt_checkpoint_json(valid, 2, 0, 2).is_some());
+    for malformed in [
+        r#"{"a":"\}"#,
+        r#"{"n_elem":2,"a":"\}"#,
+        "{\"\\á\":1,\"n_elem\":2}",
+        "{\"n_elem\":2,\"a\":\"\\á\"}",
+        r#"{"n_elem":2,"unterminated":"abc}"#,
+        r#"{"\"}"#,
+    ] {
+        assert!(
+            parse_pt_checkpoint_json(malformed, 2, 0, 2).is_none(),
+            "El parser JSON debía rechazar limpiamente sin panic: {malformed:?}"
+        );
+    }
+
+    // 3. `analog.rs`: búsqueda binaria exacta en `horizon_formation` y cota de `ramp` en `hawking_begin`
+    let mut ua = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    // Configuración transónica (c_sub > v_g > c_super) para que el horizonte se forme a mitad de la rampa
+    ua.acoustic_strip_init(128, 2, -0.01, -0.01 / 16.0, 60.0, 1.35);
+    let st = ua.an.strip.as_ref().expect("strip inicializada");
+    let linear_ref = |ramp: u32| -> f64 {
+        if ramp == 0 {
+            return 0.0;
+        }
+        let v = st.vg.abs();
+        for n in 0..=ramp {
+            let x = (n as f64 / ramp as f64).clamp(0.0, 1.0);
+            let sr = x * x * (3.0 - 2.0 * x);
+            let cmin = st.g.iter().map(|g| st.sound(st.g_sub + (g - st.g_sub) * sr)).fold(f64::INFINITY, f64::min);
+            if cmin <= v {
+                return n as f64;
+            }
+        }
+        f64::NAN
+    };
+    for ramp in [0u32, 1, 7, 100, 1000] {
+        let got = st.horizon_formation(ramp);
+        let want = linear_ref(ramp);
+        assert!(
+            (got.is_nan() && want.is_nan()) || (got - want).abs() == 0.0,
+            "horizon_formation({ramp}): got={got} vs want={want}"
+        );
+        if ramp >= 100 {
+            assert!(got > 0.0 && got < ramp as f64, "Se esperaba formación interior del horizonte en ramp={ramp}, got={got}");
+        }
+    }
+    // Incluso con `u32::MAX` debe terminar en O(W + log ramp) y acotarse en `hawking_begin`
+    let th_huge = st.horizon_formation(u32::MAX);
+    assert!(th_huge.is_finite() && th_huge > 0.0 && th_huge < u32::MAX as f64);
+    assert!(ua.hawking_begin(0, u32::MAX, 4, 32));
+    let info = ua.hawking_vacuum_info();
+    assert_eq!(info[2], 50_000.0, "hawking_begin debe acotar ramp a 50_000, recibido {}", info[2]);
+    assert!((ua.hawking_advance(100) - 1.0).abs() < 1e-12);
+    let lobe = ua.hawking_lobe(0.5, 0.1, 0.5, 0.1);
+    assert!(lobe.len() >= 4);
+    ua.hawking_cancel();
+
+    // Tira sin horizonte (subsónica en todo el dominio): `horizon_formation(u32::MAX)` devuelve NaN sin colgarse
+    ua.acoustic_strip_init(64, 1, -0.05, -0.05, 0.0, 1.35);
+    assert!(ua.an.strip.as_ref().unwrap().horizon_formation(u32::MAX).is_nan());
+
+    // 4. `floquet.rs`: `chiral_counts` rechaza mallas sobredimensionadas antes de asignar O(n²)
+    assert!(chiral_counts(0, 512, 1, 0.0, 0.05).iter().all(|v| v.is_nan()));
+    assert!(chiral_counts(1, 6, 1, 0.0, 0.05).iter().all(|v| v.is_nan()));
+    let ok = chiral_counts(0, 6, 1, 0.0, 0.05);
+    assert!(ok.iter().all(|v| v.is_finite()) && ok[2].abs() < 1e-12);
+}
+
+#[test]
+fn t237_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
+    use crate::mps::mps_interacting_lightcone;
+
+    // 1. `seed_thomas_fermi`: evita R½ negativo si la densidad media satura ρ₀ y respeta `ncol > 1`
+    let mut utf = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.05, 1.0);
+    utf.set_gravity(1, 1e-6);
+    let tf_small = utf.seed_thomas_fermi(0.05);
+    assert_eq!(tf_small.len(), 3);
+    assert!(
+        tf_small[2].is_nan(),
+        "seed_thomas_fermi en caja menor que la estrella debe devolver R½ = NaN (no negativo): {:?}",
+        tf_small
+    );
+    let mut utf_col = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.5, 1.0);
+    utf_col.set_gauge_group(2);
+    utf_col.set_gravity(1, 0.05);
+    let tf_col = utf_col.seed_thomas_fermi(0.5);
+    assert!(tf_col[0].is_finite() && tf_col[2].is_finite() && tf_col[2] > 0.0, "TF SU(2): {:?}", tf_col);
+    let center = (8 * 16 + 8) * 16 + 8;
+    let stride = utf_col.stride();
+    let ncol = utf_col.ncol;
+    assert_eq!(ncol, 2);
+    for k in 0..utf_col.nc {
+        assert!(
+            utf_col.buffer_read[center * stride + 2 * (k * ncol)] > 0.0,
+            "canal {k} color 0 debe estar poblado"
+        );
+        assert_eq!(
+            utf_col.buffer_read[center * stride + 2 * (k * ncol + 1)],
+            0.0,
+            "canal {k} color 1 no debe contaminarse"
+        );
+    }
+
+    // 2. `mps_interacting_lightcone`: L % 4 == 2 en fase gapped (|2Δ/w| > 1) no aniquila y devuelve v_bethe = NaN
+    let gapped = mps_interacting_lightcone(10, 0.5, 1.5, 8, 0.1, 6);
+    assert_eq!(gapped.len(), 5);
+    assert!(gapped[1].is_nan(), "v_bethe debe ser NaN en fase gapped |2Δ/w| > 1, got {}", gapped[1]);
+    assert!(gapped[4].is_finite() && gapped[4] > 0.0, "r_final debe ser positivo y finito (no aniquilado): {}", gapped[4]);
+    let gapless = mps_interacting_lightcone(10, 0.5, 0.0, 8, 0.1, 6);
+    assert!((gapless[1] - 1.0).abs() < 1e-12, "v_bethe en Δ=0 debe ser 2w=1.0, got {}", gapless[1]);
+
+    // 3. `clear_em()` limpia SU(2) y SU(3) en el Modelo Estándar (donde `ncol == 1`) y SU(2) en Higgs doblete
+    let mut usm = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    usm.set_scenario_sm(1, true, true, 0.4, 0.2, 0.5);
+    assert_eq!(usm.ncol, 1);
+    usm.ym.e.fill(0.25);
+    usm.sm.ym3.e.fill(-0.35);
+    usm.em.e.fill(0.15);
+    usm.clear_em();
+    assert!(usm.ym.e.iter().all(|&v| v == 0.0), "clear_em debe poner a cero SU(2) en SM");
+    assert!(usm.sm.ym3.e.iter().all(|&v| v == 0.0), "clear_em debe poner a cero SU(3) en SM");
+    assert!(usm.em.e.iter().all(|&v| v == 0.0), "clear_em debe poner a cero U(1)_Y en SM");
+    assert!(usm.sm_gauss_residuals().iter().all(|&r| r < 1e-12), "residuos de Gauss en SM tras clear_em");
+
+    let mut uh = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    uh.set_em(2, 0.0, 0.25);
+    uh.set_electroweak_couplings(0.35, 0.22);
+    uh.set_higgs(2, 1.0, 0.01);
+    assert!((uh.higgs_g() - 0.35).abs() < 1e-6);
+    assert!((uh.higgs_gp() - 0.22).abs() < 1e-6);
+    uh.ym.e.fill(0.4);
+    uh.clear_em();
+    assert!(uh.ym.e.iter().all(|&v| v == 0.0), "clear_em debe poner a cero SU(2) en Higgs doblete");
+    assert!(uh.higgs_gauss_residuals().iter().all(|&r| r < 1e-12));
+
+    // 4. Helpers sin estado de Weyl para Web Worker
+    let uw = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let nodes = uw.weyl_nodes_for(2, 20, 56);
+    assert!(!nodes.is_empty() && nodes.len().is_multiple_of(5));
+    let w3 = uw.weyl_winding_for(2, 8, true);
+    assert!(w3.is_finite() && (w3 - 1.0).abs() < 0.05, "W3 media zona bombeos ≈ 1, got {w3}");
+    let sp = uw.weyl_branch_autocorr_2d(8, 8, 0, 2, 0.1, 32, 56);
+    assert!(!sp.is_empty() && sp.len().is_multiple_of(2) && sp.iter().all(|v| v.is_finite()));
+    let br = uw.weyl_adiabatic_branch_2d(4, 4, 0, 1, 0.05, 0.15, 0.1, 0.05);
+    assert!(!br.is_empty() && br.len().is_multiple_of(3) && br.iter().all(|v| v.is_finite()));
+    let pump = uw.weyl_pump_run_2d(4, 4, 0, 1, 0.05, 0.02, 4, 2);
+    assert!(!pump.is_empty() && pump.len().is_multiple_of(3) && pump.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn t238_p2_fft_cache_sm_twd_invariants_and_json_fuzz() {
+    use crate::dmrg::run_two_species_lorentz_rg;
+    use crate::research_io::write_research_file;
+    use crate::rng::SplitMix64;
+    use crate::via_b_causal_pt::parse_pt_checkpoint_json;
+
+    // 1. Sin doble asignación 3D: set_scenario_sm / set_scenario_twd desde escenario 0 aplican directo
+    let mut usm = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    assert_eq!(usm.scenario(), 0);
+    usm.set_scenario_sm(1, false, false, 0.55, 0.25, 0.7);
+    assert_eq!(usm.scenario(), 6);
+    assert!(usm.sm.active && !usm.sm.quarks && usm.sm.ym3.u.is_empty());
+    let sm_res = usm.sm_gauss_residuals();
+    assert!(sm_res[0].is_nan() && sm_res[1] < 1e-12 && sm_res[2] < 1e-12, "residuos SM sin quarks: {:?}", sm_res);
+
+    let mut utwd = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    utwd.set_scenario_twd(0.2, 1.0, 0.25, 0.5, true);
+    assert_eq!(utwd.scenario(), 7);
+    assert!(utwd.scenario_state.twd().is_some_and(|t| t.active && t.dynamic));
+
+    // 2. Sincronización de `scenario` en skyrme_init / floquet_anomalous_init y corte 3D en render_skyrme
+    let mut usky = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.0, 1.0);
+    usky.skyrme_init(1, 0.35, 1.4);
+    assert_eq!(usky.scenario(), 8, "skyrme_init debe mantener scenario == 8");
+    usky.set_view(1, 0);
+    usky.render_rgba();
+    let img_edge = usky.image.clone();
+    usky.set_view(1, 8);
+    usky.render_rgba();
+    assert_ne!(img_edge, usky.image, "render_skyrme en modo corte debe responder a self.slice");
+
+    let mut uflq = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    uflq.floquet_anomalous_init(0, 10, 0.0);
+    assert_eq!(uflq.scenario(), 9, "floquet_anomalous_init debe mantener scenario == 9");
+
+    // 3. `reset_lab_buffers()` libera capacidad de twd_out y sky_quant
+    utwd.twd_out = vec![1.0; 1024];
+    utwd.sky_quant = vec![2.0; 1024];
+    utwd.reset_lab_buffers();
+    assert_eq!(utwd.twd_out.capacity(), 0);
+    assert_eq!(utwd.sky_quant.capacity(), 0);
+
+    // 4. `dmrg`: corte inter-peldaño limpio con `n_rungs` impar (nr = 7)
+    let drg = run_two_species_lorentz_rg(7, 1.0, 0.6, 0.5, 12);
+    assert!(drg.len() >= 8 && drg.iter().all(|v| v.is_finite()), "DMRG con nr impar debe ser finito: {:?}", drg);
+
+    // 5. `analog`: bisección dinámica en `gaussian_same_purity_comparison` no satura en γ_diff = 50
+    let ua = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let cmp = ua.gaussian_same_purity_comparison(0.6, 0.1, 10.0, 500.0, 2.0);
+    assert_eq!(cmp.len(), 9);
+    assert!(cmp.iter().all(|v| v.is_finite()), "gaussian_same_purity_comparison debe ser finito: {:?}", cmp);
+    assert!(
+        (cmp[0] - cmp[4]).abs() < 1e-4,
+        "pureza A ({}) y B ({}) deben igualarse incluso con γ_diff > 50 (got γ_diff={})",
+        cmp[0],
+        cmp[4],
+        cmp[8]
+    );
+    assert!(cmp[8] > 50.0, "esperado γ_diff > 50 para baño térmico fuerte, recibido {}", cmp[8]);
+
+    // 6. `research_io`: rechazo de caracteres de control y barra invertida en rutas
+    for bad in ["sub\\file.json", "bad\nname.json", "bad\rname.json", "bad\tname.json", "a\x07b.json"] {
+        assert!(write_research_file(bad, "{}").is_err(), "debía rechazar ruta insegura {bad:?}");
+    }
+
+    // 7. Fuzzing determinista de `parse_pt_checkpoint_json` (200 entradas mutadas/UTF-8/truncadas, cero panics)
+    let mut rng = SplitMix64::new(0xF022_B175);
+    let alphabet = [
+        "{", "}", "[", "]", "\"", "\\", ":", ",", " ", "\n", "\t", "0", "1", "9", "-", ".", "e",
+        "n_elem", "perm", "á", "π", "🚀", "\\\"", "\\\\", "\\u00",
+    ];
+    for _ in 0..200 {
+        let len = (rng.next_u64() as usize) % 48;
+        let mut s = String::new();
+        for _ in 0..len {
+            let tok = alphabet[(rng.next_u64() as usize) % alphabet.len()];
+            s.push_str(tok);
+        }
+        let _ = parse_pt_checkpoint_json(&s, 4, 0, 2);
+    }
+}
+
+#[test]
+fn t239_p3_scenario_state_algebra_and_cholesky_invariants() {
+    use crate::linalg::{cholesky_half_log_det_lower, m2x2_dag, m2x2_mul, M2x2};
+    use crate::spinor::cx;
+    use crate::sun::{quat_mul, quat_mul_hamilton};
+    use crate::ScenarioState;
+
+    // 1. Exclusividad compile-time de `ScenarioState` (solo un escenario autónomo activo a la vez)
+    let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    assert!(matches!(u2.scenario_state, ScenarioState::Base));
+
+    u2.set_scenario(4);
+    assert!(matches!(u2.scenario_state, ScenarioState::Light(_)));
+    assert!(u2.scenario_state.kaplan().is_none() && u2.scenario_state.floquet().is_none());
+
+    u2.set_scenario(5);
+    assert!(matches!(u2.scenario_state, ScenarioState::Kaplan(_)));
+    assert!(u2.scenario_state.light().is_none());
+
+    u2.floquet_anomalous_init(0, 10, 0.0);
+    assert!(matches!(u2.scenario_state, ScenarioState::Floquet(_)));
+    assert!(u2.scenario_state.kaplan().is_none());
+
+    u2.set_scenario(0);
+    assert!(matches!(u2.scenario_state, ScenarioState::Base));
+
+    let mut u3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u3.set_scenario_twd(0.1, 1.0, 0.3, 0.2, true);
+    assert!(matches!(u3.scenario_state, ScenarioState::WilsonDirac3d(_)));
+
+    u3.skyrme_init(1, 0.5, 2.0);
+    assert!(matches!(u3.scenario_state, ScenarioState::Skyrme(_)));
+    assert!(u3.scenario_state.twd().is_none());
+
+    u3.set_scenario(0);
+    assert!(matches!(u3.scenario_state, ScenarioState::Base));
+
+    // Los métodos por lotes independientes del escenario (twd_homogeneous_run, skyrme_radial_quantization)
+    // siguen funcionando desde `ScenarioState::Base` escribiendo en `twd_out` y `sky_quant`.
+    let p_sky = u3.skyrme_radial_quantization();
+    assert!(!p_sky.is_null() && u3.sky_quant.len() == 7 && u3.sky_quant.iter().all(|v| v.is_finite()));
+    let p_twd = u3.twd_homogeneous_run(0.3, 0.3, 0.01, 1, 1.0, 0.2);
+    assert!(!p_twd.is_null() && !u3.twd_out.is_empty() && u3.twd_out[0].is_finite());
+    assert!(matches!(u3.scenario_state, ScenarioState::Base));
+    assert_eq!(u3.open_quantum_out_len(), 0);
+
+    // 2. Separación explícita de convenciones de cuaterniones: Pauli (SU(2), −a×b) vs Hamilton (+a×b)
+    let qi = [0.0, 1.0, 0.0, 0.0];
+    let qj = [0.0, 0.0, 1.0, 0.0];
+    let p_ij = quat_mul(&qi, &qj);
+    let h_ij = quat_mul_hamilton(&qi, &qj);
+    assert!((p_ij[3] + 1.0).abs() < 1e-15, "Pauli (iσ₁)(iσ₂) = -iσ₃ ⇒ k=-1, got {:?}", p_ij);
+    assert!((h_ij[3] - 1.0).abs() < 1e-15, "Hamilton i·j = +k ⇒ k=+1, got {:?}", h_ij);
+
+    // 3. Álgebra 2×2 unificada: U·U† = I para una matriz unitaria SU(2)
+    let th = 0.73f64;
+    let u2x2: M2x2 = [
+        [cx(th.cos(), 0.0), cx(0.0, -th.sin())],
+        [cx(0.0, -th.sin()), cx(th.cos(), 0.0)],
+    ];
+    let prod = m2x2_mul(&u2x2, &m2x2_dag(&u2x2));
+    assert!((prod[0][0] - cx(1.0, 0.0)).norm() < 1e-15);
+    assert!((prod[1][1] - cx(1.0, 0.0)).norm() < 1e-15);
+    assert!(prod[0][1].norm() < 1e-15 && prod[1][0].norm() < 1e-15);
+
+    // 4. `cholesky_half_log_det_lower` rechaza matrices no definidas positivas con NaN
+    let mut non_pd = vec![1.0, 2.0, 2.0, 1.0]; // autovalores 3 y -1
+    assert!(cholesky_half_log_det_lower(&mut non_pd, 2).is_nan());
+    let mut pd = vec![4.0, 0.0, 0.0, 9.0]; // det = 36 => 0.5 ln(36) = ln(6)
+    let half_ld = cholesky_half_log_det_lower(&mut pd, 2);
+    assert!((half_ld - 6.0f64.ln()).abs() < 1e-14);
 }

@@ -96,17 +96,7 @@ impl Light {
     }
 }
 
-type M2 = [[C; 2]; 2];
-
-fn m2_mul(a: &M2, b: &M2) -> M2 {
-    let mut r = [[cx(0.0, 0.0); 2]; 2];
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
-        }
-    }
-    r
-}
+use crate::linalg::{m2x2_mul as m2_mul, M2x2 as M2};
 
 /// Operador de una ronda en Fourier con θ_x y θ_y uniformes.
 pub fn light_round_matrix(thx: f64, thy: f64, k: [f64; 2]) -> M2 {
@@ -149,124 +139,137 @@ pub fn light_upper(thx: f64, thy: f64, k: [f64; 2]) -> (f64, [C; 2]) {
 impl QuantumSpacetimeUniverse {
     pub(crate) fn light_alloc(&mut self) {
         let n = self.w * self.h;
-        let th0 = self.light.theta0;
+        let Some(l) = self.scenario_state.light_mut() else {
+            return;
+        };
+        let th0 = l.theta0;
         let (sn, cs) = th0.sin_cos();
         let (sh, ch) = (0.5 * th0).sin_cos();
         for half in 0..2 {
-            self.light.th[half] = vec![th0; n];
-            self.light.cs[half] = vec![cs; n];
-            self.light.sn[half] = vec![sn; n];
-            self.light.ch[half] = vec![ch; n];
-            self.light.sh[half] = vec![sh; n];
+            l.th[half] = vec![th0; n];
+            l.cs[half] = vec![cs; n];
+            l.sn[half] = vec![sn; n];
+            l.ch[half] = vec![ch; n];
+            l.sh[half] = vec![sh; n];
         }
-        self.light.psi = vec![cx(0.0, 0.0); 2 * n];
-        self.light.tmp = vec![cx(0.0, 0.0); 2 * n];
+        l.psi = vec![cx(0.0, 0.0); 2 * n];
+        l.tmp = vec![cx(0.0, 0.0); 2 * n];
     }
 
     /// Una ronda W = [R_y·U_y²·R_y†]·[R_x·U_x²·R_x†] (4 pasos de caminata).
     pub(crate) fn light_step(&mut self) {
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        if self.light.metric_kind != 0 {
-            let (tx, ty) = self.light.metric_thetas(self.light.rounds as f64 + 0.5);
-            for (half, th) in [(0usize, tx), (1usize, ty)] {
-                let (sn, cs) = th.sin_cos();
-                let (sh, ch) = (0.5 * th).sin_cos();
-                self.light.th[half].fill(th);
-                self.light.cs[half].fill(cs);
-                self.light.sn[half].fill(sn);
-                self.light.ch[half].fill(ch);
-                self.light.sh[half].fill(sh);
-            }
-        }
-        let mut psi = std::mem::take(&mut self.light.psi);
-        let mut tmp = std::mem::take(&mut self.light.tmp);
-        let l = &self.light;
-        // --- mitad x: R_x†, (moneda, desplazamiento)², R_x
-        let rot_x = |p: &mut [C], i: usize, dagger: bool| {
-            let (c, s) = (l.ch[0][i], if dagger { l.sh[0][i] } else { -l.sh[0][i] });
-            // cos(θ/2) ∓ i·sin(θ/2)·σ_x
-            let (a, b) = (p[i], p[n + i]);
-            p[i] = a * c + b * cx(0.0, s);
-            p[n + i] = b * c + a * cx(0.0, s);
-        };
-        for i in 0..n {
-            rot_x(&mut psi, i, true);
-        }
-        for _ in 0..2 {
-            for i in 0..n {
-                let (c, s) = (l.cs[0][i], l.sn[0][i]);
-                let (a, b) = (psi[i], psi[n + i]);
-                psi[i] = a * c + b * cx(0.0, -s);
-                psi[n + i] = b * c + a * cx(0.0, -s);
-            }
-            for y in 0..h {
-                for x in 0..w {
-                    let i = y * w + x;
-                    let xm = y * w + if x == 0 { w - 1 } else { x - 1 };
-                    let xp = y * w + if x + 1 == w { 0 } else { x + 1 };
-                    tmp[i] = psi[xm];
-                    tmp[n + i] = psi[n + xp];
+        let tracking = {
+            let Some(l) = self.scenario_state.light_mut() else {
+                return;
+            };
+            if l.metric_kind != 0 {
+                let (tx, ty) = l.metric_thetas(l.rounds as f64 + 0.5);
+                for (half, th) in [(0usize, tx), (1usize, ty)] {
+                    let (sn, cs) = th.sin_cos();
+                    let (sh, ch) = (0.5 * th).sin_cos();
+                    l.th[half].fill(th);
+                    l.cs[half].fill(cs);
+                    l.sn[half].fill(sn);
+                    l.ch[half].fill(ch);
+                    l.sh[half].fill(sh);
                 }
             }
-            std::mem::swap(&mut psi, &mut tmp);
-        }
-        for i in 0..n {
-            rot_x(&mut psi, i, false);
-        }
-        // --- mitad y: R_y†, (moneda e^{−iθσ_z}, desplazamiento en la base σ_x)², R_y
-        let rot_y = |p: &mut [C], i: usize, dagger: bool| {
-            let (c, s) = (l.ch[1][i], if dagger { l.sh[1][i] } else { -l.sh[1][i] });
-            p[i] *= cx(c, s);
-            p[n + i] *= cx(c, -s);
-        };
-        for i in 0..n {
-            rot_y(&mut psi, i, true);
-        }
-        let s = FRAC_1_SQRT_2;
-        for _ in 0..2 {
+            let mut psi = std::mem::take(&mut l.psi);
+            let mut tmp = std::mem::take(&mut l.tmp);
+            // --- mitad x: R_x†, (moneda, desplazamiento)², R_x
+            let rot_x = |p: &mut [C], i: usize, dagger: bool| {
+                let (c, s) = (l.ch[0][i], if dagger { l.sh[0][i] } else { -l.sh[0][i] });
+                // cos(θ/2) ∓ i·sin(θ/2)·σ_x
+                let (a, b) = (p[i], p[n + i]);
+                p[i] = a * c + b * cx(0.0, s);
+                p[n + i] = b * c + a * cx(0.0, s);
+            };
             for i in 0..n {
-                let (c, sn) = (l.cs[1][i], l.sn[1][i]);
-                let (a, b) = (psi[i] * cx(c, -sn), psi[n + i] * cx(c, sn));
-                // a la base σ_x: (+, −) = H·(a, b)
-                psi[i] = (a + b) * s;
-                psi[n + i] = (a - b) * s;
+                rot_x(&mut psi, i, true);
             }
-            for y in 0..h {
-                let ym = if y == 0 { h - 1 } else { y - 1 };
-                let yp = if y + 1 == h { 0 } else { y + 1 };
-                for x in 0..w {
-                    let i = y * w + x;
-                    let (p, m) = (psi[ym * w + x], psi[n + yp * w + x]);
-                    tmp[i] = (p + m) * s;
-                    tmp[n + i] = (p - m) * s;
+            for _ in 0..2 {
+                for i in 0..n {
+                    let (c, s) = (l.cs[0][i], l.sn[0][i]);
+                    let (a, b) = (psi[i], psi[n + i]);
+                    psi[i] = a * c + b * cx(0.0, -s);
+                    psi[n + i] = b * c + a * cx(0.0, -s);
                 }
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let xm = y * w + if x == 0 { w - 1 } else { x - 1 };
+                        let xp = y * w + if x + 1 == w { 0 } else { x + 1 };
+                        tmp[i] = psi[xm];
+                        tmp[n + i] = psi[n + xp];
+                    }
+                }
+                std::mem::swap(&mut psi, &mut tmp);
             }
-            std::mem::swap(&mut psi, &mut tmp);
-        }
-        for i in 0..n {
-            rot_y(&mut psi, i, false);
-        }
-        self.light.psi = psi;
-        self.light.tmp = tmp;
-        self.light.rounds += 1;
+            for i in 0..n {
+                rot_x(&mut psi, i, false);
+            }
+            // --- mitad y: R_y†, (moneda e^{−iθσ_z}, desplazamiento en la base σ_x)², R_y
+            let rot_y = |p: &mut [C], i: usize, dagger: bool| {
+                let (c, s) = (l.ch[1][i], if dagger { l.sh[1][i] } else { -l.sh[1][i] });
+                p[i] *= cx(c, s);
+                p[n + i] *= cx(c, -s);
+            };
+            for i in 0..n {
+                rot_y(&mut psi, i, true);
+            }
+            let s = FRAC_1_SQRT_2;
+            for _ in 0..2 {
+                for i in 0..n {
+                    let (c, sn) = (l.cs[1][i], l.sn[1][i]);
+                    let (a, b) = (psi[i] * cx(c, -sn), psi[n + i] * cx(c, sn));
+                    // a la base σ_x: (+, −) = H·(a, b)
+                    psi[i] = (a + b) * s;
+                    psi[n + i] = (a - b) * s;
+                }
+                for y in 0..h {
+                    let ym = if y == 0 { h - 1 } else { y - 1 };
+                    let yp = if y + 1 == h { 0 } else { y + 1 };
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let (p, m) = (psi[ym * w + x], psi[n + yp * w + x]);
+                        tmp[i] = (p + m) * s;
+                        tmp[n + i] = (p - m) * s;
+                    }
+                }
+                std::mem::swap(&mut psi, &mut tmp);
+            }
+            for i in 0..n {
+                rot_y(&mut psi, i, false);
+            }
+            l.psi = psi;
+            l.tmp = tmp;
+            l.rounds += 1;
+            l.tracking
+        };
         self.t = self.t.wrapping_add(4);
-        if self.light.tracking {
+        if tracking {
             let c = self.light_circular_centroid();
-            for (a, &len) in [w as f64, h as f64].iter().enumerate() {
-                self.light.unwrapped[a] += min_image(c[a] - self.light.last[a], len);
+            if let Some(l) = self.scenario_state.light_mut() {
+                for (a, &len) in [w as f64, h as f64].iter().enumerate() {
+                    l.unwrapped[a] += min_image(c[a] - l.last[a], len);
+                }
+                l.last = c;
             }
-            self.light.last = c;
         }
     }
 
     /// Centroide circular de |ψ|².
     pub(crate) fn light_circular_centroid(&self) -> [f64; 2] {
+        let Some(l) = self.scenario_state.light() else {
+            return [0.0, 0.0];
+        };
         let (w, h) = (self.w, self.h);
         let n = w * h;
         let (mut cxs, mut sxs, mut cys, mut sys) = (0.0, 0.0, 0.0, 0.0);
         for i in 0..n {
-            let e = self.light.psi[i].norm_sqr() + self.light.psi[n + i].norm_sqr();
+            let e = l.psi[i].norm_sqr() + l.psi[n + i].norm_sqr();
             if e == 0.0 {
                 continue;
             }
@@ -281,9 +284,11 @@ impl QuantumSpacetimeUniverse {
     }
 
     fn light_inject(&mut self, x0: f64, y0: f64, sx: f64, sy: f64, k0: [f64; 2]) {
+        let Some(th0) = self.scenario_state.light().map(|l| l.theta0) else {
+            return;
+        };
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        let th0 = self.light.theta0;
         let (_, u0) = light_upper(th0, th0, k0);
         let mut a: Vec<C> = vec![cx(0.0, 0.0); n];
         let mut b: Vec<C> = vec![cx(0.0, 0.0); n];
@@ -316,29 +321,36 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let s = 1.0 / nrm.sqrt();
-        for i in 0..n {
-            self.light.psi[i] += a[i] * s;
-            self.light.psi[n + i] += b[i] * s;
+        if let Some(l) = self.scenario_state.light_mut() {
+            for i in 0..n {
+                l.psi[i] += a[i] * s;
+                l.psi[n + i] += b[i] * s;
+            }
         }
         let c = self.light_circular_centroid();
-        self.light.last = c;
-        self.light.unwrapped = c;
-        self.light.tracking = true;
+        if let Some(l) = self.scenario_state.light_mut() {
+            l.last = c;
+            l.unwrapped = c;
+            l.tracking = true;
+        }
     }
 
     /// Amplitud de la componente de Fourier k de ψ proyectada sobre el autovector superior de la
     /// ronda con los θ actuales: (re, im).
     pub(crate) fn light_mode_amplitude(&self, k: [f64; 2]) -> C {
+        let Some(l) = self.scenario_state.light() else {
+            return cx(0.0, 0.0);
+        };
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        let (tx, ty) = self.light.metric_thetas(self.light.rounds as f64);
-        let (tx, ty) = if self.light.metric_kind == 0 { (self.light.theta0, self.light.theta0) } else { (tx, ty) };
+        let (tx, ty) = l.metric_thetas(l.rounds as f64);
+        let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { (tx, ty) };
         let (_, v) = light_upper(tx, ty, k);
         let (mut a, mut b) = (cx(0.0, 0.0), cx(0.0, 0.0));
         for i in 0..n {
             let ph = C::from_polar(1.0, -(k[0] * (i % w) as f64 + k[1] * (i / w) as f64));
-            a += self.light.psi[i] * ph;
-            b += self.light.psi[n + i] * ph;
+            a += l.psi[i] * ph;
+            b += l.psi[n + i] * ph;
         }
         v[0].conj() * a + v[1].conj() * b
     }
@@ -353,33 +365,39 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let (w, h) = (self.w, self.h);
+        let Some(l) = self.scenario_state.light_mut() else {
+            return;
+        };
         let gm = gm.max(0.0) as f64;
-        self.light.gm = gm;
-        self.light.src = [x as f64, y as f64];
-        self.light.soft = (softening as f64).max(0.1);
-        self.light.metric_kind = 0;
-        let c0 = self.light.theta0.cos();
+        l.gm = gm;
+        l.src = [x as f64, y as f64];
+        l.soft = (softening as f64).max(0.1);
+        l.metric_kind = 0;
+        let c0 = l.theta0.cos();
         for i in 0..w * h {
             let th = if gm == 0.0 {
-                self.light.theta0
+                l.theta0
             } else {
                 let dx = min_image((i % w) as f64 - x as f64, w as f64);
                 let dy = min_image((i / w) as f64 - y as f64, h as f64);
-                let nn = (1.0 + 2.0 * gm / (dx * dx + dy * dy + self.light.soft * self.light.soft).sqrt()).max(1e-6);
+                let nn = (1.0 + 2.0 * gm / (dx * dx + dy * dy + l.soft * l.soft).sqrt()).max(1e-6);
                 (c0 / nn).clamp(-1.0, 1.0).acos()
             };
-            self.light.set_theta(0, i, th);
-            self.light.set_theta(1, i, th);
+            l.set_theta(0, i, th);
+            l.set_theta(1, i, th);
         }
     }
 
     /// n(r) en una celda (escenario luz).
     pub fn light_index_at(&self, x: i32, y: i32) -> f64 {
+        let Some(l) = self.scenario_state.light() else {
+            return 1.0;
+        };
         if self.scenario != 4 {
             return 1.0;
         }
         let i = self.wrap_cell(x, y, 0);
-        self.light.theta0.cos() / self.light.cs[0][i].max(1e-12)
+        l.theta0.cos() / l.cs[0][i].max(1e-12)
     }
 
     /// §2.19: paquete con portadora (π/2 + q, π/2), proyectado sobre la banda superior de W(k).
@@ -410,10 +428,12 @@ impl QuantumSpacetimeUniverse {
         if self.scenario != 4 || !(amplitude.is_finite() && period.is_finite()) {
             return;
         }
-        self.light.metric_kind = kind.min(2);
-        self.light.metric_amp = clamp_finite(amplitude as f64, -1e6, 1e6, 0.0);
-        self.light.metric_period = clamp_finite(period as f64, 1e-6, 1e9, 1.0);
-        self.light.rounds = 0;
+        if let Some(l) = self.scenario_state.light_mut() {
+            l.metric_kind = kind.min(2);
+            l.metric_amp = clamp_finite(amplitude as f64, -1e6, 1e6, 0.0);
+            l.metric_period = clamp_finite(period as f64, 1e-6, 1e9, 1.0);
+            l.rounds = 0;
+        }
         if kind == 0 {
             self.set_light_index(0.0, 0.0, 0.0, 4.0);
         }
@@ -421,17 +441,20 @@ impl QuantumSpacetimeUniverse {
 
     /// Centroide sin envolver del paquete (seguido de ronda en ronda desde la inyección).
     pub fn light_centroid(&self, axis: u32) -> f64 {
-        self.light.unwrapped[(axis as usize).min(1)]
+        self.scenario_state.light().map_or(0.0, |l| l.unwrapped[(axis as usize).min(1)])
     }
 
     pub fn light_rounds(&self) -> u32 {
-        self.light.rounds
+        self.scenario_state.light().map_or(0, |l| l.rounds)
     }
 
     /// Fase de la componente de Fourier k proyectada sobre el autovector superior de la ronda con
     /// los θ actuales (la frecuencia del modo central, §3.17, es su ritmo de giro).
     pub fn light_mode_phase(&self, kx: f32, ky: f32) -> f64 {
-        if self.scenario != 4 || self.light.psi.len() != 2 * self.w * self.h || !(kx.is_finite() && ky.is_finite()) {
+        let Some(l) = self.scenario_state.light() else {
+            return 0.0;
+        };
+        if self.scenario != 4 || l.psi.len() != 2 * self.w * self.h || !(kx.is_finite() && ky.is_finite()) {
             return 0.0;
         }
         self.light_mode_amplitude([kx as f64, ky as f64]).arg()
@@ -447,7 +470,8 @@ impl QuantumSpacetimeUniverse {
         if !nn.is_finite() || nn < 1e-12 {
             return 0.0;
         }
-        let th = clamp_finite(theta as f64, -1e6, 1e6, self.light.theta0);
+        let default_th0 = self.scenario_state.light().map_or(0.3, |l| l.theta0);
+        let th = clamp_finite(theta as f64, -1e6, 1e6, default_th0);
         let q = 0.02;
         let k = [0.5 * PI + q * dx as f64 / nn, 0.5 * PI + q * dy as f64 / nn];
         light_upper(th, th, k).0 / (4.0 * q)
@@ -458,7 +482,8 @@ impl QuantumSpacetimeUniverse {
         if !(kx.is_finite() && ky.is_finite() && t.is_finite()) {
             return 0.0;
         }
-        let (tx, ty) = self.light.metric_thetas(clamp_finite(t as f64, -1e12, 1e12, 0.0));
+        let tf = clamp_finite(t as f64, -1e12, 1e12, 0.0);
+        let (tx, ty) = self.scenario_state.light().map_or((0.3, 0.3), |l| l.metric_thetas(tf));
         light_upper(tx, ty, [kx as f64, ky as f64]).0
     }
 
@@ -467,21 +492,25 @@ impl QuantumSpacetimeUniverse {
         if ![thx, thy, kx, ky].iter().all(|v| v.is_finite()) {
             return 0.0;
         }
-        let thx_f = clamp_finite(thx as f64, -1e6, 1e6, self.light.theta0);
-        let thy_f = clamp_finite(thy as f64, -1e6, 1e6, self.light.theta0);
+        let default_th0 = self.scenario_state.light().map_or(0.3, |l| l.theta0);
+        let thx_f = clamp_finite(thx as f64, -1e6, 1e6, default_th0);
+        let thy_f = clamp_finite(thy as f64, -1e6, 1e6, default_th0);
         light_upper(thx_f, thy_f, [kx as f64, ky as f64]).0
     }
 
     /// Fracción de la norma en la banda superior (θ uniformes del instante actual).
     pub fn light_upper_weight(&self) -> f64 {
+        let Some(l) = self.scenario_state.light() else {
+            return 0.0;
+        };
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        if self.scenario != 4 || self.light.psi.len() != 2 * n {
+        if self.scenario != 4 || l.psi.len() != 2 * n {
             return 0.0;
         }
-        let (tx, ty) = if self.light.metric_kind == 0 { (self.light.theta0, self.light.theta0) } else { self.light.metric_thetas(self.light.rounds as f64) };
-        let mut a: Vec<C> = self.light.psi[..n].to_vec();
-        let mut b: Vec<C> = self.light.psi[n..].to_vec();
+        let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { l.metric_thetas(l.rounds as f64) };
+        let mut a: Vec<C> = l.psi[..n].to_vec();
+        let mut b: Vec<C> = l.psi[n..].to_vec();
         let mut fft = FftN::<f64>::new(w, h, 1);
         fft.forward(&mut a);
         fft.forward(&mut b);

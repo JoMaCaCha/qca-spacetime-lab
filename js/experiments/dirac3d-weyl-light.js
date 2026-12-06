@@ -19,6 +19,7 @@ export function registerDirac3dWeylLight(api, helpers) {
     sliderSet,
     scenarioUniverse,
     f32view,
+    runInWorker,
     yieldFrame: nextFrame,
   } = api;
   const { auxScenario } = helpers;
@@ -241,27 +242,31 @@ addExperiment({
 addExperiment({
   id: 56, title: '¿Un neutrino en la red?', desc: 'El escenario Weyl. Sin simulación: los nodos de F(k) con su quiralidad (Newton desde 600 semillas) y W₃ (malla de 32³) con el orden fijo, el alternado y los bombeos de Higashikawa. En 2D con k_z fijo (16×16, 2 cuantos): la rama quiral por autocorrelación junto a k_z = 0 y π/2 (o 0 y π con los bombeos). En 3D (24×24×128, 4 cuantos): un paquete filtrado sobre la rama quiral de k = 0 y otro de su doblador, y gaussianos sin filtrar con espín arriba y abajo. Tarda unos minutos.',
   async run(ctx) {
-    const rows = [], u0 = scenarioUniverse('3d-24', 3);
-    const tab = (v) => { u0.set_weyl_variant(v); const n = u0.weyl_nodes(600, 56), out = { 0: [0, 0], 1: [0, 0] }; for (let i = 0; i < n.length; i += 5) { const s = n[i + 3] > 1 ? 1 : 0; out[s][n[i + 4] > 0 ? 0 : 1]++; } return out; };
-    const t0 = tab(0); ctx.progress(0.03); await nextFrame();
-    const w0 = u0.weyl_winding(32, false); ctx.progress(0.06); await nextFrame();
-    u0.set_weyl_variant(1); const w1 = u0.weyl_winding(32, false); ctx.progress(0.09); await nextFrame();
-    const t2 = tab(2); u0.set_weyl_variant(2); const w2h = u0.weyl_winding(32, true); ctx.progress(0.12); await nextFrame(); const w2 = u0.weyl_winding(32, false);
+    const rows = [];
+    const tab = async (v) => {
+      const n = await runInWorker('weyl_nodes_for', [v, 600, 56]);
+      const out = { 0: [0, 0], 1: [0, 0] };
+      for (let i = 0; i < n.length; i += 5) { const s = n[i + 3] > 1 ? 1 : 0; out[s][n[i + 4] > 0 ? 0 : 1]++; }
+      return out;
+    };
+    const t0 = await tab(0); ctx.progress(0.03, 'nodos (orden fijo)'); await nextFrame();
+    const w0 = await runInWorker('weyl_winding_for', [0, 32, false]); ctx.progress(0.06, 'W₃ (orden fijo)'); await nextFrame();
+    const w1 = await runInWorker('weyl_winding_for', [1, 32, false]); ctx.progress(0.09, 'W₃ (alternado)'); await nextFrame();
+    const t2 = await tab(2);
+    const w2h = await runInWorker('weyl_winding_for', [2, 32, true]); ctx.progress(0.12, 'W₃ (bombeos)'); await nextFrame();
+    const w2 = await runInWorker('weyl_winding_for', [2, 32, false]);
     rows.push({ label: 'orden fijo: nodos en la zona cúbica', pred: 'cuasi-energía 0: 4 (+1) y 4 (−1); en π lo mismo (neta 0 y 0)', meas: `0: ${t0[0][0]} (+1) y ${t0[0][1]} (−1); π: ${t0[1][0]} (+1) y ${t0[1][1]} (−1)`, ok: t0[0][0] === 4 && t0[0][1] === 4 && t0[1][0] === 4 && t0[1][1] === 4 });
     rows.push({ label: 'W₃ en la zona completa', pred: '0 con las tres variantes (Nielsen–Ninomiya en Floquet, Sun et al.)', meas: `${fmt(w0, 4)}, ${fmt(w1, 4)} y ${fmt(w2, 4)}`, ok: [w0, w1, w2].every(w => Math.abs(w) < 0.01) });
     rows.push({ label: 'bombeos: nodos en cuasi-energía 0', pred: 'k = 0 (+1) y (0, 0, π) (−1)', meas: `${t2[0][0]} (+1) y ${t2[0][1]} (−1)`, ok: t2[0][0] === 1 && t2[0][1] === 1 });
     rows.push({ label: 'bombeos: W₃ en media zona |k_z| < π/2', pred: '1: un Weyl sin pareja, pero solo en ese subespacio (ref. 1,0000)', meas: fmt(w2h, 4), ok: Math.abs(w2h - 1) < 0.01 });
-    // rama quiral en 2D
+    // rama quiral en 2D (Worker)
     const branch = async (variant, kzs, f0) => {
       const out = [];
       for (const [i, kz] of kzs.entries()) {
-        const pk = withAux(auxScenario(16, 16, 1, 3, 0), (u) => {
-          u.set_weyl_variant(variant); u.set_weyl_kz(kz); u.set_em(1, 1, 0.5); u.set_uniform_magnetic_field(2);
-          u.start_spinor_autocorrelation(56 + i, 0, 0, 0, 0, false); u.step_n(4095);
-          return specPeaks(autoSpectrum(u), 0.002, 1);
-        });
+        const sp = await runInWorker('weyl_branch_autocorr_2d', [16, 16, variant, 2, kz, 4095, 56 + i]);
+        const pk = specPeaks(sp, 0.002, 1);
         out.push([kz, pk.reduce((b, p) => Math.abs(p) < Math.abs(b) ? p : b, Infinity)]);
-        ctx.progress(f0 + 0.02 * (i + 1)); await nextFrame();
+        ctx.progress(f0 + 0.02 * (i + 1), `rama 2D k_z = ${fmt(kz, 2)}`); await nextFrame();
       }
       return out;
     };
@@ -285,10 +290,15 @@ addExperiment({
     rows.push({ label: 'paquete filtrado: nodo k = 0 y doblador', pred: 'v_z = +0,989 y −0,989 ± 0,005 sin ensancharse (< 2 %)', meas: `${fmt(vz[0][0], 4)} y ${fmt(vz[1][0], 4)}; anchura ${fmt(vz[0][1], 2)} → ${fmt(vz[0][2], 2)}`, ok: Math.abs(vz[0][0] - 0.989) < 0.005 && Math.abs(vz[1][0] + 0.989) < 0.005 && Math.abs(vz[0][2] / vz[0][1] - 1) < 0.02 });
     const drift = [];
     for (const [i, sz] of [1, -1].entries()) {
-      const u = mk(); u.set_packet_gauge_compensation(false); u.set_packet_spin(0, 0, sz);
-      const f = u.weyl_chiral_fraction(12, 12, 64, 10, 0, 0, 0, 1, 0.08, 300); u.inject_dirac_packet_3d_unprojected(12, 12, 64, 10, 0, 0, 0, 1, 0);
-      let v = 0; await ctx.run(300, 10, d => { v += u.spinor_axis_flux(2); ctx.progress(0.78 + 0.11 * (i + d / 300)); });
-      drift.push([v / 300, f]);
+      const u = mk(); u.set_packet_gauge_compensation(false);
+      try {
+        u.set_packet_spin(0, 0, sz);
+        const f = u.weyl_chiral_fraction(12, 12, 64, 10, 0, 0, 0, 1, 0.08, 300); u.inject_dirac_packet_3d_unprojected(12, 12, 64, 10, 0, 0, 0, 1, 0);
+        let v = 0; await ctx.run(300, 10, d => { v += u.spinor_axis_flux(2); ctx.progress(0.78 + 0.11 * (i + d / 300)); });
+        drift.push([v / 300, f]);
+      } finally {
+        u.set_packet_gauge_compensation(true);
+      }
     }
     rows.push({ label: 'gaussiano sin filtrar: deriva en z', pred: 'espín arriba: la fracción de la rama × 0,989 (ref. 0,1109 frente a 0,114 × 0,9889); espín abajo: |v| < 0,04', meas: `arriba ${fmt(drift[0][0], 4)} (fracción ${fmt(drift[0][1], 3)}); abajo ${fmt(drift[1][0], 4)}`, ok: Math.abs(drift[0][0] / (drift[0][1] * vz[0][0]) - 1) < 0.1 && Math.abs(drift[1][0]) < 0.04 });
     return {
@@ -489,15 +499,13 @@ addExperiment({
   id: 74, title: 'Bombeo E ∥ B', desc: 'Escenario Weyl en 2D con k_z fijo (orden fijo), celda de 12×12 con 2 cuantos de flujo: la rama adiabática exacta (diagonalizando el operador del corte de k_z = 0,05 a π/2 y siguiendo el autovector por máximo solapamiento) y el estado de la rama quiral en k_z = 0,05 empujado con k_z(t) = k₀ + q·E·t, a 5·10⁻⁴ y a 10⁻⁴ por paso. Velocidad y cuasi-energía frente a la rama. La rama exacta tarda medio minuto.',
   async run(ctx) {
     const u = scenarioUniverse('2d-12x12x1', 3); u.set_weyl_variant(0); u.set_em(1, 1, 0.5); u.set_uniform_magnetic_field(2); const qb = u.uniform_field_b(2);
-    ctx.progress(0.02, 'diagonalizando el operador del corte en cada k_z…'); await nextFrame(); await nextFrame();
-    const br = u.weyl_adiabatic_branch(0.05, Math.PI / 2, 0.05, 0.05), bk = [], be = []; for (let i = 0; i < br.length; i += 3) { bk.push(br[i]); be.push(br[i + 1]); }
+    ctx.progress(0.02, 'diagonalizando el operador del corte en cada k_z…'); await nextFrame();
+    const br = await runInWorker('weyl_adiabatic_branch_2d', [12, 12, 0, 2, 0.05, Math.PI / 2, 0.05, 0.05]);
+    const bk = [], be = []; for (let i = 0; i < br.length; i += 3) { bk.push(br[i]); be.push(br[i + 1]); }
     ctx.progress(0.6, 'bombeo rápido'); await nextFrame();
-    const { fast, slow } = await withAuxAsync(auxScenario(12, 12, 1, 3, 0), async (v) => {
-      v.set_weyl_variant(0); v.set_em(1, 1, 0.5); v.set_uniform_magnetic_field(2);
-      const fRun = v.weyl_pump_run(0.05, 5e-4, 3000, 50); ctx.progress(0.75, 'bombeo lento'); await nextFrame();
-      const sRun = v.weyl_pump_run(0.05, 1e-4, 15200, 200);
-      return { fast: fRun, slow: sRun };
-    });
+    const fast = await runInWorker('weyl_pump_run_2d', [12, 12, 0, 2, 0.05, 5e-4, 3000, 50]);
+    ctx.progress(0.75, 'bombeo lento'); await nextFrame();
+    const slow = await runInWorker('weyl_pump_run_2d', [12, 12, 0, 2, 0.05, 1e-4, 15200, 200]);
     const tri = (r) => { const k = [], e = [], s = []; for (let i = 0; i < r.length; i += 3) { k.push(r[i]); e.push(r[i + 1]); s.push(r[i + 2]); } return { k, e, s }; };
     const F = tri(fast), Sl = tri(slow);
     let top = 0, ktop = 0; be.forEach((e, i) => { if (e > top) { top = e; ktop = bk[i]; } });

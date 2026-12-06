@@ -11,6 +11,7 @@ import {
   gaussRand,
 } from './utils.js';
 import {
+  bi,
   tr,
 } from './i18n.js';
 import {
@@ -48,9 +49,9 @@ export function resWindow(kind, mf, mb) {
   return [Math.max(0.005, q - 0.05), q + 0.05];
 }
 
-export function decayRate(u, kind, node, mf, mb, amp, steps = 2000) {
+export function decayRate(_u, kind, node, mf, mb, amp, steps = 2000) {
   const [a, b] = resWindow(kind, mf, mb);
-  return u.pair_rate_decay_window(kind, node, mf, mb, amp, steps, a, b, 0.0004);
+  return runInWorker('pair_rate_decay_window', [kind, node, mf, mb, amp, steps, a, b, 0.0004]);
 }
 
 export function decayPred(kind, mf, mb, amp) {
@@ -120,7 +121,8 @@ export async function plCompute() {
   } else if (p === 'col') {
     const thCol = readFinite('s-plth', 0.3, 0.05, 1);
     const c = u.lazy_walk_c_eff(m, thCol);
-    const dirs = ['3', '8', 'r'];
+    const sel = $('pl-cdir') ? $('pl-cdir').value : 'all';
+    const dirs = sel === '3' || sel === '8' || sel === 'r' ? [sel] : ['3', '8', 'r'];
     const out = [];
     for (const d of dirs) {
       checkStop();
@@ -131,13 +133,15 @@ export async function plCompute() {
       await nextFrame();
       checkStop();
     }
-    st.textContent = out.map((o) => `${o.d === 'r' ? 'aleatoria' : 'T' + (o.d === '3' ? '³' : '⁸')}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, tasa ${e3(o.r)} frente a ${e3(o.pr)}`).join('; ');
+    const dirLabel = (d) => (d === 'r' ? 'aleatoria' : 'T' + (d === '3' ? '³' : '⁸'));
+    st.textContent = out.map((o) => `${dirLabel(o.d)}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, tasa ${e3(o.r)} frente a ${e3(o.pr)}`).join('; ');
+    const xs = out.map((_, idx) => idx);
     drawPlot(cv, {
-      xlabel: 'dirección (T³, T⁸, aleatoria)',
+      xlabel: dirs.length === 1 ? `dirección (${dirLabel(dirs[0])})` : 'dirección (T³, T⁸, aleatoria)',
       ylabel: 'tasa',
       series: [
-        { x: [0, 1, 2], y: out.map((o) => o.pr), label: 'Σ por autovalores', color: '#8b95a7', points: true },
-        { x: [0, 1, 2], y: out.map((o) => o.r), label: 'SU(3) completo', points: true },
+        { x: xs, y: out.map((o) => o.pr), label: 'Σ por autovalores', color: '#8b95a7', points: true },
+        { x: xs, y: out.map((o) => o.r), label: 'SU(3) completo', points: true },
       ],
     });
   } else if (p === 'hig' || p === 'w' || p === 'z') {
@@ -320,13 +324,22 @@ export function phase9HUD(lines) {
   if (S.diagSeries && S.diagSeries.kind === 'hosc' && u.higgs_mode() === 2) {
     const e = u.gauge_energy_split();
     const tot = e[2] + e[3] + e[4];
-    lines.push(`energía: Higgs ${fmt(e[1], 4)}   eléctrica de gauge: W± ${fmt(100 * e[2] / tot, 1)} %, Z ${fmt(100 * e[3] / tot, 1)} %, fotón ${fmt(100 * e[4] / tot, 1)} % (total ${e3(tot)})`);
+    lines.push(bi(
+      `energía: Higgs ${fmt(e[1], 4)}   eléctrica de gauge: W± ${fmt(100 * e[2] / tot, 1)} %, Z ${fmt(100 * e[3] / tot, 1)} %, fotón ${fmt(100 * e[4] / tot, 1)} % (total ${e3(tot)})`,
+      `energy: Higgs ${fmt(e[1], 4)}   gauge electric: W± ${fmt(100 * e[2] / tot, 1)}%, Z ${fmt(100 * e[3] / tot, 1)}%, photon ${fmt(100 * e[4] / tot, 1)}% (total ${e3(tot)})`,
+    ));
   }
   if (S.diagSeries && S.diagSeries.kind === 'emb' && u.higgs_mode() === 2) {
-    lines.push(`W cargados: energía ${e3(u.charged_w_energy())}   |Φ₁| máx (condensado) ${e3(u.charged_higgs_max())}`);
+    lines.push(bi(
+      `W cargados: energía ${e3(u.charged_w_energy())}   |Φ₁| máx (condensado) ${e3(u.charged_higgs_max())}`,
+      `charged W: energy ${e3(u.charged_w_energy())}   max |Φ₁| (condensate) ${e3(u.charged_higgs_max())}`,
+    ));
   }
   if (S.diagSeries && S.diagSeries.kind === 'cmb') {
-    lines.push(`gluones cargados: energía ${e3(u.charged_gluon_energy())}`);
+    lines.push(bi(
+      `gluones cargados: energía ${e3(u.charged_gluon_energy())}`,
+      `charged gluons: energy ${e3(u.charged_gluon_energy())}`,
+    ));
   }
 }
 

@@ -9,6 +9,7 @@ import {
 } from './utils.js';
 import {
   I18N_EN,
+  I18N_ARIA_EN,
   HEADER_SUB_TEXT,
   EXP_EN,
   getLang,
@@ -27,6 +28,7 @@ import {
   S,
   markDirty,
   isBusy,
+  haltWithFatalError,
   resetPlLabBuffers,
   plLab,
   f32view,
@@ -154,6 +156,7 @@ export function renderExperiments() {
     pr.id = `exp-pr-${e.id}`;
     pr.value = 0;
     pr.max = 100;
+    pr.setAttribute('aria-label', tr('exp_progress_aria', e.id));
 
     const res = document.createElement('div');
     res.className = 'res';
@@ -234,6 +237,7 @@ export async function runExperiment(id) {
   const st = $('exp-st-' + id);
   const pr = $('exp-pr-' + id);
   const res = $('exp-res-' + id);
+  S.lastExpResults.delete(id);
   res.replaceChildren();
   pr.value = 0;
   st.textContent = tr('exp_running');
@@ -246,7 +250,7 @@ export async function runExperiment(id) {
     },
     universe(grid) {
       if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
-      createUniverse(grid);
+      createUniverse(grid, { strict: true });
       S.u.set_neighbor_coupling(0);
       S.u.set_capacity(0);
       sliderSet('s-alpha', 0);
@@ -289,13 +293,26 @@ export async function runExperiment(id) {
     } else {
       console.error(err);
       st.textContent = `${tr('exp_error')} ${err && err.message ? err.message : err}`;
+      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+        haltWithFatalError(err);
+      }
     }
   } finally {
     S.labRunning = false;
     S.activeExpId = null;
-    resetPlLabBuffers();
-    syncControlsFromUniverse();
-    setBusy(false);
+    try {
+      if (!S.crashed) {
+        resetPlLabBuffers();
+        syncControlsFromUniverse();
+      }
+    } catch (cleanupErr) {
+      console.error('Experiment cleanup failed:', cleanupErr);
+      if (typeof WebAssembly !== 'undefined' && cleanupErr instanceof WebAssembly.RuntimeError) {
+        haltWithFatalError(cleanupErr);
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 }
 
@@ -315,6 +332,12 @@ export function applyLang(lang) {
     const k = el.dataset.i18n;
     el.textContent = (cur === 'en' && I18N_EN[k]) ? I18N_EN[k] : el.dataset.es;
   });
+  document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
+    if (!el.dataset.ariaEs) el.dataset.ariaEs = el.getAttribute('aria-label') || '';
+    const k = el.dataset.i18nAria;
+    const val = (cur === 'en' && I18N_ARIA_EN[k]) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
+    if (val) el.setAttribute('aria-label', val);
+  });
   setSafeRichText($('header-subtitle'), HEADER_SUB_TEXT[cur]);
   updateSeedPlaceholder();
   if ($('exp-search')) $('exp-search').placeholder = tr('exp_search');
@@ -327,20 +350,23 @@ export function applyLang(lang) {
     const h3 = card.querySelector('h3');
     const desc = card.querySelector('.desc');
     const btn = card.querySelector('button[data-exp]');
+    const pr = $('exp-pr-' + e.id);
     if (h3) h3.textContent = `${e.id}. ${(cur === 'en' && en) ? en.title : e.title}`;
     if (desc) setSafeRichText(desc, (cur === 'en' && en) ? en.desc : e.desc);
     if (btn) btn.textContent = tr('exp_run');
+    if (pr) pr.setAttribute('aria-label', tr('exp_progress_aria', e.id));
     const prev = S.lastExpResults.get(e.id);
     const resEl = $('exp-res-' + e.id);
-    if (prev && resEl) {
+    if (prev && resEl && e.id !== S.activeExpId) {
       renderResult(resEl, prev);
       if (prev.plot) drawPlot($('plot-' + e.id), prev.plot);
     }
   }
   if ($('en-legacy-note')) $('en-legacy-note').hidden = cur !== 'en';
   applyExperimentFilter();
-  if (S.u) {
+  if (S.u && !isBusy() && !S.crashed) {
     S.lastHudText = '';
+    S.lastWarnKey = '';
     updateHUD();
     updateInspector();
     updatePopulation(true);

@@ -157,7 +157,12 @@ fn naive_d_sparse(l: usize, mask: &[bool], flux: u32, jitter: f64, seed: u64) ->
 /// autovalores de D†D por debajo de eps² y n₋ los de DD†: los pares ±E se compensan y la diferencia es
 /// el índice. Aprovecha la dispersión de D (≤ 4 entradas no nulas por fila/columna) en O(N).
 pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, eps: f64) -> [f64; 4] {
+    const MAX_CHIRAL_SITES: usize = 1024;
     if !jitter.is_finite() || !eps.is_finite() || eps <= 0.0 {
+        return [f64::NAN; 4];
+    }
+    // Rechazar antes de construir máscaras gigantes (512² o 729²) para evitar OOM en matrices densas O(n²).
+    if (lattice == 0 && size_or_level > 32) || (lattice != 0 && size_or_level > 3) {
         return [f64::NAN; 4];
     }
     let (l, mask) = lattice_mask(lattice, size_or_level);
@@ -165,8 +170,11 @@ pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, e
     if n == 0 {
         return [0.0; 4];
     }
-    let mut dd = vec![Complex::new(0.0, 0.0); n * n];
-    let mut ddt = vec![Complex::new(0.0, 0.0); n * n];
+    let Some(n2) = n.checked_mul(n).filter(|_| n <= MAX_CHIRAL_SITES) else {
+        return [f64::NAN; 4];
+    };
+    let mut dd = vec![Complex::new(0.0, 0.0); n2];
+    let mut ddt = vec![Complex::new(0.0, 0.0); n2];
     for row in &rows {
         for &(i, vi) in row {
             for &(j, vj) in row {
@@ -207,13 +215,16 @@ impl QuantumSpacetimeUniverse {
             f.disorder_phase = f.disorder.iter().map(|&ph| C::from_polar(1.0, ph)).collect();
         }
         f.active = true;
-        self.flq = f;
+        self.scenario = 9;
+        self.scenario_state = crate::ScenarioState::Floquet(Box::new(f));
         self.sync_engine();
     }
 
     /// Pone una partícula (norma 1) en el sitio (x, y).
     pub fn floquet_inject(&mut self, x: u32, y: u32) {
-        let f = &mut self.flq;
+        let Some(f) = self.scenario_state.floquet_mut() else {
+            return;
+        };
         if !f.active || f.l == 0 {
             return;
         }
@@ -229,21 +240,26 @@ impl QuantumSpacetimeUniverse {
 
     /// Avanza `periods` períodos.
     pub fn floquet_periods(&mut self, periods: u32) {
-        if !self.flq.active || self.flq.l == 0 {
+        let Some(f) = self.scenario_state.floquet_mut() else {
+            return;
+        };
+        if !f.active || f.l == 0 {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        let max_periods = (50_000_000usize / self.flq.l.saturating_mul(self.flq.l).max(1)).clamp(1, 50_000) as u32;
+        let max_periods = (50_000_000usize / f.l.saturating_mul(f.l).max(1)).clamp(1, 50_000) as u32;
         #[cfg(not(target_arch = "wasm32"))]
         let max_periods = 50_000u32;
         for _ in 0..periods.min(max_periods) {
-            self.flq.period();
+            f.period();
         }
     }
 
     /// [x, y, probabilidad] del sitio más probable, y la norma total.
     pub fn floquet_max_site(&self) -> Vec<f64> {
-        let f = &self.flq;
+        let Some(f) = self.scenario_state.floquet() else {
+            return vec![0.0, 0.0, 0.0, 0.0];
+        };
         let (mut best, mut bi) = (0.0f64, 0usize);
         let mut tot = 0.0;
         for (i, z) in f.psi.iter().enumerate() {
@@ -259,12 +275,14 @@ impl QuantumSpacetimeUniverse {
 
     /// Lado de la red del escenario 9.
     pub fn floquet_size(&self) -> u32 {
-        self.flq.l as u32
+        self.scenario_state.floquet().map_or(0, |f| f.l as u32)
     }
 
     /// ¿Hay sitio en (x, y)?
     pub fn floquet_site(&self, x: u32, y: u32) -> bool {
-        let f = &self.flq;
+        let Some(f) = self.scenario_state.floquet() else {
+            return false;
+        };
         (x as usize) < f.l && (y as usize) < f.l && f.mask[y as usize * f.l + x as usize]
     }
 

@@ -422,12 +422,7 @@ pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) ->
 
 #[inline(always)]
 fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
+    crate::sun::quat_mul_hamilton(&a, &b)
 }
 
 fn q_axis(ax: [f64; 3], angle: f64) -> [f64; 4] {

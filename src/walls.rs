@@ -468,7 +468,15 @@ impl QuantumSpacetimeUniverse {
     /// tira (perfil de masa de la fila y, con k_y) con |ω| mínimo y centroide más cercano a x,
     /// por una gaussiana de anchura σ en y.
     pub fn inject_wall_packet(&mut self, x: i32, y: f32, sigma: f32, ky: f32) {
-        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active || self.ncol > 1 || self.w > 256 || self.h == 0 {
+        if self.scenario != 2
+            || self.dim != 2
+            || self.sw.active
+            || self.fl.active
+            || self.ncol > 1
+            || self.w > 256
+            || self.h == 0
+            || !self.has_matter_read()
+        {
             return;
         }
         if !(y.is_finite() && sigma.is_finite() && ky.is_finite()) || sigma <= 0.0 {
@@ -582,6 +590,9 @@ impl QuantumSpacetimeUniverse {
     /// Pone a cero la materia a más de `half_width` saltos de cualquier pared (estados de prueba en
     /// la pared, por ejemplo para su espectro por autocorrelación).
     pub fn mask_near_dirac_wall(&mut self, half_width: u32) {
+        if !self.has_matter_read() {
+            return;
+        }
         let dist = self.wall_distance();
         let stride = self.stride();
         for (i, &d) in dist.iter().enumerate() {

@@ -30,7 +30,6 @@ pub struct Skyrme {
     pub centered: bool,
     pub lbfgs: Option<Lbfgs>,
     pub energy: f64,
-    pub quant: Vec<f64>,
     phi_buf: Vec<[f64; 4]>,
     gphi_buf: Vec<[f64; 4]>,
 }
@@ -49,7 +48,6 @@ impl Skyrme {
             centered: false,
             lbfgs: None,
             energy: 0.0,
-            quant: Vec::new(),
             phi_buf: Vec::new(),
             gphi_buf: Vec::new(),
         }
@@ -632,15 +630,7 @@ impl QuantumSpacetimeUniverse {
             }
             [c, s * x / r, s * y / r, s * z / r]
         };
-        // producto de cuaterniones (φ₀ + iφ·τ)(χ₀ + iχ·τ)
-        let qmul = |a: [f64; 4], b: [f64; 4]| -> [f64; 4] {
-            [
-                a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-                a[0] * b[1] + b[0] * a[1] - (a[2] * b[3] - a[3] * b[2]),
-                a[0] * b[2] + b[0] * a[2] - (a[3] * b[1] - a[1] * b[3]),
-                a[0] * b[3] + b[0] * a[3] - (a[1] * b[2] - a[2] * b[1]),
-            ]
-        };
+        // producto de cuaterniones SU(2) en base de Pauli (φ₀ + iφ·τ)(χ₀ + iχ·τ) via `sun::quat_mul`
         for zi in 0..n {
             for yi in 0..n {
                 for xi in 0..n {
@@ -656,48 +646,52 @@ impl QuantumSpacetimeUniverse {
                         // U₁(x − a)·C·U₀(x + a)·C†, C = rotación de π alrededor de z: (π₁, π₂, π₃) → (−π₁, −π₂, π₃)
                         let a = hedgehog(x - 1.4, y, z);
                         let b = hedgehog(x + 1.4, y, z);
-                        qmul(a, [b[0], -b[1], -b[2], b[3]])
+                        crate::sun::quat_mul(&a, &[b[0], -b[1], -b[2], b[3]])
                     };
                     sky.psi[4 * i..4 * i + 4].copy_from_slice(&phi);
                 }
             }
         }
         sky.active = true;
-        self.sky = sky;
         let mut g = vec![0.0; 4 * np];
         let mut phi_buf = Vec::with_capacity(np);
         let mut gphi_buf = Vec::with_capacity(np);
-        let f = self.sky.energy_grad_scratch(&self.sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
-        self.sky.phi_buf = phi_buf;
-        self.sky.gphi_buf = gphi_buf;
-        self.sky.energy = f;
+        let f = sky.energy_grad_scratch(&sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+        sky.phi_buf = phi_buf;
+        sky.gphi_buf = gphi_buf;
+        sky.energy = f;
         let m_hist = if n > 45 { 5 } else { 10 };
-        self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
-        self.sky.refresh_density();
+        sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
+        sky.refresh_density();
+        self.scenario = 8;
+        self.scenario_state = crate::ScenarioState::Skyrme(Box::new(sky));
         self.sync_engine();
     }
 
     /// L-BFGS con la energía de diferencias hacia delante y hacia atrás (o centrada, para ver el
     /// desenrollado); devuelve E/(12π²·B).
     pub fn skyrme_relax(&mut self, iterations: u32) -> f64 {
-        if !self.sky.active || self.sky.n < 5 {
+        let Some(sky) = self.scenario_state.skyrme_mut() else {
+            return f64::NAN;
+        };
+        if !sky.active || sky.n < 5 {
             return f64::NAN;
         }
         let iterations = iterations.min(2000);
-        let m_hist = if self.sky.n > 45 { 5 } else { 10 };
-        let mut psi = std::mem::take(&mut self.sky.psi);
-        let mut phi_buf = std::mem::take(&mut self.sky.phi_buf);
-        let mut gphi_buf = std::mem::take(&mut self.sky.gphi_buf);
-        let mut opt = match self.sky.lbfgs.take() {
+        let m_hist = if sky.n > 45 { 5 } else { 10 };
+        let mut psi = std::mem::take(&mut sky.psi);
+        let mut phi_buf = std::mem::take(&mut sky.phi_buf);
+        let mut gphi_buf = std::mem::take(&mut sky.gphi_buf);
+        let mut opt = match sky.lbfgs.take() {
             Some(o) => o,
             None => {
                 let mut g = vec![0.0; psi.len()];
-                let f = self.sky.energy_grad_scratch(&psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+                let f = sky.energy_grad_scratch(&psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
                 Lbfgs::new(f, g, m_hist)
             }
         };
         {
-            let sky_ref = &self.sky;
+            let sky_ref = &*sky;
             let mut fun = |x: &[f64], g: &mut [f64]| sky_ref.energy_grad_scratch(x, Some(g), &mut phi_buf, &mut gphi_buf);
             for _ in 0..iterations {
                 if !opt.iterate(&mut psi, &mut fun, true) && !opt.iterate(&mut psi, &mut fun, true) {
@@ -705,51 +699,62 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.sky.psi = psi;
-        self.sky.phi_buf = phi_buf;
-        self.sky.gphi_buf = gphi_buf;
-        self.sky.energy = opt.f;
-        self.sky.lbfgs = Some(opt);
-        self.sky.refresh_density();
-        self.sky.energy / (12.0 * PI * PI * self.sky.baryons as f64)
+        sky.psi = psi;
+        sky.phi_buf = phi_buf;
+        sky.gphi_buf = gphi_buf;
+        sky.energy = opt.f;
+        sky.lbfgs = Some(opt);
+        sky.refresh_density();
+        sky.energy / (12.0 * PI * PI * sky.baryons as f64)
     }
 
     /// Usa la derivada centrada (segundo orden) en lugar de la media de las dos laterales: con ella los
     /// dameros no cuestan energía y el solitón se desenrolla.
     pub fn skyrme_set_centered(&mut self, centered: bool) {
-        self.sky.centered = centered;
-        if !self.sky.active || self.sky.n < 5 {
+        let Some(sky) = self.scenario_state.skyrme_mut() else {
+            return;
+        };
+        sky.centered = centered;
+        if !sky.active || sky.n < 5 {
             return;
         }
-        let mut phi_buf = std::mem::take(&mut self.sky.phi_buf);
-        let mut gphi_buf = std::mem::take(&mut self.sky.gphi_buf);
-        let mut g = vec![0.0; self.sky.psi.len()];
-        let f = self.sky.energy_grad_scratch(&self.sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
-        self.sky.phi_buf = phi_buf;
-        self.sky.gphi_buf = gphi_buf;
-        self.sky.energy = f;
-        let m_hist = if self.sky.n > 45 { 5 } else { 10 };
-        self.sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
-        self.sky.refresh_density();
+        let mut phi_buf = std::mem::take(&mut sky.phi_buf);
+        let mut gphi_buf = std::mem::take(&mut sky.gphi_buf);
+        let mut g = vec![0.0; sky.psi.len()];
+        let f = sky.energy_grad_scratch(&sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
+        sky.phi_buf = phi_buf;
+        sky.gphi_buf = gphi_buf;
+        sky.energy = f;
+        let m_hist = if sky.n > 45 { 5 } else { 10 };
+        sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
+        sky.refresh_density();
     }
 
     /// B = (1/2π²)∫det[φ, ∂₁φ, ∂₂φ, ∂₃φ] (derivadas centradas).
     pub fn skyrme_charge(&self) -> f64 {
-        if !self.sky.active || self.sky.n < 5 {
+        let Some(sky) = self.scenario_state.skyrme() else {
+            return 0.0;
+        };
+        if !sky.active || sky.n < 5 {
             return 0.0;
         }
-        self.sky.charge()
+        sky.charge()
     }
 
     /// E/12π² de la configuración actual (por barión).
     pub fn skyrme_energy(&self) -> f64 {
-        self.sky.energy / (12.0 * PI * PI * self.sky.baryons as f64)
+        let Some(sky) = self.scenario_state.skyrme() else {
+            return 0.0;
+        };
+        sky.energy / (12.0 * PI * PI * sky.baryons as f64)
     }
 
     /// Segundos momentos de la densidad de energía respecto de su centro: [⟨x²⟩, ⟨y²⟩, ⟨z²⟩, densidad en
     /// el centro, densidad máxima].
     pub fn skyrme_moments(&self) -> Vec<f64> {
-        let s = &self.sky;
+        let Some(s) = self.scenario_state.skyrme() else {
+            return vec![0.0; 5];
+        };
         if !s.active || s.n < 5 || s.dens.len() < s.n * s.n * s.n {
             return vec![0.0; 5];
         }
@@ -780,13 +785,13 @@ impl QuantumSpacetimeUniverse {
 
     /// Lado de la malla de Skyrme (puntos).
     pub fn skyrme_grid(&self) -> u32 {
-        self.sky.n as u32
+        self.scenario_state.skyrme().map_or(0, |s| s.n as u32)
     }
 
     /// Perfil radial del erizo (R = 30, 6001 puntos) y la cuantización de Adkins, Nappi y Witten:
     /// [E/12π², Λ, e, F_π, masa clásica, radio isoescalar, C].
     pub fn skyrme_radial_quantization(&mut self) -> *const f64 {
-        self.sky.quant = anw_quantization(30.0, 6001);
-        self.sky.quant.as_ptr()
+        self.sky_quant = anw_quantization(30.0, 6001);
+        self.sky_quant.as_ptr()
     }
 }

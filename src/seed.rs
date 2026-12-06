@@ -368,6 +368,7 @@ impl QuantumSpacetimeUniverse {
         }
         let dd = if self.dim == 3 { d.clamp(1, self.d as u32) } else { 1 };
         let stride = self.stride();
+        let has_read = self.has_matter_read();
         let sw_active = self.sw.active;
         let sw_st = if sw_active { 2 * self.sw_namp() } else { 0 };
         let x0 = wrap_i(x, self.w) as i32;
@@ -378,8 +379,10 @@ impl QuantumSpacetimeUniverse {
                 for dx in 0..w.min(self.w as u32) as i32 {
                     let c = self.wrap_cell(x0 + dx, y0 + dy, z0 + dz);
                     self.wall[c] = 1;
-                    for k in 0..stride {
-                        self.buffer_read[c * stride + k] = 0.0;
+                    if has_read {
+                        for k in 0..stride {
+                            self.buffer_read[c * stride + k] = 0.0;
+                        }
                     }
                     if sw_active {
                         if (c + 1) * sw_st <= self.sw.psi.len() {
@@ -520,6 +523,8 @@ impl QuantumSpacetimeUniverse {
     /// Suma el campo de otro universo con la misma malla (superposición de escenas preparadas).
     pub fn add_field_from(&mut self, other: &QuantumSpacetimeUniverse, dx: i32, dy: i32, dz: i32, phase: f32) {
         if !phase.is_finite()
+            || !self.has_matter_read()
+            || !other.has_matter_read()
             || (other.w, other.h, other.d, other.nc, other.ncol) != (self.w, self.h, self.d, self.nc, self.ncol)
             || other.buffer_read.len() != self.buffer_read.len()
         {

@@ -814,6 +814,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     // Busca `"clave"` únicamente en posición de clave de objeto JSON (tras `{` o `,` fuera de strings).
     let after_key_colon = |key: &str| -> Option<&str> {
         let bytes = trimmed.as_bytes();
+        let key_bytes = key.as_bytes();
         let mut i = 0usize;
         let mut depth = 0i32;
         while i < bytes.len() {
@@ -829,17 +830,28 @@ pub(crate) fn parse_pt_checkpoint_json(
                 b'"' => {
                     let start = i;
                     i += 1;
+                    let mut closed = false;
                     while i < bytes.len() {
                         if bytes[i] == b'\\' {
+                            // En JSON (RFC 8259) todo escape válido consume un byte ASCII tras `\`.
+                            // Rechazar escapes truncados o bytes no ASCII impide OOB y cortes mid-UTF-8.
+                            let &esc = bytes.get(i + 1)?;
+                            if !esc.is_ascii() {
+                                return None;
+                            }
                             i += 2;
                         } else if bytes[i] == b'"' {
                             i += 1;
+                            closed = true;
                             break;
                         } else {
                             i += 1;
                         }
                     }
-                    if depth == 1 && &trimmed[start..i] == key {
+                    if !closed {
+                        return None;
+                    }
+                    if depth == 1 && &bytes[start..i] == key_bytes {
                         let rest = trimmed[i..].trim_start();
                         if let Some(after) = rest.strip_prefix(':') {
                             return Some(after.trim_start());

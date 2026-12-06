@@ -34,7 +34,6 @@ fn cx(re: f64, im: f64) -> C {
 }
 
 pub struct OpenQuantum {
-    pub out: Vec<f64>,
     pub wigner: Vec<f64>,
     pub wigner_n: usize,
     pub wigner_lim: f64,
@@ -48,7 +47,7 @@ impl Default for OpenQuantum {
 
 impl OpenQuantum {
     pub fn new() -> Self {
-        OpenQuantum { out: Vec::new(), wigner: Vec::new(), wigner_n: 0, wigner_lim: 4.0 }
+        OpenQuantum { wigner: Vec::new(), wigner_n: 0, wigner_lim: 4.0 }
     }
 }
 
@@ -1427,10 +1426,10 @@ impl QuantumSpacetimeUniverse {
         })
     }
 
-    /// Longitud del búfer legado `self.oq.out` (mantenido por compatibilidad; los métodos por lotes
-    /// ya devuelven `Vec<f64>` directamente).
+    /// Longitud del búfer legado (mantenido por compatibilidad ABI; los métodos por lotes
+    /// ya devuelven `Vec<f64>` directamente y no retienen estado extra).
     pub fn open_quantum_out_len(&self) -> u32 {
-        self.oq.out.len() as u32
+        0
     }
 
     /// Fase 14 (Ireland y Vennin, JCAP 2026; Carcassi et al., 2026): oscilador abierto en base de

@@ -348,7 +348,7 @@ impl QuantumSpacetimeUniverse {
     /// Multiplica la fase del campo por el perfil F_|q|(r/ξ) del vórtice libre y e^{iqθ} (θ con las
     /// imágenes periódicas): la versión del escenario 10 de `imprint_vortex`, para |q| ≤ 4.
     pub(crate) fn imprint_vortex_radial(&mut self, x: f64, y: f64, q: i32) {
-        if q == 0 {
+        if q == 0 || !self.has_matter_read() {
             return;
         }
         let xi = self.analog_xi();

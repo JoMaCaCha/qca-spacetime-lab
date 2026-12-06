@@ -124,5 +124,11 @@ fn t191_via_c_continuum_cft_and_coulomb3d() {
     assert!(c_ratio > 0.45 && c_ratio < 0.58, "la razón c_hi(J=2,5)/c_hi(J=0) debe ser ≈ 0,50 (2→1): {}", c_ratio);
 
     // 3. Contraste 3+1D Coulomb vs 1+1D confinante: 3+1D mantiene >65 % del desajuste; 1+1D lo anula!
+    //    Además `rg_factor_3d_phot` (out[12]) debe usar el acoplamiento QED 1-especie (≈ 0,717, coherente con dmrg.rs).
     assert!(out[11] > 0.65 * out[10] && out[28] < 1e-3, "contraste 3+1D Coulomb vs 1+1D Schwinger");
+    assert!(
+        (out[12] - 0.7171).abs() < 0.01,
+        "rg_factor_3d_phot debe coincidir con QED N_f=1 (≈0.7171): {}",
+        out[12]
+    );
 }

@@ -247,7 +247,6 @@ pub struct Twd {
     pub a: Vec<f64>,
     pub j: Vec<f64>,
     pub g_ref: Vec<f64>,
-    pub out: Vec<f64>,
     /// Búferes reutilizables por paso para evitar asignaciones en `twd_step_universe`.
     pub ph_buf: Vec<C>,
     pub plaq_buf: Vec<f64>,
@@ -266,7 +265,6 @@ impl Twd {
             a: Vec::new(),
             j: Vec::new(),
             g_ref: Vec::new(),
-            out: Vec::new(),
             ph_buf: Vec::new(),
             plaq_buf: Vec::new(),
             force_buf: Vec::new(),
@@ -276,11 +274,13 @@ impl Twd {
 
 impl QuantumSpacetimeUniverse {
     fn twd_ready(&self) -> bool {
-        self.twd.active
-            && self.twd.gates.is_some()
-            && self.twd.psi.len() == 4 * self.n
-            && self.twd.e.len() == 3 * self.n
-            && self.twd.a.len() == 3 * self.n
+        self.scenario_state.twd().is_some_and(|twd| {
+            twd.active
+                && twd.gates.is_some()
+                && twd.psi.len() == 4 * self.n
+                && twd.e.len() == 3 * self.n
+                && twd.a.len() == 3 * self.n
+        })
     }
 
     fn twd_box(&self) -> TwdBox {
@@ -294,93 +294,113 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let bx = self.twd_box();
-        let n = self.n;
-        let q = self.twd.q;
-        let mut ph = std::mem::take(&mut self.twd.ph_buf);
+        let (w, h, d, n) = (self.w, self.h, self.d, self.n);
+        let nb3 = |i: usize, axis: usize, dir: i32| -> usize {
+            let x = i % w;
+            let y = (i / w) % h;
+            let z = i / (w * h);
+            let (nx, ny, nz) = match axis {
+                0 => (if dir > 0 { if x + 1 == w { 0 } else { x + 1 } } else if x == 0 { w - 1 } else { x - 1 }, y, z),
+                1 => (x, if dir > 0 { if y + 1 == h { 0 } else { y + 1 } } else if y == 0 { h - 1 } else { y - 1 }, z),
+                _ => (x, y, if dir > 0 { if z + 1 == d { 0 } else { z + 1 } } else if z == 0 { d - 1 } else { z - 1 }),
+            };
+            (nz * h + ny) * w + nx
+        };
+        let Some(twd) = self.scenario_state.twd_mut() else {
+            return;
+        };
+        let q = twd.q;
+        let mut ph = std::mem::take(&mut twd.ph_buf);
         if q != 0.0 {
             if ph.len() != 3 * n {
                 ph.resize(3 * n, cx(1.0, 0.0));
             }
-            for (dst, &av) in ph.iter_mut().zip(&self.twd.a) {
+            for (dst, &av) in ph.iter_mut().zip(&twd.a) {
                 *dst = C::from_polar(1.0, q * av);
             }
         }
         let ph_slice: &[C] = if q != 0.0 { &ph } else { &[] };
-        let mut psi = std::mem::take(&mut self.twd.psi);
-        let mut cur = std::mem::take(&mut self.twd.j);
+        let mut psi = std::mem::take(&mut twd.psi);
+        let mut cur = std::mem::take(&mut twd.j);
         cur.fill(0.0);
-        let Some(gates) = self.twd.gates.as_ref() else {
-            self.twd.psi = psi;
-            self.twd.ph_buf = ph;
-            self.twd.j = cur;
+        let Some(gates) = twd.gates.as_ref() else {
+            twd.psi = psi;
+            twd.ph_buf = ph;
+            twd.j = cur;
             return;
         };
         let m = gates.m;
         let dt = gates.dt;
-        twd_step(&mut psi, &bx, gates, m, ph_slice, if self.twd.dynamic { Some(&mut cur) } else { None });
-        self.twd.psi = psi;
-        self.twd.ph_buf = ph;
-        if self.twd.dynamic {
-            for (ev, &cv) in self.twd.e.iter_mut().zip(&cur) {
+        twd_step(&mut psi, &bx, gates, m, ph_slice, if twd.dynamic { Some(&mut cur) } else { None });
+        twd.psi = psi;
+        twd.ph_buf = ph;
+        if twd.dynamic {
+            for (ev, &cv) in twd.e.iter_mut().zip(&cur) {
                 *ev -= q * cv;
             }
             // Subpasos de Maxwell estrictamente dentro de la condición CFL 3D: dt_sub < 1/√3
             let s = ((dt * 3.0_f64.sqrt()).floor() as usize + 1).max(1);
             let dt_sub = dt / s as f64;
-            let mut plaq = std::mem::take(&mut self.twd.plaq_buf);
+            let mut plaq = std::mem::take(&mut twd.plaq_buf);
             if plaq.len() != 3 * n {
                 plaq.resize(3 * n, 0.0);
             }
-            let mut force = std::mem::take(&mut self.twd.force_buf);
+            let mut force = std::mem::take(&mut twd.force_buf);
             if force.len() != 3 * n {
                 force.resize(3 * n, 0.0);
             }
             for _ in 0..s {
                 // Una sola pasada de plaquetas: 0 → B_01 (xy), 1 → B_12 (yz), 2 → B_20 (zx)
-                let a = &self.twd.a;
+                let a = &twd.a;
                 for i in 0..n {
-                    let ix = self.nb(i, 0, 1);
-                    let iy = self.nb(i, 1, 1);
-                    let iz = self.nb(i, 2, 1);
+                    let ix = nb3(i, 0, 1);
+                    let iy = nb3(i, 1, 1);
+                    let iz = nb3(i, 2, 1);
                     plaq[i] = a[i] + a[n + ix] - a[iy] - a[n + i];
                     plaq[n + i] = a[n + i] + a[2 * n + iy] - a[n + iz] - a[2 * n + i];
                     plaq[2 * n + i] = a[2 * n + i] + a[iz] - a[2 * n + ix] - a[i];
                 }
                 for i in 0..n {
-                    let imx = self.nb(i, 0, -1);
-                    let imy = self.nb(i, 1, -1);
-                    let imz = self.nb(i, 2, -1);
+                    let imx = nb3(i, 0, -1);
+                    let imy = nb3(i, 1, -1);
+                    let imz = nb3(i, 2, -1);
                     force[i] = (plaq[i] - plaq[imy]) + (plaq[2 * n + imz] - plaq[2 * n + i]);
                     force[n + i] = (plaq[imx] - plaq[i]) + (plaq[n + i] - plaq[n + imz]);
                     force[2 * n + i] = (plaq[2 * n + i] - plaq[2 * n + imx]) + (plaq[n + imy] - plaq[n + i]);
                 }
-                for ((e, a), &f) in self.twd.e[..3 * n]
+                for ((e, a), &f) in twd.e[..3 * n]
                     .iter_mut()
-                    .zip(&mut self.twd.a[..3 * n])
+                    .zip(&mut twd.a[..3 * n])
                     .zip(&force[..3 * n])
                 {
                     *e += dt_sub * f;
                     *a -= dt_sub * *e;
                 }
             }
-            self.twd.plaq_buf = plaq;
-            self.twd.force_buf = force;
+            twd.plaq_buf = plaq;
+            twd.force_buf = force;
         }
-        self.twd.j = cur;
+        twd.j = cur;
         self.t = self.t.wrapping_add(1);
     }
 
     fn twd_density(&self, i: usize) -> f64 {
-        (0..4).map(|a| self.twd.psi[4 * i + a].norm_sqr()).sum()
+        let Some(twd) = self.scenario_state.twd() else {
+            return 0.0;
+        };
+        (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum()
     }
 
     fn twd_gauss_at(&self, i: usize) -> f64 {
+        let Some(twd) = self.scenario_state.twd() else {
+            return 0.0;
+        };
         let n = self.n;
         let mut div = 0.0;
         for a in 0..3 {
-            div += self.twd.e[a * n + i] - self.twd.e[a * n + self.nb(i, a, -1)];
+            div += twd.e[a * n + i] - twd.e[a * n + self.nb(i, a, -1)];
         }
-        div - self.twd.q * self.twd_density(i)
+        div - twd.q * self.twd_density(i)
     }
 }
 
@@ -402,7 +422,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if self.scenario != 7 {
-            self.set_scenario(7);
+            self.set_scenario_core(7, false);
         }
         let n = self.n;
         let m = clamp_finite(m as f64, -10.0, 10.0, 0.1);
@@ -412,18 +432,17 @@ impl QuantumSpacetimeUniverse {
         if dt > 0.5 {
             self.set_message("dt > 0,5: las cuasi-energías de los dobladores se acercan a ±π (pseudo-dobladores); el motor necesita dt ≲ 0,5.");
         }
-        self.twd.gates = Some(TwdGates::new(m, r, dt));
-        self.twd.q = q;
-        self.twd.dynamic = field_dynamic && q != 0.0;
-        self.twd.psi = vec![cx(0.0, 0.0); 4 * n];
-        self.twd.e = vec![0.0; 3 * n];
-        self.twd.a = vec![0.0; 3 * n];
-        self.twd.j = vec![0.0; 3 * n];
-        self.twd.g_ref = vec![0.0; n];
-        self.twd.ph_buf.clear();
-        self.twd.plaq_buf.clear();
-        self.twd.force_buf.clear();
-        self.twd.active = true;
+        let mut twd = Twd::new();
+        twd.gates = Some(TwdGates::new(m, r, dt));
+        twd.q = q;
+        twd.dynamic = field_dynamic && q != 0.0;
+        twd.psi = vec![cx(0.0, 0.0); 4 * n];
+        twd.e = vec![0.0; 3 * n];
+        twd.a = vec![0.0; 3 * n];
+        twd.j = vec![0.0; 3 * n];
+        twd.g_ref = vec![0.0; n];
+        twd.active = true;
+        self.scenario_state = crate::ScenarioState::WilsonDirac3d(Box::new(twd));
         self.t = 0;
         self.sync_engine();
     }
@@ -444,10 +463,10 @@ impl QuantumSpacetimeUniverse {
             clamp_finite(kz as f64, -1e6, 1e6, 0.0),
         ];
         let amount = clamp_finite(amount as f64, 0.0, 1e6, 1.0);
-        let Some(gm) = self.twd.gates.as_ref() else {
+        let Some((gm_m, gm_r)) = self.scenario_state.twd().and_then(|t| t.gates.as_ref()).map(|g| (g.m, g.r)) else {
             return;
         };
-        let mw = gm.m + gm.r * k.iter().map(|v| 1.0 - v.cos()).sum::<f64>();
+        let mw = gm_m + gm_r * k.iter().map(|v| 1.0 - v.cos()).sum::<f64>();
         let beta = dirac_matrix(2, 3);
         let mut hk = m4_zero();
         for a in 0..4 {
@@ -486,9 +505,11 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let sc = amount.sqrt() / norm.sqrt() / s2;
-        for (i, &amp) in amps.iter().enumerate() {
-            for (a, &spa) in sp.iter().enumerate() {
-                self.twd.psi[4 * i + a] += amp * spa * sc;
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            for (i, &amp) in amps.iter().enumerate() {
+                for (a, &spa) in sp.iter().enumerate() {
+                    twd.psi[4 * i + a] += amp * spa * sc;
+                }
             }
         }
         self.twd_store_gauss();
@@ -500,7 +521,9 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let g: Vec<f64> = (0..self.n).map(|i| self.twd_gauss_at(i)).collect();
-        self.twd.g_ref = g;
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            twd.g_ref = g;
+        }
     }
 
     /// Fondo U(1) aleatorio: A uniforme en [−amp, amp] por enlace (con E = 0).
@@ -509,9 +532,11 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let mut rng = SplitMix64::new(seed as u64 ^ 0x7D);
-        self.twd.e.fill(0.0);
-        for v in self.twd.a.iter_mut() {
-            *v = amp as f64 * (2.0 * rng.next_f64() - 1.0);
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            twd.e.fill(0.0);
+            for v in twd.a.iter_mut() {
+                *v = amp as f64 * (2.0 * rng.next_f64() - 1.0);
+            }
         }
         self.twd_store_gauss();
     }
@@ -522,18 +547,29 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let mut rng = SplitMix64::new(seed as u64 ^ 0x6A);
-        let chi: Vec<f64> = (0..self.n).map(|_| amp as f64 * rng.gauss()).collect();
-        let q = self.twd.q;
-        for (i, &ci) in chi.iter().enumerate() {
-            let p = C::from_polar(1.0, q * ci);
-            for a in 0..4 {
-                self.twd.psi[4 * i + a] *= p;
+        let (w, h, d, n) = (self.w, self.h, self.d, self.n);
+        let chi: Vec<f64> = (0..n).map(|_| amp as f64 * rng.gauss()).collect();
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            let q = twd.q;
+            for (i, &ci) in chi.iter().enumerate() {
+                let p = C::from_polar(1.0, q * ci);
+                for a in 0..4 {
+                    twd.psi[4 * i + a] *= p;
+                }
             }
-        }
-        for a in 0..3 {
-            for i in 0..self.n {
-                let ip = self.nb(i, a, 1);
-                self.twd.a[a * self.n + i] += chi[ip] - chi[i];
+            for a in 0..3 {
+                for i in 0..n {
+                    let x = i % w;
+                    let y = (i / w) % h;
+                    let z = i / (w * h);
+                    let (nx, ny, nz) = match a {
+                        0 => (if x + 1 == w { 0 } else { x + 1 }, y, z),
+                        1 => (x, if y + 1 == h { 0 } else { y + 1 }, z),
+                        _ => (x, y, if z + 1 == d { 0 } else { z + 1 }),
+                    };
+                    let ip = (nz * h + ny) * w + nx;
+                    twd.a[a * n + i] += chi[ip] - chi[i];
+                }
             }
         }
     }
@@ -550,8 +586,11 @@ impl QuantumSpacetimeUniverse {
         if !self.twd_ready() {
             return 0.0;
         }
+        let Some(twd) = self.scenario_state.twd() else {
+            return 0.0;
+        };
         (0..self.n)
-            .map(|i| (self.twd_gauss_at(i) - self.twd.g_ref.get(i).copied().unwrap_or(0.0)).abs())
+            .map(|i| (self.twd_gauss_at(i) - twd.g_ref.get(i).copied().unwrap_or(0.0)).abs())
             .fold(0.0, crate::util::max_propagating_nan)
     }
 
@@ -569,7 +608,7 @@ impl QuantumSpacetimeUniverse {
     /// K; `simple` = orden sin simetrizar.
     pub fn twd_cell_spectrum(&self, kx: f32, ky: f32, kz: f32, simple: bool) -> Vec<f64> {
         let default_g;
-        let g = match self.twd.gates.as_ref() {
+        let g = match self.scenario_state.twd().and_then(|t| t.gates.as_ref()) {
             Some(g) => g,
             None => {
                 default_g = TwdGates::new(0.1, 1.0, 0.3);
@@ -589,7 +628,12 @@ impl QuantumSpacetimeUniverse {
 
     /// Energías del Wilson–Dirac continuo en el momento por sitio k (las dos ramas, por espín).
     pub fn twd_wilson_dirac_energy(&self, kx: f32, ky: f32, kz: f32) -> f64 {
-        let (m, r) = self.twd.gates.as_ref().map(|g| (g.m, g.r)).unwrap_or((0.1, 1.0));
+        let (m, r) = self
+            .scenario_state
+            .twd()
+            .and_then(|t| t.gates.as_ref())
+            .map(|g| (g.m, g.r))
+            .unwrap_or((0.1, 1.0));
         let k = [
             clamp_finite(kx as f64, -1e6, 1e6, 0.0),
             clamp_finite(ky as f64, -1e6, 1e6, 0.0),
@@ -794,8 +838,8 @@ impl QuantumSpacetimeUniverse {
         let mut out = vec![es.len() as f64];
         out.extend_from_slice(&es);
         out.extend_from_slice(&en);
-        self.twd.out = out;
-        self.twd.out.as_ptr()
+        self.twd_out = out;
+        self.twd_out.as_ptr()
     }
 
     /// §3.23, anomalía en 3+1D (E ∥ B): plano transversal de L×L sitios en espacio real con `flux`

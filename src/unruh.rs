@@ -685,15 +685,25 @@ impl QuantumSpacetimeUniverse {
         let (mut tr, mut trho, mut edge) = lane_emden(ga, gamma, rho0 as f64, self.e_max as f64, mean);
         for _ in 0..6 {
             mean = shell_mass(&tr, &trho) / vol;
+            if !mean.is_finite() || mean >= rho0 as f64 {
+                return vec![f64::NAN; 3];
+            }
             (tr, trho, edge) = lane_emden(ga, gamma, rho0 as f64, self.e_max as f64, mean);
         }
         let n_tf = shell_mass(&tr, &trho);
-        let rh = if trho.len() >= 2 {
+        if !n_tf.is_finite() {
+            return vec![f64::NAN; 3];
+        }
+        let rh = if trho.len() >= 2 && trho[0].is_finite() && trho[0] > 0.0 {
             let target = 0.5 * trho[0];
-            let i = trho.iter().position(|&v| v <= target).unwrap_or(1).max(1).min(trho.len() - 1);
-            let d = trho[i - 1] - trho[i];
-            let t = if d.abs() > 1e-30 { (trho[i - 1] - target) / d } else { 0.0 };
-            tr[i - 1] + t * (tr[i] - tr[i - 1])
+            match trho.iter().position(|&v| v <= target) {
+                Some(idx) if idx >= 1 => {
+                    let d = trho[idx - 1] - trho[idx];
+                    let t = if d.abs() > 1e-30 { (trho[idx - 1] - target) / d } else { 0.0 };
+                    tr[idx - 1] + t * (tr[idx] - tr[idx - 1])
+                }
+                _ => f64::NAN,
+            }
         } else {
             f64::NAN
         };
@@ -701,6 +711,7 @@ impl QuantumSpacetimeUniverse {
             return vec![n_tf, edge, rh];
         }
         let nc = self.nc;
+        let ncol = self.ncol.max(1);
         let stride = self.stride();
         let (cx, cy, cz) = (self.w as f64 / 2.0 - 0.5, self.h as f64 / 2.0 - 0.5, self.d as f64 / 2.0 - 0.5);
         let rmax = *tr.last().unwrap_or(&0.0);
@@ -724,7 +735,7 @@ impl QuantumSpacetimeUniverse {
             }
             let a = (rho / nc as f64).sqrt() as f32;
             for k in 0..nc {
-                self.buffer_read[i * stride + 2 * k] = a;
+                self.buffer_read[i * stride + 2 * (k * ncol)] = a;
             }
         }
         self.t = 0;

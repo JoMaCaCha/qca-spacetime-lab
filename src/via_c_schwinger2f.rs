@@ -1631,7 +1631,9 @@ pub fn run_via_c_continuum_and_scaling(include_nr32: bool, chi_u1: usize) -> Vec
     let ln_ratio = (1.22089e19f64 / 5.1099895e-4f64).ln();
     let alpha_uv_sm = alpha_ir / (1.0 - (3.0 * 2.0 * alpha_ir / (3.0 * PI)) * ln_ratio);
     let rg_factor_3d_ferm = (alpha_ir / alpha_uv_sm).powf(4.0 / 3.0);
-    let rg_factor_3d_phot = (alpha_ir / alpha_uv_sm).powi(4);
+    // Sector fotónico puro QED 1-especie (N_f = 1, b_0 = 2/(3π)), coherente con dmrg.rs:ratio_qed_analytic
+    let alpha_uv_qed1 = alpha_ir / (1.0 - (2.0 * alpha_ir / (3.0 * PI)) * ln_ratio);
+    let rg_factor_3d_phot = (alpha_ir / alpha_uv_qed1).powi(4);
     let mis_3d_coulomb_ir = mis_uv * rg_factor_3d_ferm;
 
     // Salida:

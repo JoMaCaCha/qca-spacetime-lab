@@ -15,10 +15,10 @@ wasm-bindgen = "0.2"
 rustfft = { version = "6", features = ["wasm_simd"] }
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-O3", "--enable-simd", "--enable-bulk-memory", "--enable-reference-types", "--enable-nontrapping-float-to-int"]
+wasm-opt = ["-Os", "--enable-simd", "--enable-bulk-memory", "--enable-reference-types", "--enable-nontrapping-float-to-int"]
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"

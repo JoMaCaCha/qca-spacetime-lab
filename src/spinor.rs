@@ -555,31 +555,20 @@ impl QuantumSpacetimeUniverse {
 
     /// Un paso del escenario Dirac 3D o Weyl.
     pub(crate) fn spinor_step(&mut self) {
-        match (self.sw.ns, self.ncol) {
-            (4, 1) => self.spinor_step_impl::<4, 1>(),
-            (4, 2) => self.spinor_step_impl::<4, 2>(),
-            (4, 3) => self.spinor_step_impl::<4, 3>(),
-            (2, 1) => self.spinor_step_impl::<2, 1>(),
-            (2, 2) => self.spinor_step_impl::<2, 2>(),
-            _ => self.spinor_step_impl::<2, 3>(),
-        }
-        if !self.sw.defer_mirror {
-            self.sw_mirror();
-        }
-    }
-
-    fn spinor_step_impl<const NS: usize, const NC: usize>(&mut self) {
+        let ns = self.sw.ns;
+        let nc = self.ncol;
+        let st_ = 2 * ns * nc;
         let parity = if self.sw.alternating() { (self.t & 1) as usize } else { 0 };
         let gauge = self.em.mode != 0;
         let dynamic = self.em.mode == 2;
-        if gauge && NC == 1 {
+        if gauge && nc == 1 {
             self.sw_refresh_phases();
         }
         let mut psi = std::mem::take(&mut self.sw.psi);
         let mut tmp = std::mem::take(&mut self.sw.tmp);
         let mut parts = std::mem::take(&mut self.sw.parts);
         let mut jbuf = if dynamic {
-            if NC == 1 {
+            if nc == 1 {
                 std::mem::take(&mut self.em.j)
             } else {
                 std::mem::take(&mut self.ym.j)
@@ -587,9 +576,7 @@ impl QuantumSpacetimeUniverse {
         } else {
             Vec::new()
         };
-        for v in jbuf.iter_mut() {
-            *v = 0.0;
-        }
+        jbuf.fill(0.0);
         let track = self.sw.track_flux;
         let mut flux = [0.0f64; 3];
         let mut pflux = std::mem::take(&mut self.sw.part_flux);
@@ -605,39 +592,39 @@ impl QuantumSpacetimeUniverse {
             let sub = self.sw.seq[parity][s];
             let m = self.sw.mat_in[parity][s];
             let cur = dynamic && !(self.sw.slice && sub.axis == 2);
-            self.sw_apply_matrix::<NS, NC>(&mut psi, &m);
+            self.sw_apply_matrix(&mut psi, &m, ns, nc);
             if cur && !distinct {
-                self.sw_currents::<NS, NC>(&psi, &sub, &mut jbuf);
+                self.sw_currents_dispatch(&psi, &sub, &mut jbuf, ns, nc);
             }
             if track {
-                flux[sub.axis] += self.sw_sub_flux::<NS, NC>(&psi, &sub);
+                flux[sub.axis] += self.sw_sub_flux(&psi, &sub, ns, nc);
             }
-            self.sw_shift::<NS, NC>(&psi, &mut tmp, &sub, gauge);
+            self.sw_shift_dispatch(&psi, &mut tmp, &sub, gauge, ns, nc);
             std::mem::swap(&mut psi, &mut tmp);
             if self.has_walls {
-                self.sw_absorb_walls::<NS, NC>(&mut psi);
+                self.sw_absorb_walls(&mut psi, st_);
             }
             for (ip, p) in parts.iter_mut().enumerate() {
-                self.sw_apply_matrix::<NS, NC>(p, &m);
+                self.sw_apply_matrix(p, &m, ns, nc);
                 if cur && distinct {
-                    self.sw_currents::<NS, NC>(p, &sub, &mut jbuf);
+                    self.sw_currents_dispatch(p, &sub, &mut jbuf, ns, nc);
                 }
                 if track {
-                    pflux[ip][sub.axis] += self.sw_sub_flux::<NS, NC>(p, &sub);
+                    pflux[ip][sub.axis] += self.sw_sub_flux(p, &sub, ns, nc);
                 }
-                self.sw_shift::<NS, NC>(p, &mut tmp, &sub, gauge);
+                self.sw_shift_dispatch(p, &mut tmp, &sub, gauge, ns, nc);
                 std::mem::swap(p, &mut tmp);
                 if self.has_walls {
-                    self.sw_absorb_walls::<NS, NC>(p);
+                    self.sw_absorb_walls(p, st_);
                 }
             }
         }
-        self.sw_finish::<NS, NC>(&mut psi, parity);
+        self.sw_finish(&mut psi, parity, ns, nc);
         for p in parts.iter_mut() {
-            self.sw_finish::<NS, NC>(p, parity);
+            self.sw_finish(p, parity, ns, nc);
         }
         if dynamic {
-            if NC == 1 {
+            if nc == 1 {
                 self.em.j = jbuf;
             } else {
                 self.ym.j = jbuf;
@@ -651,104 +638,99 @@ impl QuantumSpacetimeUniverse {
             self.sw.part_flux = pflux;
         }
         self.t = self.t.wrapping_add(1);
+        if !self.sw.defer_mirror {
+            self.sw_mirror();
+        }
     }
 
     /// Paso inverso (F⁻¹ = F†) sobre un búfer, sin campo dinámico, masa por celda, potencial ni
     /// muros: deshace la vuelta a la base estándar y la masa uniforme, y después cada subpaso en
     /// orden inverso (el desplazamiento inverso es el mismo con los signos cambiados).
     pub(crate) fn sw_step_back_buffer(&self, psi: &mut Vec<f64>, tmp: &mut Vec<f64>, parity: usize) {
-        match (self.sw.ns, self.ncol) {
-            (4, 1) => self.sw_step_back_impl::<4, 1>(psi, tmp, parity),
-            (2, 1) => self.sw_step_back_impl::<2, 1>(psi, tmp, parity),
-            (4, 2) => self.sw_step_back_impl::<4, 2>(psi, tmp, parity),
-            (4, 3) => self.sw_step_back_impl::<4, 3>(psi, tmp, parity),
-            (2, 2) => self.sw_step_back_impl::<2, 2>(psi, tmp, parity),
-            _ => self.sw_step_back_impl::<2, 3>(psi, tmp, parity),
-        }
-    }
-
-    fn sw_step_back_impl<const NS: usize, const NC: usize>(&self, psi: &mut Vec<f64>, tmp: &mut Vec<f64>, parity: usize) {
+        let (ns, nc) = (self.sw.ns, self.ncol);
         let gauge = self.em.mode != 0;
         let vout = self.sw.mat_out[parity];
         let fin = if !self.sw.weyl && self.sw.mass_kind == 0 { m4_mul(&mass_matrix(self.mass as f64), &vout) } else { vout };
-        self.sw_apply_matrix::<NS, NC>(psi, &m4_dag(&fin));
+        self.sw_apply_matrix(psi, &m4_dag(&fin), ns, nc);
         for s in (0..self.sw.seq[parity].len()).rev() {
             let mut sub = self.sw.seq[parity][s];
             for c in 0..4 {
                 sub.sign[c] = -sub.sign[c];
             }
-            self.sw_shift::<NS, NC>(psi, tmp, &sub, gauge);
+            self.sw_shift_dispatch(psi, tmp, &sub, gauge, ns, nc);
             std::mem::swap(psi, tmp);
-            self.sw_apply_matrix::<NS, NC>(psi, &m4_dag(&self.sw.mat_in[parity][s]));
+            self.sw_apply_matrix(psi, &m4_dag(&self.sw.mat_in[parity][s]), ns, nc);
         }
     }
 
     /// Un paso hacia delante sobre un búfer aparte (sin corrientes ni campo dinámico).
     pub(crate) fn sw_step_buffer(&self, psi: &mut Vec<f64>, tmp: &mut Vec<f64>, parity: usize) {
-        match (self.sw.ns, self.ncol) {
-            (4, 1) => self.sw_step_buffer_impl::<4, 1>(psi, tmp, parity),
-            (2, 1) => self.sw_step_buffer_impl::<2, 1>(psi, tmp, parity),
-            (4, 2) => self.sw_step_buffer_impl::<4, 2>(psi, tmp, parity),
-            (4, 3) => self.sw_step_buffer_impl::<4, 3>(psi, tmp, parity),
-            (2, 2) => self.sw_step_buffer_impl::<2, 2>(psi, tmp, parity),
-            _ => self.sw_step_buffer_impl::<2, 3>(psi, tmp, parity),
-        }
-    }
-
-    fn sw_step_buffer_impl<const NS: usize, const NC: usize>(&self, psi: &mut Vec<f64>, tmp: &mut Vec<f64>, parity: usize) {
+        let (ns, nc) = (self.sw.ns, self.ncol);
+        let st_ = 2 * ns * nc;
         let gauge = self.em.mode != 0;
         for s in 0..self.sw.seq[parity].len() {
             let sub = self.sw.seq[parity][s];
-            self.sw_apply_matrix::<NS, NC>(psi, &self.sw.mat_in[parity][s]);
-            self.sw_shift::<NS, NC>(psi, tmp, &sub, gauge);
+            self.sw_apply_matrix(psi, &self.sw.mat_in[parity][s], ns, nc);
+            self.sw_shift_dispatch(psi, tmp, &sub, gauge, ns, nc);
             std::mem::swap(psi, tmp);
             if self.has_walls {
-                self.sw_absorb_walls::<NS, NC>(psi);
+                self.sw_absorb_walls(psi, st_);
             }
         }
-        self.sw_finish::<NS, NC>(psi, parity);
+        self.sw_finish(psi, parity, ns, nc);
     }
 
-    #[inline(always)]
-    fn sw_absorb_walls<const NS: usize, const NC: usize>(&self, psi: &mut [f64]) {
-        let st_ = 2 * NS * NC;
+    fn sw_absorb_walls(&self, psi: &mut [f64], st_: usize) {
         for i in 0..self.n {
             if self.wall[i] != 0 {
-                for k in 0..st_ {
-                    psi[i * st_ + k] = 0.0;
+                psi[i * st_..(i + 1) * st_].fill(0.0);
+            }
+        }
+    }
+
+    fn sw_apply_matrix(&self, psi: &mut [f64], m: &M4, ns: usize, nc: usize) {
+        let st_ = 2 * ns * nc;
+        for i in 0..self.n {
+            let o = i * st_;
+            for a in 0..nc {
+                let mut v = [cx(0.0, 0.0); 4];
+                for (k, vk) in v.iter_mut().enumerate().take(ns) {
+                    *vk = cx(psi[o + 2 * (k * nc + a)], psi[o + 2 * (k * nc + a) + 1]);
+                }
+                for (k, row) in m.iter().enumerate().take(ns) {
+                    let mut s = cx(0.0, 0.0);
+                    for j in 0..ns {
+                        s += row[j] * v[j];
+                    }
+                    psi[o + 2 * (k * nc + a)] = s.re;
+                    psi[o + 2 * (k * nc + a) + 1] = s.im;
                 }
             }
         }
     }
 
-    #[inline(always)]
-    fn sw_apply_matrix<const NS: usize, const NC: usize>(&self, psi: &mut [f64], m: &M4) {
-        let st_ = 2 * NS * NC;
-        for i in 0..self.n {
-            let o = i * st_;
-            for a in 0..NC {
-                let mut v = [cx(0.0, 0.0); NS];
-                for k in 0..NS {
-                    v[k] = cx(psi[o + 2 * (k * NC + a)], psi[o + 2 * (k * NC + a) + 1]);
-                }
-                for k in 0..NS {
-                    let mut s = cx(0.0, 0.0);
-                    for j in 0..NS {
-                        s += m[k][j] * v[j];
-                    }
-                    psi[o + 2 * (k * NC + a)] = s.re;
-                    psi[o + 2 * (k * NC + a) + 1] = s.im;
-                }
-            }
+    fn sw_currents_dispatch(&self, psi: &[f64], sub: &Sub, j: &mut [f64], ns: usize, nc: usize) {
+        match nc {
+            1 => self.sw_currents::<1>(psi, sub, j, ns),
+            2 => self.sw_currents::<2>(psi, sub, j, ns),
+            _ => self.sw_currents::<3>(psi, sub, j, ns),
+        }
+    }
+
+    fn sw_shift_dispatch(&self, src: &[f64], dst: &mut [f64], sub: &Sub, gauge: bool, ns: usize, nc: usize) {
+        match nc {
+            1 => self.sw_shift::<1>(src, dst, sub, gauge, ns),
+            2 => self.sw_shift::<2>(src, dst, sub, gauge, ns),
+            _ => self.sw_shift::<3>(src, dst, sub, gauge, ns),
         }
     }
 
     /// Corriente del eje en la base propia, antes del salto: U(1), J = Σ₊|p(r)|² − Σ₋|p(r+â)|²;
     /// SU(N), J^c = Σ₊ p†T^c p − Σ₋ w†T^c w con w = U_a(r)†·p₋(r+â).
-    fn sw_currents<const NS: usize, const NC: usize>(&self, psi: &[f64], sub: &Sub, j: &mut [f64]) {
+    fn sw_currents<const NC: usize>(&self, psi: &[f64], sub: &Sub, j: &mut [f64], ns: usize) {
         let n = self.n;
         let a = sub.axis;
-        let st_ = 2 * NS * NC;
+        let st_ = 2 * ns * NC;
         let has_nb = self.em.nbp.len() == self.dim * n;
         let has_walls = self.has_walls;
         if NC == 1 {
@@ -758,7 +740,7 @@ impl QuantumSpacetimeUniverse {
                     continue;
                 }
                 let mut s = 0.0;
-                for k in 0..NS {
+                for k in 0..ns {
                     match sub.sign[k] {
                         1 => {
                             let o = i * st_ + 2 * k;
@@ -783,7 +765,7 @@ impl QuantumSpacetimeUniverse {
                 }
                 let u = self.ym.link(a * n + i);
                 let o = (a * n + i) * ng;
-                for k in 0..NS {
+                for k in 0..ns {
                     match sub.sign[k] {
                         1 => {
                             let v = ld::<NC>(psi, i * st_ + 2 * k * NC);
@@ -807,18 +789,18 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Σ_r (Σ₊|p|² − Σ₋|p|²): la norma que el subpaso mueve en +a menos la que mueve en −a.
-    fn sw_sub_flux<const NS: usize, const NC: usize>(&self, psi: &[f64], sub: &Sub) -> f64 {
-        let st_ = 2 * NS * NC;
+    fn sw_sub_flux(&self, psi: &[f64], sub: &Sub, ns: usize, nc: usize) -> f64 {
+        let st_ = 2 * ns * nc;
         let mut f = 0.0;
         for i in 0..self.n {
-            for k in 0..NS {
+            for k in 0..ns {
                 let sg = sub.sign[k] as f64;
                 if sg == 0.0 {
                     continue;
                 }
-                let o = i * st_ + 2 * k * NC;
+                let o = i * st_ + 2 * k * nc;
                 let mut e = 0.0;
-                for c in 0..2 * NC {
+                for c in 0..2 * nc {
                     e += psi[o + c] * psi[o + c];
                 }
                 f += sg * e;
@@ -828,16 +810,16 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Desplazamiento *gather* del subpaso, con los enlaces.
-    fn sw_shift<const NS: usize, const NC: usize>(&self, src: &[f64], dst: &mut [f64], sub: &Sub, gauge: bool) {
+    fn sw_shift<const NC: usize>(&self, src: &[f64], dst: &mut [f64], sub: &Sub, gauge: bool, ns: usize) {
         let n = self.n;
         let a = sub.axis;
-        let st_ = 2 * NS * NC;
+        let st_ = 2 * ns * NC;
         if self.sw.slice && a == 2 {
             // 2D con k_z fijo: e^{−ik_z} para lo que avanza y e^{+ik_z} para lo que retrocede
             let (sn, cs) = self.sw.kz.sin_cos();
             for i in 0..n {
                 let o = i * st_;
-                for k in 0..NS {
+                for k in 0..ns {
                     let sg = sub.sign[k];
                     for c in 0..NC {
                         let p = o + 2 * (k * NC + c);
@@ -869,7 +851,7 @@ impl QuantumSpacetimeUniverse {
                 (self.nb(i, a, -1), self.nb(i, a, 1))
             };
             let o = i * st_;
-            for k in 0..NS {
+            for k in 0..ns {
                 let sg = sub.sign[k];
                 let ko = 2 * k * NC;
                 match sg {
@@ -920,21 +902,21 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Vuelta a la base estándar, masa (uniforme o por celda), potencial y muros.
-    fn sw_finish<const NS: usize, const NC: usize>(&self, psi: &mut [f64], parity: usize) {
+    fn sw_finish(&self, psi: &mut [f64], parity: usize, ns: usize, nc: usize) {
         let vout = self.sw.mat_out[parity];
         let uniform_mass = !self.sw.weyl && self.sw.mass_kind == 0;
         let fin = if uniform_mass { m4_mul(&mass_matrix(self.mass as f64), &vout) } else { vout };
-        self.sw_apply_matrix::<NS, NC>(psi, &fin);
-        let st_ = 2 * NS * NC;
-        if NS == 4 && self.sw.mass_kind == 1 {
+        self.sw_apply_matrix(psi, &fin, ns, nc);
+        let st_ = 2 * ns * nc;
+        if ns == 4 && self.sw.mass_kind == 1 {
             // M = cos μ − i·sin μ·(cos θ·β + sin θ·B₂): [[c − ia, −b], [b, c + ia]] en el índice τ
             for i in 0..self.n {
                 let (c, a, b) = (self.sw.mass_cell[3 * i], self.sw.mass_cell[3 * i + 1], self.sw.mass_cell[3 * i + 2]);
                 let o = i * st_;
                 for sgm in 0..2 {
-                    for col in 0..NC {
-                        let p0 = o + 2 * (sgm * NC + col);
-                        let p1 = o + 2 * ((2 + sgm) * NC + col);
+                    for col in 0..nc {
+                        let p0 = o + 2 * (sgm * nc + col);
+                        let p1 = o + 2 * ((2 + sgm) * nc + col);
                         let u = cx(psi[p0], psi[p0 + 1]);
                         let l = cx(psi[p1], psi[p1 + 1]);
                         let nu = cx(c, -a) * u - l * b;
@@ -946,7 +928,7 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
             }
-        } else if NS == 4 && NC == 2 && self.sw.mass_kind == 2 {
+        } else if ns == 4 && nc == 2 && self.sw.mass_kind == 2 {
             // M = cos μ − i·sin μ·β⊗(n·τ), con (c, s·n) por celda
             for i in 0..self.n {
                 let c = self.sw.mass_cell[4 * i];
@@ -954,7 +936,7 @@ impl QuantumSpacetimeUniverse {
                 let o = i * st_;
                 for k in 0..4 {
                     let b = if k < 2 { 1.0 } else { -1.0 };
-                    let p = o + 2 * k * NC;
+                    let p = o + 2 * k * nc;
                     let v0 = cx(psi[p], psi[p + 1]);
                     let v1 = cx(psi[p + 2], psi[p + 3]);
                     // (n·τ)·v
@@ -978,7 +960,7 @@ impl QuantumSpacetimeUniverse {
                 }
                 let (s, c) = (-v).sin_cos();
                 let o = i * st_;
-                for k in 0..NS * NC {
+                for k in 0..ns * nc {
                     let (re, im) = (psi[o + 2 * k], psi[o + 2 * k + 1]);
                     psi[o + 2 * k] = re * c - im * s;
                     psi[o + 2 * k + 1] = re * s + im * c;
@@ -986,13 +968,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         if self.has_walls {
-            for i in 0..self.n {
-                if self.wall[i] != 0 {
-                    for k in 0..st_ {
-                        psi[i * st_ + k] = 0.0;
-                    }
-                }
-            }
+            self.sw_absorb_walls(psi, st_);
         }
     }
 

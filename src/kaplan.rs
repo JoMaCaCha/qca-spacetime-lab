@@ -240,11 +240,14 @@ impl QuantumSpacetimeUniverse {
     /// la pared]. Los estados degenerados de las dos paredes se separan diagonalizando el
     /// proyector de la pared A dentro de cada subespacio degenerado.
     pub(crate) fn kaplan_modes(&mut self, emax: f64) -> Vec<[f64; 5]> {
-        let ls = self.kap.ls;
+        let Some(kap) = self.scenario_state.kaplan_mut() else {
+            return Vec::new();
+        };
+        let ls = kap.ls;
         let n = 4 * ls;
-        let k = self.kap.k;
-        let per = if self.kap.fixed { 1.0 } else { 2.0 };
-        let e = eig(self.kap.step_matrix(), n);
+        let k = kap.k;
+        let per = if kap.fixed { 1.0 } else { 2.0 };
+        let e = eig(kap.step_matrix(), n);
         let mut idx: Vec<usize> = (0..n).filter(|&i| (-e.values[i].arg() / per).abs() < emax).collect();
         idx.sort_by(|&a, &b| (-e.values[a].arg()).total_cmp(&(-e.values[b].arg())));
         let mut out = Vec::new();
@@ -306,19 +309,25 @@ impl QuantumSpacetimeUniverse {
         if self.scenario != 5 {
             self.set_scenario(5);
         }
-        self.kap.ls = (length as usize).clamp(16, 256) & !3;
-        self.kap.m0 = crate::util::clamp_finite(m0 as f64, 0.0, 1.5, 0.3);
-        self.kap.k = [
+        if self.scenario_state.kaplan_mut().is_none() {
+            self.scenario_state = crate::ScenarioState::Kaplan(Box::new(Kaplan::new()));
+        }
+        let Some(kap) = self.scenario_state.kaplan_mut() else {
+            return;
+        };
+        kap.ls = (length as usize).clamp(16, 256) & !3;
+        kap.m0 = crate::util::clamp_finite(m0 as f64, 0.0, 1.5, 0.3);
+        kap.k = [
             crate::util::clamp_finite(k1 as f64, -PI, PI, 0.1),
             crate::util::clamp_finite(k2 as f64, -PI, PI, 0.0),
             crate::util::clamp_finite(k3 as f64, -PI, PI, 0.0),
         ];
-        self.kap.fixed = fixed_order;
-        self.kap.psi.clear();
-        self.kap.rebuild();
-        self.kap.t = 0;
-        self.kap.psi0.clear();
-        self.kap.autocorr.clear();
+        kap.fixed = fixed_order;
+        kap.psi.clear();
+        kap.rebuild();
+        kap.t = 0;
+        kap.psi0.clear();
+        kap.autocorr.clear();
     }
 
     /// Paquete gaussiano en s sobre la pared 0 (L_s/4) o 1 (3L_s/4), con el espinor de su Weyl de
@@ -328,8 +337,11 @@ impl QuantumSpacetimeUniverse {
         if self.scenario != 5 || !sigma.is_finite() {
             return;
         }
-        let ls = self.kap.ls;
-        if ls == 0 || self.kap.psi.len() != 4 * ls {
+        let Some(kap) = self.scenario_state.kaplan_mut() else {
+            return;
+        };
+        let ls = kap.ls;
+        if ls == 0 || kap.psi.len() != 4 * ls {
             return;
         }
         let wall = wall.min(1) as f64;
@@ -339,7 +351,7 @@ impl QuantumSpacetimeUniverse {
         // sobre la helicidad positiva o negativa según la quiralidad (Weyl ±σ·k)
         let g5 = dirac_matrix(0, 3);
         let sign = if wall == 0.0 { -1.0 } else { 1.0 };
-        let k = self.kap.k;
+        let k = kap.k;
         let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt().max(1e-12);
         let mut chi = [cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)];
         // (1 + sign·γ⁵)/2 y (1 + h·Σ·k̂)/2 con h = sign (energía positiva)
@@ -376,13 +388,13 @@ impl QuantumSpacetimeUniverse {
             let d = crate::util::min_image(s as f64 - center as f64, ls as f64);
             let e = (-d * d / (2.0 * sg * sg)).exp();
             for (c, &chic) in chi.iter().enumerate() {
-                self.kap.psi[4 * s + c] += chic * (e / nn);
+                kap.psi[4 * s + c] += chic * (e / nn);
             }
         }
-        let tot: f64 = self.kap.psi.iter().map(|c| c.norm_sqr()).sum();
+        let tot: f64 = kap.psi.iter().map(|c| c.norm_sqr()).sum();
         if tot > 1e-300 {
             let inv = 1.0 / tot.sqrt();
-            for v in self.kap.psi.iter_mut() {
+            for v in kap.psi.iter_mut() {
                 *v *= inv;
             }
         }
@@ -390,8 +402,11 @@ impl QuantumSpacetimeUniverse {
 
     /// ⟨γ⁵⟩ de la parte de la norma en la ventana disjunta de la pared 0 o 1 (hasta 6 celdas).
     pub fn kaplan_chirality(&self, wall: u32) -> f64 {
-        let ls = self.kap.ls;
-        if self.kap.psi.len() != 4 * ls {
+        let Some(kap) = self.scenario_state.kaplan() else {
+            return 0.0;
+        };
+        let ls = kap.ls;
+        if kap.psi.len() != 4 * ls {
             return 0.0;
         }
         let w0 = if wall == 0 { ls / 4 } else { 3 * ls / 4 };
@@ -403,7 +418,7 @@ impl QuantumSpacetimeUniverse {
             if d > half {
                 continue;
             }
-            let x = [self.kap.psi[4 * s], self.kap.psi[4 * s + 1], self.kap.psi[4 * s + 2], self.kap.psi[4 * s + 3]];
+            let x = [kap.psi[4 * s], kap.psi[4 * s + 1], kap.psi[4 * s + 2], kap.psi[4 * s + 3]];
             let gx = m4_apply(&g5, &x);
             g += (0..4).map(|c| (x[c].conj() * gx[c]).re).sum::<f64>();
             tot += x.iter().map(|c| c.norm_sqr()).sum::<f64>();
@@ -422,7 +437,7 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         #[cfg(target_arch = "wasm32")]
-        if self.kap.ls > 96 {
+        if self.scenario_state.kaplan().is_some_and(|k| k.ls > 96) {
             self.set_message("El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 96 celdas.");
             return Vec::new();
         }
@@ -431,28 +446,37 @@ impl QuantumSpacetimeUniverse {
 
     /// Estado aleatorio en la tira y autocorrelación c(t) = ⟨ψ₀|ψ(t)⟩ en los pasos siguientes.
     pub fn kaplan_start_autocorrelation(&mut self, seed: u32) {
-        if self.scenario != 5 || self.kap.psi.is_empty() {
+        if self.scenario != 5 {
+            return;
+        }
+        let Some(kap) = self.scenario_state.kaplan_mut() else {
+            return;
+        };
+        if kap.psi.is_empty() {
             return;
         }
         let mut rng = SplitMix64::new(seed as u64 ^ 0x4B41);
-        for v in self.kap.psi.iter_mut() {
+        for v in kap.psi.iter_mut() {
             *v = cx(rng.gauss(), rng.gauss());
         }
-        let tot: f64 = self.kap.psi.iter().map(|c| c.norm_sqr()).sum();
+        let tot: f64 = kap.psi.iter().map(|c| c.norm_sqr()).sum();
         if tot > 1e-300 {
             let inv = 1.0 / tot.sqrt();
-            for v in self.kap.psi.iter_mut() {
+            for v in kap.psi.iter_mut() {
                 *v *= inv;
             }
         }
-        self.kap.psi0 = self.kap.psi.clone();
-        self.kap.autocorr.clear();
-        self.kap.autocorr.push(cx(1.0, 0.0));
+        kap.psi0 = kap.psi.clone();
+        kap.autocorr.clear();
+        kap.autocorr.push(cx(1.0, 0.0));
     }
 
     /// S(ω) de la autocorrelación de la tira (Hann y relleno ×4): pares [ω, S] con ω ∈ [−π, π).
     pub fn kaplan_autocorrelation_spectrum(&mut self) -> Vec<f32> {
-        let nt = self.kap.autocorr.len();
+        let Some(kap) = self.scenario_state.kaplan() else {
+            return Vec::new();
+        };
+        let nt = kap.autocorr.len();
         if nt < 4 {
             return Vec::new();
         }
@@ -460,10 +484,9 @@ impl QuantumSpacetimeUniverse {
         let mut buf = vec![cx(0.0, 0.0); l];
         for (t, dst) in buf.iter_mut().enumerate().take(nt) {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
-            *dst = self.kap.autocorr[t] * wv;
+            *dst = kap.autocorr[t] * wv;
         }
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        planner.plan_fft_inverse(l).process(&mut buf);
+        crate::fftn::plan_fft_inverse_f64(l).process(&mut buf);
         let mut out = vec![0.0f32; 2 * l];
         for j in 0..l {
             let src = (j + l / 2) % l;
@@ -479,15 +502,18 @@ impl QuantumSpacetimeUniverse {
 
     /// Fracción de la norma en la ventana disjunta de la pared 0 o 1 (hasta 6 celdas).
     pub fn kaplan_wall_fraction(&self, wall: u32) -> f64 {
-        let ls = self.kap.ls;
-        if self.kap.psi.len() != 4 * ls {
+        let Some(kap) = self.scenario_state.kaplan() else {
+            return 0.0;
+        };
+        let ls = kap.ls;
+        if kap.psi.len() != 4 * ls {
             return 0.0;
         }
         let w0 = if wall == 0 { ls / 4 } else { 3 * ls / 4 };
         let half = wall_half_window(ls);
         let (mut a, mut t) = (0.0, 0.0);
         for s in 0..ls {
-            let e: f64 = (0..4).map(|c| self.kap.psi[4 * s + c].norm_sqr()).sum();
+            let e: f64 = (0..4).map(|c| kap.psi[4 * s + c].norm_sqr()).sum();
             let d = (s as i64 - w0 as i64).abs().min(ls as i64 - (s as i64 - w0 as i64).abs());
             if d <= half {
                 a += e;
@@ -503,10 +529,13 @@ impl QuantumSpacetimeUniverse {
 
     /// |ψ(s)|² de la tira (L_s valores) para dibujarla.
     pub fn kaplan_density(&self) -> Vec<f64> {
-        (0..self.kap.ls).map(|s| (0..4).map(|c| self.kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum()).collect()
+        let Some(kap) = self.scenario_state.kaplan() else {
+            return Vec::new();
+        };
+        (0..kap.ls).map(|s| (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum()).collect()
     }
 
     pub fn kaplan_length(&self) -> u32 {
-        self.kap.ls as u32
+        self.scenario_state.kaplan().map_or(0, |k| k.ls as u32)
     }
 }

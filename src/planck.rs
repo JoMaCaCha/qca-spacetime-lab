@@ -9,7 +9,7 @@
 //!   ω(−k)): el campo real del fotón de Mlodinow y Brun y la cota de polarización de Kislat y Krawczynski.
 
 use crate::analog::{coin_matrix, shift_phases};
-use crate::linalg::{self, C};
+use crate::linalg::{self, m2x2_mul as m2_mul, M2x2 as M2, C};
 use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, fibonacci_sphere, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
@@ -20,21 +20,6 @@ use wasm_bindgen::prelude::*;
 const E_PLANCK: f64 = 1.22089e19;
 const E_QG1: f64 = 1.0e20;
 const E_QG2: f64 = 6.9e11;
-
-type M2 = [[C; 2]; 2];
-
-fn m2_mul(a: &M2, b: &M2) -> M2 {
-    [
-        [
-            a[0][0] * b[0][0] + a[0][1] * b[1][0],
-            a[0][0] * b[0][1] + a[0][1] * b[1][1],
-        ],
-        [
-            a[1][0] * b[0][0] + a[1][1] * b[1][0],
-            a[1][0] * b[0][1] + a[1][1] * b[1][1],
-        ],
-    ]
-}
 
 /// exp(−iσ_a k) = cos k − i·sin k·σ_a.
 fn t_axis(a: usize, k: f64) -> M2 {
@@ -197,7 +182,7 @@ pub(crate) fn lorentz_coefficients(walk: u32, ndirs: usize) -> Vec<f64> {
 
 /// Cotas al 95 % de Kislat y Krawczynski (PRD 95, 083013, 2017, tabla IV) sobre los coeficientes
 /// k_(V)jm^(5) de la SME, en GeV⁻¹: (j, m, parte real, cota). Los de m < 0 se siguen de k_j,−m = (−1)^m k_jm*.
-const KK_LIMITS: [(usize, usize, bool, f64); 16] = [
+pub(crate) const KK_LIMITS: [(usize, usize, bool, f64); 16] = [
     (0, 0, true, 5.0e-26),
     (1, 0, true, 6.5e-26),
     (1, 1, true, 7.8e-27),

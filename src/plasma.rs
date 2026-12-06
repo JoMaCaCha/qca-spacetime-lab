@@ -192,8 +192,7 @@ impl QuantumSpacetimeUniverse {
         }
         let (w, n) = (self.w, self.n);
         let a = (axis as usize).min(self.dim - 1);
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(w);
+        let fft = crate::fftn::plan_fft_forward_f64(w);
         let mut lines: Vec<Vec<Complex<f64>>> = Vec::with_capacity(nt);
         for f in &self.modes.frames {
             let mut line = vec![cx(0.0, 0.0); w];
@@ -217,7 +216,7 @@ impl QuantumSpacetimeUniverse {
         let j = best.1;
         let kx = crate::fftn::wavenumber(j, w);
         let n_fft = nt.next_power_of_two().max(8192);
-        let inv_t = planner.plan_fft_inverse(n_fft);
+        let inv_t = crate::fftn::plan_fft_inverse_f64(n_fft);
         let mut tbuf = vec![cx(0.0, 0.0); n_fft];
         for (t, l) in lines.iter().enumerate() {
             tbuf[t] = l[j];

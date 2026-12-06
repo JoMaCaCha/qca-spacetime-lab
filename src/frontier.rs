@@ -127,15 +127,7 @@ pub fn compute_collins_one_loop_lv(mf: f64, m_phi: f64, g_y: f64, wilson_r: f64)
 
 // ------------------------------------------------------------------ 2. Escáner 3D de caminatas de tipo luz sin dobladores (§8.6)
 
-type M2 = [[C; 2]; 2];
-
-#[inline(always)]
-fn m2_mul(a: &M2, b: &M2) -> M2 {
-    [
-        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
-        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
-    ]
-}
+use crate::linalg::{m2x2_mul as m2_mul, M2x2 as M2};
 
 /// Paso de un eje de Gupta–Short en 1D generalizado a un eje de Pauli `axis ∈ {0, 1, 2}`:
 /// S_a(k_a, θ_a) = [Π_{a,+}(θ) e^{−ik_a} + Π_{a,−}(θ)] · [Π_{b,+}(−θ) + Π_{b,−}(−θ) e^{+ik_a}],

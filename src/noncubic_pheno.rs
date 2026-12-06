@@ -145,27 +145,7 @@ pub fn run_noncubic_lattice_lv_map() -> Vec<f64> {
 }
 
 // ------------------------------------------------------------------ 2. Motor de verosimilitud estadística sobre catálogos reales
-
-/// Cotas al 95 % de Kislat y Krawczynski (PRD 95, 083013, 2017, tabla IV) sobre los 16 coeficientes
-/// k_(V)jm^(5) en GeV⁻¹: dividimos entre 1,96 para obtener 1σ.
-const KK_TABLE_IV: [(usize, usize, bool, f64); 16] = [
-    (0, 0, true, 5.0e-26),
-    (1, 0, true, 6.5e-26),
-    (1, 1, true, 7.8e-27),
-    (1, 1, false, 2.9e-26),
-    (2, 0, true, 3.0e-26),
-    (2, 1, true, 7.5e-27),
-    (2, 1, false, 2.4e-26),
-    (2, 2, true, 2.1e-26),
-    (2, 2, false, 1.7e-26),
-    (3, 0, true, 2.1e-26),
-    (3, 1, true, 1.4e-26),
-    (3, 1, false, 1.0e-26),
-    (3, 2, true, 8.3e-27),
-    (3, 2, false, 1.4e-26),
-    (3, 3, true, 9.7e-27),
-    (3, 3, false, 5.8e-27),
-];
+// Reutiliza las 16 cotas al 95 % de Kislat y Krawczynski (PRD 95, 083013, 2017, tabla IV) definidas en `crate::planck::KK_LIMITS`.
 
 /// Integral cosmológica de distancia de Jacob–Piran (2008) K_n(z) en segundos:
 ///   K_n(z) = ((1 + n) / (2 H₀)) ∫_0^z (1 + z')^n / √(Ω_m (1+z')³ + Ω_Λ) dz'
@@ -233,8 +213,8 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
     //    En cada orientación R ∈ SO(3), evaluamos k_{3,m}(R) analíticamente sin cuadratura numérica
     //    y acumulamos S(R) = Σ_{a ∈ j=3} (c_a(R) / σ_a)² (en unidades de (Δx/ℓ_P)⁻²),
     //    de modo que χ²_perfil(x) = x² · min_R S(R) exactamente!
-    // Extraemos las 7 entradas j = 3 de KK_TABLE_IV (1σ = lim_95 / 1,96)
-    let j3_lims: Vec<(usize, bool, f64)> = KK_TABLE_IV
+    // Extraemos las 7 entradas j = 3 de `crate::planck::KK_LIMITS` (1σ = lim_95 / 1,96)
+    let j3_lims: Vec<(usize, bool, f64)> = crate::planck::KK_LIMITS
         .iter()
         .filter(|&&(j, _, _, _)| j == 3)
         .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))

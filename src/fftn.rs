@@ -5,7 +5,22 @@
 
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftNum, FftPlanner};
+use std::cell::RefCell;
 use std::sync::Arc;
+
+thread_local! {
+    static PLANNER_F64: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
+}
+
+/// Planifica y cachea en hilo local una FFT directa 1D en `f64` (evita reconstruir `FftPlanner::new()`).
+pub(crate) fn plan_fft_forward_f64(len: usize) -> Arc<dyn Fft<f64>> {
+    PLANNER_F64.with(|p| p.borrow_mut().plan_fft_forward(len.max(1)))
+}
+
+/// Planifica y cachea en hilo local una FFT inversa 1D en `f64`.
+pub(crate) fn plan_fft_inverse_f64(len: usize) -> Arc<dyn Fft<f64>> {
+    PLANNER_F64.with(|p| p.borrow_mut().plan_fft_inverse(len.max(1)))
+}
 
 const TILE: usize = 16;
 

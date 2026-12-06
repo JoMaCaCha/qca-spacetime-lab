@@ -928,6 +928,14 @@ impl QuantumSpacetimeUniverse {
         self.higgs.mode
     }
 
+    pub fn higgs_g(&self) -> f64 {
+        self.higgs.g
+    }
+
+    pub fn higgs_gp(&self) -> f64 {
+        self.higgs.gp
+    }
+
     /// Doblete: SU(2) con g y U(1)_Y con g′ (la carga U(1) del Higgs es g′/2).
     pub fn set_electroweak_couplings(&mut self, g: f32, g_prime: f32) {
         self.message.clear();

@@ -13,10 +13,14 @@ export function createWorkerClient({
   isCancelled,
   getCancelMessage,
   onCancel,
+  onFatal,
+  WorkerCtor,
 }) {
   let labWorker = null;
   let workerSeq = 0;
   let idleTimer = null;
+  let workerBooted = false;
+  let workerDisabled = false;
   const workerPending = new Map();
 
   function clearIdleTimer() {
@@ -62,13 +66,42 @@ export function createWorkerClient({
     if (err) rejectAllPending(err);
   }
 
+  function fallbackPendingToMainThread(pendingEntries) {
+    const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
+    (async () => {
+      for (const entry of pendingEntries) {
+        try {
+          if (isCancelled()) {
+            entry.reject(new CancelledError(cancelMsg));
+            continue;
+          }
+          await nextFrame();
+          if (isCancelled()) {
+            entry.reject(new CancelledError(cancelMsg));
+            continue;
+          }
+          const out = runOnMainThread(entry.method, entry.args, entry.opts);
+          if (isCancelled()) {
+            entry.reject(new CancelledError(cancelMsg));
+            continue;
+          }
+          entry.resolve(out);
+        } catch (err) {
+          entry.reject(err);
+        }
+      }
+    })();
+  }
+
   function ensureWorker() {
-    if (typeof Worker === 'undefined') return null;
+    const Ctor = WorkerCtor !== undefined ? WorkerCtor : (typeof Worker !== 'undefined' ? Worker : null);
+    if (workerDisabled || !Ctor) return null;
     if (labWorker) return labWorker;
     try {
-      const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+      const w = new Ctor(new URL('./worker.js', import.meta.url), { type: 'module' });
       w.onmessage = (ev) => {
         if (labWorker !== w) return;
+        workerBooted = true;
         const { id, ok, fatal, result, error } = ev.data || {};
         const entry = workerPending.get(id);
         if (fatal) {
@@ -85,6 +118,15 @@ export function createWorkerClient({
         scheduleIdleTermination();
       };
       w.onerror = (ev) => {
+        if (!workerBooted) {
+          // Async startup failure (e.g. browser/CSP rejecting module Workers): fall back transparently.
+          workerDisabled = true;
+          const pending = Array.from(workerPending.values());
+          workerPending.clear();
+          teardownWorker(w, null);
+          fallbackPendingToMainThread(pending);
+          return;
+        }
         const msg = ev && ev.message ? ev.message : 'Web Worker failed';
         teardownWorker(w, new Error(msg));
       };
@@ -94,6 +136,7 @@ export function createWorkerClient({
       labWorker = w;
       return w;
     } catch (_) {
+      workerDisabled = true;
       return null;
     }
   }
@@ -113,11 +156,18 @@ export function createWorkerClient({
   function runOnMainThread(method, args = [], opts = {}) {
     const wasm = getWasm();
     const u = getPlLab();
+    let fatal = false;
     try {
       const { out } = executeAllowedTask(u, wasm.memory, method, args, opts);
       return out;
+    } catch (err) {
+      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+        fatal = true;
+        if (typeof onFatal === 'function') onFatal(err);
+      }
+      throw err;
     } finally {
-      resetPlLabBuffers();
+      if (!fatal) resetPlLabBuffers();
     }
   }
 
@@ -133,7 +183,7 @@ export function createWorkerClient({
     clearIdleTimer();
     const id = ++workerSeq;
     const result = await new Promise((resolve, reject) => {
-      workerPending.set(id, { resolve, reject });
+      workerPending.set(id, { resolve, reject, method, args, opts });
       try {
         w.postMessage({ id, method, args, opts });
       } catch (err) {

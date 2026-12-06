@@ -445,19 +445,7 @@ struct Seq2 {
     sign: [i32; 2],
 }
 
-fn m2_mul(a: &M2, b: &M2) -> M2 {
-    let mut r = [[cx(0.0, 0.0); 2]; 2];
-    for i in 0..2 {
-        for j in 0..2 {
-            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
-        }
-    }
-    r
-}
-
-fn m2_dag(a: &M2) -> M2 {
-    [[a[0][0].conj(), a[1][0].conj()], [a[0][1].conj(), a[1][1].conj()]]
-}
+use crate::linalg::{m2x2_dag as m2_dag, m2x2_mul as m2_mul};
 
 impl Seq2 {
     fn new(right: bool) -> Self {

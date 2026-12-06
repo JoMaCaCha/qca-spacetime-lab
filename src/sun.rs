@@ -75,7 +75,9 @@ pub fn quat_exp_minus_i(theta: &[f64]) -> Quat {
     [cs, k * x, k * y, k * z]
 }
 
-/// Producto de cuaterniones SU(2): a·b = (a₀b₀ − a·b, a₀b + b₀a − a×b).
+/// Producto de cuaterniones SU(2) en base de Pauli `q = a₀I + i(a·σ)`:
+/// `a·b = (a₀b₀ − a·b, a₀b + b₀a − a×b)` (el signo `−` en el producto cruz proviene de `(iσ_j)(iσ_k) = −iε_{jkl}σ_l`).
+/// Para la convención estándar de Hamilton (`i·j = +k`, `+ a×b`), usar [`quat_mul_hamilton`].
 #[inline(always)]
 pub fn quat_mul(a: &Quat, b: &Quat) -> Quat {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -119,6 +121,19 @@ pub fn quat_mul(a: &Quat, b: &Quat) -> Quat {
         a[0] * b[1] + b[0] * a[1] - (a[2] * b[3] - a[3] * b[2]),
         a[0] * b[2] + b[0] * a[2] - (a[3] * b[1] - a[1] * b[3]),
         a[0] * b[3] + b[0] * a[3] - (a[1] * b[2] - a[2] * b[1]),
+    ]
+}
+
+/// Producto de cuaterniones en la convención estándar de Hamilton (`i·j = +k`):
+/// `a·b = (a₀b₀ − a·b, a₀b + b₀a + a×b)`.
+/// Para la convención de Pauli SU(2) (`I + i a·σ`, `− a×b`), usar [`quat_mul`].
+#[inline(always)]
+pub fn quat_mul_hamilton(a: &Quat, b: &Quat) -> Quat {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
     ]
 }
 

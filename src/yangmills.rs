@@ -87,6 +87,29 @@ impl YmField {
         let m2 = 2 * self.n * self.n;
         m.store(&mut self.u[l * m2..(l + 1) * m2]);
     }
+
+    /// Restablece enlaces a U = I y pone a cero campos eléctricos, corrientes, fuerzas y densidades.
+    pub(crate) fn reset_fields(&mut self, links: usize) {
+        let nn = self.n;
+        let m2 = 2 * nn * nn;
+        if nn > 0 && self.u.len() >= links * m2 {
+            for l in 0..links {
+                self.u[l * m2..(l + 1) * m2].fill(0.0);
+                for i in 0..nn {
+                    self.u[l * m2 + 2 * (i * nn + i)] = 1.0;
+                }
+            }
+        }
+        self.e.fill(0.0);
+        self.j.fill(0.0);
+        self.force.fill(0.0);
+        self.rho_ext.fill(0.0);
+        self.g_ref.fill(0.0);
+        self.energy_density.fill(0.0);
+        self.elec_density.fill(0.0);
+        self.mag_density.fill(0.0);
+        self.reunit_counter = 0;
+    }
 }
 
 #[inline(always)]

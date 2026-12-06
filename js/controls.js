@@ -23,6 +23,8 @@ import {
   viewCanvas,
   diag,
   markDirty,
+  markRenderDirty,
+  markOverlayDirty,
   isBusy,
   resetPlLabBuffers,
   showToast,
@@ -118,7 +120,7 @@ export const SLIDER_SPECS = [
   ['s-br', () => {}, 0, false],
   ['s-ba', () => {}, 0, false],
   ['s-v', () => {}, 2, false],
-  ['s-gamma', (v) => S.u && S.u.set_brightness_gamma(v), 2, false],
+  ['s-gamma', (v) => S.u && S.u.set_brightness_gamma(v), 2, false, 'render'],
   ['s-phi', () => {}, 2, false],
   ['s-qe', () => {}, 4, false],
   ['s-q', () => applyEM(), 4, true],
@@ -174,16 +176,18 @@ export function initSliderDisplays() {
   if (gravOut) gravOut.textContent = gravGamma().toExponential(1);
 }
 
-export function bindSlider(id, fn, digits = 3, mutates = true) {
+export function bindSlider(id, fn, digits = 3, mutates = true, dirtyKind = null) {
   const el = $(id);
   const out = $('o' + id.slice(1));
   if (!el || !out) return;
+  const mode = dirtyKind ?? (mutates ? 'full' : 'none');
   const upd = (e) => {
     if (e && e.isTrusted && (S.crashed || (mutates && isBusy()))) return;
     const v = parseFloat(el.value);
     out.textContent = digits === 0 ? v.toFixed(0) : v.toFixed(digits);
     fn(v);
-    markDirty();
+    if (mode === 'full') markDirty();
+    else if (mode === 'render') markRenderDirty();
   };
   el.addEventListener('input', upd);
   upd(null);
@@ -209,7 +213,10 @@ export function bindPreBootUI() {
   analogUI();
 
   document.querySelectorAll('#lang-seg button').forEach((b) => {
-    b.addEventListener('click', () => applyLang(b.dataset.lang));
+    b.addEventListener('click', () => {
+      if (isBusy()) return;
+      applyLang(b.dataset.lang);
+    });
   });
   document.querySelectorAll('#exp-toolbar .filter-btn').forEach((b) => {
     b.addEventListener('click', () => setExperimentFilter(b.dataset.filter));
@@ -271,8 +278,8 @@ export function bindPreBootUI() {
 
 // ---------------------------------------------------------------- post-boot simulation controls (H-6)
 export function bindSimulationControls() {
-  for (const [id, fn, digits, mutates] of SLIDER_SPECS) {
-    bindSlider(id, fn, digits, mutates);
+  for (const [id, fn, digits, mutates, dirtyKind] of SLIDER_SPECS) {
+    bindSlider(id, fn, digits, mutates, dirtyKind);
   }
 
   const gravSlider = $('s-gamma-g');
@@ -386,6 +393,22 @@ export function bindSimulationControls() {
     higgsDefaults(m);
     applyHiggs(m);
   });
+  const applyActiveHiggs = () => {
+    if (!S.u || S.crashed || isBusy()) return;
+    const m = S.u.higgs_mode();
+    if (m > 0) applyHiggs(m);
+  };
+  if ($('btn-higgs-apply')) {
+    $('btn-higgs-apply').addEventListener('click', () => {
+      if (!S.u || S.crashed || isBusy()) return;
+      const m = readInt('higgs-mode', 0, 0, 3);
+      if (m > 0) applyHiggs(m);
+    });
+  }
+  for (const hid of ['s-hv', 's-hl', 's-hq', 's-hg', 's-hgp']) {
+    const el = $(hid);
+    if (el) el.addEventListener('change', applyActiveHiggs);
+  }
   $('chk-compact').addEventListener('change', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
     S.u.set_compact_magnetic_energy(e.target.checked);
@@ -520,7 +543,7 @@ export function bindSimulationControls() {
     S.paused = !S.paused;
     updatePauseLabel();
     updateHUD();
-    markDirty();
+    markOverlayDirty();
   });
   $('btn-step').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -536,7 +559,7 @@ export function bindSimulationControls() {
   $('color-mode').addEventListener('change', (e) => {
     if (!S.u || S.crashed) return;
     S.u.set_render_mode(parseInt(e.target.value, 10));
-    markDirty();
+    markRenderDirty();
   });
   $('units').addEventListener('change', (e) => {
     S.units = e.target.value;
@@ -563,7 +586,7 @@ export function bindSimulationControls() {
       setSegActive(viewBtns, (x) => x === b);
       S.u.set_view(S.view, S.slice);
       autoGamma();
-      markDirty();
+      markRenderDirty();
     });
   }
   $('s-slice').addEventListener('input', (e) => {
@@ -571,7 +594,7 @@ export function bindSimulationControls() {
     S.slice = parseInt(e.target.value, 10);
     $('o-slice').textContent = String(S.slice);
     S.u.set_view(S.view, S.slice);
-    markDirty();
+    markRenderDirty();
   });
 
   // Phase 7 controls
@@ -760,7 +783,8 @@ export function bindSimulationControls() {
   $('btn-emb').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     if (S.u.higgs_mode() !== 2) { showToast('Activa primero el Higgs electrodébil.', 'w-warn'); return; }
-    if (readFinite('s-hgp', 0.2, 0, 2) <= 1e-6) { showToast('Se requiere g′ > 0 para crear un campo magnético electromagnético uniforme.', 'w-warn'); return; }
+    const gp = typeof S.u.higgs_gp === 'function' ? S.u.higgs_gp() : readFinite('s-hgp', 0.2, 0, 2);
+    if (gp <= 1e-6) { showToast('Se requiere g′ > 0 para crear un campo magnético electromagnético uniforme.', 'w-warn'); return; }
     $('chk-compact').checked = true;
     S.u.set_uniform_em_b(readInt('embq', 1, 1, 64), 1e-6);
     S.diagSeries = { kind: 'emb', title: 'W de Ambjørn–Olesen: energía de los W cargados (log)', t: [], y: [] };
@@ -980,7 +1004,7 @@ export function bindSimulationControls() {
       showToast('Se ha añadido la carga opuesta en el punto antípoda: la carga total en el toro debe ser 0.');
       return;
     }
-    if (e.shiftKey && S.scenario <= 6) { S.shiftDrag = { x0: c.fx, y0: c.fy, x1: c.fx, y1: c.fy }; markDirty(); return; }
+    if (e.shiftKey && S.scenario <= 6) { S.shiftDrag = { x0: c.fx, y0: c.fy, x1: c.fx, y1: c.fy }; markOverlayDirty(); return; }
     if (phase11Click(c)) { markDirty(); return; }
     if (phase10Click(c)) { markDirty(); return; }
     if (phase8Click(c)) { markDirty(); return; }
@@ -998,7 +1022,7 @@ export function bindSimulationControls() {
       if (idx >= 0) {
         S.inspectId = S.sol[idx] ? S.sol[idx].id : null;
         updateInspector();
-        markDirty();
+        markOverlayDirty();
       }
       return;
     }
@@ -1007,8 +1031,9 @@ export function bindSimulationControls() {
   });
   viewCanvas.addEventListener('pointermove', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
+    if (!S.shiftDrag && !S.rightDown && !S.pointer) return;
     const c = cellOf(e);
-    if (S.shiftDrag) { S.shiftDrag.x1 = c.fx; S.shiftDrag.y1 = c.fy; markDirty(); return; }
+    if (S.shiftDrag) { S.shiftDrag.x1 = c.fx; S.shiftDrag.y1 = c.fy; markOverlayDirty(); return; }
     if (S.rightDown) { paintBarrier(c); markDirty(); return; }
     if (S.pointer) { S.pointer = c; markDirty(); }
   });
@@ -1050,7 +1075,7 @@ export function bindSimulationControls() {
       for (const entry of entries) {
         if (entry.target === $('canvas-wrap')) {
           resizeOverlay();
-          markDirty();
+          markOverlayDirty();
         } else if (entry.target === diag) {
           resizeDiag();
           if (S.u) drawDiag();
@@ -1066,7 +1091,7 @@ export function bindSimulationControls() {
       redrawVisibleExperimentPlots();
       resizeOverlay();
       if (S.u) drawDiag();
-      markDirty();
+      markOverlayDirty();
     });
   }
 }

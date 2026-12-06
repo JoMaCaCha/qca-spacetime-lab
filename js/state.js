@@ -4,6 +4,7 @@ import {
   QuantumSpacetimeUniverse as Universe,
 } from '../pkg/qca_spacetime_lab.js';
 import {
+  readU8ClampedView,
   readF32View,
   readF64View,
 } from './wasm-mem.js';
@@ -64,6 +65,8 @@ export const S = {
   lastT: performance.now(),
   memBuf: null,
   imgPtr: 0,
+  imgW: 0,
+  imgH: 0,
   imageData: null,
   view: 0,
   slice: 24,
@@ -97,11 +100,14 @@ export const S = {
   rafId: null,
   crashed: false,
   dirty: true,
+  overlayDirty: true,
   diagDirty: true,
+  spectrumDirty: true,
   anTimer: null,
   lastAnalysedStep: -1,
   lastEmRmsStep: -1,
   lastDiagStep: -1,
+  lastSpectrumStep: -1,
   lastHudText: '',
   lastWarnKey: '',
   popSig: '',
@@ -138,7 +144,18 @@ export const dctx = diag ? diag.getContext('2d') : null;
 
 export function markDirty() {
   S.dirty = true;
+  S.overlayDirty = true;
   S.diagDirty = true;
+  S.spectrumDirty = true;
+}
+
+export function markRenderDirty() {
+  S.dirty = true;
+  S.overlayDirty = true;
+}
+
+export function markOverlayDirty() {
+  S.overlayDirty = true;
 }
 
 export function isBusy() {
@@ -226,6 +243,19 @@ export function showFatalBanner(err) {
   banner.hidden = false;
 }
 
+export function haltWithFatalError(err) {
+  S.crashed = true;
+  S.paused = true;
+  S.u = null;
+  S.plU = null;
+  S.memBuf = null;
+  if (S.rafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(S.rafId);
+    S.rafId = null;
+  }
+  showFatalBanner(err);
+}
+
 
 // ---------------------------------------------------------------- toast & worker client
 let hudUpdater = null;
@@ -256,6 +286,7 @@ export const workerClient = createWorkerClient({
   onCancel: () => {
     showToast(tr('cancel_requested'), 'w-info');
   },
+  onFatal: haltWithFatalError,
 });
 
 export const { runInWorker } = workerClient;
@@ -353,6 +384,7 @@ export function resetHistory() {
   S.lastAnalysedStep = -1;
   S.lastEmRmsStep = -1;
   S.lastDiagStep = -1;
+  S.lastSpectrumStep = -1;
   S.emRmsHist = [];
   markDirty();
 }
@@ -360,10 +392,18 @@ export function resetHistory() {
 
 export function ensureViews() {
   const ptr = S.u.get_image_ptr();
-  if (S.memBuf !== wasm.memory.buffer || S.imgPtr !== ptr) {
+  const w = S.W;
+  const h = S.H;
+  if (!(Number.isInteger(w) && w > 0 && Number.isInteger(h) && h > 0)) {
+    throw new RangeError(`Invalid canvas dimensions: ${w}x${h}`);
+  }
+  if (S.memBuf !== wasm.memory.buffer || S.imgPtr !== ptr || S.imgW !== w || S.imgH !== h) {
     S.memBuf = wasm.memory.buffer;
     S.imgPtr = ptr;
-    S.imageData = new ImageData(new Uint8ClampedArray(S.memBuf, ptr, S.W * S.H * 4), S.W, S.H);
+    S.imgW = w;
+    S.imgH = h;
+    const rgba = readU8ClampedView(S.memBuf, ptr, w * h * 4);
+    S.imageData = new ImageData(rgba, w, h);
   }
 }
 

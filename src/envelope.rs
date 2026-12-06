@@ -12,10 +12,10 @@
 //!   normalizadas, y STRidge con un umbral de 10⁻³·‖i∂_tφ‖.
 
 use crate::analog::track_band;
+use crate::fftn::{plan_fft_forward_f64, plan_fft_inverse_f64};
 use crate::linalg::{solve_linear_dense, C};
 use crate::rng::SplitMix64;
 use crate::QuantumSpacetimeUniverse;
-use rustfft::FftPlanner;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
@@ -69,9 +69,8 @@ pub(crate) fn discover_cfg(m: f64, g: f64, emax: f64, alpha: f64, rho_bar: f64, 
         us[W - 1 - j] = [u[0], u[1], u[2], u[3]];
     }
     let kv: Vec<f64> = (0..W).map(|j| 2.0 * PI * (if j < half { j as f64 } else { j as f64 - W as f64 }) / W as f64).collect();
-    let mut planner = FftPlanner::new();
-    let fwd = planner.plan_fft_forward(W);
-    let inv = planner.plan_fft_inverse(W);
+    let fwd = plan_fft_forward_f64(W);
+    let inv = plan_fft_inverse_f64(W);
     let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len()).max(1);
     let mut scratch = vec![cz(); scratch_len];
     let inv_w = 1.0 / W as f64;

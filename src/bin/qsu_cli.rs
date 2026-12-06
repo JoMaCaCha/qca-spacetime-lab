@@ -76,6 +76,46 @@ fn save_research_or_fail(rel_path: &str, content: &str, had_io_err: &mut bool) {
     }
 }
 
+fn check_output_len(label: &str, out: &[f64], min_len: usize, had_err: &mut bool) -> bool {
+    if out.len() < min_len {
+        eprintln!(
+            "ERROR: salida incompleta de {label} (len={}, requerido>={min_len})",
+            out.len()
+        );
+        *had_err = true;
+        false
+    } else {
+        true
+    }
+}
+
+fn check_count_and_len(
+    label: &str,
+    out: &[f64],
+    header_len: usize,
+    count_val: f64,
+    stride: usize,
+    had_err: &mut bool,
+) -> Option<usize> {
+    if !count_val.is_finite() || count_val < 0.0 || count_val > 1_000_000.0 {
+        eprintln!("ERROR: contador inválido en {label} ({count_val})");
+        *had_err = true;
+        return None;
+    }
+    let count = count_val as usize;
+    let need = count.checked_mul(stride).and_then(|k| k.checked_add(header_len));
+    if need.is_none_or(|n| out.len() < n) {
+        eprintln!(
+            "ERROR: salida truncada en {label} (len={}, count={count}, stride={stride}, header={header_len})",
+            out.len()
+        );
+        *had_err = true;
+        None
+    } else {
+        Some(count)
+    }
+}
+
 fn get_univ(slot: &mut Option<QuantumSpacetimeUniverse>) -> &mut QuantumSpacetimeUniverse {
     slot.get_or_insert_with(|| QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0))
 }
@@ -155,15 +195,19 @@ fn main() {
         println!("=== 1. QFT 1+1D muchos cuerpos (MPS + MPO flujo eléctrico exacto): Modelo de Schwinger ===");
         let u = get_univ(&mut univ_slot);
         let conf = u.mps_schwinger_confinement(12, 0.5, 0.6, 0.5, 16);
-        println!(
-            "  Confinamiento (L=12, m=0,6, J=0,5): E0={:.4}, V(2)={:.4}, V(4)={:.4}, V(6)={:.4}, S_vN(0)={:.4}, S_vN(4)={:.4}, E_centro(4)={:.4}",
-            conf[0], conf[1], conf[2], conf[3], conf[4], conf[5], conf[6]
-        );
+        if check_output_len("mps_schwinger_confinement", &conf, 7, &mut had_io_err) {
+            println!(
+                "  Confinamiento (L=12, m=0,6, J=0,5): E0={:.4}, V(2)={:.4}, V(4)={:.4}, V(6)={:.4}, S_vN(0)={:.4}, S_vN(4)={:.4}, E_centro(4)={:.4}",
+                conf[0], conf[1], conf[2], conf[3], conf[4], conf[5], conf[6]
+            );
+        }
         let sb = u.mps_schwinger_string_breaking(12, 0.8, 0.15, 0.9, 6, 16, 0.08, 45);
-        println!(
-            "  Rotura cuántica de cuerda (L=12, d=6, m=0,15, J=0,9): E_c {:.3} → mín {:.3} → fin {:.3}; S_vN máx={:.4} ({:.2} s)",
-            sb[0], sb[1], sb[2], sb[3], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("mps_schwinger_string_breaking", &sb, 4, &mut had_io_err) {
+            println!(
+                "  Rotura cuántica de cuerda (L=12, d=6, m=0,15, J=0,9): E_c {:.3} → mín {:.3} → fin {:.3}; S_vN máx={:.4} ({:.2} s)",
+                sb[0], sb[1], sb[2], sb[3], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p15 || task == "collins" {
@@ -171,16 +215,22 @@ fn main() {
         println!("=== 2. Violación de Lorentz radiativa a un lazo (Collins et al., 2004) + MPS interactuante ===");
         let u = get_univ(&mut univ_slot);
         let lv = u.collins_one_loop_lv(0.25, 1.2, 0.5, 1.0);
-        println!(
-            "  Un lazo Yukawa 1+1D: δc²_cont(Λ=120)={:.3e}, δc²_red(r=1)={:.4e}, δc²_red(r=0)={:.4e}, Δc_especies={:.4e}",
-            lv[0], lv[2], lv[3], lv[4]
-        );
+        if check_output_len("collins_one_loop_lv", &lv, 5, &mut had_io_err) {
+            println!(
+                "  Un lazo Yukawa 1+1D: δc²_cont(Λ=120)={:.3e}, δc²_red(r=1)={:.4e}, δc²_red(r=0)={:.4e}, Δc_especies={:.4e}",
+                lv[0], lv[2], lv[3], lv[4]
+            );
+        }
         let v0 = u.mps_interacting_velocity(16, 0.5, 0.0, 16, 0.08, 30);
         let v1 = u.mps_interacting_velocity(16, 0.5, 0.22, 16, 0.08, 30);
-        println!(
-            "  Cono de luz MPS XXZ: libre (Δ=0) v={:.4} (Bethe {:.4}); interactuante (Δ=0,22) v={:.4} (Bethe {:.4}) ({:.2} s)",
-            v0[0], v0[1], v1[0], v1[1], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("mps_interacting_velocity(Δ=0)", &v0, 2, &mut had_io_err)
+            && check_output_len("mps_interacting_velocity(Δ=0.22)", &v1, 2, &mut had_io_err)
+        {
+            println!(
+                "  Cono de luz MPS XXZ: libre (Δ=0) v={:.4} (Bethe {:.4}); interactuante (Δ=0,22) v={:.4} (Bethe {:.4}) ({:.2} s)",
+                v0[0], v0[1], v1[0], v1[1], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p15 || task == "causal-set" {
@@ -188,44 +238,54 @@ fn main() {
         println!("=== 3. Espacio-tiempo discreto covariante (Conjuntos Causales + Grafo Dinámico) ===");
         let u = get_univ(&mut univ_slot);
         let cs = u.causal_set_lorentz_test(200, 0.8, 24, 7);
-        println!(
-            "  Conjunto causal (N=200, boost η=0,8): d_MM={:.4} (exacto 2), Δenlaces={:.0}, grado_medio={:.2}, □_BD reposo={:.3} / boost={:.3} (exacto 2,0), distorsión cúbica={:.2}×",
-            cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]
-        );
+        if check_output_len("causal_set_lorentz_test", &cs, 6, &mut had_io_err) {
+            println!(
+                "  Conjunto causal (N=200, boost η=0,8): d_MM={:.4} (exacto 2), Δenlaces={:.0}, grado_medio={:.2}, □_BD reposo={:.3} / boost={:.3} (exacto 2,0), distorsión cúbica={:.2}×",
+                cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]
+            );
+        }
         let dg = u.dynamic_graph_walk_test(96, 0.25, 0.85, 0.35, 1.0, 55);
-        println!(
-            "  Grafo dinámico: x_plano={:.2}, x_curvo={:.2}, retraso_Shapiro={:.2} celdas, c_centro={:.3} vs c_plano={:.3}, err_norma={:.2e} ({:.2} s)",
-            dg[0], dg[1], dg[2], dg[4], dg[3], dg[5], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("dynamic_graph_walk_test", &dg, 6, &mut had_io_err) {
+            println!(
+                "  Grafo dinámico: x_plano={:.2}, x_curvo={:.2}, retraso_Shapiro={:.2} celdas, c_centro={:.3} vs c_plano={:.3}, err_norma={:.2e} ({:.2} s)",
+                dg[0], dg[1], dg[2], dg[4], dg[3], dg[5], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p15 || task == "scan-3d" {
         let t0 = Instant::now();
         println!("=== 4. Búsqueda multihilo de caminatas 3D de tipo luz sin dobladores (§8.6) ===");
         let sr = get_univ(&mut univ_slot).search_3d_lightlike_doublers(24);
-        println!(
-            "  Weyl θ=0 hueco={:.4}; Gupta–Short simétrico (0,4) hueco={:.4}; mejor barrido 3D hueco={:.4} en θ=({:.2},{:.2},{:.2}), c={:.3} ({:.2} s)",
-            sr[5], sr[6], sr[0], sr[1], sr[2], sr[3], sr[4], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("search_3d_lightlike_doublers", &sr, 7, &mut had_io_err) {
+            println!(
+                "  Weyl θ=0 hueco={:.4}; Gupta–Short simétrico (0,4) hueco={:.4}; mejor barrido 3D hueco={:.4} en θ=({:.2},{:.2},{:.2}), c={:.3} ({:.2} s)",
+                sr[5], sr[6], sr[0], sr[1], sr[2], sr[3], sr[4], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p15 || task == "floquet-map" {
         let t0 = Instant::now();
         println!("=== 5. Aprendizaje del mapa discreto multicomponente de Floquet (§8.10) ===");
         let fm = get_univ(&mut univ_slot).discover_discrete_floquet_map(0.5, -0.05, 0.5, 1);
-        println!(
-            "  Mapa aprendido: tasa={:.4e} (exacta {:.4e}, razón {:.4}) en q={:.3} (exacto {:.3}); err_moneda={:.2e}; EDP continua={:.1} ({:.2} s)",
-            fm[0], fm[1], fm[0] / fm[1].max(1e-30), fm[2], fm[3], fm[4], fm[6], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("discover_discrete_floquet_map", &fm, 7, &mut had_io_err) {
+            println!(
+                "  Mapa aprendido: tasa={:.4e} (exacta {:.4e}, razón {:.4}) en q={:.3} (exacto {:.3}); err_moneda={:.2e}; EDP continua={:.1} ({:.2} s)",
+                fm[0], fm[1], fm[0] / fm[1].max(1e-30), fm[2], fm[3], fm[4], fm[6], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p15 || task == "fermion-lv" {
         println!("=== 6. Fermiones CPT-impares y umbral de Cohen–Glashow (§8.11) ===");
         let flv = get_univ(&mut univ_slot).fermion_cpt_lorentz_bounds();
-        println!(
-            "  A1_rms={:.4}; E_th(Δx=ℓ_P)={:.3e} GeV; Δx/ℓ_P < {:.3e} (IceCube 6 PeV), < {:.3e} (KM3NeT 220 PeV); asimetría palindrómica={:.2e}",
-            flv[0], flv[1], flv[2], flv[3], flv[4]
-        );
+        if check_output_len("fermion_cpt_lorentz_bounds", &flv, 5, &mut had_io_err) {
+            println!(
+                "  A1_rms={:.4}; E_th(Δx=ℓ_P)={:.3e} GeV; Δx/ℓ_P < {:.3e} (IceCube 6 PeV), < {:.3e} (KM3NeT 220 PeV); asimetría palindrómica={:.2e}",
+                flv[0], flv[1], flv[2], flv[3], flv[4]
+            );
+        }
     }
 
     if run_p16 || task == "dmrg" {
@@ -233,15 +293,19 @@ fn main() {
         println!("=== 7. [Fase 16] DMRG variacional (Bethe + CFT c=1) y flujo RG de Lorentz (Chadha–Nielsen) ===");
         let u = get_univ(&mut univ_slot);
         let r = u.dmrg_xxz_cft_scaling(32, 4);
-        println!(
-            "  DMRG XXZ Δ=1/2 (L=16..48): e_∞={:.6} (Bethe {:.6}, err={:.2e}), c_CFT={:.4} (exacto 1,0)",
-            r[0], r[1], r[2], r[3]
-        );
+        if check_output_len("dmrg_xxz_cft_scaling", &r, 4, &mut had_io_err) {
+            println!(
+                "  DMRG XXZ Δ=1/2 (L=16..48): e_∞={:.6} (Bethe {:.6}, err={:.2e}), c_CFT={:.4} (exacto 1,0)",
+                r[0], r[1], r[2], r[3]
+            );
+        }
         let rg = u.two_species_lorentz_rg_study(10, 1.0, 0.5, 0.8, 24);
-        println!(
-            "  Dos especies DMRG + RG: ΔE_lig={:.4}, ⟨S^z_A S^z_B⟩={:.4}→{:.4}; QED M_P→m_e ratio={:.4} (falla); fuerte γ_*=0,90 δc_IR={:.2e} (γ_min={:.3}) ({:.2} s)",
-            rg[0], rg[1], rg[2], rg[5], rg[7], rg[8], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("two_species_lorentz_rg_study", &rg, 9, &mut had_io_err) {
+            println!(
+                "  Dos especies DMRG + RG: ΔE_lig={:.4}, ⟨S^z_A S^z_B⟩={:.4}→{:.4}; QED M_P→m_e ratio={:.4} (falla); fuerte γ_*=0,90 δc_IR={:.2e} (γ_min={:.3}) ({:.2} s)",
+                rg[0], rg[1], rg[2], rg[5], rg[7], rg[8], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p16 || task == "causal-mc" {
@@ -249,10 +313,12 @@ fn main() {
         println!("=== 8. [Fase 16] Monte Carlo dinámico de conjuntos causales 2D (acción Benincasa–Dowker, Surya 2012) ===");
         let u = get_univ(&mut univ_slot);
         let r = u.causal_set_bd_mc(32, 1800, 16);
-        println!(
-            "  β=0 (variedad 2D): S/N={:.3}, d_MM={:.3}, R={:.3} | β=2,0 (fase ordenada): S/N={:.3}, R={:.3} | β=-0,25 (bipartito): S/N={:.2}, N1/N={:.2} ({:.2} s)",
-            r[0], r[1], r[2], r[3], r[5], r[6], r[7], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("causal_set_bd_mc", &r, 8, &mut had_io_err) {
+            println!(
+                "  β=0 (variedad 2D): S/N={:.3}, d_MM={:.3}, R={:.3} | β=2,0 (fase ordenada): S/N={:.3}, R={:.3} | β=-0,25 (bipartito): S/N={:.2}, N1/N={:.2} ({:.2} s)",
+                r[0], r[1], r[2], r[3], r[5], r[6], r[7], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p16 || task == "su2-4d" {
@@ -260,19 +326,23 @@ fn main() {
         println!("=== 9. [Fase 16] Yang–Mills cuántico SU(2) 3+1D euclídeo (Creutz 1980, baño térmico) ===");
         let u = get_univ(&mut univ_slot);
         let r = u.lattice_su2_4d_mc(6, 30, 50, 16);
-        println!(
-            "  Malla 6⁴: β=1,0 ⟨P⟩={:.4} (fuerte {:.4}); β=3,0 ⟨P⟩={:.4} (débil {:.4}); confinamiento χ(2,2) β=1,5: {:.3}, β=2,0: {:.3} ({:.2} s)",
-            r[0], r[1], r[2], r[3], r[4], r[5], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("lattice_su2_4d_mc", &r, 6, &mut had_io_err) {
+            println!(
+                "  Malla 6⁴: β=1,0 ⟨P⟩={:.4} (fuerte {:.4}); β=3,0 ⟨P⟩={:.4} (débil {:.4}); confinamiento χ(2,2) β=1,5: {:.3}, β=2,0: {:.3} ({:.2} s)",
+                r[0], r[1], r[2], r[3], r[4], r[5], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p16 || task == "spin2" {
         println!("=== 10. [Fase 16] Espín 2 frente a modelos escalares y teorema de Weinberg–Witten ===");
         let r = get_univ(&mut univ_slot).spin2_emergent_gravity_check();
-        println!(
-            "  Polarizaciones TT err={:.1e}, rot45° espín-2 err={:.1e}, deflexión luz (Einstein/Nordström/Refract)=({:.1}, {:.1}, {:.1}), proy_WW(|h|=2)={:.1e}",
-            r[0], r[1], r[2], r[3], r[4], r[6]
-        );
+        if check_output_len("spin2_emergent_gravity_check", &r, 7, &mut had_io_err) {
+            println!(
+                "  Polarizaciones TT err={:.1e}, rot45° espín-2 err={:.1e}, deflexión luz (Einstein/Nordström/Refract)=({:.1}, {:.1}, {:.1}), proy_WW(|h|=2)={:.1e}",
+                r[0], r[1], r[2], r[3], r[4], r[6]
+            );
+        }
     }
 
     if run_p16 || task == "noncubic" {
@@ -280,15 +350,19 @@ fn main() {
         println!("=== 11. [Fase 16] Redes 3D no cúbicas (SC/BCC/FCC/isotrópica) y verosimilitud sobre catálogos reales ===");
         let u = get_univ(&mut univ_slot);
         let m = u.noncubic_lattice_lv_map();
-        println!(
-            "  Anisotropía A₂: SC={:.4}, BCC={:.4}, FCC={:.4}, SC+FCC isotrópica={:.2e} (O(k⁴)={:.4}); asim CPT BCC fija={:.3e}",
-            m[1], m[2], m[3], m[4], m[10], m[5]
-        );
+        if check_output_len("noncubic_lattice_lv_map", &m, 11, &mut had_io_err) {
+            println!(
+                "  Anisotropía A₂: SC={:.4}, BCC={:.4}, FCC={:.4}, SC+FCC isotrópica={:.2e} (O(k⁴)={:.4}); asim CPT BCC fija={:.3e}",
+                m[1], m[2], m[3], m[4], m[10], m[5]
+            );
+        }
         let r = u.real_catalog_lv_likelihood(1500);
-        println!(
-            "  Perfil χ² catálogos (1500 orient.): 95%CL < {:.3e}·ℓ_P, 5σ < {:.3e}·ℓ_P; KM3NeT conservador(110 PeV) < {:.3e}·ℓ_P ({:.2} s)",
-            r[0], r[1], r[3], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("real_catalog_lv_likelihood", &r, 4, &mut had_io_err) {
+            println!(
+                "  Perfil χ² catálogos (1500 orient.): 95%CL < {:.3e}·ℓ_P, 5σ < {:.3e}·ℓ_P; KM3NeT conservador(110 PeV) < {:.3e}·ℓ_P ({:.2} s)",
+                r[0], r[1], r[3], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p16 || task == "kaplan-sen" {
@@ -296,10 +370,12 @@ fn main() {
         println!("=== 12. [Fase 16] Fermiones quirales en frontera finita (Kaplan–Sen 2024 / Golterman–Shamir 2025) ===");
         let u = get_univ(&mut univ_slot);
         let r = u.chiral_4comp_kaplan_sen_test(14, 0.45);
-        println!(
-            "  Losa L=14: ω_borde={:.5} (sin k_x={:.5}), ⟨γ⁵⟩_L={:.4}, ⟨γ⁵⟩_R={:.4} (suma={:.2e}), hueco doblador={:.3}, QCA4(r=1)={:.2} ({:.2} s)",
-            r[0], r[1], r[2], r[3], r[4], r[7], r[9], t0.elapsed().as_secs_f64()
-        );
+        if check_output_len("chiral_4comp_kaplan_sen_test", &r, 10, &mut had_io_err) {
+            println!(
+                "  Losa L=14: ω_borde={:.5} (sin k_x={:.5}), ⟨γ⁵⟩_L={:.4}, ⟨γ⁵⟩_R={:.4} (suma={:.2e}), hueco doblador={:.3}, QCA4(r=1)={:.2} ({:.2} s)",
+                r[0], r[1], r[2], r[3], r[4], r[7], r[9], t0.elapsed().as_secs_f64()
+            );
+        }
     }
 
     if run_p17 || task == "study1" {
@@ -308,13 +384,15 @@ fn main() {
         let u = get_univ(&mut univ_slot);
         let out = u.study1_two_species_lorentz_phases(24, 16);
         let names = ["Control (g=0)", "1A Dens-Dens (g_z=0.6)", "1B Heisenberg (g=1.4)", "1C Mezcla (g_xy=0.75)"];
-        println!("  Media armónica analítica 1C: v_harm = {:.4}", out[1]);
-        for (i, name) in names.iter().enumerate() {
-            let r = &out[(2 + 8 * i)..(2 + 8 * (i + 1))];
-            println!(
-                "  {:<23}: Δ_∞={:.4}, S(8)={:.3}→S(16)={:.3} (ΔS={:+.3}), vA_IR={:.3}, vB_IR={:.3}, mismatch={:.3}, max|ΔN_B|={:.4}",
-                name, r[0], r[1], r[2], r[7], r[3], r[4], r[5], r[6]
-            );
+        if check_output_len("study1_two_species_lorentz_phases", &out, 2 + 8 * names.len(), &mut had_io_err) {
+            println!("  Media armónica analítica 1C: v_harm = {:.4}", out[1]);
+            for (i, name) in names.iter().enumerate() {
+                let r = &out[(2 + 8 * i)..(2 + 8 * (i + 1))];
+                println!(
+                    "  {:<23}: Δ_∞={:.4}, S(8)={:.3}→S(16)={:.3} (ΔS={:+.3}), vA_IR={:.3}, vB_IR={:.3}, mismatch={:.3}, max|ΔN_B|={:.4}",
+                    name, r[0], r[1], r[2], r[7], r[3], r[4], r[5], r[6]
+                );
+            }
         }
         println!("  Tiempo Estudio 1: {:.2} s", t0.elapsed().as_secs_f64());
     }
@@ -334,12 +412,14 @@ fn main() {
             "6: SC-Wilson-Dirac (4c)",
             "7: Iso-SC+FCC-WD n=4 (4c)",
         ];
-        for (i, name) in names.iter().enumerate() {
-            let r = &out[(1 + 6 * i)..(1 + 6 * (i + 1))];
-            println!(
-                "  {:<26}: asym={:.2e}, gap={:.4}, A2_spr={:.2e}, A2_mean={:+.2e}, A4_max={:.4}, pass3={:.0}",
-                name, r[0], r[1], r[2], r[3], r[4], r[5]
-            );
+        if check_output_len("study2_3d_qca_triple_classification", &out, 1 + 6 * names.len(), &mut had_io_err) {
+            for (i, name) in names.iter().enumerate() {
+                let r = &out[(1 + 6 * i)..(1 + 6 * (i + 1))];
+                println!(
+                    "  {:<26}: asym={:.2e}, gap={:.4}, A2_spr={:.2e}, A2_mean={:+.2e}, A4_max={:.4}, pass3={:.0}",
+                    name, r[0], r[1], r[2], r[3], r[4], r[5]
+                );
+            }
         }
         println!("  Tiempo Estudio 2: {:.2} s", t0.elapsed().as_secs_f64());
     }
@@ -349,24 +429,42 @@ fn main() {
         println!("=== 15. [Fase 17 — Estudio 3] Conjuntos causales dinámicos + materia cuántica (Johnston + Sorkin–Johnston) ===");
         let u = get_univ(&mut univ_slot);
         let out = u.study3_causal_set_matter_backreaction(20, 600, 6);
-        println!(
-            "  Propagador Johnston vs ½J₀(mτ): err_rms={:.4}; σ_G(cono)={:.4}, σ_G(bulk)={:.4}",
-            out[0], out[1], out[2]
-        );
-        let nb_gr = out[11] as usize;
-        let n_betas = out[12] as usize;
-        let n_nfs = out[13] as usize;
-        let base = 14 + 4 * nb_gr;
-        for nf_i in 0..n_nfs {
-            let mut line = String::new();
-            for b_i in 0..n_betas {
-                let row = &out[(base + 7 * (nf_i * n_betas + b_i))..(base + 7 * (nf_i * n_betas + b_i + 1))];
-                line.push_str(&format!(
-                    "  β={:+.2}: S/N={:+.2}±{:.2} dMM={:.2}±{:.2} |",
-                    row[1], row[2], row[3], row[4], row[5]
-                ));
+        if check_output_len("study3_causal_set_matter_backreaction", &out, 14, &mut had_io_err) {
+            println!(
+                "  Propagador Johnston vs ½J₀(mτ): err_rms={:.4}; σ_G(cono)={:.4}, σ_G(bulk)={:.4}",
+                out[0], out[1], out[2]
+            );
+            if let Some(nb_gr) = check_count_and_len("study3(gr_bins)", &out, 14, out[11], 4, &mut had_io_err) {
+                let base = 14 + 4 * nb_gr;
+                if let (Some(n_betas), Some(n_nfs)) = (
+                    check_count_and_len("study3(n_betas)", &out, base, out[12], 0, &mut had_io_err),
+                    check_count_and_len("study3(n_nfs)", &out, base, out[13], 0, &mut had_io_err),
+                ) {
+                    let rows_total = n_nfs.checked_mul(n_betas);
+                    let need = rows_total.and_then(|rt| rt.checked_mul(7)).and_then(|k| k.checked_add(base));
+                    if need.is_none_or(|n| out.len() < n) {
+                        eprintln!(
+                            "ERROR: salida truncada en study3_causal_set_matter_backreaction (len={}, base={base}, n_nfs={n_nfs}, n_betas={n_betas})",
+                            out.len()
+                        );
+                        had_io_err = true;
+                    } else {
+                        for nf_i in 0..n_nfs {
+                            let mut line = String::new();
+                            for b_i in 0..n_betas {
+                                let row = &out[(base + 7 * (nf_i * n_betas + b_i))..(base + 7 * (nf_i * n_betas + b_i + 1))];
+                                line.push_str(&format!(
+                                    "  β={:+.2}: S/N={:+.2}±{:.2} dMM={:.2}±{:.2} |",
+                                    row[1], row[2], row[3], row[4], row[5]
+                                ));
+                            }
+                            if n_betas > 0 {
+                                println!("  N_f={:.0}:{line}", out[base + 7 * (nf_i * n_betas)]);
+                            }
+                        }
+                    }
+                }
             }
-            println!("  N_f={:.0}:{line}", out[base + 7 * (nf_i * n_betas)]);
         }
         println!("  Tiempo Estudio 3: {:.2} s", t0.elapsed().as_secs_f64());
     }
@@ -375,60 +473,62 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 16. [Fase 18 — Vía A] QCA 3+1D isotrópico n = 4 en espacio real (U(1) exacto, S₂ vs S₄) + auditoría fotones ===");
         let out = run_via_a_realspace_n4_qca(0.25);
-        println!(
-            "  Espacio real 6³ (U(1) + Maxwell): norm_drift={:.2e}, gauss={:.2e}, gauge_dens={:.2e}, gauge_E={:.2e}",
-            out[0], out[1], out[2], out[3]
-        );
-        println!(
-            "  Circuito local 2×2×2 Bloch: S₂(spr={:.3e}, mean={:+.3e}, |c-1|={:.2e}, asym={:.2e}) | S₄(spr={:.3e}, mean={:+.3e}, |c-1|={:.2e}, asym={:.2e}, corner_gap={:.4})",
-            out[4], out[5], out[37], out[6], out[7], out[8], out[38], out[9], out[10]
-        );
-        let pnames = [
-            "Mlodinow-Brun-2025",
-            "Bisio-DAriano-Perinotti-2016",
-            "Eon-et-al-Fijo-2023",
-            "Eon-et-al-Palindromico-2023",
-            "Yee4-S4-Nuevo",
-        ];
-        let mut csv = String::from("modelo,cpt_asym,a2_spread,a2_mean,corner_gap,pass_n4\n");
-        csv.push_str(&format!(
-            "Fermion-IsoSCFCC-S2,{:.6e},{:.6e},{:.6e},0.0,0\n",
-            out[6], out[4], out[5]
-        ));
-        csv.push_str(&format!(
-            "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},1\n",
-            out[9], out[7], out[8], out[10]
-        ));
-        for (i, nm) in pnames.iter().enumerate() {
-            let r = &out[(12 + 5 * i)..(12 + 5 * (i + 1))];
+        if check_output_len("run_via_a_realspace_n4_qca", &out, 39, &mut had_io_err) {
             println!(
-                "  {:<30}: asym={:.2e}, A2_spr={:.2e}, A2_mean={:+.2e}, corner_gap={:.3}, pass_n4={:.0}",
-                nm, r[0], r[1], r[2], r[3], r[4]
+                "  Espacio real 6³ (U(1) + Maxwell): norm_drift={:.2e}, gauss={:.2e}, gauge_dens={:.2e}, gauge_E={:.2e}",
+                out[0], out[1], out[2], out[3]
             );
+            println!(
+                "  Circuito local 2×2×2 Bloch: S₂(spr={:.3e}, mean={:+.3e}, |c-1|={:.2e}, asym={:.2e}) | S₄(spr={:.3e}, mean={:+.3e}, |c-1|={:.2e}, asym={:.2e}, corner_gap={:.4})",
+                out[4], out[5], out[37], out[6], out[7], out[8], out[38], out[9], out[10]
+            );
+            let pnames = [
+                "Mlodinow-Brun-2025",
+                "Bisio-DAriano-Perinotti-2016",
+                "Eon-et-al-Fijo-2023",
+                "Eon-et-al-Palindromico-2023",
+                "Yee4-S4-Nuevo",
+            ];
+            let mut csv = String::from("modelo,cpt_asym,a2_spread,a2_mean,corner_gap,pass_n4\n");
             csv.push_str(&format!(
-                "{},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
-                nm, r[0], r[1], r[2], r[3], r[4]
+                "Fermion-IsoSCFCC-S2,{:.6e},{:.6e},{:.6e},0.0,0\n",
+                out[6], out[4], out[5]
             ));
+            csv.push_str(&format!(
+                "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},1\n",
+                out[9], out[7], out[8], out[10]
+            ));
+            for (i, nm) in pnames.iter().enumerate() {
+                let r = &out[(12 + 5 * i)..(12 + 5 * (i + 1))];
+                println!(
+                    "  {:<30}: asym={:.2e}, A2_spr={:.2e}, A2_mean={:+.2e}, corner_gap={:.3}, pass_n4={:.0}",
+                    nm, r[0], r[1], r[2], r[3], r[4]
+                );
+                csv.push_str(&format!(
+                    "{},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
+                    nm, r[0], r[1], r[2], r[3], r[4]
+                ));
+            }
+            let json = format!(
+                "{{\n  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {}\n}}\n",
+                escape_json_str("A"),
+                format_json_f64(0.25, 2),
+                format_json_f64(2.0 / 3.0f64.sqrt(), 16),
+                escape_json_str("6x6x6"),
+                format_json_exp(out[0], 6),
+                format_json_exp(out[1], 6),
+                format_json_exp(out[2], 6),
+                format_json_exp(out[3], 6),
+                format_json_exp(out[4], 6),
+                format_json_exp(out[5], 6),
+                format_json_exp(out[7], 6),
+                format_json_exp(out[8], 6),
+                format_json_f64(out[10], 6),
+            );
+            save_research_or_fail("via_a_qca_n4.csv", &csv, &mut had_io_err);
+            save_research_or_fail("via_a_resumen.json", &json, &mut had_io_err);
+            println!("  Exportado datos_investigacion/via_a_qca_n4.csv + via_a_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
         }
-        let json = format!(
-            "{{\n  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {}\n}}\n",
-            escape_json_str("A"),
-            format_json_f64(0.25, 2),
-            format_json_f64(2.0 / 3.0f64.sqrt(), 16),
-            escape_json_str("6x6x6"),
-            format_json_exp(out[0], 6),
-            format_json_exp(out[1], 6),
-            format_json_exp(out[2], 6),
-            format_json_exp(out[3], 6),
-            format_json_exp(out[4], 6),
-            format_json_exp(out[5], 6),
-            format_json_exp(out[7], 6),
-            format_json_exp(out[8], 6),
-            format_json_f64(out[10], 6),
-        );
-        save_research_or_fail("via_a_qca_n4.csv", &csv, &mut had_io_err);
-        save_research_or_fail("via_a_resumen.json", &json, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_a_qca_n4.csv + via_a_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
     }
 
     if run_p18 || task == "via-b" {
@@ -488,37 +588,40 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 18. [Fase 18 — Vía C] Schwinger 2 sabores (N_r = 10 ⇒ 63 504 estados exactos + DMRG por bloques U(1) χ = 48) ===");
         let out = run_via_c_schwinger2f_lorentz(10, 48);
-        println!(
-            "  Media geométrica analítica √(v_A v_B) = {:.4} | U(1)-DMRG XXZ L=24: e={:.5}, S={:.3} | MPO6 exact err={:.2e}",
-            out[0], out[2], out[3], out[6]
-        );
-        println!(
-            "  Caída carga central U(1)-DMRG (N_r=8→16, cortes pares): J=0: S={:.3}→{:.3} (c_eff={:.3}) | J=1.0: S={:.3}→{:.3} (c_eff={:.3})",
-            out[7], out[8], out[9], out[10], out[11], out[12]
-        );
-        let nj = out[13] as usize;
-        let mut csv = String::from("J,vA_IR,vB_IR,mismatch,omega_sym,E0\n");
-        for i in 0..nj {
-            let r = &out[(14 + 6 * i)..(14 + 6 * (i + 1))];
-            println!(
-                "  J={:.2}: vA_IR={:.4}, vB_IR={:.4}, mismatch={:.4}, ω_sym={:.4}, E0={:.5}",
-                r[0], r[1], r[2], r[3], r[4], r[5]
-            );
-            csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+        if check_output_len("run_via_c_schwinger2f_lorentz", &out, 14, &mut had_io_err) {
+            if let Some(nj) = check_count_and_len("run_via_c_schwinger2f_lorentz(rows)", &out, 14, out[13], 6, &mut had_io_err) {
+                println!(
+                    "  Media geométrica analítica √(v_A v_B) = {:.4} | U(1)-DMRG XXZ L=24: e={:.5}, S={:.3} | MPO6 exact err={:.2e}",
+                    out[0], out[2], out[3], out[6]
+                );
+                println!(
+                    "  Caída carga central U(1)-DMRG (N_r=8→16, cortes pares): J=0: S={:.3}→{:.3} (c_eff={:.3}) | J=1.0: S={:.3}→{:.3} (c_eff={:.3})",
+                    out[7], out[8], out[9], out[10], out[11], out[12]
+                );
+                let mut csv = String::from("J,vA_IR,vB_IR,mismatch,omega_sym,E0\n");
+                for i in 0..nj {
+                    let r = &out[(14 + 6 * i)..(14 + 6 * (i + 1))];
+                    println!(
+                        "  J={:.2}: vA_IR={:.4}, vB_IR={:.4}, mismatch={:.4}, ω_sym={:.4}, E0={:.5}",
+                        r[0], r[1], r[2], r[3], r[4], r[5]
+                    );
+                    csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+                }
+                let json = format!(
+                    "{{\n  \"via\": {},\n  \"n_rungs_exact\": {},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {},\n  \"u1_dmrg_xxz_e\": {},\n  \"mpo6_exact_err\": {},\n  \"c_eff_j0\": {},\n  \"c_eff_j10\": {}\n}}\n",
+                    escape_json_str("C"),
+                    format_json_f64(out[1], 0),
+                    format_json_f64(out[0], 6),
+                    format_json_f64(out[2], 6),
+                    format_json_exp(out[6], 6),
+                    format_json_f64(out[9], 4),
+                    format_json_f64(out[12], 4),
+                );
+                save_research_or_fail("via_c_schwinger2f.csv", &csv, &mut had_io_err);
+                save_research_or_fail("via_c_resumen.json", &json, &mut had_io_err);
+                println!("  Exportado datos_investigacion/via_c_schwinger2f.csv + via_c_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
+            }
         }
-        let json = format!(
-            "{{\n  \"via\": {},\n  \"n_rungs_exact\": {},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {},\n  \"u1_dmrg_xxz_e\": {},\n  \"mpo6_exact_err\": {},\n  \"c_eff_j0\": {},\n  \"c_eff_j10\": {}\n}}\n",
-            escape_json_str("C"),
-            format_json_f64(out[1], 0),
-            format_json_f64(out[0], 6),
-            format_json_f64(out[2], 6),
-            format_json_exp(out[6], 6),
-            format_json_f64(out[9], 4),
-            format_json_f64(out[12], 4),
-        );
-        save_research_or_fail("via_c_schwinger2f.csv", &csv, &mut had_io_err);
-        save_research_or_fail("via_c_resumen.json", &json, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_c_schwinger2f.csv + via_c_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
     }
 
     if run_p19 || task == "via-a-chiral" {
@@ -526,20 +629,22 @@ fn main() {
         println!("=== 19. [Fase 19 — Vía A quiral 4+1D] Kaplan–Sen en losa abierta (SC vs Iso-SC+FCC vs Symanzik-4 n = 4) ===");
         let out = run_via_a_chiral_kaplan_sen_n4(14, 0.55);
         let names = ["SC-Kaplan-Sen", "Iso-SC+FCC-Kaplan-Sen", "Symanzik4-Kaplan-Sen"];
-        let mut csv = String::from("modelo,chi_left,chi_right,net_chiral,a2_spread,a2_mean,corner_gap,tier\n");
-        for (i, nm) in names.iter().enumerate() {
-            let r = &out[(7 * i)..(7 * (i + 1))];
-            println!(
-                "  {:<24}: ⟨γ⁵⟩_L={:+.4}, ⟨γ⁵⟩_R={:+.4}, suma={:+.2e}, spr(A₂)={:.3e}, ⟨A₂⟩={:+.3e}, gap={:.3}, tier={:.0}",
-                nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
-            );
-            csv.push_str(&format!(
-                "{},{:.6},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
-                nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
-            ));
+        if check_output_len("run_via_a_chiral_kaplan_sen_n4", &out, 7 * names.len(), &mut had_io_err) {
+            let mut csv = String::from("modelo,chi_left,chi_right,net_chiral,a2_spread,a2_mean,corner_gap,tier\n");
+            for (i, nm) in names.iter().enumerate() {
+                let r = &out[(7 * i)..(7 * (i + 1))];
+                println!(
+                    "  {:<24}: ⟨γ⁵⟩_L={:+.4}, ⟨γ⁵⟩_R={:+.4}, suma={:+.2e}, spr(A₂)={:.3e}, ⟨A₂⟩={:+.3e}, gap={:.3}, tier={:.0}",
+                    nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+                );
+                csv.push_str(&format!(
+                    "{},{:.6},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
+                    nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+                ));
+            }
+            save_research_or_fail("via_a_chiral_kaplan_sen_n4.csv", &csv, &mut had_io_err);
+            println!("  Exportado datos_investigacion/via_a_chiral_kaplan_sen_n4.csv ({:.2} s)", t0.elapsed().as_secs_f64());
         }
-        save_research_or_fail("via_a_chiral_kaplan_sen_n4.csv", &csv, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_a_chiral_kaplan_sen_n4.csv ({:.2} s)", t0.elapsed().as_secs_f64());
     }
 
     if run_p19 || task == "via-b-fss" {
@@ -621,96 +726,101 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 21. [Fase 19 — Vía C escalado] Continuo v_IR → √(v_A v_B) + Calabrese–Cardy N_r = 8..32 (L = 64, χ = 56) + 3+1D Coulomb ===");
         let out = run_via_c_continuum_and_scaling(true, 56);
-        let n_sz = out[13] as usize;
-        println!(
-            "  Continuo (M_S·L = const, κ = 8,0): √(v_A v_B)={:.4} | v_inf_lin={:.4}, v_inf_quad={:.4} (R²={:.4})",
-            out[0], out[1], out[2], out[3]
-        );
-        let mut csv_cont = String::from("N_r,J,vA_IR,vB_IR,mismatch\n");
-        for k in 0..3 {
-            let r = &out[(14 + 5 * k)..(14 + 5 * (k + 1))];
-            println!("    N_r={:2}, J={:.4}: vA={:.4}, vB={:.4}, mis={:.5}", r[0] as usize, r[1], r[2], r[3], r[4]);
-            csv_cont.push_str(&format!("{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4]));
-        }
-        println!(
-            "  Calabrese–Cardy U(1)-DMRG (N_r = 8..32, χ = 56): J=0 exacto c_fit={:.3} (R²={:.4}, c_hi={:.3}) | J=2.50 simétrico (Δ_ef=1) c_fit={:.3} (R²={:.4}, c_hi={:.3})",
-            out[4], out[5], out[6], out[7], out[8], out[9]
-        );
-        let mut csv_cft = String::from("N_r,L_sites,S_J0_exact,S_J25_sym_c1,S_J1_asym,S_J25_asym_neel\n");
         let base_s = 14 + 15;
-        for k in 0..n_sz {
-            let r = &out[(base_s + 5 * k)..(base_s + 5 * (k + 1))];
-            println!(
-                "    N_r={:2} (L={:2}): S_ex(J=0)={:.4} | S(J=2.5,vA=vB,Δ=1)={:.4} | S(J=1.0,vA≠vB)={:.4} | S(J=2.5,vA≠vB,Δ=1.336)={:.4}",
-                r[0] as usize, 2 * r[0] as usize, r[1], r[2], r[3], r[4]
-            );
-            csv_cft.push_str(&format!("{:.0},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], 2.0 * r[0], r[1], r[2], r[3], r[4]));
+        if check_output_len("run_via_c_continuum_and_scaling", &out, base_s, &mut had_io_err) {
+            if let Some(n_sz) = check_count_and_len("run_via_c_continuum_and_scaling(cft)", &out, base_s, out[13], 5, &mut had_io_err) {
+                println!(
+                    "  Continuo (M_S·L = const, κ = 8,0): √(v_A v_B)={:.4} | v_inf_lin={:.4}, v_inf_quad={:.4} (R²={:.4})",
+                    out[0], out[1], out[2], out[3]
+                );
+                let mut csv_cont = String::from("N_r,J,vA_IR,vB_IR,mismatch\n");
+                for k in 0..3 {
+                    let r = &out[(14 + 5 * k)..(14 + 5 * (k + 1))];
+                    println!("    N_r={:2}, J={:.4}: vA={:.4}, vB={:.4}, mis={:.5}", r[0] as usize, r[1], r[2], r[3], r[4]);
+                    csv_cont.push_str(&format!("{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4]));
+                }
+                println!(
+                    "  Calabrese–Cardy U(1)-DMRG (N_r = 8..32, χ = 56): J=0 exacto c_fit={:.3} (R²={:.4}, c_hi={:.3}) | J=2.50 simétrico (Δ_ef=1) c_fit={:.3} (R²={:.4}, c_hi={:.3})",
+                    out[4], out[5], out[6], out[7], out[8], out[9]
+                );
+                let mut csv_cft = String::from("N_r,L_sites,S_J0_exact,S_J25_sym_c1,S_J1_asym,S_J25_asym_neel\n");
+                for k in 0..n_sz {
+                    let r = &out[(base_s + 5 * k)..(base_s + 5 * (k + 1))];
+                    println!(
+                        "    N_r={:2} (L={:2}): S_ex(J=0)={:.4} | S(J=2.5,vA=vB,Δ=1)={:.4} | S(J=1.0,vA≠vB)={:.4} | S(J=2.5,vA≠vB,Δ=1.336)={:.4}",
+                        r[0] as usize, 2 * r[0] as usize, r[1], r[2], r[3], r[4]
+                    );
+                    csv_cft.push_str(&format!("{:.0},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], 2.0 * r[0], r[1], r[2], r[3], r[4]));
+                }
+                println!(
+                    "  Contraste 3+1D Coulomb vs 1+1D Schwinger: mis_UV={:.4} → 3+1D QED RG (M_P→m_e)={:.4} (phot_fac={:.4}) vs 1+1D Schwinger={:.5}",
+                    out[10], out[11], out[12], out[14 + 10 + 4]
+                );
+                let json = format!(
+                    "{{\n  \"via\": {},\n  \"v_geom\": {},\n  \"v_inf_lin\": {},\n  \"v_inf_quad\": {},\n  \"r2_cont\": {},\n  \"c_fit_j0\": {},\n  \"r2_j0\": {},\n  \"c_hi_j0\": {},\n  \"c_fit_j25_sym\": {},\n  \"r2_j25_sym\": {},\n  \"c_hi_j25_sym\": {},\n  \"mis_uv\": {},\n  \"mis_3d_coulomb_ir\": {},\n  \"rg_factor_3d_phot\": {},\n  \"mis_1d_schwinger_ir\": {}\n}}\n",
+                    escape_json_str("C-scaling"),
+                    format_json_f64(out[0], 6),
+                    format_json_f64(out[1], 6),
+                    format_json_f64(out[2], 6),
+                    format_json_f64(out[3], 6),
+                    format_json_f64(out[4], 4),
+                    format_json_f64(out[5], 5),
+                    format_json_f64(out[6], 4),
+                    format_json_f64(out[7], 4),
+                    format_json_f64(out[8], 5),
+                    format_json_f64(out[9], 4),
+                    format_json_f64(out[10], 4),
+                    format_json_f64(out[11], 4),
+                    format_json_f64(out[12], 4),
+                    format_json_f64(out[14 + 10 + 4], 6),
+                );
+                save_research_or_fail("via_c_continuum_traj.csv", &csv_cont, &mut had_io_err);
+                save_research_or_fail("via_c_cft_scaling.csv", &csv_cft, &mut had_io_err);
+                save_research_or_fail("via_c_scaling_resumen.json", &json, &mut had_io_err);
+                println!("  Exportado datos_investigacion/via_c_continuum_traj.csv + via_c_cft_scaling.csv + via_c_scaling_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
+            }
         }
-        println!(
-            "  Contraste 3+1D Coulomb vs 1+1D Schwinger: mis_UV={:.4} → 3+1D QED RG (M_P→m_e)={:.4} (phot_fac={:.4}) vs 1+1D Schwinger={:.5}",
-            out[10], out[11], out[12], out[14 + 10 + 4]
-        );
-        let json = format!(
-            "{{\n  \"via\": {},\n  \"v_geom\": {},\n  \"v_inf_lin\": {},\n  \"v_inf_quad\": {},\n  \"r2_cont\": {},\n  \"c_fit_j0\": {},\n  \"r2_j0\": {},\n  \"c_hi_j0\": {},\n  \"c_fit_j25_sym\": {},\n  \"r2_j25_sym\": {},\n  \"c_hi_j25_sym\": {},\n  \"mis_uv\": {},\n  \"mis_3d_coulomb_ir\": {},\n  \"rg_factor_3d_phot\": {},\n  \"mis_1d_schwinger_ir\": {}\n}}\n",
-            escape_json_str("C-scaling"),
-            format_json_f64(out[0], 6),
-            format_json_f64(out[1], 6),
-            format_json_f64(out[2], 6),
-            format_json_f64(out[3], 6),
-            format_json_f64(out[4], 4),
-            format_json_f64(out[5], 5),
-            format_json_f64(out[6], 4),
-            format_json_f64(out[7], 4),
-            format_json_f64(out[8], 5),
-            format_json_f64(out[9], 4),
-            format_json_f64(out[10], 4),
-            format_json_f64(out[11], 4),
-            format_json_f64(out[12], 4),
-            format_json_f64(out[14 + 10 + 4], 6),
-        );
-        save_research_or_fail("via_c_continuum_traj.csv", &csv_cont, &mut had_io_err);
-        save_research_or_fail("via_c_cft_scaling.csv", &csv_cft, &mut had_io_err);
-        save_research_or_fail("via_c_scaling_resumen.json", &json, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_c_continuum_traj.csv + via_c_cft_scaling.csv + via_c_scaling_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
     }
 
     if run_p20 || task == "via-a-yee4" {
         let t0 = Instant::now();
         println!("=== 22. [Fase 20 — Vía A Yee-4 S₄] Acoplamiento real 6³ (Iso-SC+FCC S₄ + Yee-4 S₄) + propagación polarizada 16³ ===");
         let out = run_via_a_coupled_yee4_3d(0.25);
-        println!(
-            "  Malla 6³ acoplada: norm_drift={:.2e}, gauss={:.2e}, gauge_ρ={:.2e}, gauge_E={:.2e}",
-            out[0], out[1], out[2], out[3]
-        );
-        println!(
-            "  Malla 16³ real: Yee-2 c_ax={:.6}, c_dg={:.6} (Δ={:.2e}) | Yee-4 S₄ c_ax={:.6}, c_dg={:.6}, c_obl={:.6} (Δ={:.2e}, mejora {:.1}×)",
-            out[4], out[5], (out[5] - out[4]).abs(), out[6], out[7], out[8], (out[7] - out[6]).abs(), out[12]
-        );
-        let biref_ratio = out[10] / out[9].max(1e-16);
-        println!(
-            "  Birrefringencia 45° k=(2π/16)(2,1,1), T=10: Yee-4 fuga={:.2e} vs Mlodinow–Brun Δθ={:.4} rad ({:.0}× menor), drift_E={:.2e}",
-            out[9], out[10], biref_ratio, out[11]
-        );
-        let json = format!(
-            "{{\n  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
-            escape_json_str("A-Yee4"),
-            format_json_exp(out[0], 6),
-            format_json_exp(out[1], 6),
-            format_json_exp(out[2], 6),
-            format_json_exp(out[3], 6),
-            format_json_f64(out[4], 8),
-            format_json_f64(out[5], 8),
-            format_json_f64(out[6], 8),
-            format_json_f64(out[7], 8),
-            format_json_f64(out[8], 8),
-            format_json_exp(out[9], 6),
-            format_json_f64(out[10], 6),
-            format_json_f64(biref_ratio, 2),
-            format_json_exp(out[11], 6),
-            format_json_f64(out[12], 2),
-        );
-        save_research_or_fail("via_a_coupled_yee4.json", &json, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)", t0.elapsed().as_secs_f64());
+        if check_output_len("run_via_a_coupled_yee4_3d", &out, 13, &mut had_io_err) {
+            println!(
+                "  Malla 6³ acoplada: norm_drift={:.2e}, gauss={:.2e}, gauge_ρ={:.2e}, gauge_E={:.2e}",
+                out[0], out[1], out[2], out[3]
+            );
+            println!(
+                "  Malla 16³ real: Yee-2 c_ax={:.6}, c_dg={:.6} (Δ={:.2e}) | Yee-4 S₄ c_ax={:.6}, c_dg={:.6}, c_obl={:.6} (Δ={:.2e}, mejora {:.1}×)",
+                out[4], out[5], (out[5] - out[4]).abs(), out[6], out[7], out[8], (out[7] - out[6]).abs(), out[12]
+            );
+            let biref_ratio = out[10] / out[9].max(1e-16);
+            println!(
+                "  Birrefringencia 45° k=(2π/16)(2,1,1), T=10: Yee-4 fuga={:.2e} vs Mlodinow–Brun Δθ={:.4} rad ({:.0}× menor), drift_E={:.2e}",
+                out[9], out[10], biref_ratio, out[11]
+            );
+            let json = format!(
+                "{{\n  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
+                escape_json_str("A-Yee4"),
+                format_json_exp(out[0], 6),
+                format_json_exp(out[1], 6),
+                format_json_exp(out[2], 6),
+                format_json_exp(out[3], 6),
+                format_json_f64(out[4], 8),
+                format_json_f64(out[5], 8),
+                format_json_f64(out[6], 8),
+                format_json_f64(out[7], 8),
+                format_json_f64(out[8], 8),
+                format_json_exp(out[9], 6),
+                format_json_f64(out[10], 6),
+                format_json_f64(biref_ratio, 2),
+                format_json_exp(out[11], 6),
+                format_json_f64(out[12], 2),
+            );
+            save_research_or_fail("via_a_coupled_yee4.json", &json, &mut had_io_err);
+            println!("  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)", t0.elapsed().as_secs_f64());
+        }
     }
 
     if run_p20 || task == "via-b-wl" {
@@ -743,6 +853,9 @@ fn main() {
         let mut csv_sw = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
         println!("  --- Barrido de masa m y especies N_f = 0..8 en β = 0 (N = 36) ---");
         for r in &sweep {
+            if !check_output_len("run_via_b_matter_mass_nf_sweep(row)", r, 5, &mut had_io_err) {
+                continue;
+            }
             println!(
                 "  Nf={:.0}, m={:.2}: d_MM={:.4}±{:.4} (τ_int={:.2})",
                 r[0], r[1], r[2], r[3], r[4]
@@ -758,37 +871,40 @@ fn main() {
         let t0 = Instant::now();
         println!("=== 24. [Fase 20 — Vía C TDVP + BKT] 2-site U(1)-TDVP en tiempo real (L = 32 sitios, 2³² estados) + diagrama BKT ===");
         let out = run_via_c_tdvp_and_bkt_diagram(16, 36);
-        println!(
-            "  2-site U(1)-TDVP (N_r = {:.0}, L = {:.0}, χ = 36): J=0 vA={:.4}, vB={:.4} (mis={:.3}) | J=0,50 vA={:.4}, vB={:.4} (mis={:.3}) | drift_E={:.2e}",
-            out[0], 2.0 * out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
-        );
-        let n_bkt = out[8] as usize;
-        let mut csv_bkt = String::from("vB_over_vA,J,Delta_eff,S16,c_eff_16_24,C_neel_d4\n");
-        println!("  --- Diagrama de fases BKT (N_r = 16 → 24, χ = 36) ---");
-        for i in 0..n_bkt {
-            let r = &out[(9 + 6 * i)..(9 + 6 * (i + 1))];
-            println!(
-                "  vB/vA={:.2}, J={:.2} (Δ_ef={:.3}): S16={:.4}, c_eff(16→24)={:+.3}, C_Néel(d=4)={:+.4}",
-                r[0], r[1], r[2], r[3], r[4], r[5]
-            );
-            csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+        if check_output_len("run_via_c_tdvp_and_bkt_diagram", &out, 9, &mut had_io_err) {
+            if let Some(n_bkt) = check_count_and_len("run_via_c_tdvp_and_bkt_diagram(bkt)", &out, 9, out[8], 6, &mut had_io_err) {
+                println!(
+                    "  2-site U(1)-TDVP (N_r = {:.0}, L = {:.0}, χ = 36): J=0 vA={:.4}, vB={:.4} (mis={:.3}) | J=0,50 vA={:.4}, vB={:.4} (mis={:.3}) | drift_E={:.2e}",
+                    out[0], 2.0 * out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
+                );
+                let mut csv_bkt = String::from("vB_over_vA,J,Delta_eff,S16,c_eff_16_24,C_neel_d4\n");
+                println!("  --- Diagrama de fases BKT (N_r = 16 → 24, χ = 36) ---");
+                for i in 0..n_bkt {
+                    let r = &out[(9 + 6 * i)..(9 + 6 * (i + 1))];
+                    println!(
+                        "  vB/vA={:.2}, J={:.2} (Δ_ef={:.3}): S16={:.4}, c_eff(16→24)={:+.3}, C_Néel(d=4)={:+.4}",
+                        r[0], r[1], r[2], r[3], r[4], r[5]
+                    );
+                    csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+                }
+                let json = format!(
+                    "{{\n  \"via\": {},\n  \"nr_tdvp\": {},\n  \"l_sites\": {},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {},\n  \"vB_LC_J0\": {},\n  \"mismatch_LC_J0\": {},\n  \"vA_LC_J050\": {},\n  \"vB_LC_J050\": {},\n  \"mismatch_LC_J050\": {},\n  \"max_energy_drift\": {}\n}}\n",
+                    escape_json_str("C-TDVP-BKT"),
+                    format_json_f64(out[0], 0),
+                    format_json_f64(2.0 * out[0], 0),
+                    format_json_f64(out[1], 6),
+                    format_json_f64(out[2], 6),
+                    format_json_f64(out[3], 6),
+                    format_json_f64(out[4], 6),
+                    format_json_f64(out[5], 6),
+                    format_json_f64(out[6], 6),
+                    format_json_exp(out[7], 6),
+                );
+                save_research_or_fail("via_c_tdvp_bkt.csv", &csv_bkt, &mut had_io_err);
+                save_research_or_fail("via_c_tdvp_resumen.json", &json, &mut had_io_err);
+                println!("  Exportado datos_investigacion/via_c_tdvp_bkt.csv + via_c_tdvp_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
+            }
         }
-        let json = format!(
-            "{{\n  \"via\": {},\n  \"nr_tdvp\": {},\n  \"l_sites\": {},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {},\n  \"vB_LC_J0\": {},\n  \"mismatch_LC_J0\": {},\n  \"vA_LC_J050\": {},\n  \"vB_LC_J050\": {},\n  \"mismatch_LC_J050\": {},\n  \"max_energy_drift\": {}\n}}\n",
-            escape_json_str("C-TDVP-BKT"),
-            format_json_f64(out[0], 0),
-            format_json_f64(2.0 * out[0], 0),
-            format_json_f64(out[1], 6),
-            format_json_f64(out[2], 6),
-            format_json_f64(out[3], 6),
-            format_json_f64(out[4], 6),
-            format_json_f64(out[5], 6),
-            format_json_f64(out[6], 6),
-            format_json_exp(out[7], 6),
-        );
-        save_research_or_fail("via_c_tdvp_bkt.csv", &csv_bkt, &mut had_io_err);
-        save_research_or_fail("via_c_tdvp_resumen.json", &json, &mut had_io_err);
-        println!("  Exportado datos_investigacion/via_c_tdvp_bkt.csv + via_c_tdvp_resumen.json ({:.2} s)", t0.elapsed().as_secs_f64());
     }
 
     if task == "pub-checks" || task == "via-c-chi-conv" {
@@ -797,6 +913,9 @@ fn main() {
         let rows = run_via_c_chi_convergence();
         let mut csv = String::from("vB_over_vA,J,chi,E24,S16,c_eff_16_24,C_neel_d4\n");
         for r in &rows {
+            if !check_output_len("run_via_c_chi_convergence(row)", r, 7, &mut had_io_err) {
+                continue;
+            }
             println!(
                 "  vB/vA={:.2}, J={:.2}, χ={:2.0}: E24={:+.6}, S16={:.5}, c_eff(16→24)={:+.4}, C_Néel(d=4)={:+.5}",
                 r[0], r[1], r[2], r[3], r[4], r[5], r[6]
@@ -877,6 +996,9 @@ fn main() {
         let mut csv_nf = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
         println!("  --- Escalado finito de la transición a gran N_f (β = 0, m = 0,80) ---");
         for r in &nf_rows {
+            if !check_output_len("run_via_b_large_nf_point(row)", r, 5, &mut had_io_err) {
+                continue;
+            }
             println!("  N={:2.0}, Nf={:.0}: d_MM={:.4}±{:.4} (τ_int={:.2})", r[0], r[1], r[2], r[3], r[4]);
             csv_nf.push_str(&format!("{:.0},{:.0},0.80,{:.6},{:.6},{:.4}\n", r[0], r[1], r[2], r[3], r[4]));
         }

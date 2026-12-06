@@ -181,7 +181,7 @@ addExperiment({
   id: 101, title: 'Resonancia paramétrica del fondo', desc: 'Espectro de Floquet–Bogoliubov del fondo uniforme (ρ̄ = 0,5, E_max = 1) por bloques en q: la tasa máxima frente a m de 0,2 a 1,5 con g = −0,01 en la tira (16 384 valores de q), en 2D (1024²) y en 3D (96³), en unidades de c_s/ξ = √2·ρ̄f′; y la tira de 4096 celdas (m = 0,5, g = −0,03) con ruido de 10⁻⁹, cuyo modo de Fourier dominante debe crecer en q ≈ 1,17 a la tasa de los bloques. Tarda ~1 minuto.',
   async run(ctx) {
     const rows = [], u = plLab(), ms = [0.2, 0.5, 0.8, 1.0, 1.2, 1.35, 1.4, 1.5], tab = { 1: [], 2: [], 3: [] }, nqs = { 1: 16384, 2: 1024, 3: 96 };
-    for (const [i, m] of ms.entries()) for (const d of [1, 2, 3]) { tab[d].push(Array.from(u.parametric_resonance(m, -0.01, 0.5, d, nqs[d], 0))); ctx.progress(0.75 * (3 * i + d) / (3 * ms.length), `m = ${m}, ${d === 1 ? 'tira' : d + 'D'}`); await nextFrame(); }
+    for (const [i, m] of ms.entries()) for (const d of [1, 2, 3]) { tab[d].push(Array.from(await runInWorker('parametric_resonance', [m, -0.01, 0.5, d, nqs[d], 0]))); ctx.progress(0.75 * (3 * i + d) / (3 * ms.length), `m = ${m}, ${d === 1 ? 'tira' : d + 'D'}`); await nextFrame(); }
     const cs = (d, m) => tab[d][ms.indexOf(m)][4], none = (d, m) => tab[d][ms.indexOf(m)][0] < 1e-10;
     const low = [0.2, 0.5, 0.8].map(m => cs(1, m));
     rows.push({ label: 'tira, m = 0,2–0,8', pred: 'entre 0,277 y 0,302·c_s/ξ (universal)', meas: low.map(v => fmt(v, 3)).join(', '), ok: low.every(v => v > 0.27 && v < 0.31) });
@@ -190,7 +190,7 @@ addExperiment({
     rows.push({ label: '2D (1024²), m = 0,5 y 1,4', pred: '0,301 (9,45·10⁻⁴ por paso) y 0,012 (3,9·10⁻⁵)', meas: `${fmt(cs(2, 0.5), 3)} (${e3(tab[2][1][0])}) y ${fmt(cs(2, 1.4), 3)} (${e3(tab[2][6][0])})`, ok: Math.abs(cs(2, 0.5) - 0.301) < 0.01 && Math.abs(cs(2, 1.4) - 0.012) < 0.003 });
     const r3 = [0.5, 1.0, 1.2, 1.35, 1.4].map(m => cs(3, m)), ref3 = [0.279, 0.254, 0.156, 0.061, 0.041];
     rows.push({ label: '3D (96³), m = 0,5, 1,0, 1,2, 1,35, 1,4 y 1,5', pred: '0,279, 0,254, 0,156, 0,061, 0,041 y ninguna', meas: r3.map(v => fmt(v, 3)).join(', ') + `, ${none(3, 1.5) ? 'ninguna' : fmt(cs(3, 1.5), 3)}`, ok: r3.every((v, i) => Math.abs(v - ref3[i]) < 0.01) && none(3, 1.5) });
-    const rg = Array.from(u.parametric_resonance(0.5, -0.03, 0.5, 1, 4096, 0));
+    const rg = Array.from(await runInWorker('parametric_resonance', [0.5, -0.03, 0.5, 1, 4096, 0]));
     rows.push({ label: 'tira, m = 0,5, g = −0,03 (4096 valores de q)', pred: '2,84·10⁻³ por paso en q = 1,167 (0,30·c_s/ξ)', meas: `${e3(rg[0])} en q = ${fmt(Math.min(rg[1], 2 * Math.PI - rg[1]), 4)} (${fmt(rg[4], 3)}·c_s/ξ)`, ok: Math.abs(rg[0] / 2.84e-3 - 1) < 0.03 });
     ctx.progress(0.8, 'tira de 4096 celdas con ruido de 10⁻⁹'); await nextFrame();
     u.acoustic_strip_init(4096, 0, -0.03, -0.03, 0, 0.5); u.strip_add_noise(1e-9, 7);

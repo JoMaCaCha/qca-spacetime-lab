@@ -211,8 +211,7 @@ impl QuantumSpacetimeUniverse {
                 C64::from_polar((-dx * dx / (2.0 * sigma * sigma)).exp(), k0 * dx)
             })
             .collect();
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        planner.plan_fft_forward(w).process(&mut env);
+        crate::fftn::plan_fft_forward_f64(w).process(&mut env);
         env
     }
 }
@@ -274,8 +273,7 @@ impl QuantumSpacetimeUniverse {
         let (w, h, nf) = (self.w, self.h, self.fl.nf);
         let a = (flavour as usize).min(nf - 1);
         let env = self.flavour_envelope(x as f64, (sigma as f64).max(0.5), k0 as f64);
-        let mut planner = rustfft::FftPlanner::<f64>::new();
-        let inv = planner.plan_fft_inverse(w);
+        let inv = crate::fftn::plan_fft_inverse_f64(w);
         // componentes de masa en real: χ_i(x) = U*_αi·Σ_k env(k)·u_i(k)·e^{ikx}
         let mut fl = vec![vec![c(0.0, 0.0); w]; 2 * nf];
         for i in 0..nf {

@@ -17,7 +17,7 @@ use crate::QuantumSpacetimeUniverse;
 #[test]
 fn t223_lazy_twd_fft_and_cap_shadow() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    assert!(u.twd.gates.is_none(), "Twd::gates debe ser perezoso en new()");
+    assert!(u.scenario_state.twd().is_none(), "Twd debe estar ausente (ScenarioState::Base) en new()");
     assert!(u.fft.is_none(), "FftN<f32> debe ser perezoso en new()");
     assert!(u.cap_shadow.is_empty(), "cap_shadow debe ser perezoso en new()");
 
@@ -27,13 +27,13 @@ fn t223_lazy_twd_fft_and_cap_shadow() {
     let spec = u.twd_cell_spectrum(0.1, 0.2, 0.0, false);
     assert_eq!(spec.len(), 32);
     assert!(spec.iter().all(|v| v.is_finite()));
-    assert!(u.twd.gates.is_none(), "consultas &self no deben mutar twd.gates");
+    assert!(u.scenario_state.twd().is_none(), "consultas &self no deben inicializar Twd");
 
-    // Activar escenario 7 en 3D par inicializa twd.gates
+    // Activar escenario 7 en 3D par inicializa ScenarioState::WilsonDirac3d y twd.gates
     let mut u3 = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
-    assert!(u3.twd.gates.is_none());
+    assert!(u3.scenario_state.twd().is_none());
     u3.set_scenario_twd(0.1, 1.0, 0.3, 0.2, true);
-    assert!(u3.twd.gates.is_some());
+    assert!(u3.scenario_state.twd().and_then(|t| t.gates.as_ref()).is_some());
     u3.step_n(2);
     assert!(u3.twd_gauss_residual() < 1e-12);
 

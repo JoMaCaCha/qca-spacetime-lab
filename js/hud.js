@@ -9,6 +9,7 @@ import {
   e3,
 } from './utils.js';
 import {
+  bi,
   getLang,
   tr,
 } from './i18n.js';
@@ -135,53 +136,118 @@ export function updateHUD() {
   const thalf = ratio > 0 && Number.isFinite(ratio) ? 1e3 * Math.pow(1 / ratio, 2.8) : Infinity;
   const lines = [
     `${S.dim}D  ${S.dim === 3 ? `${S.W}×${S.H}×${S.D}` : `${S.W}×${S.H}`}   ${S.paused ? '—' : S.fps.toFixed(0)} FPS   t = ${U.time(curStep)}   ${S.paused ? tr('paused_tag') : ''}`,
-    `norma 𝒩 = ${U.norm(u.total_norm())}   E máx = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   tope activo en ${(100 * u.capacity_activity()).toFixed(1)} % de los pasos`,
-    `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${iprInf.toFixed(2)})`,
-    `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
+    bi(
+      `norma 𝒩 = ${U.norm(u.total_norm())}   E máx = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   tope activo en ${(100 * u.capacity_activity()).toFixed(1)} % de los pasos`,
+      `norm 𝒩 = ${U.norm(u.total_norm())}   max E = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   cap active in ${(100 * u.capacity_activity()).toFixed(1)}% of steps`,
+    ),
+    bi(
+      `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${iprInf.toFixed(2)})`,
+      `solitons = ${S.solCount}   IPR = ${fmt(ipr, 2)} (infinite-temperature noise: ${iprInf.toFixed(2)})`,
+    ),
+    bi(
+      `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
+      `m = ${U.energy(m)} (mass ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   rough half-life t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (2D base-model estimate)`,
+    ),
   ];
   if (S.scenario === 1) {
     const spont = Math.max(0, S.vort.length - S.vortImprinted);
-    lines[2] = `vórtices = ${S.vort.length} (imprimidos ${S.vortImprinted}, espontáneos ${spont})   carga topológica total = ${S.vortCharge}`;
-    lines.push(`superfluido: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (el sonido hace de "luz" con velocidad c_s)`);
+    lines[2] = bi(
+      `vórtices = ${S.vort.length} (imprimidos ${S.vortImprinted}, espontáneos ${spont})   carga topológica total = ${S.vortCharge}`,
+      `vortices = ${S.vort.length} (imprinted ${S.vortImprinted}, spontaneous ${spont})   total topological charge = ${S.vortCharge}`,
+    );
+    lines.push(bi(
+      `superfluido: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (el sonido hace de "luz" con velocidad c_s)`,
+      `superfluid: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (sound acts as "light" at speed c_s)`,
+    ));
   }
   if (S.scenario === 2) {
-    lines[2] = `Dirac 2D: norma = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`;
-    lines[3] = `m = ${U.energy(m)} (masa ${U.mass(m)})   c = 1 celda/paso   ω(k = 0) = m`;
-    lines[1] = 'paquetes de norma 1 (una partícula cada uno)';
+    lines[2] = bi(
+      `Dirac 2D: norma = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`,
+      `Dirac 2D: norm = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`,
+    );
+    lines[3] = bi(
+      `m = ${U.energy(m)} (masa ${U.mass(m)})   c = 1 celda/paso   ω(k = 0) = m`,
+      `m = ${U.energy(m)} (mass ${U.mass(m)})   c = 1 cell/step   ω(k = 0) = m`,
+    );
+    lines[1] = bi(
+      'paquetes de norma 1 (una partícula cada uno)',
+      'unit-norm wavepackets (one particle each)',
+    );
   }
   const hm = S.scenario === 6 ? 0 : u.higgs_mode();
   if (hm !== 0) {
     const ms = u.higgs_masses();
     const ge = u.higgs_gauss_residuals();
-    lines[1] = `Higgs ${['', 'abeliano U(1)', 'electrodébil SU(2)×U(1)', "adjunto SU(2) ('t Hooft–Polyakov)"][hm]}: la materia está en pausa   energía = ${fmt(u.higgs_energy(), 4)}   residuo de Gauss = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`;
+    const hName = bi(
+      ['', 'abeliano U(1)', 'electrodébil SU(2)×U(1)', "adjunto SU(2) ('t Hooft–Polyakov)"][hm],
+      ['', 'Abelian U(1)', 'electroweak SU(2)×U(1)', "adjoint SU(2) ('t Hooft–Polyakov)"][hm],
+    );
+    lines[1] = bi(
+      `Higgs ${hName}: la materia está en pausa   energía = ${fmt(u.higgs_energy(), 4)}   residuo de Gauss = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
+      `Higgs ${hName}: matter paused   energy = ${fmt(u.higgs_energy(), 4)}   Gauss residual = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
+    );
     if (hm === 1) {
       const r = ms[0] > 0 ? ms[1] / ms[0] : NaN;
-      const reg = !Number.isFinite(r) ? '—' : Math.abs(r - 1) < 0.02 ? 'punto de Bogomolny' : r < 1 ? 'tipo I' : 'tipo II';
-      lines[2] = `m_γ = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   m_H/m_γ = ${fmt(r, 3)} (${reg})   λ_L = ${U.len(ms[2])}   ξ_H = ${U.len(ms[3])}   vórtices = ${(S.hvort || []).length}`;
+      const reg = !Number.isFinite(r)
+        ? '—'
+        : Math.abs(r - 1) < 0.02
+          ? bi('punto de Bogomolny', 'Bogomolny point')
+          : r < 1
+            ? bi('tipo I', 'type I')
+            : bi('tipo II', 'type II');
+      lines[2] = bi(
+        `m_γ = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   m_H/m_γ = ${fmt(r, 3)} (${reg})   λ_L = ${U.len(ms[2])}   ξ_H = ${U.len(ms[3])}   vórtices = ${(S.hvort || []).length}`,
+        `m_γ = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   m_H/m_γ = ${fmt(r, 3)} (${reg})   λ_L = ${U.len(ms[2])}   ξ_H = ${U.len(ms[3])}   vortices = ${(S.hvort || []).length}`,
+      );
     } else if (hm === 2) {
-      lines[2] = `M_W = ${fmt(ms[0], 4)}   M_Z = ${fmt(ms[1], 4)}   cos θ_W = M_W/M_Z = ${fmt(ms[2], 4)}   m_H = ${fmt(ms[3], 4)}   el fotón no tiene masa`;
+      lines[2] = bi(
+        `M_W = ${fmt(ms[0], 4)}   M_Z = ${fmt(ms[1], 4)}   cos θ_W = M_W/M_Z = ${fmt(ms[2], 4)}   m_H = ${fmt(ms[3], 4)}   el fotón no tiene masa`,
+        `M_W = ${fmt(ms[0], 4)}   M_Z = ${fmt(ms[1], 4)}   cos θ_W = M_W/M_Z = ${fmt(ms[2], 4)}   m_H = ${fmt(ms[3], 4)}   photon is massless`,
+      );
     } else {
       const c = S.W / 2 - 0.5;
       const R = Math.max(4, Math.floor(S.W / 2) - 5);
-      const hg = readFinite('s-hg', 0.5, 0.05, 1);
+      const hg = (typeof u.higgs_g === 'function' && u.higgs_g() > 0) ? u.higgs_g() : readFinite('s-hg', 0.5, 0.05, 1);
       const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(c, c, c, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
-      lines[2] = `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`;
+      lines[2] = bi(
+        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`,
+        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`,
+      );
     }
-    lines[3] = `c = √κ = ${fmt(Math.sqrt(u.em_kappa()), 3)}   s = ${u.field_substeps()}   ${$('chk-compact').checked ? 'energía magnética compacta' : 'energía magnética no compacta'}${S.relaxLeft > 0 ? `   relajando (η = 0,02, quedan ${S.relaxLeft} pasos)` : ''}`;
+    const magLbl = $('chk-compact').checked
+      ? bi('energía magnética compacta', 'compact magnetic energy')
+      : bi('energía magnética no compacta', 'non-compact magnetic energy');
+    const relLbl = S.relaxLeft > 0
+      ? bi(`   relajando (η = 0,02, quedan ${S.relaxLeft} pasos)`, `   relaxing (η = 0.02, ${S.relaxLeft} steps left)`)
+      : '';
+    lines[3] = `c = √κ = ${fmt(Math.sqrt(u.em_kappa()), 3)}   s = ${u.field_substeps()}   ${magLbl}${relLbl}`;
   }
   if (S.scenario === 2 && S.wallX != null) {
-    lines.push(`pared en x = ${fmt(S.wallX, 1)}: fracción de la norma a menos de 8 celdas = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   velocidad a lo largo de ella = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} celdas/paso`);
+    lines.push(bi(
+      `pared en x = ${fmt(S.wallX, 1)}: fracción de la norma a menos de 8 celdas = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   velocidad a lo largo de ella = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} celdas/paso`,
+      `wall at x = ${fmt(S.wallX, 1)}: norm fraction within 8 cells = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   speed along wall = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} cells/step`,
+    ));
   }
   if (u.em_mode() !== 0 && hm === 0 && S.scenario !== 6) {
     const res = u.gauss_residual();
     const rms = u.em_e_rms();
-    let el = `U(1) ${u.em_mode() === 1 ? 'estático' : 'dinámico'}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   residuo de Gauss = ${e3(res)}   energía del campo = ${e3(u.em_energy())}   E rms = ${e3(rms)}`;
+    const emKind = u.em_mode() === 1 ? bi('estático', 'static') : bi('dinámico', 'dynamic');
+    let el = bi(
+      `U(1) ${emKind}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   residuo de Gauss = ${e3(res)}   energía del campo = ${e3(u.em_energy())}   E rms = ${e3(rms)}`,
+      `U(1) ${emKind}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   Gauss residual = ${e3(res)}   field energy = ${e3(u.em_energy())}   E rms = ${e3(rms)}`,
+    );
     if (S.scenario === 2 && S.dim === 2 && u.gauge_group() === 1) {
       const bp = u.dirac_band_population();
-      el += `   población de la banda +1 = ${bp < 0 ? '— (A no uniforme)' : fmt(bp, 4)}`;
+      el += bi(
+        `   población de la banda +1 = ${bp < 0 ? '— (A no uniforme)' : fmt(bp, 4)}`,
+        `   +1 band population = ${bp < 0 ? '— (non-uniform A)' : fmt(bp, 4)}`,
+      );
     }
     if (u.gauge_group() > 1) {
-      el = el.replace('U(1)', `SU(${u.gauge_group()})`) + `   energía por enlace = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`;
+      el = el.replace('U(1)', `SU(${u.gauge_group()})`) + bi(
+        `   energía por enlace = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`,
+        `   energy per link = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`,
+      );
     }
     lines.push(el);
     if (curStep !== S.lastEmRmsStep) {
@@ -196,9 +262,12 @@ export function updateHUD() {
   if (gmode !== 0) {
     const ge = u.gravity_gamma();
     const dphi = u.gravity_phi_range();
-    let gl = `gravedad ${gmode === 1 ? 'estática' : `onda (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`;
+    let gl = bi(
+      `gravedad ${gmode === 1 ? 'estática' : `onda (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
+      `gravity ${gmode === 1 ? 'static' : `wave (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
+    );
     if (u.scale_factor() !== 1 || $('chk-exp').checked) {
-      gl += `   a(τ) = ${fmt(u.scale_factor(), 3)}   γ_ef·(max Φ − min Φ) = ${fmt(ge * dphi, 4)} rad${u.expansion_stopped() ? ' (expansión detenida)' : ''}`;
+      gl += `   a(τ) = ${fmt(u.scale_factor(), 3)}   γ_ef·(max Φ − min Φ) = ${fmt(ge * dphi, 4)} rad${u.expansion_stopped() ? bi(' (expansión detenida)', ' (expansion halted)') : ''}`;
     }
     lines.push(gl);
   }
@@ -216,51 +285,93 @@ export function updateHUD() {
 
   const warn = [];
   if (gmode !== 0 && Number.isFinite(gravRatio) && gravRatio > 0.05) {
-    warn.push(['w-warn', `γ·ΔΦ/m = ${fmt(gravRatio, 3)} > 0,05: la fase gravitatoria por paso deja de ser pequeña frente a m y el sistema se calienta (§2.6).`]);
+    warn.push(['w-warn', bi(
+      `γ·ΔΦ/m = ${fmt(gravRatio, 3)} > 0,05: la fase gravitatoria por paso deja de ser pequeña frente a m y el sistema se calienta (§2.6).`,
+      `γ·ΔΦ/m = ${fmt(gravRatio, 3)} > 0.05: per-step gravitational phase is no longer small compared to m and the system heats up (§2.6).`,
+    )]);
   }
   if (gmode !== 0 && u.expansion_stopped()) {
-    warn.push(['w-warn', 'La expansión se ha detenido: a llegó a su máximo o γ_ef·(max Φ − min Φ) dejó de ser pequeña frente a m.']);
+    warn.push(['w-warn', bi(
+      'La expansión se ha detenido: a llegó a su máximo o γ_ef·(max Φ − min Φ) dejó de ser pequeña frente a m.',
+      'Expansion halted: scale factor a reached its limit or γ_eff·(max Φ − min Φ) is no longer small compared to m.',
+    )]);
   }
   if (S.scenario === 0 && Number.isFinite(ratio) && ratio > 0.4) {
-    warn.push(['w-warn', `Zona de calentamiento: g·E_max/m = ${ratio.toFixed(2)} > 0,4. Los solitones se forman y se funden; con ≳ 0,9 todo vuelve al ruido (§3, punto 1).`]);
+    warn.push(['w-warn', bi(
+      `Zona de calentamiento: g·E_max/m = ${ratio.toFixed(2)} > 0,4. Los solitones se forman y se funden; con ≳ 0,9 todo vuelve al ruido (§3, punto 1).`,
+      `Heating regime: g·E_max/m = ${ratio.toFixed(2)} > 0.4. Solitons form and melt; above ~0.9 everything dissolves into noise (§3, point 1).`,
+    )]);
   }
   const capRatio = readFinite('s-cap', 20, 0, 60);
   if (capRatio > 0 && capRatio < 15) {
-    warn.push(['w-warn', 'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).']);
+    warn.push(['w-warn', bi(
+      'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).',
+      'Cap too low: suppresses soliton emergence (E_cap/E_max < 15, §2.5).',
+    )]);
   }
   if (S.dim === 3 && ipr > 5 && S.solCount === 0) {
-    warn.push(['w-warn', 'IPR alto sin solitones: en 3D la norma acaba en miles de picos de una celda ("breathers" de larga vida, §3.1). Cuenta solitones, no te fíes del IPR.']);
+    warn.push(['w-warn', bi(
+      'IPR alto sin solitones: en 3D la norma acaba en miles de picos de una celda ("breathers" de larga vida, §3.1). Cuenta solitones, no te fíes del IPR.',
+      'High IPR with zero solitons: in 3D norm concentrates into single-cell peaks (long-lived breathers, §3.1). Count solitons instead of relying on IPR.',
+    )]);
   }
   if (S.scenario === 0 && ipr > 0 && ipr < iprInf + 0.15 && curStep > 500) {
-    warn.push(['w-info', 'El IPR está en el valor de temperatura infinita: el sistema se ha termalizado.']);
+    warn.push(['w-info', bi(
+      'El IPR está en el valor de temperatura infinita: el sistema se ha termalizado.',
+      'IPR is at the infinite-temperature value: the system has thermalized.',
+    )]);
   }
   if (S.labRunning) {
-    warn.push(['w-info', 'Experimento en curso: α = 0 y sin tope, como en §3.3.']);
+    warn.push(['w-info', bi(
+      'Experimento en curso: α = 0 y sin tope, como en §3.3.',
+      'Experiment running: α = 0 and cap disabled, as in §3.3.',
+    )]);
   }
   if (S.scenario === 1 && S.vort.length > S.vortImprinted) {
-    warn.push(['w-warn', 'Han aparecido vórtices espontáneos: el fondo empieza a "hervir" (resonancia paramétrica de Floquet, §2.7). Fuera de esta ventana el escenario deja de ser un superfluido limpio.']);
+    warn.push(['w-warn', bi(
+      'Han aparecido vórtices espontáneos: el fondo empieza a "hervir" (resonancia paramétrica de Floquet, §2.7). Fuera de esta ventana el escenario deja de ser un superfluido limpio.',
+      'Spontaneous vortices appeared: the background is starting to "boil" (Floquet parametric resonance, §2.7). Beyond this window the superfluid is no longer clean.',
+    )]);
   }
   if (u.em_mode() === 2 && S.emRmsHist && S.emRmsHist.length >= 30) {
     const h = S.emRmsHist;
     const r = h[h.length - 1] / Math.max(1e-300, h[0]);
     if (r > 20 && h.every((v, i) => i === 0 || v >= h[i - 1] * 0.98)) {
-      warn.push(['w-warn', 'El rms de E crece de forma exponencial: un medio cargado, denso y extenso es inestable a escala de red (resonancia con los fotones de la red, §3.16).']);
+      warn.push(['w-warn', bi(
+        'El rms de E crece de forma exponencial: un medio cargado, denso y extenso es inestable a escala de red (resonancia con los fotones de la red, §3.16).',
+        'Electric-field RMS is growing exponentially: a dense, extended charged medium is lattice-scale unstable (resonance with lattice photons, §3.16).',
+      )]);
     }
   }
   if (u.em_mode() !== 0 && S.scenario === 0 && u.gauge_group() === 1 && hm === 0) {
-    warn.push(['w-info', 'En el escenario materia el fotón viaja a c_γ = √κ (0,5·c por defecto), no a c (§1.1).']);
+    warn.push(['w-info', bi(
+      'En el escenario materia el fotón viaja a c_γ = √κ (0,5·c por defecto), no a c (§1.1).',
+      'In the Matter scenario, photons travel at c_γ = √κ (0.5·c by default), not c (§1.1).',
+    )]);
   }
   if (u.gauge_group() > 1 && S.bath && u.field_substeps() === 1) {
-    warn.push(['w-warn', 'Baño de gluones con s = 1: el integrador se calienta (otro calentamiento de Floquet, §2.11). Usa s ≥ 2.']);
+    warn.push(['w-warn', bi(
+      'Baño de gluones con s = 1: el integrador se calienta (otro calentamiento de Floquet, §2.11). Usa s ≥ 2.',
+      'Gluon bath with s = 1: the integrator heats up (Floquet heating, §2.11). Use s ≥ 2.',
+    )]);
   }
   if (u.gauge_group() > 1 && S.scenario === 0) {
-    warn.push(['w-info', 'Con SU(N) el tope está desactivado: ninguna corriente en los enlaces compensa el reparto (§2.5).']);
+    warn.push(['w-info', bi(
+      'Con SU(N) el tope está desactivado: ninguna corriente en los enlaces compensa el reparto (§2.5).',
+      'With SU(N) the energy cap is disabled: no link current compensates redistribution (§2.5).',
+    )]);
   }
   if (u.gauge_group() > 1 && readInt('color-mode', 0, 0, 6) === 5) {
-    warn.push(['w-info', 'El color mostrado depende del gauge (se dibuja en el gauge temporal que parte de U = 1); solo |ρ| es invariante (§4.4).']);
+    warn.push(['w-info', bi(
+      'El color mostrado depende del gauge (se dibuja en el gauge temporal que parte de U = 1); solo |ρ| es invariante (§4.4).',
+      'Displayed color is gauge-dependent (drawn in temporal gauge starting from U = 1); only |ρ| is gauge-invariant (§4.4).',
+    )]);
   }
   if (hm !== 0) {
-    warn.push(['w-info', 'El campo de Higgs se pone a mano (v, λ y los acoplamientos son parámetros, como en el modelo estándar) y la materia queda en pausa mientras está activo (§2.12).']);
+    warn.push(['w-info', bi(
+      'El campo de Higgs se pone a mano (v, λ y los acoplamientos son parámetros, como en el modelo estándar) y la materia queda en pausa mientras está activo (§2.12).',
+      'The Higgs field is put in by hand (v, λ, and couplings are parameters, as in the Standard Model) and matter is paused while active (§2.12).',
+    )]);
   }
   phase8Warnings(warn);
   phase10Warnings(warn);

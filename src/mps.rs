@@ -478,30 +478,33 @@ impl Mps {
             } else {
                 let (u, svals, vt) = complex_svd(&tmat, rows, cols);
                 let k_full = svals.len();
-                if k_full == 0 {
-                    return clipped_flux;
-                }
-                let s_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
-                let mut chi = 0usize;
-                for &sv in svals.iter().take(chi_max.min(k_full)) {
-                    if sv > tol * s_max {
-                        chi += 1;
+                let (chi, na, next_rem) = if k_full == 0 {
+                    // Mantener la consistencia dimensional de enlaces (dl/dr) incluso ante tensor nulo
+                    (1usize, vec![cx(0.0, 0.0); rows], vec![cx(0.0, 0.0); cols])
+                } else {
+                    let s_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
+                    let mut chi = 0usize;
+                    for &sv in svals.iter().take(chi_max.min(k_full)) {
+                        if sv > tol * s_max {
+                            chi += 1;
+                        }
                     }
-                }
-                chi = chi.max(1).min(k_full);
-                let mut na = vec![cx(0.0, 0.0); rows * chi];
-                for r in 0..rows {
+                    chi = chi.max(1).min(k_full);
+                    let mut na = vec![cx(0.0, 0.0); rows * chi];
+                    for r in 0..rows {
+                        for c in 0..chi {
+                            na[r * chi + c] = u[r * k_full + c];
+                        }
+                    }
+                    let mut next_rem = vec![cx(0.0, 0.0); chi * cols];
                     for c in 0..chi {
-                        na[r * chi + c] = u[r * k_full + c];
+                        let sv = svals[c];
+                        for col in 0..cols {
+                            next_rem[c * cols + col] = vt[c * cols + col] * sv;
+                        }
                     }
-                }
-                let mut next_rem = vec![cx(0.0, 0.0); chi * cols];
-                for c in 0..chi {
-                    let sv = svals[c];
-                    for col in 0..cols {
-                        next_rem[c * cols + col] = vt[c * cols + col] * sv;
-                    }
-                }
+                    (chi, na, next_rem)
+                };
                 self.a[i] = na;
                 self.dl[i] = chi_new;
                 self.dr[i] = chi;
@@ -1002,14 +1005,19 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     let sz_bg = gs.expect_sz();
     let s_gs = gs.entanglement_entropy(l / 2 - 1);
 
-    // 2. Inyectamos una excitación fermiónica/espín localizada c†_centro = σ⁺_centro sobre el vacío
-    //    interactuante y renormalizamos: conserva exactamente Σ Δ⟨σ^z_i⟩ = +1 (frente de luz limpio).
+    // 2. Inyectamos una excitación fermiónica/espín localizada (σ⁺ si ⟨σ^z⟩ ≤ 0, σ⁻ si ⟨σ^z⟩ > 0)
+    //    sobre el vacío interactuante y renormalizamos: evita aniquilar el sitio central cuando L % 4 == 2
+    //    en fase de Néel y conserva exactamente Σ |Δ⟨σ^z_i⟩|/2 = 1 (frente de luz limpio).
     let center = l / 2;
-    let create_op = [cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)];
+    let (create_op, sign) = if sz_bg[center] <= 0.0 {
+        ([cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)], 1.0)
+    } else {
+        ([cx(0.0, 0.0), cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, 0.0)], -1.0)
+    };
     gs.apply_one_site(center, &create_op);
     gs.canonicalize_and_normalize();
 
-    // 3. Evolucionamos en tiempo real y medimos la expansión balística de Δn_i(t) = ½(⟨σ^z_i⟩ − ⟨σ^z_i⟩_vac)
+    // 3. Evolucionamos en tiempo real y medimos la expansión balística de Δn_i(t) = ½·sign·(⟨σ^z_i⟩ − ⟨σ^z_i⟩_vac)
     let u_even = xxz_gate(cx(0.0, 0.5 * dt), w, delta);
     let u_odd = xxz_gate(cx(0.0, dt), w, delta);
     let mut ts = Vec::with_capacity(steps);
@@ -1024,7 +1032,7 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         let mut num = 0.0;
         let mut den = 0.0;
         for (i, (&szi, &bgi)) in sz.iter().zip(&sz_bg).enumerate() {
-            let dn = (0.5 * (szi - bgi)).max(0.0);
+            let dn = (0.5 * sign * (szi - bgi)).max(0.0);
             let dist = (i as f64 - center as f64).abs();
             num += dn * dist * dist;
             den += dn;
@@ -1041,13 +1049,22 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     let i0 = (steps / 5).max(1).min(steps.saturating_sub(2));
     let i1 = (steps * 3 / 4).max(i0 + 2).min(steps);
     let (_, v_front) = crate::util::fit_linear(&ts[i0..i1], &radii[i0..i1]);
-    // Predicción exacta de Bethe para la velocidad de Luttinger (|Δ_XXZ| ≤ 1):
+    // Predicción exacta de Bethe para la velocidad de Luttinger (solo fase gapless |Δ_XXZ| ≤ 1):
     // H = w (σ⁺σ⁻ + h.c.) + Δ σ^z σ^z = (w/2)(σ^x σ^x + σ^y σ^y) + Δ σ^z σ^z ⇒ Δ_XXZ = 2Δ/w, J = 2w
     // v_Bethe = J · (π/2) · sin(γ) / γ = w · π · sin(γ) / γ con cos(γ) = Δ_XXZ
     // (en Δ = 0 ⇒ γ = π/2 ⇒ v = 2w; en Δ = w/2 ⇒ γ → 0 ⇒ v = πw, des Cloizeaux–Pearson).
-    let d_xxz = (2.0 * delta / w.max(1e-12)).clamp(-0.9999, 0.9999);
-    let gam = d_xxz.acos();
-    let v_bethe = if gam < 1e-6 { w * std::f64::consts::PI } else { w * std::f64::consts::PI * gam.sin() / gam };
+    // Para |Δ_XXZ| > 1 el sistema entra en fase con brecha (Néel/ferromagnética) y no aplica Luttinger (NaN).
+    let d_xxz_raw = 2.0 * delta / w.max(1e-12);
+    let v_bethe = if d_xxz_raw.abs() > 1.0 {
+        f64::NAN
+    } else {
+        let gam = d_xxz_raw.clamp(-1.0, 1.0).acos();
+        if gam < 1e-6 {
+            w * std::f64::consts::PI
+        } else {
+            w * std::f64::consts::PI * gam.sin() / gam
+        }
+    };
     // [v_frente_medida, v_bethe, S_vacío, S_final, r_final]
     vec![v_front, v_bethe, s_gs, s_fin, *radii.last().unwrap_or(&0.0)]
 }

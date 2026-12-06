@@ -12,6 +12,14 @@ export const ALLOWED_TASKS = Object.freeze({
   unruh_entanglement_spectrum: Object.freeze({ mode: 'typedArray' }),
   bdg_power_rate: Object.freeze({ mode: 'scalar', allowedSetup: Object.freeze(['acoustic_strip_init']) }),
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
+  dirac_strip_modes: Object.freeze({ mode: 'typedArray' }),
+  dirac_strip_spectrum: Object.freeze({ mode: 'typedArray' }),
+  parametric_resonance: Object.freeze({ mode: 'typedArray' }),
+  weyl_nodes_for: Object.freeze({ mode: 'typedArray' }),
+  weyl_winding_for: Object.freeze({ mode: 'scalar' }),
+  weyl_branch_autocorr_2d: Object.freeze({ mode: 'typedArray' }),
+  weyl_adiabatic_branch_2d: Object.freeze({ mode: 'typedArray' }),
+  weyl_pump_run_2d: Object.freeze({ mode: 'typedArray' }),
 
   // Phase 10 (Wilson–Dirac 3D)
   twd_pair_rate_higgs: Object.freeze({ mode: 'scalar' }),
@@ -79,8 +87,14 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
   if (!Array.isArray(args) || args.length > 16) {
     throw new TypeError('Worker task arguments must be an array of at most 16 items');
   }
-  if (!args.every((v) => typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)))) {
-    throw new TypeError(`Worker task arguments for ${method} must be finite numbers or booleans`);
+  for (let i = 0; i < args.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(args, i)) {
+      throw new TypeError(`Worker task arguments for ${method} cannot be sparse`);
+    }
+    const v = args[i];
+    if (!(typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)))) {
+      throw new TypeError(`Worker task arguments for ${method} must be finite numbers or booleans`);
+    }
   }
   const task = ALLOWED_TASKS[method];
 
@@ -96,8 +110,13 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       if (typeof sName !== 'string' || !task.allowedSetup.includes(sName) || typeof u[sName] !== 'function') {
         throw new Error(`Disallowed worker setup method: ${String(sName)}`);
       }
-      if (!Array.isArray(sArgs) || sArgs.length > 16 || !sArgs.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      if (!Array.isArray(sArgs) || sArgs.length > 16) {
         throw new TypeError(`Invalid setup arguments for ${sName}`);
+      }
+      for (let i = 0; i < sArgs.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(sArgs, i) || typeof sArgs[i] !== 'number' || !Number.isFinite(sArgs[i])) {
+          throw new TypeError(`Invalid setup arguments for ${sName}`);
+        }
       }
       u[sName](...sArgs);
     }
@@ -108,24 +127,29 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
   }
 
   const res = u[method](...args);
+  const ownTypedArray = (view) => (
+    view.buffer !== mem.buffer && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
+      ? view
+      : view.slice()
+  );
 
   switch (task.mode) {
     case 'scalar':
       return { out: res, transfer: [] };
 
     case 'typedArray': {
-      if (!ArrayBuffer.isView(res)) {
+      if (!ArrayBuffer.isView(res) || res instanceof DataView) {
         throw new TypeError(`Expected TypedArray result from ${method}`);
       }
-      const copy = res.slice();
-      return { out: copy, transfer: [copy.buffer] };
+      const owned = ownTypedArray(res);
+      return { out: owned, transfer: [owned.buffer] };
     }
 
     case 'typedArrayOrPtr': {
-      const copy = ArrayBuffer.isView(res)
-        ? res.slice()
+      const owned = (ArrayBuffer.isView(res) && !(res instanceof DataView))
+        ? ownTypedArray(res)
         : readF64Slice(mem.buffer, res, task.len);
-      return { out: copy, transfer: [copy.buffer] };
+      return { out: owned, transfer: [owned.buffer] };
     }
 
     case 'fixedPtr': {
@@ -145,10 +169,10 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     }
 
     case 'wigner': {
-      if (!ArrayBuffer.isView(res)) {
+      if (!ArrayBuffer.isView(res) || res instanceof DataView) {
         throw new TypeError(`Expected TypedArray result from ${method}`);
       }
-      const stats = res.slice();
+      const stats = ownTypedArray(res);
       const ngrid = u.wigner_grid_size();
       if (!Number.isInteger(ngrid) || ngrid < 0 || ngrid > 2048) {
         throw new Error(`Invalid Wigner grid size: ${ngrid}`);

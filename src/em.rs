@@ -1025,22 +1025,12 @@ impl QuantumSpacetimeUniverse {
         self.em.uniform_e = [0.0; 3];
         self.em.markers.clear();
         self.em.ph_valid = false;
-        if self.ncol > 1 {
-            let nn = self.ym.n;
-            let m2 = 2 * nn * nn;
-            let links = self.dim * self.n;
-            if self.ym.u.len() >= links * m2 {
-                for l in 0..links {
-                    self.ym.u[l * m2..(l + 1) * m2].fill(0.0);
-                    for i in 0..nn {
-                        self.ym.u[l * m2 + 2 * (i * nn + i)] = 1.0;
-                    }
-                }
-            }
-            self.ym.e.fill(0.0);
-            self.ym.j.fill(0.0);
-            self.ym.rho_ext.fill(0.0);
-            self.ym.g_ref.fill(0.0);
+        let links = self.dim * self.n;
+        if self.ncol > 1 || self.sm.active || self.higgs.mode >= 2 {
+            self.ym.reset_fields(links);
+        }
+        if self.sm.active {
+            self.sm.ym3.reset_fields(links);
         }
         if self.sm.active {
             self.sm_store_gauss_ref();
@@ -1164,7 +1154,7 @@ impl QuantumSpacetimeUniverse {
             self.sm_random_gauge(amplitude, seed);
             return;
         }
-        if self.twd.active {
+        if self.scenario_state.twd().is_some_and(|t| t.active) {
             self.twd_random_gauge(amplitude, seed);
             return;
         }

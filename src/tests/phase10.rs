@@ -93,9 +93,9 @@ fn t147_twd_landau_zener() {
 fn t148_twd_backreaction() {
     let mut u = twd(4, 0.3, 0.2, 0.0, false);
     let p = u.twd_homogeneous_run(0.3, 0.3, 0.01, 6, 200.0, 0.2);
-    // SAFETY: `twd_homogeneous_run` writes `[n, E_0..E_{n-1}, H_0..H_{n-1}]` into `u.twd.out` and returns its valid pointer.
+    // SAFETY: `twd_homogeneous_run` writes `[n, E_0..E_{n-1}, H_0..H_{n-1}]` into `u.twd_out` and returns its valid pointer.
     let n = unsafe { *p } as usize;
-    // SAFETY: `p` points to `1 + 2 * n` initialized `f64` elements in `u.twd.out` while `u` is not mutated.
+    // SAFETY: `p` points to `1 + 2 * n` initialized `f64` elements in `u.twd_out` while `u` is not mutated.
     let v = unsafe { std::slice::from_raw_parts(p, 1 + 2 * n) };
     let es = &v[1..n + 1];
     let en: Vec<f64> = v[n + 1..].iter().cloned().filter(|x| x.is_finite()).collect();

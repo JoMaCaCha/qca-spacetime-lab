@@ -3,11 +3,11 @@
 //! más potencia (FFT espacio-temporal) y se compara con la resonancia ε₀ − ε_b(−k) = ω_fotón(k)
 //! (módulo 2π), con las bandas exactas de la caminata lineal y la dispersión del fotón de red.
 
+use crate::fftn::plan_fft_inverse_f64;
 use crate::linalg::{eigvals, C};
 use crate::util::wrap_angle;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
 use std::collections::VecDeque;
 use wasm_bindgen::prelude::*;
 
@@ -157,8 +157,7 @@ impl QuantumSpacetimeUniverse {
         }
         // E real: el modo k y el −k son conjugados; la fase de Ê(k) gira a −ω o +ω según el sentido.
         // Pico de |Σ_t Ê_k(t)·e^{iωt}| en ω ∈ (−π, π] mediante una única FFT 1D de 4096 puntos.
-        let mut planner = FftPlanner::<f64>::new();
-        planner.plan_fft_inverse(n_fft).process(&mut tbuf);
+        plan_fft_inverse_f64(n_fft).process(&mut tbuf);
         let mut bw = (0.0f64, 0usize);
         for (k, z) in tbuf.iter().enumerate() {
             let p = z.norm_sqr();

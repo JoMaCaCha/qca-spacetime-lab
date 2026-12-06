@@ -8,11 +8,12 @@
 //! C(m) = cos m·I − i·sin m·G y desplazamiento *gather* (canal 2 ← x + 1, 3 ← x − 1). En la tira de
 //! altura 1 los canales N y S no se mueven (k_y = 0). El autovalor de U(k) = S(k)·C es e^{−iω(k)}.
 
+use crate::fftn::{plan_fft_forward_f64, plan_fft_inverse_f64};
 use crate::linalg::{self, C};
 use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
-use rustfft::{Fft, FftPlanner};
+use rustfft::Fft;
 use std::f64::consts::PI;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -476,7 +477,7 @@ impl Strip {
     pub fn dominant_mode(&self) -> (f64, f64) {
         let w = self.w;
         let mut buf: Vec<C> = (0..w).map(|x| C::new(self.density(x) - self.rho, 0.0)).collect();
-        let fft = FftPlanner::new().plan_fft_forward(w);
+        let fft = plan_fft_forward_f64(w);
         fft.process(&mut buf);
         let mut best = (0.0, 0.0);
         for (j, b) in buf.iter().enumerate().take(w / 2 + 1).skip(1) {
@@ -507,20 +508,43 @@ impl Strip {
     }
 
     /// Paso en que se forma el horizonte con una rampa smoothstep de `ramp` pasos: el primero en que
-    /// el mínimo de c_s(x) baja de v (0 con un salto brusco).
+    /// el mínimo de c_s(x) baja de v (0 con un salto brusco). Complejidad O(W + log ramp).
     pub fn horizon_formation(&self, ramp: u32) -> f64 {
         if ramp == 0 {
             return 0.0;
         }
+        if self.g.is_empty() {
+            return f64::NAN;
+        }
         let v = self.vg.abs();
-        for n in 0..=ramp {
-            let sr = smoothstep(n as f64 / ramp as f64);
-            let cmin = self.g.iter().map(|g| self.sound(self.g_sub + (g - self.g_sub) * sr)).fold(f64::INFINITY, f64::min);
-            if cmin <= v {
-                return n as f64;
+        if !v.is_finite() {
+            return if v.is_sign_positive() { 0.0 } else { f64::NAN };
+        }
+        if !self.g_sub.is_finite() || self.g.iter().any(|g| !g.is_finite()) {
+            return 0.0;
+        }
+        // `sound(g)` es monótonamente no creciente en `g`, así que para todo s ∈ [0, 1]
+        // min_x sound(g_sub + (g[x] - g_sub) * s) == sound(g_sub + (g_max - g_sub) * s).
+        let g_max = self.g.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if self.sound(self.g_sub) <= v {
+            return 0.0;
+        }
+        if g_max <= self.g_sub || self.sound(g_max) > v {
+            return f64::NAN;
+        }
+        let (mut lo, mut hi) = (0u32, ramp);
+        let denom = ramp as f64;
+        let dg = g_max - self.g_sub;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let sr = smoothstep(mid as f64 / denom);
+            if self.sound(self.g_sub + dg * sr) <= v {
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
         }
-        f64::NAN
+        lo as f64
     }
 
     /// Tasa del BdG del continuo con la banda de la caminata por iteración de potencia (§2.28):
@@ -530,9 +554,8 @@ impl Strip {
     pub fn bdg_power_rate(&self, steps: u32, seed: u64) -> f64 {
         let w = self.w;
         let n = self.n_flow as usize % w;
-        let mut planner = FftPlanner::new();
-        let fwd = planner.plan_fft_forward(w);
-        let inv = planner.plan_fft_inverse(w);
+        let fwd = plan_fft_forward_f64(w);
+        let inv = plan_fft_inverse_f64(w);
         let fp = self.fprime();
         let beta: Vec<f64> = self.g.iter().map(|g| self.rho * g.abs() * fp).collect();
         let ka: Vec<C> = (0..w).map(|j| cis(-(self.band[(n + j) % w] - self.band[n]))).collect();
@@ -627,9 +650,8 @@ impl HawkingJob {
     pub fn new(st: &Strip, engine: u32, ramp: u32, t: u32, row_stride: usize) -> HawkingJob {
         let w = st.w;
         let fp = st.fprime();
-        let mut planner = FftPlanner::new();
-        let fwd = planner.plan_fft_forward(w);
-        let inv = planner.plan_fft_inverse(w);
+        let fwd = plan_fft_forward_f64(w);
+        let inv = plan_fft_inverse_f64(w);
         let ramp_s: Vec<f64> = (0..t as usize).map(|n| if ramp == 0 { 1.0 } else { smoothstep(n as f64 / ramp as f64) }).collect();
         let th_base = vec![st.g_sub * fp; w];
         let th_delta: Vec<f64> = st.g.iter().map(|g| (g - st.g_sub) * fp).collect();
@@ -1134,6 +1156,7 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Hawking por lotes: primero acoustic_strip_init.");
             return false;
         };
+        let ramp = ramp.min(50_000);
         let t = t.min(50_000);
         let min_stride = st.w.div_ceil(1024).max(1);
         let stride = (row_stride.max(1) as usize).max(min_stride);
@@ -1369,8 +1392,20 @@ impl QuantumSpacetimeUniverse {
         let inv_a = gaussian_invariants(&sig_a);
         let target_pur = inv_a.0;
         // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
+        // Expande dinámicamente la cota superior para evitar saturación en γ_diff = 50 con baños fuertes
         let mut lo = 0.0f64;
         let mut hi = 50.0f64;
+        if target_pur.is_finite() {
+            while hi < 1e9 {
+                let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
+                let pur = gaussian_invariants(&s).0;
+                if !pur.is_finite() || pur <= target_pur {
+                    break;
+                }
+                lo = hi;
+                hi *= 2.0;
+            }
+        }
         for _ in 0..80 {
             let mid = 0.5 * (lo + hi);
             let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, mid, tm, steps);
@@ -1410,14 +1445,9 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
-/// Autovalores y autovectores ortonormales (columnas de `q`) de una matriz real simétrica 4 × 4 (Jacobi).
+/// Autovalores y autovectores ortonormales (columnas de `q`) de una matriz real simétrica 4 × 4
+/// delegando al solucionador Jacobi unificado (`linalg::jacobi_symmetric`).
 fn sym4_eigen(mut a: [f64; 16]) -> ([f64; 4], [f64; 16]) {
-    let mut v = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ];
     for i in 0..4 {
         for j in (i + 1)..4 {
             let m = 0.5 * (a[i * 4 + j] + a[j * 4 + i]);
@@ -1425,51 +1455,18 @@ fn sym4_eigen(mut a: [f64; 16]) -> ([f64; 4], [f64; 16]) {
             a[j * 4 + i] = m;
         }
     }
-    let scale = a.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
-    let tol = 1e-15 * scale.max(1e-300);
-    for _ in 0..40 {
-        let mut max_off = 0.0f64;
-        for p in 0..4 {
-            for q in (p + 1)..4 {
-                let apq = a[p * 4 + q];
-                max_off = max_off.max(apq.abs());
-                if apq.abs() <= tol {
-                    continue;
-                }
-                let tau = (a[q * 4 + q] - a[p * 4 + p]) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + tau.hypot(1.0))
-                } else {
-                    -1.0 / (-tau + tau.hypot(1.0))
-                };
-                let c = 1.0 / t.hypot(1.0);
-                let s = t * c;
-                a[p * 4 + p] -= t * apq;
-                a[q * 4 + q] += t * apq;
-                a[p * 4 + q] = 0.0;
-                a[q * 4 + p] = 0.0;
-                for r in 0..4 {
-                    if r != p && r != q {
-                        let arp = a[r * 4 + p];
-                        let arq = a[r * 4 + q];
-                        a[r * 4 + p] = c * arp - s * arq;
-                        a[p * 4 + r] = a[r * 4 + p];
-                        a[r * 4 + q] = s * arp + c * arq;
-                        a[q * 4 + r] = a[r * 4 + q];
-                    }
-                    let vrp = v[r * 4 + p];
-                    let vrq = v[r * 4 + q];
-                    v[r * 4 + p] = c * vrp - s * vrq;
-                    v[r * 4 + q] = s * vrp + c * vrq;
-                }
+    let (ev, vecs) = linalg::jacobi_symmetric(&a, 4);
+    let mut vals = [f64::NAN; 4];
+    let mut q = [0.0f64; 16];
+    if ev.len() == 4 && vecs.len() == 4 {
+        for col in 0..4 {
+            vals[col] = ev[col];
+            for row in 0..4 {
+                q[row * 4 + col] = vecs[col][row];
             }
         }
-        if max_off <= tol {
-            break;
-        }
     }
-    let vals = [a[0], a[5], a[10], a[15]];
-    (vals, v)
+    (vals, q)
 }
 
 /// Menor autovalor simpléctico ν_− de una matriz de covarianza 4 × 4 (vía K = √S Ω √S,

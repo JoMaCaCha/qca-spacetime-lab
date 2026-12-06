@@ -494,12 +494,14 @@ addExperiment({
       u.inject_dirac_packet(200, 256, 6, 0.3, 0, 1); emOn(u, 2, 1, cg * cg, 2);
       $('color-mode').value = '4'; u.set_render_mode(4);
       await ctx.run(360, 6, d => ctx.progress((j + d / 360) / 2, `c_γ = ${cg}`));
-      u.compute_field_energy_density(); const ed = f32view(u.field_energy_density_ptr(), 1024 * 512);
+      u.compute_field_energy_density();
       // la carga: centroide de la densidad en una ventana alrededor de su posición prevista (v_x, v_y de §2.8)
       let px = 200 + 0.95 * 360, py = 256 - 0.0946 * 360;
       for (let it = 0; it < 3; it++) { const nx = u.centroid_window(0, px, py, 0, 40, 2), ny = u.centroid_window(1, px, py, 0, 40, 2); px = nx; py = ny; }
+      const W = u.width(), H = u.height();
+      const ed = f32view(u.field_energy_density_ptr(), W * H);
       const bins = new Float64Array(72); let back = 0, front = 0;
-      for (let y = 0; y < 512; y++) for (let x = 0; x < 1024; x++) { const dx = minImage(x - px, 1024), dy = minImage(y - py, 512), r = Math.hypot(dx, dy); if (r < 60 || r > 200) continue; const e = ed[y * 1024 + x]; const ang = Math.atan2(dy, dx); bins[Math.floor((ang + Math.PI) / (2 * Math.PI) * 72) % 72] += e; const deg = Math.abs(ang) * 180 / Math.PI; if (deg > 120) back += e; else if (deg < 60) front += e; }
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const dx = minImage(x - px, W), dy = minImage(y - py, H), r = Math.hypot(dx, dy); if (r < 60 || r > 200) continue; const e = ed[y * W + x]; const ang = Math.atan2(dy, dx); bins[Math.floor((ang + Math.PI) / (2 * Math.PI) * 72) % 72] += e; const deg = Math.abs(ang) * 180 / Math.PI; if (deg > 120) back += e; else if (deg < 60) front += e; }
       let best = [0, 0]; for (let b = 0; b < 72; b++) { const ang = -180 + (b + 0.5) * 5; if (ang > 0 && bins[b] > best[0]) best = [bins[b], ang]; }
       res[cg] = { back, front, ang: best[1], bins: Array.from(bins) };
     }

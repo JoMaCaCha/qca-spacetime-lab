@@ -333,12 +333,26 @@ input[type=range] {
   display: inline-flex;
   border: 1px solid var(--line);
   border-radius: 4px;
-  overflow: hidden;
 }
 
 .seg button {
   border: none;
   border-radius: 0;
+}
+
+.seg button:first-child {
+  border-top-left-radius: 3px;
+  border-bottom-left-radius: 3px;
+}
+
+.seg button:last-child {
+  border-top-right-radius: 3px;
+  border-bottom-right-radius: 3px;
+}
+
+.seg button:focus-visible {
+  position: relative;
+  z-index: 1;
 }
 
 .seg button.on {

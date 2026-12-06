@@ -879,8 +879,8 @@ impl QuantumSpacetimeUniverse {
         let g_prime = crate::util::clamp_finite(g_prime as f64, -10.0, 10.0, 0.4);
         let g_s = crate::util::clamp_finite(g_s as f64, -10.0, 10.0, 0.8);
         if self.scenario != 6 {
-            // los ajustes comunes del escenario (sin gravedad, sin espinores ni Kaplan…)
-            self.set_scenario(6);
+            // los ajustes comunes del escenario sin asignar el SM por defecto dos veces
+            self.set_scenario_core(6, false);
         }
         self.scenario = 6;
         self.nc = 2;

@@ -17,7 +17,7 @@ import {
   markDirty,
   isBusy,
   f32view,
-  showFatalBanner,
+  haltWithFatalError,
   ensureViews,
   resizeDiag,
   applyPointer,
@@ -104,6 +104,12 @@ export function drawDiag() {
     return;
   }
   drawAxes(dctx, x1, pad, half, ph, tr('diag_pk_title'));
+  const specStep = S.u.time_step();
+  if (S.spectrumDirty || specStep !== S.lastSpectrumStep) {
+    S.u.compute_power_spectrum();
+    S.lastSpectrumStep = specStep;
+    S.spectrumDirty = false;
+  }
   const len = S.u.spectrum_len();
   if (len > 1) {
     const sp = f32view(S.u.spectrum_ptr(), len);
@@ -274,12 +280,16 @@ export function frame(now) {
       vctx.putImageData(S.imageData, 0, 0);
       drawOverlay();
       S.dirty = false;
+      S.overlayDirty = false;
+    } else if (S.overlayDirty) {
+      drawOverlay();
+      S.overlayDirty = false;
     }
 
     S.frame++;
     if (!isBusy()) {
-      if (advanced || wasDirty) {
-        if (wasDirty || S.frame % 10 === 0) {
+      if (advanced || S.diagDirty) {
+        if (S.diagDirty || S.frame % 10 === 0) {
           const changed = refreshAnalysis();
           updateHUD();
           if (changed) updateInspector();
@@ -287,7 +297,6 @@ export function frame(now) {
         if (S.diagDirty || S.frame % 30 === 0) {
           const step = S.u.time_step();
           if (step !== S.lastDiagStep || S.diagDirty) {
-            S.u.compute_power_spectrum();
             drawDiag();
             S.lastDiagStep = step;
             S.diagDirty = false;
@@ -297,14 +306,8 @@ export function frame(now) {
       }
     }
   } catch (err) {
-    S.crashed = true;
-    S.paused = true;
-    if (S.rafId !== null) {
-      cancelAnimationFrame(S.rafId);
-      S.rafId = null;
-    }
     console.error('Simulation frame error:', err);
-    showFatalBanner(err);
+    haltWithFatalError(err);
     return;
   }
 
