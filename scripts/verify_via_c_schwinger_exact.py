@@ -19,6 +19,7 @@ and v_B^IR via independent Lanczos continued-fraction spectral poles, and cross-
 from __future__ import annotations
 import csv
 import itertools
+import json
 import math
 import pathlib
 import sys
@@ -26,11 +27,10 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-
-def check(cond: bool, msg: str) -> None:
-    """Runtime verification check that cannot be stripped by `python -O`."""
-    if not cond:
-        raise AssertionError(msg)
+try:
+    from scripts._common import check
+except ImportError:
+    from _common import check
 
 
 def exact_peschel_free_entropy(n_rungs: int) -> float:
@@ -286,6 +286,23 @@ def main() -> int:
         d_num, d_ex, d_err = verify_schrieffer_wolff_xxz(1.0, vb_test, j_large=200.0)
         print(f"  v_B/v_A = {vb_test:.2f}: Delta_eff(exact 4x4, J=200) = {d_num:.6f} vs analytical {d_ex:.6f} (err = {d_err:.2e})")
         check(d_err < 1e-4, f"Schrieffer-Wolff anisotropy mismatch: {d_err}")
+
+    # 4. Cross-check published scaling summary JSON (v_geom, 3+1D QED RG factor, 1+1D IR sync)
+    json_sc = data_dir / "via_c_scaling_resumen.json"
+    check(json_sc.exists(), f"Missing scaling summary JSON: {json_sc}")
+    with json_sc.open("r", encoding="utf-8") as f:
+        sc_meta = json.load(f)
+    for key in ("v_geom", "v_inf_lin", "mis_uv", "mis_3d_coulomb_ir", "rg_factor_3d_phot", "mis_1d_schwinger_ir"):
+        check(key in sc_meta and math.isfinite(float(sc_meta[key])), f"Invalid or missing {key} in {json_sc}")
+    check(abs(float(sc_meta["v_geom"]) - v_geom) < 1e-5, f"v_geom mismatch in {json_sc}: {sc_meta['v_geom']}")
+    check(
+        abs(float(sc_meta["rg_factor_3d_phot"]) - 0.7171) < 0.01,
+        f"Stale rg_factor_3d_phot in {json_sc}: expected ~0.7171 (N_f=1 QED RG), got {sc_meta['rg_factor_3d_phot']}",
+    )
+    check(
+        float(sc_meta["mis_3d_coulomb_ir"]) > 0.65 * float(sc_meta["mis_uv"]) and float(sc_meta["mis_1d_schwinger_ir"]) < 1e-3,
+        f"3+1D vs 1+1D IR contrast failed in {json_sc}",
+    )
 
     check(max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
     print(f"\nALL PATHWAY C INDEPENDENT VERIFICATIONS PASSED (max Rust/Python abs diff = {max_abs_err:.2e})!")

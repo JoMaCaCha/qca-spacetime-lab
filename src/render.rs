@@ -77,7 +77,10 @@ impl QuantumSpacetimeUniverse {
     #[inline]
     fn matter_color(&self, i: usize) -> (f32, f32, f32) {
         let stride = self.stride();
-        let b = i * stride;
+        let b = i.saturating_mul(stride);
+        if stride == 0 || b.saturating_add(stride) > self.buffer_read.len() {
+            return (0.0, 0.0, 0.0);
+        }
         let p = &self.buffer_read[b..b + stride];
         let mut e = 0.0f32;
         let (mut sr, mut si) = (0.0f32, 0.0f32);
@@ -137,7 +140,7 @@ impl QuantumSpacetimeUniverse {
                 hsv_to_rgb(hue, sat, v)
             }
             _ => {
-                let hue = si.atan2(sr) + self.theta_ref;
+                let hue = si.atan2(sr) + self.theta_ref as f32;
                 let coh = ((sr * sr + si * si) / ((self.nc * nco) as f32 * e)).clamp(0.0, 1.0);
                 hsv_to_rgb(hue, coh, v)
             }
@@ -178,6 +181,9 @@ impl QuantumSpacetimeUniverse {
         let n = self.w * self.h;
         let nco = self.ncol;
         let stride = self.stride();
+        if stride < 4 * nco || self.buffer_read.len() < n.saturating_mul(stride) {
+            return;
+        }
         let gauge = self.render_mode == 4 && self.em.mode != 0 && nco == 1;
         let ym_gauge = self.render_mode == 4 && self.em.mode != 0 && nco > 1;
         if ym_gauge {
@@ -252,7 +258,11 @@ impl QuantumSpacetimeUniverse {
         let ns = self.sw.ns;
         let nco = self.ncol;
         let st = 2 * ns * nco;
-        let p = &self.sw.psi[i * st..(i + 1) * st];
+        let off = i.saturating_mul(st);
+        if st == 0 || off.saturating_add(st) > self.sw.psi.len() {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let p = &self.sw.psi[off..off + st];
         let (mut e, mut sx, mut sz, mut re, mut im) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for blk in 0..ns / 2 {
             for a in 0..nco {
@@ -276,26 +286,29 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn render_spinor(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
-        if self.e_eff.len() != self.n {
-            self.e_eff.resize(self.n, 0.0);
+        let st = 2 * self.sw.ns * self.ncol;
+        if st == 0 || self.sw.psi.len() < self.n.saturating_mul(st) {
+            return;
         }
-        let mut emax = 0.0f32;
-        for i in 0..self.n {
-            let e = self.spinor_cell(i).0;
-            self.e_eff[i] = e;
-            emax = emax.max(e);
-        }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
-        for v in self.e_eff.iter_mut() {
-            *v *= inv * self.e_max;
-        }
-        if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
-            self.compute_colour_field_densities();
-            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
-        }
-        let gauge = self.render_mode == 4 && self.em.mode != 0 && self.ncol == 1;
-        let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };
         let use_mip = self.dim == 3 && self.view != 1;
+        let mut emax = 0.0f32;
+        if self.dim == 3 && self.view == 2 {
+            if self.e_eff.len() != self.n {
+                self.e_eff.resize(self.n, 0.0);
+            }
+            for i in 0..self.n {
+                let e = self.spinor_cell(i).0;
+                self.e_eff[i] = e;
+                if e.is_finite() {
+                    emax = emax.max(e);
+                }
+            }
+            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
+            for v in self.e_eff.iter_mut() {
+                *v *= inv * self.e_max;
+            }
+            return;
+        }
         if use_mip {
             self.render_scratch.ensure(wh);
             self.render_scratch.best_e[..wh].fill(-1.0);
@@ -304,14 +317,33 @@ impl QuantumSpacetimeUniverse {
                 let plane = z * wh;
                 for px in 0..wh {
                     let c = plane + px;
-                    let e = self.e_eff[c];
+                    let e = self.spinor_cell(c).0;
+                    if e.is_finite() {
+                        emax = emax.max(e);
+                    }
                     if e > self.render_scratch.best_e[px] {
                         self.render_scratch.best_e[px] = e;
                         self.render_scratch.best_cell[px] = c;
                     }
                 }
             }
+        } else {
+            let z_fixed = if self.dim == 3 { self.slice.min(d - 1) } else { 0 };
+            let plane = z_fixed * wh;
+            for px in 0..wh {
+                let e = self.spinor_cell(plane + px).0;
+                if e.is_finite() {
+                    emax = emax.max(e);
+                }
+            }
         }
+        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
+        if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
+            self.compute_colour_field_densities();
+            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
+        }
+        let gauge = self.render_mode == 4 && self.em.mode != 0 && self.ncol == 1;
+        let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };
         let z_fixed = if self.dim == 3 { self.slice } else { 0 };
         for y in 0..h {
             for x in 0..w {
@@ -367,44 +399,64 @@ impl QuantumSpacetimeUniverse {
         const COLS: [(f32, f32, f32); 7] = [(0.2, 0.9, 0.3), (0.25, 0.45, 1.0), (0.2, 0.9, 0.95), (1.0, 0.25, 0.2), (1.0, 0.6, 0.1), (0.95, 0.3, 0.9), (0.95, 0.9, 0.2)];
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
-        if self.e_eff.len() != self.n {
-            self.e_eff.resize(self.n, 0.0);
-        }
         let mut emax = 0.0f32;
-        for i in 0..self.n {
-            let e: f64 = (0..5).map(|f| self.sm_field_density(i, f)).sum();
-            self.e_eff[i] = e as f32;
-            emax = emax.max(e as f32);
+        if self.view == 2 {
+            if self.e_eff.len() != self.n {
+                self.e_eff.resize(self.n, 0.0);
+            }
+            for i in 0..self.n {
+                let e: f64 = (0..5).map(|f| self.sm_field_density(i, f)).sum();
+                let ef = e as f32;
+                self.e_eff[i] = ef;
+                if ef.is_finite() {
+                    emax = emax.max(ef);
+                }
+            }
+            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
+            for v in self.e_eff.iter_mut() {
+                *v *= inv * self.e_max;
+            }
+            return;
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let higgs = self.render_mode == 6 && self.higgs.phi.len() == 4 * self.n;
         let use_mip = self.view != 1;
+        let z_slice = self.slice.min(d - 1);
+        self.render_scratch.ensure(wh);
         if use_mip {
-            self.render_scratch.ensure(wh);
             self.render_scratch.best_e[..wh].fill(-1.0);
             self.render_scratch.best_cell[..wh].fill(0);
             for z in 0..d {
                 let plane = z * wh;
                 for px in 0..wh {
                     let c = plane + px;
-                    let e = self.e_eff[c];
+                    let e = (0..5).map(|f| self.sm_field_density(c, f)).sum::<f64>() as f32;
+                    if e.is_finite() {
+                        emax = emax.max(e);
+                    }
                     if e > self.render_scratch.best_e[px] {
                         self.render_scratch.best_e[px] = e;
                         self.render_scratch.best_cell[px] = c;
                     }
                 }
             }
+        } else {
+            let plane = z_slice * wh;
+            for px in 0..wh {
+                let c = plane + px;
+                let e = (0..5).map(|f| self.sm_field_density(c, f)).sum::<f64>() as f32;
+                self.render_scratch.best_e[px] = e;
+                self.render_scratch.best_cell[px] = c;
+                if e.is_finite() {
+                    emax = emax.max(e);
+                }
+            }
         }
-        let z_slice = self.slice.min(d - 1);
+        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         for y in 0..h {
             for x in 0..w {
                 let px = y * w + x;
-                let cell = if use_mip {
-                    self.render_scratch.best_cell[px]
-                } else {
-                    self.idx(x, y, z_slice)
-                };
-                let e = self.e_eff[cell];
+                let cell = self.render_scratch.best_cell[px];
+                let e = self.render_scratch.best_e[px];
                 let v = (e * inv).clamp(0.0, 1.0).powf(self.brightness_gamma);
                 let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
                 if e > 0.0 {
@@ -437,48 +489,71 @@ impl QuantumSpacetimeUniverse {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let n = self.n;
-        if self.e_eff.len() != n {
-            self.e_eff.resize(n, 0.0);
+        if twd.psi.len() < 4 * n {
+            return;
         }
         let mut emax = 0.0f32;
-        for i in 0..n {
-            let e: f64 = (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum();
-            self.e_eff[i] = e as f32;
-            emax = emax.max(e as f32);
+        if self.view == 2 {
+            if self.e_eff.len() != n {
+                self.e_eff.resize(n, 0.0);
+            }
+            for i in 0..n {
+                let e = (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum::<f64>() as f32;
+                self.e_eff[i] = e;
+                if e.is_finite() {
+                    emax = emax.max(e);
+                }
+            }
+            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
+            for v in self.e_eff.iter_mut() {
+                *v *= inv * self.e_max;
+            }
+            return;
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let use_mip = self.view != 1;
+        let z_slice = self.slice.min(d - 1);
+        self.render_scratch.ensure(wh);
         if use_mip {
-            self.render_scratch.ensure(wh);
             self.render_scratch.best_e[..wh].fill(-1.0);
             self.render_scratch.best_cell[..wh].fill(0);
             for z in 0..d {
                 let plane = z * wh;
                 for px in 0..wh {
                     let c = plane + px;
-                    let e = self.e_eff[c];
+                    let e = (0..4).map(|a| twd.psi[4 * c + a].norm_sqr()).sum::<f64>() as f32;
+                    if e.is_finite() {
+                        emax = emax.max(e);
+                    }
                     if e > self.render_scratch.best_e[px] {
                         self.render_scratch.best_e[px] = e;
                         self.render_scratch.best_cell[px] = c;
                     }
                 }
             }
+        } else {
+            let plane = z_slice * wh;
+            for px in 0..wh {
+                let c = plane + px;
+                let e = (0..4).map(|a| twd.psi[4 * c + a].norm_sqr()).sum::<f64>() as f32;
+                self.render_scratch.best_e[px] = e;
+                self.render_scratch.best_cell[px] = c;
+                if e.is_finite() {
+                    emax = emax.max(e);
+                }
+            }
         }
-        let z_slice = self.slice.min(d - 1);
+        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let gamma = self.brightness_gamma;
+        let has_dyn_e = twd.dynamic && twd.e.len() >= 3 * n;
         let img = &mut self.image;
         for y in 0..h {
             for x in 0..w {
                 let px = y * w + x;
-                let cell = if use_mip {
-                    self.render_scratch.best_cell[px]
-                } else {
-                    (z_slice * h + y) * w + x
-                };
-                let v = (self.e_eff[cell] * inv).clamp(0.0, 1.0).powf(gamma);
+                let cell = self.render_scratch.best_cell[px];
+                let v = (self.render_scratch.best_e[px] * inv).clamp(0.0, 1.0).powf(gamma);
                 let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| twd.psi[4 * cell + a]).sum();
                 let mut rgb = hsv_to_rgb(s.im.atan2(s.re) as f32, 0.8, v);
-                if twd.dynamic {
+                if has_dyn_e {
                     let e2: f64 = (0..3).map(|a| twd.e[a * n + cell].powi(2)).sum();
                     let t = ((e2.sqrt() * 4.0) as f32).min(1.0) * 0.4;
                     rgb = (rgb.0, rgb.1 + 0.3 * t * (1.0 - v), rgb.2 + t * (1.0 - v));
@@ -550,6 +625,9 @@ impl QuantumSpacetimeUniverse {
         };
         if self.an.setup == 1 && self.an.map_n > 0 {
             let nm = self.an.map_n;
+            if self.an.map.len() < nm.saturating_mul(nm) {
+                return;
+            }
             for y in 0..h {
                 for x in 0..w {
                     let (i, j) = ((h - 1 - y) * nm / h, x * nm / w);
@@ -565,10 +643,13 @@ impl QuantumSpacetimeUniverse {
             }
             return;
         };
+        let sw = st.w;
+        if sw == 0 || !st.rho.is_finite() || st.rho <= 0.0 || st.g.len() < sw || st.psi.len() < sw {
+            return;
+        }
         // préstamos disjuntos (la tira y la imagen) y sin vectores temporales: nada se asigna aquí
         let img = &mut self.image;
-        let sw = st.w;
-        let rows = st.hist_rows;
+        let rows = st.hist_rows.min(st.hist.len() / sw);
         let scale = if rows > 0 { st.hist.iter().fold(1e-12f32, |m, v| m.max(v.abs())) } else { 1.0 };
         let gsub = st.g_sub.abs().max(1e-12);
         let dmax = if rows > 0 {
@@ -597,7 +678,8 @@ impl QuantumSpacetimeUniverse {
         };
         let (w, h) = (self.w, self.h);
         let l = flq.l;
-        if l == 0 {
+        let l2 = l.saturating_mul(l);
+        if l == 0 || flq.mask.len() < l2 || flq.psi.len() < l2 {
             return;
         }
         let pmax = flq.psi.iter().map(|z| z.norm_sqr()).fold(1e-30, f64::max);
@@ -721,7 +803,11 @@ impl QuantumSpacetimeUniverse {
     #[inline]
     fn higgs_rel_abs(&self, i: usize) -> f32 {
         let nf = self.higgs.nf;
-        let a: f64 = self.higgs.phi[i * nf..(i + 1) * nf].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let off = i.saturating_mul(nf);
+        if nf == 0 || off.saturating_add(nf) > self.higgs.phi.len() {
+            return 0.0;
+        }
+        let a: f64 = self.higgs.phi[off..off + nf].iter().map(|v| v * v).sum::<f64>().sqrt();
         (a / self.higgs.v.max(1e-9)) as f32
     }
 

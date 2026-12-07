@@ -322,7 +322,7 @@ fn t220_multistep_walls_and_clear_grav_gauss() {
 #[test]
 fn t221_wl_exact_integer_reweighting_and_strict_json_io() {
     // 1. Wang–Landau con histograma exacto entero produce observables físicos finitos y buena cobertura
-    let wl = run_via_b_wang_landau_2d(20, 0, 0.8, 1200, 42);
+    let wl = run_via_b_wang_landau_2d(20, 0, 0.8, 3000, 42);
     assert!(wl.beta_c_wl.is_finite() && wl.chi_peak_wl.is_finite() && wl.chi_peak_wl > 0.0);
     assert!(wl.dmm_b0.is_finite() && (wl.dmm_b0 - 2.0).abs() < 0.25, "WL d_MM(β=0)={}", wl.dmm_b0);
     assert!(wl.visited_frac >= 0.6, "WL visited_frac baja: {}", wl.visited_frac);

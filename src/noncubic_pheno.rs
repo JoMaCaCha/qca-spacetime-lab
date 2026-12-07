@@ -13,7 +13,7 @@ use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
 
-const E_PLANCK: f64 = 1.22089e19; // GeV
+use crate::util::E_PLANCK_GEV as E_PLANCK;
 
 // ------------------------------------------------------------------ 1. Redes 3D no cúbicas (SC, BCC, FCC, isotrópica SC+FCC)
 
@@ -32,8 +32,7 @@ pub fn run_noncubic_lattice_lv_map() -> Vec<f64> {
     // Funciones de dispersión sin masa ω(k) = √(2 F(k)) para cada red palindrómica (con F(k) = k²/2 + O(k⁴))
     // y el producto de ejes para SC / BCC de orden fijo.
     let omega_sc_fixed = |k: [f64; 3]| -> f64 {
-        let a0 = k[0].cos() * k[1].cos() * k[2].cos() + k[0].sin() * k[1].sin() * k[2].sin();
-        a0.clamp(-1.0, 1.0).acos()
+        crate::util::acos_sc_fixed(k[0], k[1], k[2])
     };
     let omega_sc_pal = |k: [f64; 3]| -> f64 {
         let f = (1.0 - k[0].cos()) + (1.0 - k[1].cos()) + (1.0 - k[2].cos());
@@ -82,7 +81,7 @@ pub fn run_noncubic_lattice_lv_map() -> Vec<f64> {
                 q[0] * qm[3] + q[1] * qm[2] - q[2] * qm[1] + q[3] * qm[0],
             ];
         }
-        q[0].clamp(-1.0, 1.0).acos()
+        crate::util::acos_quat(q)
     };
 
     // Mide el coeficiente A₂(n̂) = (ω(k n̂)/k − 1) / k² en k = 0,04 y su dispersión direccional (max − min)
@@ -316,9 +315,32 @@ pub(crate) fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
         return (evals, v);
     }
     let res = eig(a, n);
-    let evals: Vec<f64> = res.values.iter().map(|z| z.re).collect();
+    if res.values.len() < n || res.vectors.len() < n {
+        return (Vec::new(), Vec::new());
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| res.values[i].re.total_cmp(&res.values[j].re));
+    let evals: Vec<f64> = order.iter().map(|&i| res.values[i].re).collect();
+    let mut vecs: Vec<Vec<C>> = order.iter().map(|&i| res.vectors[i].clone()).collect();
+    // Ortonormalizar clústeres degenerados para garantizar base unitaria en matrices hermíticas complejas
+    let scale = evals.iter().map(|x| x.abs()).filter(|x| x.is_finite()).fold(1.0f64, f64::max);
+    let deg_tol = 1e-9 * scale;
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && (evals[j] - evals[i]).abs() <= deg_tol {
+            j += 1;
+        }
+        if j - i > 1 {
+            let ortho = crate::linalg::orthonormalize_columns(&vecs[i..j], 1e-12);
+            for (k, col_vec) in ortho.into_iter().enumerate() {
+                vecs[i + k] = col_vec;
+            }
+        }
+        i = j;
+    }
     let mut v = vec![C::new(0.0, 0.0); n2];
-    for (col, col_vec) in res.vectors.iter().enumerate().take(n) {
+    for (col, col_vec) in vecs.iter().enumerate().take(n) {
         for (row, &val) in col_vec.iter().enumerate().take(n) {
             v[row * n + col] = val;
         }
@@ -379,6 +401,15 @@ pub(crate) fn kaplan_sen_slab_eig(l: usize, m_bulk: f64, k: [f64; 3], s_vec: [f6
 /// mitad izquierda `P_L` dentro del doblete para separar las fronteras incluso ante mezcla simétrica.
 pub(crate) fn kaplan_sen_edge_modes(evals: &[f64], vecs: &[C], l: usize) -> KaplanSenEdgeInfo {
     let dim = 4 * l;
+    if l == 0 || evals.len() < dim || vecs.len() < dim.saturating_mul(dim) {
+        return KaplanSenEdgeInfo {
+            omega_left: f64::NAN,
+            chi_left: 0.0,
+            chi_right: 0.0,
+            prof_left: vec![0.0; l],
+            prof_right: vec![0.0; l],
+        };
+    }
     let mut pos_order: Vec<usize> = (0..dim).filter(|&i| evals[i] > 0.0).collect();
     pos_order.sort_by(|&i, &j| evals[i].total_cmp(&evals[j]));
     let mut order: Vec<usize> = (0..dim).collect();

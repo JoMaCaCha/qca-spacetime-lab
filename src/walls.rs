@@ -218,6 +218,7 @@ impl QuantumSpacetimeUniverse {
             }
             *dst = s;
         }
+        let phi_cap = (self.dmass.v.abs() * 100.0).max(1e3);
         for _ in 0..2 {
             for (i, &si) in src.iter().enumerate() {
                 let f = self.dmass.phi[i];
@@ -225,10 +226,12 @@ impl QuantumSpacetimeUniverse {
                 for a in 0..2 {
                     lap += self.dmass.phi[self.nb(i, a, 1)] + self.dmass.phi[self.nb(i, a, -1)];
                 }
-                self.dmass.pi[i] = (self.dmass.pi[i] + dt * (lap - lam * (f * f - v * v) * f - y * si)) * damp;
+                let next_pi = (self.dmass.pi[i] + dt * (lap - lam * (f * f - v * v) * f - y * si)) * damp;
+                self.dmass.pi[i] = if next_pi.is_finite() { next_pi.clamp(-phi_cap, phi_cap) } else { 0.0 };
             }
             for (phi, &pi) in self.dmass.phi.iter_mut().zip(&self.dmass.pi) {
-                *phi += dt * pi;
+                let next_phi = *phi + dt * pi;
+                *phi = if next_phi.is_finite() { next_phi.clamp(-phi_cap, phi_cap) } else { v };
             }
         }
         self.dmass.src_buf = src;
@@ -249,6 +252,7 @@ impl QuantumSpacetimeUniverse {
         if !m.is_finite() {
             return;
         }
+        let m = m.clamp(-10.0, 10.0);
         self.dmass_ensure();
         let ww = w.min(self.w as u32) as i32;
         let hh = h.min(self.h as u32) as i32;
@@ -270,6 +274,7 @@ impl QuantumSpacetimeUniverse {
         if !m.is_finite() {
             return;
         }
+        let m = m.clamp(-10.0, 10.0);
         self.dmass_ensure();
         for i in 0..self.n {
             let (x, _, _) = self.coords(i);
@@ -290,7 +295,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.dmass_ensure();
         let (cx0, cy0) = (self.w as f64 / 2.0, self.h as f64 / 2.0);
-        let (m0, r0) = (m0 as f64, size as f64);
+        let (m0, r0) = ((m0 as f64).clamp(-10.0, 10.0), (size as f64).clamp(0.0, 1e6));
         for i in 0..self.n {
             let (x, y, _) = self.coords(i);
             let dx = x as f64 + 0.5 - cx0;
@@ -328,11 +333,16 @@ impl QuantumSpacetimeUniverse {
         self.dmass_refresh();
     }
 
-    /// Vuelve a la masa global uniforme.
+    /// Vuelve a la masa global uniforme y libera los búferes de masa variable / Yukawa.
     pub fn clear_dirac_mass(&mut self) {
         self.dmass.active = false;
         self.dmass.yukawa = 0;
         self.conf_kind = 0;
+        self.dmass.m = Vec::new();
+        self.dmass.cs = Vec::new();
+        self.dmass.phi = Vec::new();
+        self.dmass.pi = Vec::new();
+        self.dmass.src_buf = Vec::new();
     }
 
     pub fn dirac_mass_at(&self, x: i32, y: i32) -> f32 {
@@ -355,8 +365,9 @@ impl QuantumSpacetimeUniverse {
         }
         self.dmass.y = clamp_finite(y as f64, -10.0, 10.0, 0.3);
         self.dmass.v = clamp_finite(v as f64, 1e-3, 10.0, 1.0);
-        // Límite CFL para el salto de rana con dt = 0,5 y laplaciano 2D
-        self.dmass.mh = clamp_finite(m_h as f64, 0.0, 2.0, 0.3);
+        // Límite CFL para el salto de rana con dt = 0,5 y laplaciano 2D; además acota λ = m_H²/(2v²) ≤ 8
+        let mh_max = 2.0_f64.min(4.0 * self.dmass.v);
+        self.dmass.mh = clamp_finite(m_h as f64, 0.0, mh_max, 0.3_f64.min(mh_max));
         self.conf_kind = 0;
         if mode == 0 {
             self.dmass.yukawa = 0;

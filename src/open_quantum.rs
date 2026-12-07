@@ -241,22 +241,31 @@ fn classical_double_well_crosses(cfg: &DoubleWellConfig, phi_f: f64, phi_b: f64,
     let p0 = (2.0 * (e_init - vf).max(0.0)).sqrt();
     let mut phi = phi_f;
     let mut p = p0;
-    let dt = t_max / steps.max(1) as f64;
+    let dt_outer = t_max / steps.max(1) as f64;
+    // Subpasos adaptativos para garantizar estabilidad RK4 (ω_max · h ≤ 0,15 << 2,785) incluso en pozos rígidos
+    let omega_max = (4.0 * lambda * (1.0 + 6.0 * v * v)).sqrt().max(1.0);
+    let n_sub = ((dt_outer * omega_max) / 0.15).ceil().clamp(1.0, 200.0) as usize;
+    let dt = dt_outer / n_sub as f64;
     let force = |x: f64| -(4.0 * lambda * x * (x * x - v * v) - eps);
     let mut crossed = false;
-    for _ in 0..steps {
-        let k1x = p;
-        let k1p = force(phi);
-        let k2x = p + 0.5 * dt * k1p;
-        let k2p = force(phi + 0.5 * dt * k1x);
-        let k3x = p + 0.5 * dt * k2p;
-        let k3p = force(phi + 0.5 * dt * k2x);
-        let k4x = p + dt * k3p;
-        let k4p = force(phi + dt * k3x);
-        phi += dt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x) / 6.0;
-        p += dt * (k1p + 2.0 * k2p + 2.0 * k3p + k4p) / 6.0;
-        if phi > phi_b {
-            crossed = true;
+    'outer: for _ in 0..steps {
+        for _ in 0..n_sub {
+            let k1x = p;
+            let k1p = force(phi);
+            let k2x = p + 0.5 * dt * k1p;
+            let k2p = force(phi + 0.5 * dt * k1x);
+            let k3x = p + 0.5 * dt * k2p;
+            let k3p = force(phi + 0.5 * dt * k2x);
+            let k4x = p + dt * k3p;
+            let k4p = force(phi + dt * k3x);
+            phi += dt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x) / 6.0;
+            p += dt * (k1p + 2.0 * k2p + 2.0 * k3p + k4p) / 6.0;
+            if !(phi.is_finite() && p.is_finite()) {
+                break 'outer;
+            }
+            if phi > phi_b {
+                crossed = true;
+            }
         }
     }
     if crossed { 1.0 } else { 0.0 }
@@ -537,6 +546,9 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
         log_fact[k] = log_fact[k - 1] + (k as f64).ln();
     }
     let dq = 2.0 * lim / (grid_n - 1) as f64;
+    if n_fock == 0 || grid_n == 0 || rho.len() < n_fock.saturating_mul(n_fock) {
+        return (vec![0.0f64; grid_n.saturating_mul(grid_n)], 0.0, 0.0, 0.0, 0.0);
+    }
     let mut grid = vec![0.0f64; grid_n * grid_n];
     let mut w_min = f64::INFINITY;
     let mut int_w = 0.0;
@@ -619,7 +631,9 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
             }
         }
     }
-    let neg = (int_abs - 1.0).max(0.0);
+    // Negatividad de Kenfack–Życzkowski invariante al recorte de colas en la caja finita:
+    // ∫(|W| − W) = −2 ∫_{W<0} W (coincide con ∫|W| − 1 cuando ∫W = 1).
+    let neg = (int_abs - int_w).max(0.0);
     (grid, neg, w_min, int_w, s_wig_pos)
 }
 
@@ -771,10 +785,19 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     if t_max > 0.0 && !evolved_exact {
         let n_outer = steps.max(1);
         let dt_outer = t_max / n_outer as f64;
-        // Condición rigurosa de estabilidad RK4: dt_sub · ‖L‖ ≤ 1.2 (margen > 2× respecto a 2.785)
-        // sin recortar silenciosamente por debajo del umbral de estabilidad.
-        let n_sub_init = if l_norm > 0.0 && l_norm.is_finite() {
-            ((dt_outer * l_norm) / 1.2).ceil().max(1.0) as usize
+        let d_norm = d_phi_norm + d_down_norm + d_up_norm;
+        // Cuando la parte unitaria (p. ej. g₄ q⁴) domina la rigidez frente al disipador,
+        // usamos partición simétrica de Strang: U(h/2) · RK4(D, h) · U(h/2), donde U(h/2) = exp(−iHh/2)
+        // es exacta e incondicionalmente estable.
+        let use_strang = h_norm > 0.0 && d_norm > 0.0 && 2.0 * h_norm > 2.0 * d_norm;
+        let eff_norm = if use_strang {
+            d_norm.max(0.25 * (h_norm * d_norm).sqrt())
+        } else {
+            l_norm
+        };
+        // Condición rigurosa de estabilidad RK4: dt_sub · ‖L_eff‖ ≤ 1.2 (margen > 2× respecto a 2.785)
+        let n_sub_init = if eff_norm > 0.0 && eff_norm.is_finite() {
+            ((dt_outer * eff_norm) / 1.2).ceil().max(1.0) as usize
         } else {
             1usize
         };
@@ -788,18 +811,27 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         let mut k2 = vec![cx(0.0, 0.0); nf2];
         let mut k3 = vec![cx(0.0, 0.0); nf2];
         let mut k4 = vec![cx(0.0, 0.0); nf2];
-        let mut rhs_into = |r: &[C], dr: &mut [C]| {
-            mat_mul_into(&h_op, r, nf, &mut sc.t1);
-            mat_mul_into(r, &h_op, nf, &mut sc.t2);
-            for ((d, &t1), &t2) in dr.iter_mut().zip(&sc.t1).zip(&sc.t2) {
-                let comm = t1 - t2;
-                *d = cx(comm.im, -comm.re);
+        let mut rhs_into = |r: &[C], dr: &mut [C], with_unitary: bool| {
+            if with_unitary {
+                mat_mul_into(&h_op, r, nf, &mut sc.t1);
+                mat_mul_into(r, &h_op, nf, &mut sc.t2);
+                for ((d, &t1), &t2) in dr.iter_mut().zip(&sc.t1).zip(&sc.t2) {
+                    let comm = t1 - t2;
+                    *d = cx(comm.im, -comm.re);
+                }
+            } else {
+                dr.fill(cx(0.0, 0.0));
             }
             add_lindblad_term(r, LindbladJump { l: &q_op, ldag: &q_op, ldag_l: &q2, rate: gamma_phi }, nf, dr, &mut sc);
             add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &adag_op, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) }, nf, dr, &mut sc);
             add_lindblad_term(r, LindbladJump { l: &adag_op, ldag: &a_op, ldag_l: &a_adag, rate: gamma_th * n_th }, nf, dr, &mut sc);
         };
 
+        let mut u_half = vec![cx(0.0, 0.0); nf2];
+        let mut u_half_dag = vec![cx(0.0, 0.0); nf2];
+        let mut u_tmp = vec![cx(0.0, 0.0); nf2];
+        let mut u_cached_h = -1.0f64;
+        let mut rho_work = vec![cx(0.0, 0.0); nf2];
         let mut tmp = vec![cx(0.0, 0.0); nf2];
         let mut cand = vec![cx(0.0, 0.0); nf2];
         let mut total_substeps = 0usize;
@@ -820,7 +852,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     break;
                 }
                 let step_h = h.min(dt_outer - t_in);
-                rhs_into(&rho, &mut k1);
+                rhs_into(&rho, &mut k1, true);
                 let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
                 let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
                 if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
@@ -828,28 +860,77 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     break;
                 }
 
-                for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
-                    *t = r + k1v * (0.5 * step_h);
-                }
-                rhs_into(&tmp, &mut k2);
-                for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
-                    *t = r + k2v * (0.5 * step_h);
-                }
-                rhs_into(&tmp, &mut k3);
-                for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
-                    *t = r + k3v * step_h;
-                }
-                rhs_into(&tmp, &mut k4);
-                let h6 = step_h / 6.0;
-                for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
-                    .iter_mut()
-                    .zip(&rho)
-                    .zip(&k1)
-                    .zip(&k2)
-                    .zip(&k3)
-                    .zip(&k4)
-                {
-                    *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+                if use_strang {
+                    if (step_h - u_cached_h).abs() > 1e-15 * step_h.max(1.0) {
+                        let minus_i_h = h_op.iter().map(|&z| cx(0.0, -0.5 * step_h) * z).collect::<Vec<C>>();
+                        let uh = expm_c64(&minus_i_h, nf);
+                        if uh.len() != nf2 || !uh.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+                            truncated = true;
+                            stop_integration = true;
+                            break;
+                        }
+                        u_half.copy_from_slice(&uh);
+                        for i in 0..nf {
+                            for j in 0..nf {
+                                u_half_dag[i * nf + j] = u_half[j * nf + i].conj();
+                            }
+                        }
+                        u_cached_h = step_h;
+                    }
+                    // Primer medio paso unitario: rho_work = U(h/2) · rho · U(h/2)†
+                    mat_mul_into(&u_half, &rho, nf, &mut u_tmp);
+                    mat_mul_into(&u_tmp, &u_half_dag, nf, &mut rho_work);
+                    rhs_into(&rho_work, &mut k1, false);
+                    for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho_work).zip(&k1) {
+                        *t = r + k1v * (0.5 * step_h);
+                    }
+                    rhs_into(&tmp, &mut k2, false);
+                    for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho_work).zip(&k2) {
+                        *t = r + k2v * (0.5 * step_h);
+                    }
+                    rhs_into(&tmp, &mut k3, false);
+                    for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho_work).zip(&k3) {
+                        *t = r + k3v * step_h;
+                    }
+                    rhs_into(&tmp, &mut k4, false);
+                    let h6 = step_h / 6.0;
+                    for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
+                        .iter_mut()
+                        .zip(&rho_work)
+                        .zip(&k1)
+                        .zip(&k2)
+                        .zip(&k3)
+                        .zip(&k4)
+                    {
+                        *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+                    }
+                    // Segundo medio paso unitario: cand = U(h/2) · cand · U(h/2)†
+                    mat_mul_into(&u_half, &cand, nf, &mut u_tmp);
+                    mat_mul_into(&u_tmp, &u_half_dag, nf, &mut cand);
+                } else {
+                    for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
+                        *t = r + k1v * (0.5 * step_h);
+                    }
+                    rhs_into(&tmp, &mut k2, true);
+                    for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
+                        *t = r + k2v * (0.5 * step_h);
+                    }
+                    rhs_into(&tmp, &mut k3, true);
+                    for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
+                        *t = r + k3v * step_h;
+                    }
+                    rhs_into(&tmp, &mut k4, true);
+                    let h6 = step_h / 6.0;
+                    for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
+                        .iter_mut()
+                        .zip(&rho)
+                        .zip(&k1)
+                        .zip(&k2)
+                        .zip(&k3)
+                        .zip(&k4)
+                    {
+                        *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
+                    }
                 }
                 for i in 0..nf {
                     cand[i * nf + i].im = 0.0;
@@ -1463,7 +1544,7 @@ impl QuantumSpacetimeUniverse {
             g4: clamp_finite(g4 as f64, -2.0, 2.0, 0.0),
             gamma_phi: clamp_finite(gamma_phi as f64, 0.0, 20.0, 0.0),
             gamma_th: clamp_finite(gamma_th as f64, 0.0, 20.0, 0.0),
-            n_th: clamp_finite(n_th as f64, 0.0, 20.0, 0.0),
+            n_th: clamp_finite(n_th as f64, 0.0, 10.0, 0.0),
             init_kind,
             alpha0: clamp_finite(alpha0 as f64, -4.0, 4.0, 0.0),
             t_max: clamp_finite(t_max as f64, 0.0, 40.0, 1.0),

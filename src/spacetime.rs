@@ -224,10 +224,13 @@ pub fn run_causal_set_analysis(n_pts: usize, eta_boost: f64, trials: usize, seed
     let bd_boost = if bd_cnt > 0 { bd_boost_sum / bd_cnt as f64 } else { f64::NAN };
     // Factor de distorsión de paso de una red cúbica fija bajo el mismo boost: e^{2|η|}
     let cubic_distortion = (2.0 * eta_boost.abs()).exp();
-    // Cabecera de 7 valores + hasta 120 pares (x, t) del primer espolvoreado para graficar el diamante
-    let keep = pts_sample.len().min(120);
+    // Cabecera de 7 valores + hasta 120 pares (x, t) muestreados uniformemente a lo largo de todo el diamante
+    let total_pts = pts_sample.len();
+    let keep = total_pts.min(120);
     let mut out = vec![d_mm, link_diff_max as f64, mean_deg, bd_rest, bd_boost, cubic_distortion, keep as f64];
-    for &(t, x) in pts_sample.iter().take(keep) {
+    for idx in 0..keep {
+        let src = if keep < total_pts { (idx * total_pts) / keep } else { idx };
+        let (t, x) = pts_sample[src];
         out.push(x);
         out.push(t);
     }

@@ -12,22 +12,42 @@ Outputs in `figuras_publicacion/`:
 """
 
 from __future__ import annotations
-import csv
-import json
 import math
-import os
-import pathlib
-import re
 import sys
-import tempfile
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+try:
+    from scripts._common import (
+        DATA_DIR as DATA,
+        ROOT,
+        atomic_save_fig,
+        atomic_write_text,
+        escape_latex,
+        fmt_latex_sci,
+        load_csv as _load_csv_path,
+        load_json as _load_json_path,
+        parse_int,
+        require_finite,
+        set_pub_style as _set_pub_style,
+    )
+except ImportError:
+    from _common import (
+        DATA_DIR as DATA,
+        ROOT,
+        atomic_save_fig,
+        atomic_write_text,
+        escape_latex,
+        fmt_latex_sci,
+        load_csv as _load_csv_path,
+        load_json as _load_json_path,
+        parse_int,
+        require_finite,
+        set_pub_style as _set_pub_style,
+    )
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DATA = ROOT / "datos_investigacion"
 OUT = ROOT / "figuras_publicacion"
 
 QCA_LABEL_MAP: dict[str, str] = {
@@ -46,104 +66,24 @@ CHIRAL_LABEL_MAP: dict[str, str] = {
     "Symanzik4-Kaplan-Sen": "Symanzik-4\n(n=4 Weyl)",
 }
 
-_LATEX_SPECIAL_RE = re.compile(r"[\\{}%&#$_~^]")
-_LATEX_ESCAPES: dict[str, str] = {
-    "\\": r"\textbackslash{}",
-    "{": r"\{",
-    "}": r"\}",
-    "%": r"\%",
-    "&": r"\&",
-    "#": r"\#",
-    "$": r"\$",
-    "_": r"\_",
-    "~": r"\textasciitilde{}",
-    "^": r"\textasciicircum{}",
-}
-
-
-def escape_latex(text: str) -> str:
-    """Escape all LaTeX special characters in a single pass."""
-    return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], text)
-
-
-def require_finite(val: float | str, label: str = "value") -> float:
-    """Parse a float and fail fast on NaN/Inf before plotting or emitting LaTeX."""
-    num = float(val)
-    if not math.isfinite(num):
-        raise ValueError(f"Non-finite numeric value for {label}: {val!r}")
-    return num
-
-
-def parse_int(val: float | str, label: str = "int") -> int:
-    """Parse an integer consistently from CSV/JSON fields (e.g. '16' or '16.0')."""
-    num = require_finite(val, label)
-    return round(num)
-
-
 def load_csv(name: str) -> list[dict[str, str]]:
-    p = DATA / name
-    if not p.exists():
-        raise FileNotFoundError(f"Missing dataset {p}. Run `cargo run --release --bin qsu_cli -- phase18/phase19/phase20` first.")
-    with p.open("r", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    return _load_csv_path(
+        DATA / name,
+        "Run `cargo run --release --bin qsu_cli -- phase18/phase19/phase20` first.",
+    )
 
 
 def load_json(name: str) -> dict:
-    p = DATA / name
-    if not p.exists():
-        raise FileNotFoundError(f"Missing dataset {p}.")
-    with p.open("r", encoding="utf-8") as f:
-        return json.load(f)
+    return _load_json_path(DATA / name)
 
 
 def set_pub_style() -> None:
-    plt.rcParams.update({
-        "font.family": "DejaVu Sans",
-        "font.size": 9.5,
-        "axes.titlesize": 10.5,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 9.5,
-        "legend.fontsize": 8.2,
-        "xtick.labelsize": 8.5,
-        "ytick.labelsize": 8.5,
-        "axes.grid": True,
-        "grid.alpha": 0.28,
-        "grid.linestyle": "--",
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "figure.dpi": 150,
-        "savefig.dpi": 300,
-        "savefig.bbox": "tight",
-    })
-
-
-def atomic_write_text(path: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text via a sibling temporary file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    os.close(fd)
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _set_pub_style(plt)
 
 
 def save_fig(fig: plt.Figure, stem: str) -> None:
-    OUT.mkdir(parents=True, exist_ok=True)
     for ext in ("pdf", "svg", "png"):
-        target = OUT / f"{stem}.{ext}"
-        fd, tmp_name = tempfile.mkstemp(dir=OUT, prefix=f".{target.name}.", suffix=f".{ext}")
-        os.close(fd)
-        tmp_path = pathlib.Path(tmp_name)
-        try:
-            fig.savefig(tmp_path)
-            os.replace(tmp_path, target)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_save_fig(fig, OUT / f"{stem}.{ext}")
 
 
 def make_fig_via_a() -> dict:
@@ -242,7 +182,10 @@ def make_fig_via_b() -> dict:
             fit = fits_by_mode.get(mode)
             if fit is None:
                 raise KeyError(f"Missing FSS fit entry for mode={mode!r} in via_b_fss_fits.json")
-            inv_n = np.array([1.0 / require_finite(r["N"], "FSS N") for r in rows_m])
+            n_vals = [require_finite(r["N"], "FSS N") for r in rows_m]
+            if any(nv <= 0.0 for nv in n_vals):
+                raise ValueError(f"Non-positive FSS N in mode={mode!r}: {n_vals!r}")
+            inv_n = np.array([1.0 / nv for nv in n_vals])
             dmm = np.array([require_finite(r["dmm_b0"], "dmm_b0") for r in rows_m])
             err = np.array([require_finite(r["dmm_b0_err"], "dmm_b0_err") for r in rows_m])
             dmm_inf = require_finite(fit["dmm_inf"], "dmm_inf")
@@ -326,7 +269,10 @@ def make_fig_via_c() -> dict:
     try:
         # Panel (a): Continuum trajectory v_IR(N_r -> inf) -> sqrt(v_A v_B) via exact OLS fit
         ax = axes[0]
-        inv_nr = np.array([1.0 / require_finite(r["N_r"], "cont N_r") for r in cont_rows], dtype=np.float64)
+        nr_vals = [require_finite(r["N_r"], "cont N_r") for r in cont_rows]
+        if any(nv <= 0.0 for nv in nr_vals):
+            raise ValueError(f"Non-positive N_r in via_c_continuum_traj.csv: {nr_vals!r}")
+        inv_nr = np.array([1.0 / nv for nv in nr_vals], dtype=np.float64)
         v_ir = np.array([0.5 * (require_finite(r["vA_IR"], "vA_IR") + require_finite(r["vB_IR"], "vB_IR")) for r in cont_rows], dtype=np.float64)
         v_geom = require_finite(sc_res["v_geom"], "v_geom")
         ax.plot(inv_nr, v_ir, "o-", color="#2b6cb0", ms=6.5, lw=1.8, label=r"Lanczos exacto $v_A^{\mathrm{IR}} = v_B^{\mathrm{IR}}$")
@@ -432,12 +378,15 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
     for r in da["qca"]:
         nm = escape_latex(r["modelo"])
         p4 = "Si" if parse_int(r["pass_n4"], "pass_n4") == 1 else "No"
+        cpt_s = fmt_latex_sci(require_finite(r["cpt_asym"], "cpt_asym"), 2)
+        spr_s = fmt_latex_sci(require_finite(r["a2_spread"], "a2_spread"), 2)
+        mean_s = fmt_latex_sci(require_finite(r["a2_mean"], "a2_mean"), 2, signed=True)
         lines.append(
-            f"{nm} & ${require_finite(r['cpt_asym'], 'cpt_asym'):.2e}$ & ${require_finite(r['a2_spread'], 'a2_spread'):.2e}$ & ${require_finite(r['a2_mean'], 'a2_mean'):+.2e}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {p4} \\\\"
+            f"{nm} & ${cpt_s}$ & ${spr_s}$ & ${mean_s}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {p4} \\\\"
         )
     lines.extend([
         "\\midrule",
-        "\\multicolumn{6}{l}{\\textit{Extension quiral 4+1D en losa abierta Kaplan--Sen ($L_s=14,\\ m=0.55$, suma $\\langle\\gamma^5\\rangle_L+\\langle\\gamma^5\\rangle_R \\approx 0$):}} \\\\",
+        "\\multicolumn{6}{l}{\\textit{Extension quiral 4+1D en losa abierta Kaplan--Sen ($L_s=14,\\ m=0.55$; col.\\ 2 muestra $|\\langle\\gamma^5\\rangle_L+\\langle\\gamma^5\\rangle_R|$):}} \\\\",
     ])
     tier_labels = {0: "No", 1: "Iso", 2: "Si ($n=4$)"}
     for r in da["chiral"]:
@@ -446,9 +395,15 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         if tier_code not in tier_labels:
             raise ValueError(f"Unknown chiral tier code {tier_code!r} for model {r['modelo']!r}")
         tier = tier_labels[tier_code]
+        net_s = fmt_latex_sci(abs(require_finite(r["net_chiral"], "net_chiral")), 2)
+        spr_s = fmt_latex_sci(require_finite(r["a2_spread"], "a2_spread"), 2)
+        mean_s = fmt_latex_sci(require_finite(r["a2_mean"], "a2_mean"), 2, signed=True)
         lines.append(
-            f"{nm} & ${abs(require_finite(r['net_chiral'], 'net_chiral')):.2e}$ & ${require_finite(r['a2_spread'], 'a2_spread'):.2e}$ & ${require_finite(r['a2_mean'], 'a2_mean'):+.2e}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {tier} \\\\"
+            f"{nm} & ${net_s}$ & ${spr_s}$ & ${mean_s}$ & ${require_finite(r['corner_gap'], 'corner_gap'):.3f}$ & {tier} \\\\"
         )
+    fss_ns = sorted({parse_int(r["N"], "FSS N") for r in db["fss_sum"]})
+    fss_ns_str = ",".join(str(nv) for nv in fss_ns)
+    fss_n_min, fss_n_max = (fss_ns[0], fss_ns[-1]) if fss_ns else (20, 64)
     lines.extend([
         "\\bottomrule",
         "\\end{tabular}",
@@ -457,7 +412,7 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         "% ======================== TABLA VIA B ========================",
         "\\begin{table}[t]",
         "\\centering",
-        "\\caption{Conjuntos causales 2D acoplados a materia: extrapolacion FSS adaptativa ($20$ replicas, $N=20\\text{--}64$) y caracterizacion multicanonica Wang--Landau de la transicion de primer orden de Surya.}",
+        f"\\caption{{Conjuntos causales 2D acoplados a materia: extrapolacion FSS adaptativa ($20$ replicas, $N={fss_n_min}\\text{{--}}{fss_n_max}$) y caracterizacion multicanonica Wang--Landau de la transicion de primer orden de Surya.}}",
         "\\label{tab:via_b_wl_fss}",
         "\\begin{tabular}{lcccccc}",
         "\\toprule",
@@ -473,13 +428,17 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         )
     lines.extend([
         "\\midrule",
-        "\\multicolumn{7}{l}{\\textit{Ajustes FSS adaptativos $N \\in \\{20,28,36,48,64\\}$ ($d_{\\mathrm{MM}}(N) = d_\\infty + b/N$):}} \\\\",
+        f"\\multicolumn{{7}}{{l}}{{\\textit{{Ajustes FSS adaptativos $N \\in \\{{{fss_ns_str}\\}}$ ($d_{{\\mathrm{{MM}}}}(N) = d_\\infty + b/N$; col.\\ 4: $\\gamma$, col.\\ 6: $B_{{4,\\min}}(N={fss_n_max})$):}}}} \\\\",
     ])
     for f in db["fss_fits"]["fits"]:
         nm = escape_latex(f["mode"])
         lines.append(
             f"{nm} & $\\infty$ & ${require_finite(f['beta_c_inf'], 'beta_c_inf'):.4f}$ & $\\gamma={require_finite(f['gamma_chi'], 'gamma_chi'):.2f}$ & -- & $B_{{4,\\min}}={require_finite(f['binder_min_64'], 'binder_min_64'):+.2f}$ & ${require_finite(f['dmm_inf'], 'dmm_inf'):.4f}$ \\\\"
         )
+    td = dc["tdvp"]
+    l_tdvp = parse_int(td["l_sites"], "l_sites")
+    chi_tdvp = parse_int(td["chi_tdvp"], "chi_tdvp")
+    drift_s = fmt_latex_sci(require_finite(td["max_energy_drift"], "max_energy_drift"), 2)
     lines.extend([
         "\\bottomrule",
         "\\end{tabular}",
@@ -488,7 +447,7 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         "% ======================== TABLA VIA C ========================",
         "\\begin{table}[t]",
         "\\centering",
-        "\\caption{Modelo de Schwinger 1+1D de dos sabores ($v_A=1, v_B\\neq v_A$, $U(1)_A\\times U(1)_B$ exacto): diagrama de fases BKT de Neel ($N_r=16\\to 24$) y evolucion en tiempo real 2-site $U(1)$-TDVP ($L=32$, $2^{32}$ estados).}",
+        f"\\caption{{Modelo de Schwinger 1+1D de dos sabores ($v_A=1, v_B\\neq v_A$, $U(1)_A\\times U(1)_B$ exacto): diagrama de fases BKT de Neel ($N_r=16\\to 24$) y evolucion en tiempo real 2-site $U(1)$-TDVP ($L={l_tdvp}$, $2^{{{l_tdvp}}}$ estados).}}",
         "\\label{tab:via_c_bkt_tdvp}",
         "\\begin{tabular}{cccccc}",
         "\\toprule",
@@ -499,10 +458,9 @@ def write_latex_tables(da: dict, db: dict, dc: dict) -> None:
         lines.append(
             f"${require_finite(r['vB_over_vA'], 'vB_over_vA'):.2f}$ & ${require_finite(r['J'], 'J'):.2f}$ & ${require_finite(r['Delta_eff'], 'Delta_eff'):.3f}$ & ${require_finite(r['S16'], 'S16'):.4f}$ & ${require_finite(r['c_eff_16_24'], 'c_eff_16_24'):+.3f}$ & ${require_finite(r['C_neel_d4'], 'C_neel_d4'):+.4f}$ \\\\"
         )
-    td = dc["tdvp"]
     lines.extend([
         "\\midrule",
-        f"\\multicolumn{{6}}{{l}}{{2-site $U(1)$-TDVP ($L={parse_int(td['l_sites'], 'l_sites')}$, $\\chi={parse_int(td['chi_tdvp'], 'chi_tdvp')}$): $J=0\\ (v_A={require_finite(td['vA_LC_J0'], 'vA_LC_J0'):.3f},\\ v_B={require_finite(td['vB_LC_J0'], 'vB_LC_J0'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J0'], 'mismatch_LC_J0'):.3f}) \\to J=0.50\\ (v_A={require_finite(td['vA_LC_J050'], 'vA_LC_J050'):.3f},\\ v_B={require_finite(td['vB_LC_J050'], 'vB_LC_J050'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J050'], 'mismatch_LC_J050'):.3f})$, $\\delta E={require_finite(td['max_energy_drift'], 'max_energy_drift'):.2e}$.}} \\\\",
+        f"\\multicolumn{{6}}{{l}}{{2-site $U(1)$-TDVP ($L={l_tdvp}$, $\\chi={chi_tdvp}$): $J=0\\ (v_A={require_finite(td['vA_LC_J0'], 'vA_LC_J0'):.3f},\\ v_B={require_finite(td['vB_LC_J0'], 'vB_LC_J0'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J0'], 'mismatch_LC_J0'):.3f}) \\to J=0.50\\ (v_A={require_finite(td['vA_LC_J050'], 'vA_LC_J050'):.3f},\\ v_B={require_finite(td['vB_LC_J050'], 'vB_LC_J050'):.3f},\\ \\mathrm{{mis}}={require_finite(td['mismatch_LC_J050'], 'mismatch_LC_J050'):.3f})$, $\\delta E={drift_s}$.}} \\\\",
         "\\bottomrule",
         "\\end{tabular}",
         "\\end{table}",

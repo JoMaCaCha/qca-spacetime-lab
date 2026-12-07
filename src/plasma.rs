@@ -192,6 +192,10 @@ impl QuantumSpacetimeUniverse {
         }
         let (w, n) = (self.w, self.n);
         let a = (axis as usize).min(self.dim - 1);
+        let need = (a + 1).saturating_mul(n);
+        if w < 2 || self.modes.frames.iter().any(|f| f.len() < need) {
+            return vec![f64::NAN; 3];
+        }
         let fft = crate::fftn::plan_fft_forward_f64(w);
         let mut lines: Vec<Vec<Complex<f64>>> = Vec::with_capacity(nt);
         for f in &self.modes.frames {
@@ -212,6 +216,9 @@ impl QuantumSpacetimeUniverse {
             if p > best.0 {
                 best = (p, j);
             }
+        }
+        if !best.0.is_finite() || best.0 <= 1e-30 {
+            return vec![f64::NAN; 3];
         }
         let j = best.1;
         let kx = crate::fftn::wavenumber(j, w);

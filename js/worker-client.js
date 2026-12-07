@@ -101,7 +101,6 @@ export function createWorkerClient({
       const w = new Ctor(new URL('./worker.js', import.meta.url), { type: 'module' });
       w.onmessage = (ev) => {
         if (labWorker !== w) return;
-        workerBooted = true;
         const { id, ok, fatal, result, error } = ev.data || {};
         const entry = workerPending.get(id);
         if (fatal) {
@@ -111,13 +110,30 @@ export function createWorkerClient({
           if (entry) entry.reject(err);
           return;
         }
+        if (ok) {
+          workerBooted = true;
+          if (!entry) return;
+          workerPending.delete(id);
+          entry.resolve(result);
+          scheduleIdleTermination();
+          return;
+        }
+        if (!workerBooted) {
+          // Pre-boot WASM init failure inside the worker: fall back transparently to main thread.
+          workerDisabled = true;
+          const pending = Array.from(workerPending.values());
+          workerPending.clear();
+          teardownWorker(w, null);
+          fallbackPendingToMainThread(pending);
+          return;
+        }
         if (!entry) return;
         workerPending.delete(id);
-        if (ok) entry.resolve(result);
-        else entry.reject(new Error(error || 'Worker error'));
+        entry.reject(new Error(error || 'Worker error'));
         scheduleIdleTermination();
       };
       w.onerror = (ev) => {
+        if (labWorker !== w) return;
         if (!workerBooted) {
           // Async startup failure (e.g. browser/CSP rejecting module Workers): fall back transparently.
           workerDisabled = true;
@@ -131,6 +147,7 @@ export function createWorkerClient({
         teardownWorker(w, new Error(msg));
       };
       w.onmessageerror = () => {
+        if (labWorker !== w) return;
         teardownWorker(w, new Error('Web Worker message deserialization failed'));
       };
       labWorker = w;

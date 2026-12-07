@@ -802,8 +802,8 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let mode = mode.min(2);
-        if self.higgs.mode >= 2 && mode != 2 {
-            self.set_message("Con el Higgs doblete o adjunto el campo gauge debe permanecer dinámico (modo 2).");
+        if self.higgs.mode >= 1 && mode != 2 {
+            self.set_message("Con el campo de Higgs activo el campo gauge debe permanecer dinámico (modo 2).");
             return;
         }
         if mode != 0 {
@@ -816,7 +816,7 @@ impl QuantumSpacetimeUniverse {
                 self.higgs.gp = (2.0 * q as f64).clamp(-10.0, 10.0);
                 self.em.q = 0.5 * self.higgs.gp;
             } else {
-                self.em.q = q as f64;
+                self.em.q = (q as f64).clamp(-1e3, 1e3);
             }
         }
         // Cambiar q en modo dinámico cambia la ley de Gauss: se corrige E con el campo de Gauss
@@ -902,7 +902,8 @@ impl QuantumSpacetimeUniverse {
         let x0 = crate::util::wrap_i(x, self.w);
         let y0 = crate::util::wrap_i(y, self.h);
         let q = if self.em.q != 0.0 { self.em.q } else { 1.0 };
-        let a_val = -(flux as f64) / q;
+        let flux = (flux as f64).clamp(-1e6, 1e6);
+        let a_val = -flux / q;
         for z in 0..self.d {
             for dy in 1..=self.h / 2 {
                 let yy = (y0 + dy) % self.h;
@@ -956,7 +957,11 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let n = self.n;
-        let v = [ex as f64, ey as f64, if self.dim == 3 { ez as f64 } else { 0.0 }];
+        let v = [
+            (ex as f64).clamp(-1e6, 1e6),
+            (ey as f64).clamp(-1e6, 1e6),
+            if self.dim == 3 { (ez as f64).clamp(-1e6, 1e6) } else { 0.0 },
+        ];
         if self.em.mode == 2 {
             self.ensure_em_buffers();
             for (a, &va) in v.iter().enumerate().take(self.dim) {
@@ -975,6 +980,7 @@ impl QuantumSpacetimeUniverse {
         if !(charge.is_finite() && radius.is_finite()) {
             return;
         }
+        let charge = charge.clamp(-1e6, 1e6);
         self.ensure_em_buffers();
         let n = self.n;
         let sigma = (radius as f64).max(0.3);
@@ -1234,7 +1240,7 @@ impl QuantumSpacetimeUniverse {
         self.ensure_em_buffers();
         let a = (axis as usize).min(self.dim - 1);
         let i = self.wrap_cell(x, y, z);
-        self.em.j_ext[a * self.n + i] += current as f64;
+        self.em.j_ext[a * self.n + i] += (current as f64).clamp(-1e6, 1e6);
         self.em.has_j_ext = true;
     }
 
@@ -1273,9 +1279,12 @@ impl QuantumSpacetimeUniverse {
                     continue;
                 }
                 let l = dims[a];
+                if l <= 1 {
+                    continue;
+                }
                 d = d.min(c as f64 + 0.5).min(l as f64 - c as f64 - 0.5);
             }
-            self.em.absorb[i] = if d < wd { (strength * ((wd - d) / wd).powi(2)) as f32 } else { 0.0 };
+            self.em.absorb[i] = if d.is_finite() && d < wd { (strength * ((wd - d) / wd).powi(2)) as f32 } else { 0.0 };
         }
         self.em.has_absorb = true;
     }
@@ -1315,7 +1324,7 @@ impl QuantumSpacetimeUniverse {
         self.ensure_em_buffers();
         let a = (axis as usize).min(self.dim - 1);
         let i = self.wrap_cell(x, y, z);
-        self.em.a[a * self.n + i] = value;
+        self.em.a[a * self.n + i] = value.clamp(-1e6, 1e6);
         self.em.ph_valid = false;
     }
 
@@ -1326,11 +1335,12 @@ impl QuantumSpacetimeUniverse {
         }
         self.ensure_em_buffers();
         let a = (axis as usize).min(self.dim - 1);
+        let amp = (amp as f64).clamp(-1e6, 1e6);
         let w = self.w as f64;
         for i in 0..self.n {
             let x = (i % self.w) as f64;
             let dx = crate::util::min_image(x - x0 as f64, w);
-            self.em.a[a * self.n + i] += amp as f64 * (-(dx * dx) / (2.0 * (sigma as f64).powi(2))).exp();
+            self.em.a[a * self.n + i] += amp * (-(dx * dx) / (2.0 * (sigma as f64).powi(2))).exp();
         }
         self.em.ph_valid = false;
     }

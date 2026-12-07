@@ -285,17 +285,38 @@ fn t202_sm_degenerate_ckm_gim_power_spectrum_and_render_light() {
     };
     assert!(sp.iter().all(|&v| v == 0.0), "espectro vacío no nulo: {:?}", &sp[..slen.min(4)]);
 
-    // 3. render_rgba en escenario Luz con onda gravitacional (n < 1) sin tinte NaN saturado
+    // 3. render_rgba en escenario Luz con onda gravitacional en fase n < 1 sin NaN ni tinte saturado
     let mut ul = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
     ul.set_scenario(4);
-    ul.set_light_metric_t(2, 0.05, 120.0);
-    ul.step_n(2);
+    ul.set_light_metric_t(2, 0.05, 8.0);
+    ul.step_n(6); // t = 6 con período 8 ⇒ sin(3π/2) = -1 ⇒ h = -0.05 ⇒ n_x = sqrt(0.95) < 1
+    assert!(
+        ul.light_index_at(0, 0) < 1.0,
+        "se esperaba n < 1 en cresta negativa de onda gravitacional, obtenido {}",
+        ul.light_index_at(0, 0)
+    );
     ul.render_rgba();
     let rgba = unsafe {
-        // SAFETY: `get_image_ptr()` apunta a `self.rgba` de longitud `4 * W * H`.
+        // SAFETY: `get_image_ptr()` apunta a `self.image` de longitud `4 * W * H`.
         std::slice::from_raw_parts(ul.get_image_ptr(), 4 * 32 * 32)
     };
-    assert!(rgba.iter().any(|&b| b > 0));
+    // En vacío con n < 1 y tint = 0.0, render_light produce base = (0.02, 0.03, 0.05) -> RGB = (5, 7, 12).
+    // Si sqrt(nn) diera NaN, g y b caerían a 0; si saturara en azul, b superaría 40.
+    for px in rgba.as_chunks::<4>().0 {
+        assert!(
+            px[0] == 5 && px[1] >= 7 && px[2] >= 12 && px[2] <= 20 && px[3] == 255,
+            "píxel RGB inesperado en render_light con n < 1: {:?}",
+            px
+        );
+    }
+    ul.inject_light_packet(16.0, 16.0, 3.0, 4.0, 0.3);
+    ul.render_rgba();
+    // SAFETY: `get_image_ptr()` apunta a `self.image` de longitud `4 * W * H` tras `render_rgba()`.
+    let rgba_lit = unsafe { std::slice::from_raw_parts(ul.get_image_ptr(), 4 * 32 * 32) };
+    assert!(
+        rgba_lit.as_chunks::<4>().0.iter().any(|px| px[0] > 100 && px[1] > 100),
+        "el paquete de luz inyectado debe producir píxeles RGB iluminados"
+    );
 }
 
 #[test]

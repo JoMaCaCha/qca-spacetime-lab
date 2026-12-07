@@ -239,7 +239,7 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) steps_total: u64,
     // --- tiempo ---
     pub(crate) t: u32,
-    pub(crate) theta_ref: f32,
+    pub(crate) theta_ref: f64,
     // --- escenario y vista ---
     pub(crate) scenario: u32,
     pub(crate) render_mode: u32,
@@ -477,7 +477,14 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn sync_engine(&mut self) {
         self.engine = self.compute_engine();
         match self.engine {
-            ActiveEngine::Grover => self.ensure_matter_buffers(true, true, true),
+            ActiveEngine::Grover => {
+                if self.nc == self.nc_max && !matches!(self.scenario, 6 | 7) {
+                    self.ensure_matter_buffers(true, true, true);
+                } else {
+                    self.ensure_matter_buffers(false, false, false);
+                    self.release_cap_buffers();
+                }
+            }
             ActiveEngine::Dirac2d => {
                 self.ensure_matter_buffers(true, true, false);
                 self.release_cap_buffers();
@@ -551,7 +558,36 @@ impl QuantumSpacetimeUniverse {
                 return;
             }
         }
+        // Reinicia los subsistemas mutuamente excluyentes antes de configurar el nuevo escenario
+        // para que `set_em(0, ...)` nunca choque con un Higgs/SM residual ni filtre estado previo.
+        let was_sm = self.sm.active;
+        let was_higgs = self.higgs.mode != 0;
+        self.sm = sm::Sm::new();
+        self.higgs = higgs::HiggsField::new();
+        self.fl = flavour::Flavour::new();
+        self.sw = spinor::SpinorWalk::new();
+        if !matches!(scenario, 4 | 5) {
+            self.scenario_state = ScenarioState::Base;
+        }
+        self.an = analog::Analog::new();
+        self.pairs = pairs::PairLab::new();
+        self.bos = bosons::Bosons::new();
+        self.oq = open_quantum::OpenQuantum::new();
+        self.autocorr = spectral::AutoCorr::new();
+        self.modes = condensate::ModeCapture::new();
+        self.dmass = walls::DiracMass::new();
+        self.grav.has_ext = false;
+        self.grav.phi_ext = Vec::new();
+        self.em.compact = false;
         self.conf_kind = 0;
+        if was_sm || was_higgs {
+            self.em = em::EmField::new(self.w, self.h, self.d);
+            self.ym = yangmills::YmField::new(1, self.dim, 0);
+            self.ncol = 1;
+        } else if self.ncol > 1 {
+            self.ym = yangmills::YmField::new(1, self.dim, 0);
+            self.ncol = 1;
+        }
         match scenario {
             0 => {
                 self.scenario = 0;
@@ -606,7 +642,9 @@ impl QuantumSpacetimeUniverse {
                 let kap = kaplan::Kaplan::new();
                 let (l, m0, k, f) = (kap.ls as u32, kap.m0 as f32, kap.k, kap.fixed);
                 self.scenario_state = ScenarioState::Kaplan(Box::new(kap));
-                self.set_scenario_kaplan(l, m0, k[0] as f32, k[1] as f32, k[2] as f32, f);
+                if init_defaults {
+                    self.set_scenario_kaplan(l, m0, k[0] as f32, k[1] as f32, k[2] as f32, f);
+                }
             }
             7 => {
                 self.set_gravity(0, self.grav.gamma);
@@ -663,46 +701,26 @@ impl QuantumSpacetimeUniverse {
             }
             _ => unreachable!(),
         }
-        // Cada escenario empieza sin color (U(1)) y sin Higgs; el color se elige después con
-        // set_gauge_group (materia) o set_dirac_colour (Dirac).
-        if self.sm.active {
-            // el modelo estándar deja el U(1)_Y y el SU(2) dinámicos: se vuelve a un campo vacío
-            self.em = em::EmField::new(self.w, self.h, self.d);
-            self.ym = yangmills::YmField::new(1, self.dim, 0);
-            self.ncol = 1;
-        }
-        self.sm = sm::Sm::new();
-        self.fl = flavour::Flavour::new();
-        if !matches!(self.scenario, 4 | 5) {
-            self.scenario_state = ScenarioState::Base;
-        }
-        self.an = analog::Analog::new();
-        self.pairs = pairs::PairLab::new();
-        self.bos = bosons::Bosons::new();
-        self.oq = open_quantum::OpenQuantum::new();
-        self.autocorr = spectral::AutoCorr::new();
-        self.modes = condensate::ModeCapture::new();
-        self.higgs = higgs::HiggsField::new();
-        self.dmass = walls::DiracMass::new();
-        self.grav.has_ext = false;
-        self.grav.phi_ext = Vec::new();
-        self.em.compact = false;
-        self.conf_kind = 0;
-        if self.ncol > 1 {
-            self.resize_colour(1);
-        }
         if self.e_cap == 0.0 {
             self.release_cap_buffers();
         }
-        // Limpiar antes de sembrar los escenarios con inicialización propia (6, 7, 8, 9, 10)
-        self.sw = spinor::SpinorWalk::new();
+        // Activa espinores 3D/Weyl cuando el escenario lo requiere.
         match self.scenario {
             2 if self.dim == 3 => self.sw_activate(4, false),
             3 => self.sw_activate(2, true),
             _ => {}
         }
-        self.sync_engine();
-        self.clear();
+        if matches!(self.scenario, 6 | 7) {
+            // Escenarios autónomos (SM / Wilson-Dirac 3D): no asignar búferes Grover intermedios.
+            self.ensure_matter_buffers(false, false, false);
+            self.release_cap_buffers();
+            self.t = 0;
+            self.theta_ref = 0.0;
+            self.sol.reset();
+        } else {
+            self.sync_engine();
+            self.clear();
+        }
         if init_defaults {
             if self.scenario == 6 {
                 self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
@@ -903,6 +921,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             ActiveEngine::Grover => {
+                if self.nc != self.nc_max || !self.has_matter_read() || self.buffer_write.len() < self.n * self.stride() {
+                    return;
+                }
                 if self.ncol > 1 {
                     if self.nc == 6 {
                         self.grover_colour_step::<6>()
@@ -954,7 +975,11 @@ impl QuantumSpacetimeUniverse {
         self.oq = open_quantum::OpenQuantum::new();
         self.pairs = pairs::PairLab::new();
         self.bos = bosons::Bosons::new();
-        self.an = analog::Analog::new();
+        if self.scenario != 10 {
+            self.an = analog::Analog::new();
+        } else {
+            self.an.job = None;
+        }
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
         self.twd_out = Vec::new();
@@ -1061,6 +1086,12 @@ impl QuantumSpacetimeUniverse {
         self.set_scenario_core(scenario, true);
     }
 
+    /// Cambia el escenario sin ejecutar la semilla 3D por defecto de los escenarios autónomos
+    /// (5–10), evitando dobles asignaciones cuando el llamador siembra su propia configuración.
+    pub fn set_scenario_bare(&mut self, scenario: u32) {
+        self.set_scenario_core(scenario, false);
+    }
+
     pub fn scenario(&self) -> u32 {
         self.scenario
     }
@@ -1096,6 +1127,12 @@ impl QuantumSpacetimeUniverse {
         self.theta_ref = 0.0;
         self.sol.reset();
         self.reset_capacity_stats();
+        self.autocorr.active = false;
+        self.autocorr.count = 0;
+        self.autocorr.spec_count = 0;
+        self.autocorr.bins = 0;
+        self.autocorr.psi0.clear();
+        self.modes.frames.clear();
         match self.engine {
             ActiveEngine::Spinor => self.sw_clear(),
             ActiveEngine::StandardModel => {
@@ -1165,7 +1202,32 @@ impl QuantumSpacetimeUniverse {
                 self.an.map.clear();
                 self.an.map_n = 0;
             }
-            ActiveEngine::Grover | ActiveEngine::Dirac2d | ActiveEngine::Higgs => {
+            ActiveEngine::Higgs => {
+                self.higgs.pi.fill(0.0);
+                let v = self.higgs.v;
+                match self.higgs.mode {
+                    1 if self.higgs.phi.len() >= 2 * self.n => {
+                        self.higgs.phi.fill(0.0);
+                        for i in 0..self.n {
+                            self.higgs.phi[2 * i] = v;
+                        }
+                    }
+                    2 if self.higgs.phi.len() >= 4 * self.n => {
+                        self.higgs.phi.fill(0.0);
+                        for i in 0..self.n {
+                            self.higgs.phi[4 * i + 2] = v;
+                        }
+                    }
+                    3 if self.higgs.phi.len() >= 3 * self.n => {
+                        self.higgs.phi.fill(0.0);
+                        for i in 0..self.n {
+                            self.higgs.phi[3 * i + 2] = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ActiveEngine::Grover | ActiveEngine::Dirac2d => {
                 if self.scenario == 10 {
                     if let Some(st) = self.an.strip.as_mut() {
                         st.hist.clear();

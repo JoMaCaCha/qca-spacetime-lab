@@ -36,7 +36,7 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
         // Empezamos en una permutación aleatoria (variedad 2D)
         let mut perm: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
+            let j = rng.next_usize_bounded(i + 1);
             perm.swap(i, j);
         }
         let (mut s_cur, mut rel_cur, mut n1_cur) = crate::via_b_causal_pt::eval_2order_bd_only(&perm);
@@ -49,8 +49,8 @@ pub fn run_causal_set_bd_mc(n_pts: usize, sweeps: usize, seed: u64) -> Vec<f64> 
         for sw in 0..n_sweeps {
             // Cada barrido intenta n intercambios elementales de la permutación (ergódico y simétrico)
             for _ in 0..n {
-                let a = (rng.next_u64() as usize) % n;
-                let mut b = (rng.next_u64() as usize) % (n - 1);
+                let a = rng.next_usize_bounded(n);
+                let mut b = rng.next_usize_bounded(n - 1);
                 if b >= a {
                     b += 1;
                 }

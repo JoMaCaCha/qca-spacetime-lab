@@ -2,14 +2,18 @@
 /target/
 **/*.rs.bk
 
-# WebAssembly build output (reproducible via `wasm-pack build --target web --release` and built in CI)
+# WebAssembly & static site build output (reproducible via `wasm-pack build --target web --release` and built in CI)
 /pkg/
+/_site/
 
-# Python
+# Python & linter caches
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
 
 # LaTeX build artifacts
 *.aux

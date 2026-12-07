@@ -12,7 +12,7 @@ pub(crate) const CAP_TOLERANCE: f32 = 5e-7;
 /// `psi` contiene n_c pares (Re, Im).
 #[inline(always)]
 pub fn apply_coin(psi: &mut [f32], nc: usize, cos_m: f32, sin_m: f32) {
-    if nc == 0 || psi.len() < 2 * nc {
+    if nc == 0 || psi.len() / 2 < nc {
         return;
     }
     let f = 2.0 / nc as f32;
@@ -573,8 +573,9 @@ impl QuantumSpacetimeUniverse {
                 continue;
             }
             iters += 1;
-            // Si tras 2000 iteraciones el tope resulta inalcanzable por debajo de la densidad media,
-            // acotar el reparto en 2000 iteraciones para no bloquear `step()`.
+            // Si tras 2000 iteraciones el tope resulta inalcanzable por debajo de la densidad media
+            // (o atrapado en una bolsa cerrada con muros cuya media excede cap_hi), acotar el reparto
+            // para evitar DoS de 200 000 iteraciones por paso.
             if iters == 2000 {
                 let mut total_energy = 0.0f64;
                 let mut n_open = 0usize;
@@ -591,7 +592,19 @@ impl QuantumSpacetimeUniverse {
                     }
                     total_energy += ce;
                 }
-                if !total_energy.is_finite() || total_energy > (n_open as f64) * cap * 1.05 {
+                // Si el total supera el máximo admisible en toda la malla o si hay muros y la cola
+                // ya saturó un subconjunto conectado (estancamiento en bolsillo cerrado), cortar en 2000.
+                let touched_open = self.cap_touched_list.len();
+                let mut touched_energy = 0.0f64;
+                if self.has_walls && touched_open > 0 {
+                    for &tc in &self.cap_touched_list {
+                        touched_energy += self.shadow_energy(tc as usize, stride);
+                    }
+                }
+                if !total_energy.is_finite()
+                    || total_energy > (n_open as f64) * cap_hi
+                    || (self.has_walls && touched_open > 0 && touched_energy > (touched_open as f64) * cap_hi)
+                {
                     iter_limit = 1999;
                 }
             }
@@ -645,14 +658,14 @@ impl QuantumSpacetimeUniverse {
                 self.cap_touch(j, stride);
                 let ej = self.shadow_energy(j, stride);
                 let bj = j * stride;
-                if ej > 1e-30 {
+                if ej > 1e-30 * cap {
                     let s = ((ej + share) / ej).sqrt();
                     for v in &mut self.cap_shadow[bj..bj + stride] {
                         *v *= s;
                     }
                 } else {
-                    // Vecina vacía: recibe el espinor de la celda que reparte.
-                    let s = (share / cap).sqrt();
+                    // Vecina vacía: recibe el espinor de la celda que reparte con energía `ej + share`.
+                    let s = ((ej + share) / cap).sqrt();
                     for c in 0..stride {
                         self.cap_shadow[bj + c] = self.cap_shadow[b + c] * s;
                     }
@@ -666,13 +679,14 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        // Devuelve las celdas tocadas a f32 (un único redondeo por celda).
+        // Devuelve las celdas tocadas a f32 (un único redondeo por celda), evitando +Inf por cast.
         let list = std::mem::take(&mut self.cap_touched_list);
         for &c in &list {
             let i = c as usize;
             let b = i * stride;
             for (dst, &src) in self.buffer_read[b..b + stride].iter_mut().zip(&self.cap_shadow[b..b + stride]) {
-                *dst = src as f32;
+                let v = src as f32;
+                *dst = if v.is_finite() { v } else { v.clamp(-f32::MAX, f32::MAX) };
             }
             self.cap_touched[i] = 0;
         }
@@ -699,6 +713,6 @@ impl QuantumSpacetimeUniverse {
         self.capacity_pass::<NC>();
         self.after_matter_step();
         self.t = self.t.wrapping_add(1);
-        self.theta_ref = crate::util::wrap_angle32(self.theta_ref + self.mass);
+        self.theta_ref = crate::util::wrap_angle(self.theta_ref + self.mass as f64);
     }
 }

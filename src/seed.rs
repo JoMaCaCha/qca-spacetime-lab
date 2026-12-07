@@ -109,10 +109,15 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    #[inline]
+    fn is_matter_buffer_engine(&self) -> bool {
+        matches!(self.engine, crate::ActiveEngine::Grover | crate::ActiveEngine::Dirac2d) && self.has_matter_read()
+    }
+
     /// Suma un paquete φ(r) = A·env(r)·e^{iθ(r)} con el espinor simétrico (1, …, 1)/√n_c,
     /// normalizado para que la norma añadida sobre un campo vacío sea `amount`.
     pub(crate) fn add_symmetric_packet(&mut self, c0: [f64; 3], sigma: f64, amount: f64, k: [f64; 3], phase0: f64) {
-        if !amount.is_finite() || amount <= 0.0 || !self.has_matter_read() {
+        if !amount.is_finite() || amount <= 0.0 || !self.is_matter_buffer_engine() {
             return;
         }
         let [cx, cy, cz] = c0;
@@ -193,7 +198,7 @@ impl QuantumSpacetimeUniverse {
     /// (radio 6 en 2D y 4 en 3D), normalizado a ⟨|φ|²⟩ = energy_level y ψ_k = φ/√n_c en todos
     /// los canales. Reemplaza el campo y pone t = 0.
     pub fn seed_random_soup(&mut self, energy_level: f32, seed: u32) {
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let n = self.n;
@@ -231,27 +236,47 @@ impl QuantumSpacetimeUniverse {
         let stride = 2 * nc * nco;
         let inv = 1.0 / (nc as f64).sqrt();
         self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
-        // Con color: φ·χ(r)/√n_c, con χ un vector de color unitario aleatorio y suavizado (§2.11).
-        let mut chi = vec![0.0f32; if nco > 1 { 2 * n * nco } else { 0 }];
+        // Con color: φ·χ(r)/√n_c sin reservar 2·n·ncol floats extra (reutiliza `field[2n..4n]`
+        // si `buffer_write` está disponible y almacena χ temporalmente en el canal k=0 de `buffer_read`).
         if nco > 1 {
-            let mut tmp = vec![0.0f32; 2 * n];
+            let can_reuse_tail = had_write && field.len() >= 4 * n;
+            let mut owned_tmp = if can_reuse_tail {
+                Vec::new()
+            } else {
+                let bytes = n.checked_mul(2).and_then(|v| v.checked_mul(std::mem::size_of::<f32>()));
+                if !self.check_mode_budget(bytes, "sopa SU(N)") {
+                    if had_write {
+                        self.buffer_write = field;
+                    }
+                    return;
+                }
+                vec![0.0f32; 2 * n]
+            };
             for a in 0..nco {
+                let tmp: &mut [f32] = if can_reuse_tail {
+                    &mut field[2 * n..4 * n]
+                } else {
+                    &mut owned_tmp[..2 * n]
+                };
                 for v in tmp.iter_mut() {
                     *v = rng.gauss() as f32;
                 }
                 for axis in 0..self.dim {
                     for _ in 0..3 {
-                        self.box_blur_axis(&mut tmp, &mut line, axis, r);
+                        self.box_blur_axis(tmp, &mut line, axis, r);
                     }
                 }
                 for i in 0..n {
-                    chi[2 * (i * nco + a)] = tmp[2 * i];
-                    chi[2 * (i * nco + a) + 1] = tmp[2 * i + 1];
+                    let b = i * stride;
+                    self.buffer_read[b + 2 * a] = tmp[2 * i];
+                    self.buffer_read[b + 2 * a + 1] = tmp[2 * i + 1];
                 }
             }
         }
         for i in 0..n {
             if self.has_walls && self.wall[i] != 0 {
+                let b = i * stride;
+                self.buffer_read[b..b + stride].fill(0.0);
                 continue;
             }
             let re = field[2 * i] as f64 * scale * inv;
@@ -263,13 +288,17 @@ impl QuantumSpacetimeUniverse {
                     self.buffer_read[b + 2 * k + 1] = im as f32;
                 }
             } else {
+                let mut raw = [(0.0f64, 0.0f64); 3];
                 let mut cn = 0.0f64;
-                for a in 0..nco {
-                    cn += (chi[2 * (i * nco + a)] as f64).powi(2) + (chi[2 * (i * nco + a) + 1] as f64).powi(2);
+                for (a, slot) in raw.iter_mut().enumerate().take(nco) {
+                    let cr = self.buffer_read[b + 2 * a] as f64;
+                    let ci = self.buffer_read[b + 2 * a + 1] as f64;
+                    *slot = (cr, ci);
+                    cn += cr * cr + ci * ci;
                 }
                 let cn = cn.sqrt().max(1e-30);
-                for a in 0..nco {
-                    let (cr, ci) = (chi[2 * (i * nco + a)] as f64 / cn, chi[2 * (i * nco + a) + 1] as f64 / cn);
+                for (a, &(cr_raw, ci_raw)) in raw.iter().enumerate().take(nco) {
+                    let (cr, ci) = (cr_raw / cn, ci_raw / cn);
                     let (vr, vi) = (re * cr - im * ci, re * ci + im * cr);
                     for k in 0..nc {
                         self.buffer_read[b + 2 * (k * nco + a)] = vr as f32;
@@ -441,7 +470,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Multiplica todo el campo por e^{i(k·r)} (empujón brusco a un estado ya relajado).
     pub fn boost_field(&mut self, kx: f32, ky: f32, kz: f32) {
-        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) || !self.has_matter_read() {
+        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) || !self.is_matter_buffer_engine() {
             return;
         }
         let stride = self.stride();
@@ -458,11 +487,12 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[b + 2 * k + 1] = re * s + im * c;
             }
         }
+        self.sol.reset();
     }
 
     /// Desplaza todo el campo (dx, dy, dz) celdas en el toro (equivale a mover el resto de la escena).
     pub fn translate_field(&mut self, dx: i32, dy: i32, dz: i32) {
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let stride = self.stride();
@@ -485,12 +515,13 @@ impl QuantumSpacetimeUniverse {
         if had_write {
             self.buffer_write = src;
         }
+        self.sol.reset();
     }
 
     /// Pone a cero la amplitud fuera de |r − r₀| < radius (recorta un solitón relajado y deja
     /// fuera la radiación que emitió al formarse).
     pub fn mask_outside(&mut self, x: f32, y: f32, z: f32, radius: f32) {
-        if !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || !self.has_matter_read() {
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && radius.is_finite()) || !self.is_matter_buffer_engine() {
             return;
         }
         let r2 = if radius < 0.0 { -1.0 } else { (radius as f64) * (radius as f64) };
@@ -507,24 +538,28 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.sol.reset();
     }
 
     /// Copia el campo de otro universo con la misma malla y los mismos canales.
     pub fn copy_field_from(&mut self, other: &QuantumSpacetimeUniverse) {
-        if (other.w, other.h, other.d, other.nc, other.ncol) == (self.w, self.h, self.d, self.nc, self.ncol)
+        if self.is_matter_buffer_engine()
+            && other.is_matter_buffer_engine()
+            && (other.w, other.h, other.d, other.nc, other.ncol) == (self.w, self.h, self.d, self.nc, self.ncol)
             && other.buffer_read.len() == self.buffer_read.len()
         {
             self.buffer_read.copy_from_slice(&other.buffer_read);
             self.t = other.t;
             self.theta_ref = other.theta_ref;
+            self.sol.reset();
         }
     }
 
     /// Suma el campo de otro universo con la misma malla (superposición de escenas preparadas).
     pub fn add_field_from(&mut self, other: &QuantumSpacetimeUniverse, dx: i32, dy: i32, dz: i32, phase: f32) {
         if !phase.is_finite()
-            || !self.has_matter_read()
-            || !other.has_matter_read()
+            || !self.is_matter_buffer_engine()
+            || !other.is_matter_buffer_engine()
             || (other.w, other.h, other.d, other.nc, other.ncol) != (self.w, self.h, self.d, self.nc, self.ncol)
             || other.buffer_read.len() != self.buffer_read.len()
         {
@@ -546,6 +581,7 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[j * stride + 2 * k + 1] += re * s + im * c;
             }
         }
+        self.sol.reset();
     }
 }
 
@@ -561,7 +597,7 @@ impl QuantumSpacetimeUniverse {
     /// con fases aleatorias, en el espinor simétrico y normalizado a ⟨E⟩ = `mean_density`.
     /// Con k₀ = m\*·v es la distribución de velocidades de §3.4. Reemplaza el campo y pone t = 0.
     pub fn seed_gaussian_gas(&mut self, k0: f32, mean_density: f32, seed: u32) {
-        if !(k0.is_finite() && mean_density.is_finite()) || !self.has_matter_read() {
+        if !(k0.is_finite() && mean_density.is_finite()) || !self.is_matter_buffer_engine() {
             return;
         }
         let mean_density = (mean_density as f64).clamp(0.0, 1e12);
@@ -622,7 +658,7 @@ impl QuantumSpacetimeUniverse {
     /// S(x) = s_phase·δ₀·cos(kx) en el espinor simétrico (modo de densidad con la velocidad
     /// del modo creciente: s_phase = (m\* / k²)·(d ln δ/dt), §3.4).
     pub fn seed_density_mode(&mut self, rho: f32, delta0: f32, mode: u32, s_phase: f32) {
-        if !(rho.is_finite() && delta0.is_finite() && s_phase.is_finite()) || !self.has_matter_read() {
+        if !(rho.is_finite() && delta0.is_finite() && s_phase.is_finite()) || !self.is_matter_buffer_engine() {
             return;
         }
         let rho = (rho as f64).clamp(0.0, 1e12);

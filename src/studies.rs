@@ -445,14 +445,14 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
         0 => {
             // SC Weyl orden fijo: T_z T_y T_x
             let q = qmul(q_axis([0.0, 0.0, 1.0], kz), qmul(q_axis([0.0, 1.0, 0.0], ky), q_axis([1.0, 0.0, 0.0], kx)));
-            q[0].clamp(-1.0, 1.0).acos()
+            crate::util::acos_quat(q)
         }
         1 => {
             // SC Weyl palindrómico: (T_x T_y T_z)(T_z T_y T_x) / 2 pasos
             let u1 = qmul(q_axis([0.0, 0.0, 1.0], kz), qmul(q_axis([0.0, 1.0, 0.0], ky), q_axis([1.0, 0.0, 0.0], kx)));
             let u2 = qmul(q_axis([1.0, 0.0, 0.0], kx), qmul(q_axis([0.0, 1.0, 0.0], ky), q_axis([0.0, 0.0, 1.0], kz)));
             let q = qmul(u2, u1);
-            0.5 * q[0].clamp(-1.0, 1.0).acos()
+            0.5 * crate::util::acos_quat(q)
         }
         2 => {
             // BCC Weyl orden fijo: 4 ejes (±1, ±1, ±1)/√3, θ_m = (3/4)(k·d_m)
@@ -462,7 +462,7 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
             for ax in axes {
                 q = qmul(q_axis(ax, 0.75 * (kx * ax[0] + ky * ax[1] + kz * ax[2])), q);
             }
-            q[0].clamp(-1.0, 1.0).acos()
+            crate::util::acos_quat(q)
         }
         3 => {
             // BCC Weyl palindrómico (2 pasos)
@@ -475,7 +475,7 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
             for &ax in axes.iter().rev() {
                 q = qmul(q_axis(ax, 0.75 * (kx * ax[0] + ky * ax[1] + kz * ax[2])), q);
             }
-            0.5 * q[0].clamp(-1.0, 1.0).acos()
+            0.5 * crate::util::acos_quat(q)
         }
         4 => {
             // FCC Weyl palindrómico: 6 ejes de diagonal de cara (±1,±1,0)/√2; Σ d⊗d = 2 I ⇒ θ_m = ½ (k·d_m)
@@ -495,23 +495,19 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
             for &ax in axes.iter().rev() {
                 q = qmul(q_axis(ax, 0.5 * (kx * ax[0] + ky * ax[1] + kz * ax[2])), q);
             }
-            0.5 * q[0].clamp(-1.0, 1.0).acos()
+            0.5 * crate::util::acos_quat(q)
         }
         5 => {
             // Fotón de Mlodinow–Brun (6 componentes, SO(3)): ángulo de R_z(kz) R_y(ky) R_x(kx)
-            let tr = kx.cos() * ky.cos()
-                + kx.cos() * kz.cos()
-                + ky.cos() * kz.cos()
-                + kx.sin() * ky.sin() * kz.sin();
-            (0.5 * (tr - 1.0)).clamp(-1.0, 1.0).acos()
+            crate::util::acos_mlodinow_brun(k)
         }
         6 => {
             // SC Wilson–Dirac Trotter simétrico (4c, r = 1,0, dt = 0,25):
             // cos(ω dt) = cos(dt M_W) cos(dt |S_SC|)
             let dt = 0.25;
             let s = (kx.sin().powi(2) + ky.sin().powi(2) + kz.sin().powi(2)).sqrt();
-            let mw = (1.0 - kx.cos()) + (1.0 - ky.cos()) + (1.0 - kz.cos());
-            ((dt * mw).cos() * (dt * s).cos()).clamp(-1.0, 1.0).acos() / dt
+            let mw = 2.0 * ((0.5 * kx).sin().powi(2) + (0.5 * ky).sin().powi(2) + (0.5 * kz).sin().powi(2));
+            crate::util::acos_cos_prod(dt * mw, dt * s) / dt
         }
         _ => {
             // 7: NUEVA CONSTRUCCIÓN — QCA Wilson–Dirac palindrómico isotrópico SC+FCC (4c):
@@ -526,8 +522,8 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
             let sy = ky.sin() * (1.0 + cz + cx) / 3.0;
             let sz = kz.sin() * (1.0 + cx + cy) / 3.0;
             let s = (sx * sx + sy * sy + sz * sz).sqrt();
-            let mw = r_opt * ((1.0 - cx) + (1.0 - cy) + (1.0 - cz));
-            ((dt * mw).cos() * (dt * s).cos()).clamp(-1.0, 1.0).acos() / dt
+            let mw = r_opt * 2.0 * ((0.5 * kx).sin().powi(2) + (0.5 * ky).sin().powi(2) + (0.5 * kz).sin().powi(2));
+            crate::util::acos_cos_prod(dt * mw, dt * s) / dt
         }
     }
 }
@@ -779,7 +775,7 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
                 *slot = i;
             }
             for i in (1..n).rev() {
-                let j = (rng.next_u64() as usize) % (i + 1);
+                let j = rng.next_usize_bounded(i + 1);
                 perm.swap(i, j);
             }
             let need_mat = nf > 0.0;
@@ -791,8 +787,8 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
             let mut cnt = 0usize;
             for sw in 0..n_sw {
                 for _ in 0..(n / 2).max(4) {
-                    let a = (rng.next_u64() as usize) % n;
-                    let mut b = (rng.next_u64() as usize) % (n - 1);
+                    let a = rng.next_usize_bounded(n);
+                    let mut b = rng.next_usize_bounded(n - 1);
                     if b >= a {
                         b += 1;
                     }
@@ -821,14 +817,9 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
             d_vals.push(mm_dim_2d(r_acc / cf));
             m_vals.push(m_acc / cf);
         }
-        let mean_sem = |v: &[f64]| -> (f64, f64) {
-            let mu = v.iter().sum::<f64>() / v.len() as f64;
-            let var = v.iter().map(|x| (x - mu) * (x - mu)).sum::<f64>() / (v.len().saturating_sub(1).max(1)) as f64;
-            (mu, (var / v.len() as f64).sqrt())
-        };
-        let (sm, ss) = mean_sem(&s_vals);
-        let (dm, ds) = mean_sem(&d_vals);
-        let (mm, _) = mean_sem(&m_vals);
+        let (sm, ss) = crate::research_io::mean_and_sem(&s_vals);
+        let (dm, ds) = crate::research_io::mean_and_sem(&d_vals);
+        let (mm, _) = crate::research_io::mean_and_sem(&m_vals);
         (sm, ss, dm, ds, mm)
     };
 

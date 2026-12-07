@@ -79,17 +79,22 @@ pub fn dirac2d_omega(m: f64, kx: f64, ky: f64) -> f64 {
 
 /// Fase de Berry de la banda +1 en un círculo |k| = radius (lazo de Wilson discreto).
 pub fn dirac2d_berry(m: f64, radius: f64, points: usize) -> f64 {
-    let mut prod = c(1.0, 0.0);
+    if points == 0 || !(m.is_finite() && radius.is_finite()) {
+        return f64::NAN;
+    }
+    let mut ph_sum = 0.0f64;
     let first = su2_band(&dirac2d_matrix(m, radius, 0.0), 1).1;
     let mut prev = first;
     for j in 1..=points {
         let th = 2.0 * PI * j as f64 / points as f64;
         let v = if j == points { first } else { su2_band(&dirac2d_matrix(m, radius * th.cos(), radius * th.sin()), 1).1 };
         let ov = prev[0].conj() * v[0] + prev[1].conj() * v[1];
-        prod *= ov;
+        if ov.norm_sqr() > 1e-300 {
+            ph_sum += ov.arg();
+        }
         prev = v;
     }
-    let ph = -prod.arg();
+    let ph = -ph_sum;
     let x = ph.rem_euclid(2.0 * PI);
     // la fase está definida módulo 2π; se devuelve su representante en [0, 2π) más cercano a ±π…
     if x > PI {

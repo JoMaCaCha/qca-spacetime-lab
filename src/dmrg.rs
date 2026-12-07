@@ -267,12 +267,15 @@ impl RealMps {
         }
         let mut ent = 0.0;
         for &sv in &self.bond_s[cut.min(self.bond_s.len() - 1)] {
+            if !sv.is_finite() {
+                return f64::NAN;
+            }
             let p = sv * sv;
             if p > 1e-15 {
                 ent -= p * p.ln();
             }
         }
-        ent
+        if ent.is_finite() { ent.max(0.0) } else { f64::NAN }
     }
 }
 
@@ -503,14 +506,22 @@ fn apply_two_site_heff(theta: &[f64], out: &mut [f64], ctx: &TwoSiteHeffCtx<'_>,
 /// Devuelve `(energía_fundamental, mps_convergido)`.
 pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f64, RealMps) {
     let l = mpo.l;
-    if l < 2 || mpo.entries.len() < l || chi_max == 0 {
+    let dw = mpo.d_bond;
+    if l < 2 || dw == 0 || mpo.entries.len() < l || chi_max == 0 {
         return (0.0, RealMps::initial_neel_perturbed(l, seed));
     }
-    let chi_max = chi_max.max(1);
-    let dw = mpo.d_bond;
-    let mut mps = RealMps::initial_neel_perturbed(l, seed);
-
     let dw_at = |bond: usize| if bond == 0 || bond == l { 1 } else { dw };
+    for (site, entries) in mpo.entries.iter().enumerate().take(l) {
+        let dw_l = dw_at(site);
+        let dw_r = dw_at(site + 1);
+        for &(wl, wr, sp, s, val) in entries {
+            if wl >= dw_l || wr >= dw_r || sp >= 2 || s >= 2 || !val.is_finite() {
+                return (f64::NAN, RealMps::initial_neel_perturbed(l, seed));
+            }
+        }
+    }
+    let chi_max = chi_max.max(1);
+    let mut mps = RealMps::initial_neel_perturbed(l, seed);
 
     let mut l_envs: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
     let mut r_envs: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
@@ -623,8 +634,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         e0
     };
 
-    for sw in 0..sweeps.max(1) {
-        let chi_cap = if sw == 0 { (chi_max / 2).max(8).min(chi_max) } else { chi_max };
+    let total_sweeps = sweeps.max(1);
+    for sw in 0..total_sweeps {
+        let chi_cap = if sw == 0 && total_sweeps > 1 { (chi_max / 2).max(8).min(chi_max) } else { chi_max };
         for i in 0..(l - 1) {
             let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, true, chi_cap);
             if e.is_finite() && e < e_best {
@@ -912,7 +924,7 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
     //    dα/dt = (2/3π) α²,  d(δc)/dt = (8/3π) α · δc   (t = ln μ)
     //    Con α(m_e) = 1/137,036, α(M_P) se obtiene integrando hacia arriba desde m_e hasta M_P.
     let mu_ir = 0.51099895e-3f64;
-    let mu_uv = 1.22089e19f64;
+    let mu_uv = crate::util::E_PLANCK_GEV;
     let dt_tot = (mu_uv / mu_ir).ln(); // 51,528
     let n_steps = 200usize;
     let dt = dt_tot / n_steps as f64;

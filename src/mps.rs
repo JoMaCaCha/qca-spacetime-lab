@@ -407,7 +407,7 @@ impl Mps {
         let mut q_peak = 0i32;
         for &qe in q_ext.iter().take(self.l) {
             q_cum = q_cum.saturating_add(qe);
-            q_peak = q_peak.max(q_cum.abs());
+            q_peak = q_peak.max(q_cum.saturating_abs());
         }
         let e_lim = e_max.max(q_peak + 2).clamp(2, 8);
         let e_min = -e_lim;
@@ -444,7 +444,23 @@ impl Mps {
                             continue;
                         }
                     } else if !(e_min..=e_lim).contains(&e_out) {
-                        clipped_flux += 1;
+                        // Solo contar recorte real si existe amplitud no nula entrando en este canal de flujo
+                        let mut has_amp = false;
+                        'check_clip: for a_idx in 0..chi_new {
+                            for b_idx in 0..chi_old {
+                                let cv = c_rem[(a_idx * d_left + el_idx) * chi_old + b_idx];
+                                if cv.norm_sqr() > 1e-30 {
+                                    let src_off = (b_idx * 2 + s) * chi_next;
+                                    if ai[src_off..src_off + chi_next].iter().any(|z| z.norm_sqr() > 1e-30) {
+                                        has_amp = true;
+                                        break 'check_clip;
+                                    }
+                                }
+                            }
+                        }
+                        if has_amp {
+                            clipped_flux += 1;
+                        }
                         continue;
                     }
                     let er_idx = if is_last { 0 } else { (e_out - e_min) as usize };
@@ -525,12 +541,15 @@ impl Mps {
         let s = &self.bond_s[cut.min(self.bond_s.len() - 1)];
         let mut ent = 0.0;
         for &sv in s {
+            if !sv.is_finite() {
+                return f64::NAN;
+            }
             let p = sv * sv;
             if p > 1e-15 {
                 ent -= p * p.ln();
             }
         }
-        ent
+        if ent.is_finite() { ent.max(0.0) } else { f64::NAN }
     }
 
     /// Construye la cadena de entornos derechos `R[0..=L]` (compartida por `expect_sz` y `expect_xy_sum`).
@@ -544,7 +563,7 @@ impl Mps {
             let ai = &self.a[i];
             let mut cur = vec![cx(0.0, 0.0); dl * dl];
             for s in 0..2 {
-                // tmp[l, r'] = Σ_r A[l, s, r] * R[r, r']
+                // tmp[l, r'] = Σ_r A[l, s, r] * R[r', r] (R en orden [bra, ket])
                 let mut tmp = vec![cx(0.0, 0.0); dl * dr];
                 for l in 0..dl {
                     for r in 0..dr {
@@ -553,7 +572,7 @@ impl Mps {
                             continue;
                         }
                         for rp in 0..dr {
-                            tmp[l * dr + rp] += a_val * rn[r * dr + rp];
+                            tmp[l * dr + rp] += a_val * rn[rp * dr + r];
                         }
                     }
                 }
@@ -613,11 +632,11 @@ impl Mps {
                         next_l[rp * dr + r] += sum;
                     }
                 }
-                // Tr(nl_s * rn^T)
+                // Tr(nl_s * rn^T) = Σ_{r',r} nl_s[r', r] * R[r', r]
                 let mut tr = 0.0;
                 for rp in 0..dr {
                     for r in 0..dr {
-                        tr += (nl_s[rp * dr + r] * rn[r * dr + rp]).re;
+                        tr += (nl_s[rp * dr + r] * rn[rp * dr + r]).re;
                     }
                 }
                 exp_val += sign * tr;
@@ -699,7 +718,7 @@ impl Mps {
                     }
                 }
             }
-            // Σ_{l',l,r',r} L[l',l] tb*[l',r'] tk[l,r] R[r,r']
+            // Σ_{l',l,r',r} L[l',l] tb*[l',r'] tk[l,r] R[r',r]
             let mut lt = vec![cx(0.0, 0.0); dl * dr];
             for lp in 0..dl {
                 for l in 0..dl {
@@ -720,7 +739,7 @@ impl Mps {
                         continue;
                     }
                     for r in 0..dr {
-                        val += bc * lt[lp * dr + r] * rn[r * dr + rp];
+                        val += bc * lt[lp * dr + r] * rn[rp * dr + r];
                     }
                 }
             }

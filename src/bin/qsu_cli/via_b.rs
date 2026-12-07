@@ -1,0 +1,279 @@
+//! Subcomandos de la Vía B (`via-b`, `via-b-fss`, `via-b-wl`, `via-b-multiseed`).
+
+use crate::common::CliCtx;
+use qca_spacetime_lab::par_map_indexed;
+use qca_spacetime_lab::research_io::{escape_json_str, format_json_f64, mean_and_sem};
+use qca_spacetime_lab::via_b_causal_pt::{
+    run_parallel_tempering_2d, run_via_b_fss_suite_ex, run_via_b_large_nf_point,
+    run_via_b_matter_mass_nf_sweep, run_via_b_wang_landau_2d, VIA_B_BETAS,
+};
+use std::time::Instant;
+
+fn matter_mode_label(m: i32) -> &'static str {
+    match m {
+        0 => "Puro(Nf=0)",
+        1 => "SJ(Nf=1)",
+        2 => "SJ(Nf=2)",
+        _ => "Ising(J=0.45)",
+    }
+}
+
+pub fn run_via_b(ctx: &mut CliCtx) {
+    let t0 = Instant::now();
+    println!("=== 17. [Fase 18 — Vía B] Parallel Tempering 2D Causal Sets + Sorkin–Johnston + Ising (N = 20, 28, 36, 48) ===");
+    let sizes = [20usize, 28, 36, 48];
+    let modes = [0i32, 1, 2, -1];
+    let mut tasks = Vec::new();
+    for &n in &sizes {
+        let sw = if n <= 28 { 900 } else if n <= 36 { 650 } else { 420 };
+        for &m in &modes {
+            tasks.push((n, m, sw));
+        }
+    }
+    let runs = par_map_indexed(&tasks, |idx, &(n, m, sw)| {
+        run_parallel_tempering_2d(n, &VIA_B_BETAS, sw, m, 0x18B0_9001 ^ (idx as u64 * 104729))
+    });
+    let mut csv = String::from("N,matter_mode,swap_acc,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
+    let mut summary = String::from("N,matter_mode,swap_acc,beta_c_est,chi_peak,dmm_b0,dmm_b0_err,s_bhi,s_bhi_err,s_bneg,s_bneg_err\n");
+    if runs.len() != tasks.len() {
+        eprintln!("Error [via-b]: se esperaban {} corridas PT, se obtuvieron {}.", tasks.len(), runs.len());
+        ctx.had_err = true;
+    }
+    for run in &runs {
+        if run.replicas.len() < 12 {
+            eprintln!(
+                "Error [via-b]: corrida incompleta para N={}, modo={} ({} réplicas < 12).",
+                run.n_elem,
+                run.matter_mode,
+                run.replicas.len()
+            );
+            ctx.had_err = true;
+            continue;
+        }
+        let mode_lbl = matter_mode_label(run.matter_mode);
+        let r0 = &run.replicas[2];   // β = 0.00
+        let rhi = &run.replicas[11]; // β = +1.35
+        let rneg = &run.replicas[0]; // β = -0.25
+        println!(
+            "  N={:2} {:<13}: swap={:.2}, β_c={:.2} (χ_pk={:5.1}) | β=0: dMM={:.3}±{:.3} (τ={:.1}) | β=+1.35: S/N={:+.2}±{:.2} | β=-0.25: S/N={:+.2}±{:.2}",
+            run.n_elem, mode_lbl, run.swap_acceptance, run.beta_c_est, run.chi_peak,
+            r0.dmm_mean, r0.dmm_err, r0.tau_int, rhi.s_mean, rhi.s_err, rneg.s_mean, rneg.s_err
+        );
+        summary.push_str(&format!(
+            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+            run.n_elem, mode_lbl, run.swap_acceptance, run.beta_c_est, run.chi_peak,
+            r0.dmm_mean, r0.dmm_err, rhi.s_mean, rhi.s_err, rneg.s_mean, rneg.s_err
+        ));
+        for rep in &run.replicas {
+            csv.push_str(&format!(
+                "{},{},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}\n",
+                run.n_elem, mode_lbl, run.swap_acceptance, rep.beta, rep.s_mean, rep.s_err,
+                rep.dmm_mean, rep.dmm_err, rep.chi_s, rep.cv, rep.binder, rep.tau_int, rep.mat_mean
+            ));
+        }
+    }
+    ctx.save_research("via_b_causal_pt_full.csv", &csv);
+    ctx.save_research("via_b_causal_pt_scaling.csv", &summary);
+    println!(
+        "  Exportado datos_investigacion/via_b_causal_pt_full.csv + via_b_causal_pt_scaling.csv ({:.2} s)",
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
+    let t0 = Instant::now();
+    println!(
+        "=== 20. [Fase 19 — Vía B FSS] Parallel Tempering adaptativo 20 réplicas + checkpoints (N = 20, 28, 36, 48, 64, resume={}) ===",
+        resume
+    );
+    let sizes = [20usize, 28, 36, 48, 64];
+    let sweeps = [1600usize, 1400, 1200, 950, 650];
+    let (runs, fits) = run_via_b_fss_suite_ex(&sizes, &sweeps, true, resume);
+    let mut csv_full = String::from("N,matter_mode,swap_acc,min_pair_swap,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
+    let mut csv_sum = String::from("N,matter_mode,swap_acc,min_pair_swap,beta_c_main,chi_peak_main,binder_min_main,dmm_b0,dmm_b0_err,tau_b0,s_bhi,s_bneg\n");
+    if runs.is_empty() {
+        eprintln!("Error [via-b-fss]: ninguna corrida FSS devolvió resultados.");
+        ctx.had_err = true;
+    }
+    for run in &runs {
+        if run.replicas.is_empty() {
+            eprintln!(
+                "Error [via-b-fss]: corrida vacía para N={}, modo={}.",
+                run.n_elem, run.matter_mode
+            );
+            ctx.had_err = true;
+            continue;
+        }
+        let lbl = matter_mode_label(run.matter_mode);
+        let r0 = &run.replicas[run.beta_zero_idx.min(run.replicas.len() - 1)];
+        let rhi = &run.replicas[run.replicas.len() - 1];
+        let rneg = &run.replicas[0];
+        println!(
+            "  N={:2} {:<13}: swap={:.2} (min={:.2}), β_c={:.3} (χ={:6.1}, B4_min={:+.2}) | β=0: dMM={:.3}±{:.3} (τ={:.1})",
+            run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, run.beta_c_main, run.chi_peak_main,
+            run.binder_min_main, r0.dmm_mean, r0.dmm_err, r0.tau_int
+        );
+        csv_sum.push_str(&format!(
+            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.4},{:.4}\n",
+            run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, run.beta_c_main, run.chi_peak_main,
+            run.binder_min_main, r0.dmm_mean, r0.dmm_err, r0.tau_int, rhi.s_mean, rneg.s_mean
+        ));
+        for rep in &run.replicas {
+            csv_full.push_str(&format!(
+                "{},{},{:.4},{:.4},{:.5},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}\n",
+                run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, rep.beta, rep.s_mean, rep.s_err,
+                rep.dmm_mean, rep.dmm_err, rep.chi_s, rep.cv, rep.binder, rep.tau_int, rep.mat_mean
+            ));
+        }
+    }
+    let mut json = format!(
+        "{{\n  \"via\": {},\n  \"replicas\": 20,\n  \"resume\": {},\n  \"sizes\": [20, 28, 36, 48, 64],\n  \"fits\": [\n",
+        escape_json_str("B-FSS"),
+        resume
+    );
+    println!("  --- Ajustes FSS (N = 20..64) ---");
+    for (idx, f) in fits.iter().enumerate() {
+        let lbl = matter_mode_label(f.matter_mode);
+        println!(
+            "  {:<13}: χ_pk ∝ N^{:.3} (R²={:.3}) | d_MM(∞)={:.4} (b={:+.2}/N) | β_c(∞)={:.4} | min_swap={:.2} | B4_min(64)={:+.3}",
+            lbl, f.gamma_chi, f.r2_chi, f.dmm_inf, f.dmm_slope, f.beta_c_inf, f.min_swap_all_n, f.binder_min_largest
+        );
+        json.push_str(&format!(
+            "    {{\"mode\": {}, \"gamma_chi\": {}, \"r2_chi\": {}, \"dmm_inf\": {}, \"dmm_slope\": {}, \"beta_c_inf\": {}, \"min_swap\": {}, \"binder_min_64\": {}}}{}\n",
+            escape_json_str(lbl),
+            format_json_f64(f.gamma_chi, 4),
+            format_json_f64(f.r2_chi, 4),
+            format_json_f64(f.dmm_inf, 4),
+            format_json_f64(f.dmm_slope, 4),
+            format_json_f64(f.beta_c_inf, 4),
+            format_json_f64(f.min_swap_all_n, 4),
+            format_json_f64(f.binder_min_largest, 4),
+            if idx + 1 < fits.len() { "," } else { "" }
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    ctx.save_research("via_b_fss_20rep_full.csv", &csv_full);
+    ctx.save_research("via_b_fss_20rep_summary.csv", &csv_sum);
+    ctx.save_research("via_b_fss_fits.json", &json);
+    println!(
+        "  Exportado datos_investigacion/via_b_fss_20rep_*.csv + via_b_fss_fits.json + checkpoints/ ({:.2} s)",
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+pub fn run_via_b_wl(ctx: &mut CliCtx) {
+    let t0 = Instant::now();
+    println!("=== 23. [Fase 20 — Vía B Wang–Landau + m/N_f] Reponderación continua sobre barrera 1.er orden + barrido masa/N_f ===");
+    let wl_tasks: [(usize, usize, usize); 7] = [
+        (20, 0, 5000),
+        (28, 0, 5000),
+        (36, 0, 4500),
+        (48, 0, 4000),
+        (20, 1, 4500),
+        (28, 1, 4000),
+        (36, 1, 3500),
+    ];
+    let wl_runs = par_map_indexed(&wl_tasks, |i, &(n, nf, st)| {
+        run_via_b_wang_landau_2d(n, nf, 0.80, st, 0x20B0_7777 ^ (i as u64 * 104729))
+    });
+    let mut csv_wl = String::from("N,Nf,m_scalar,beta_c_wl,chi_peak_wl,binder_min_wl,latent_heat,barrier_df,dmm_b0,visited_frac\n");
+    for w in &wl_runs {
+        println!(
+            "  WL N={:2}, Nf={}: β_c={:.3}, χ_pk={:6.1}, B4_min={:+.3}, Δs={:.2}, ΔF={:.2}, d_MM(0)={:.3}, vis={:.2}",
+            w.n_elem, w.nf, w.beta_c_wl, w.chi_peak_wl, w.binder_min_wl, w.latent_heat, w.barrier_df, w.dmm_b0, w.visited_frac
+        );
+        csv_wl.push_str(&format!(
+            "{},{},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+            w.n_elem, w.nf, w.m_scalar, w.beta_c_wl, w.chi_peak_wl, w.binder_min_wl, w.latent_heat, w.barrier_df, w.dmm_b0, w.visited_frac
+        ));
+    }
+    let sweep = run_via_b_matter_mass_nf_sweep(36, 900, 0x20B0_9999);
+    let mut csv_sw = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
+    println!("  --- Barrido de masa m y especies N_f = 0..8 en β = 0 (N = 36) ---");
+    for r in &sweep {
+        if !ctx.check_len("run_via_b_matter_mass_nf_sweep(row)", r, 5) {
+            continue;
+        }
+        println!(
+            "  Nf={:.0}, m={:.2}: d_MM={:.4}±{:.4} (τ_int={:.2})",
+            r[0], r[1], r[2], r[3], r[4]
+        );
+        csv_sw.push_str(&format!("36,{:.0},{:.2},{:.6},{:.6},{:.4}\n", r[0], r[1], r[2], r[3], r[4]));
+    }
+    ctx.save_research("via_b_wl_multicanonical.csv", &csv_wl);
+    ctx.save_research("via_b_matter_mass_nf.csv", &csv_sw);
+    println!(
+        "  Exportado datos_investigacion/via_b_wl_multicanonical.csv + via_b_matter_mass_nf.csv ({:.2} s)",
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
+    let t0 = Instant::now();
+    println!("=== 26. [Auditoría publicación — Vía B] Wang–Landau multi-semilla (5 semillas × 6 puntos) + escalado gran N_f (N = 24, 36, 48) ===");
+    let wl_specs: [(usize, usize, usize); 6] = [
+        (20, 0, 4200),
+        (28, 0, 4200),
+        (36, 0, 3800),
+        (20, 1, 3800),
+        (28, 1, 3500),
+        (36, 1, 3000),
+    ];
+    let n_seeds = 5usize;
+    let mut wl_jobs = Vec::new();
+    for (gi, &(n, nf, st)) in wl_specs.iter().enumerate() {
+        for s in 0..n_seeds {
+            let seed = 0x20B5_0001u64
+                ^ ((gi as u64 + 1).wrapping_mul(104729))
+                ^ ((s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            wl_jobs.push((gi, n, nf, st, seed));
+        }
+    }
+    let wl_all = par_map_indexed(&wl_jobs, |_, &(gi, n, nf, st, sd)| {
+        (gi, run_via_b_wang_landau_2d(n, nf, 0.80, st, sd))
+    });
+    let mut csv_ms = String::from("N,Nf,n_seeds,beta_c_mean,beta_c_sem,chi_mean,chi_sem,ds_mean,ds_sem,df_mean,df_sem,dmm0_mean,dmm0_sem,vis_mean\n");
+    for (gi, &(n, nf, _)) in wl_specs.iter().enumerate() {
+        let sub: Vec<_> = wl_all.iter().filter(|(i, _)| *i == gi).map(|(_, w)| w).collect();
+        let (bc_m, bc_e) = mean_and_sem(&sub.iter().map(|w| w.beta_c_wl).collect::<Vec<_>>());
+        let (ch_m, ch_e) = mean_and_sem(&sub.iter().map(|w| w.chi_peak_wl).collect::<Vec<_>>());
+        let (ds_m, ds_e) = mean_and_sem(&sub.iter().map(|w| w.latent_heat).collect::<Vec<_>>());
+        let (df_m, df_e) = mean_and_sem(&sub.iter().map(|w| w.barrier_df).collect::<Vec<_>>());
+        let (d0_m, d0_e) = mean_and_sem(&sub.iter().map(|w| w.dmm_b0).collect::<Vec<_>>());
+        let (vs_m, _) = mean_and_sem(&sub.iter().map(|w| w.visited_frac).collect::<Vec<_>>());
+        println!(
+            "  WL 5-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%",
+            n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m
+        );
+        csv_ms.push_str(&format!(
+            "{},{},{},{:.5},{:.5},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+            n, nf, n_seeds, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m
+        ));
+    }
+
+    let mut nf_jobs = Vec::new();
+    for &n in &[24usize, 36, 48] {
+        let sw = if n <= 24 { 1000usize } else if n <= 36 { 800 } else { 550 };
+        for &nf in &[0usize, 2, 4, 6, 8] {
+            nf_jobs.push((n, nf, sw));
+        }
+    }
+    let nf_rows = par_map_indexed(&nf_jobs, |i, &(n, nf, sw)| {
+        run_via_b_large_nf_point(n, nf, 0.80, sw, 0x20B6_1111 ^ (i as u64 * 7919))
+    });
+    let mut csv_nf = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
+    println!("  --- Escalado finito de la transición a gran N_f (β = 0, m = 0,80) ---");
+    for r in &nf_rows {
+        if !ctx.check_len("run_via_b_large_nf_point(row)", r, 5) {
+            continue;
+        }
+        println!("  N={:2.0}, Nf={:.0}: d_MM={:.4}±{:.4} (τ_int={:.2})", r[0], r[1], r[2], r[3], r[4]);
+        csv_nf.push_str(&format!("{:.0},{:.0},0.80,{:.6},{:.6},{:.4}\n", r[0], r[1], r[2], r[3], r[4]));
+    }
+    ctx.save_research("via_b_wl_multiseed.csv", &csv_ms);
+    ctx.save_research("via_b_large_nf_fss.csv", &csv_nf);
+    println!(
+        "  Exportado datos_investigacion/via_b_wl_multiseed.csv + via_b_large_nf_fss.csv ({:.2} s)",
+        t0.elapsed().as_secs_f64()
+    );
+}

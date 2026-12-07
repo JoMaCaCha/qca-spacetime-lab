@@ -94,11 +94,23 @@ fn t148_twd_backreaction() {
     let mut u = twd(4, 0.3, 0.2, 0.0, false);
     let p = u.twd_homogeneous_run(0.3, 0.3, 0.01, 6, 200.0, 0.2);
     // SAFETY: `twd_homogeneous_run` writes `[n, E_0..E_{n-1}, H_0..H_{n-1}]` into `u.twd_out` and returns its valid pointer.
-    let n = unsafe { *p } as usize;
+    let n_f = unsafe { *p };
+    assert!(n_f.is_finite() && n_f >= 1.0, "n inválido en twd_homogeneous_run: {n_f}");
+    let n = n_f as usize;
     // SAFETY: `p` points to `1 + 2 * n` initialized `f64` elements in `u.twd_out` while `u` is not mutated.
     let v = unsafe { std::slice::from_raw_parts(p, 1 + 2 * n) };
     let es = &v[1..n + 1];
-    let en: Vec<f64> = v[n + 1..].iter().cloned().filter(|x| x.is_finite()).collect();
+    let en_raw = &v[n + 1..];
+    assert!(es.iter().all(|x| x.is_finite()), "campo eléctrico no finito en twd_homogeneous_run");
+    // `twd_homogeneous_run` calcula la energía en t = 0, cada 10 pasos y en el paso final (`NaN` en el resto).
+    let mut en = Vec::new();
+    for (idx, &val) in en_raw.iter().enumerate() {
+        if idx == 0 || idx.is_multiple_of(10) || idx + 1 == n {
+            assert!(val.is_finite(), "energía no finita en paso muestreado {idx}/{n}: {val}");
+            en.push(val);
+        }
+    }
+    assert!(en.len() >= 2, "se esperaban al menos 2 muestras de energía, obtenidas {}", en.len());
     let (lo, hi) = es.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x / 0.01), b.max(x / 0.01)));
     let de = en.iter().map(|e| (e - en[0]).abs()).fold(0.0, f64::max);
     println!("E/E₀ entre {lo:.4} y {hi:.4}; energía {:.9}, deriva {de:.1e}", en[0]);

@@ -4,7 +4,7 @@ version = "1.1.2"
 description = "Independent Python/SciPy verification, publication figure generation, and video production pipelines for QCA Spacetime Lab."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
   { name = "Johan Manuel Cabrera Chavarro", email = "johan.m.cabrera.ch@gmail.com" },
 ]
@@ -33,10 +33,10 @@ dev = [
   "scipy-stubs==1.18.1.1",
 ]
 video = [
-  "numpy>=2.0.0",
-  "pillow>=13.0.0",
-  "playwright>=1.45.0",
-  "edge-tts>=6.1.12",
+  "numpy>=2.0.0,<3",
+  "pillow>=13.0.0,<14",
+  "playwright>=1.45.0,<2",
+  "edge-tts>=6.1.12,<8",
 ]
 
 [tool.pyrefly]

@@ -18,6 +18,15 @@ pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     (mu, var.sqrt())
 }
 
+/// Media y error estándar de la media (`std / √n`).
+pub fn mean_and_sem(xs: &[f64]) -> (f64, f64) {
+    if xs.is_empty() {
+        return (0.0, 0.0);
+    }
+    let (mu, std) = mean_and_std(xs);
+    (mu, std / (xs.len() as f64).sqrt())
+}
+
 /// Tiempo de autocorrelación integrado τ_int = ½ + Σ_{t=1}^W ρ(t) mediante ventana automática
 /// de Madras–Sokal (corta cuando t ≥ 6·τ_int o ρ(t) ≤ 0, hasta `n / 3`).
 /// Usa FFT con relleno de ceros O(n log n) para series largas (`n >= 256`) y suma directa para series cortas.
@@ -30,8 +39,10 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
         return f64::NAN;
     }
     let mu = xs.iter().sum::<f64>() / n as f64;
+    let scale = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
     let c0: f64 = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n as f64;
-    if !c0.is_finite() || c0 <= 1e-30 {
+    let c0_floor = (1e-28 * scale * scale).max(f64::MIN_POSITIVE);
+    if !c0.is_finite() || c0 <= c0_floor {
         return 0.5;
     }
     let max_lag = n / 3;
@@ -98,21 +109,27 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     let n_blocks = n.div_ceil(b);
     let max_start = n - b + 1;
     let mut rng = SplitMix64::new(seed ^ 0xB007_574A);
-    let mut boots = Vec::with_capacity(n_boot);
-    for _ in 0..n_boot {
+    // Varianza en línea de Welford en memoria O(1) (equivalente a mean_and_std sobre n_boot muestras)
+    let mut w_mean = 0.0f64;
+    let mut w_m2 = 0.0f64;
+    for b_idx in 0..n_boot {
         let mut acc = 0.0;
         let mut taken = 0usize;
         for _ in 0..n_blocks {
-            let st = (rng.next_u64() as usize) % max_start;
+            let st = rng.next_usize_bounded(max_start);
             let len = b.min(n - taken);
             for k in 0..len {
                 acc += xs[st + k];
             }
             taken += len;
         }
-        boots.push(acc / taken as f64);
+        let sample = acc / taken as f64;
+        let delta = sample - w_mean;
+        w_mean += delta / (b_idx + 1) as f64;
+        let delta2 = sample - w_mean;
+        w_m2 += delta * delta2;
     }
-    let (_, err) = mean_and_std(&boots);
+    let err = (w_m2 / (n_boot - 1) as f64).max(0.0).sqrt();
     (mu, err)
 }
 
@@ -139,9 +156,11 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     m4 /= n as f64;
     let chi = m2 / n_elem.max(1) as f64;
     let cv = beta * beta * chi;
+    let s_scale = s_total.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    let m2_floor = (1e-24 * s_scale * s_scale).max(f64::MIN_POSITIVE);
     let binder = if !m2.is_finite() || !m4.is_finite() {
         f64::NAN
-    } else if m2 > 1e-24 {
+    } else if m2 > m2_floor {
         1.0 - m4 / (3.0 * m2 * m2)
     } else {
         0.0
@@ -161,28 +180,35 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let nf = n as f64;
     let mx = xs[..n].iter().sum::<f64>() / nf;
     let my = ys[..n].iter().sum::<f64>() / nf;
+    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
+    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
+    let x_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    let y_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
+    if sx_scale <= 1e-14 * x_scale.max(f64::MIN_POSITIVE) {
+        let r2 = if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) { 1.0 } else { 0.0 };
+        return (my, 0.0, r2);
+    }
+    if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) {
+        return (my, 0.0, 1.0);
+    }
+    let inv_sx = 1.0 / sx_scale;
+    let inv_sy = 1.0 / sy_scale;
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     let mut syy = 0.0;
     for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
-        let dx = x - mx;
-        let dy = y - my;
+        let dx = (x - mx) * inv_sx;
+        let dy = (y - my) * inv_sy;
         sxx += dx * dx;
         sxy += dx * dy;
         syy += dy * dy;
     }
-    if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) {
+    if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) || sxx <= 0.0 || syy <= 0.0 {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let b = if sxx > 1e-30 { sxy / sxx } else { 0.0 };
+    let b = (sxy / sxx) * (sy_scale * inv_sx);
     let a = my - b * mx;
-    let r2 = if sxx > 1e-30 && syy > 1e-30 {
-        (sxy * sxy) / (sxx * syy)
-    } else if syy <= 1e-30 {
-        1.0
-    } else {
-        0.0
-    };
+    let r2 = (sxy * sxy) / (sxx * syy);
     (a, b, r2.clamp(0.0, 1.0))
 }
 
@@ -278,6 +304,7 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 research path component")
                 })?;
                 if s.is_empty()
+                    || s.len() > 200
                     || s.ends_with(' ')
                     || s.ends_with('.')
                     || s.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
@@ -324,8 +351,30 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
     let parent = p.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "research path missing parent directory")
     })?;
-    std::fs::create_dir_all(parent)?;
-    let canon_base = std::fs::canonicalize("datos_investigacion")?;
+    let base_dir = std::path::Path::new("datos_investigacion");
+    reject_if_symlink(base_dir)?;
+    if !base_dir.exists() {
+        std::fs::create_dir(base_dir)?;
+    }
+    let canon_base = std::fs::canonicalize(base_dir)?;
+    // Crear subdirectorios paso a paso verificando en cada nivel ausencia de symlinks y contención.
+    let mut cur = base_dir.to_path_buf();
+    if let Ok(sub_parent) = parent.strip_prefix(base_dir) {
+        for comp in sub_parent.components() {
+            cur.push(comp);
+            reject_if_symlink(&cur)?;
+            if !cur.exists() {
+                std::fs::create_dir(&cur)?;
+            }
+            let canon_cur = std::fs::canonicalize(&cur)?;
+            if !canon_cur.starts_with(&canon_base) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "resolved research directory escapes datos_investigacion/",
+                ));
+            }
+        }
+    }
     let canon_parent = std::fs::canonicalize(parent)?;
     if !canon_parent.starts_with(&canon_base) {
         return Err(std::io::Error::new(
@@ -392,8 +441,22 @@ pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
             "resolved research file escapes datos_investigacion/",
         ));
     }
+    // Verificar tipo de archivo antes de abrir (evita bloquear en FIFOs/pipes o dispositivos Unix).
+    let pre_meta = std::fs::symlink_metadata(&canon_p)?;
+    if !pre_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "research path must be a regular file",
+        ));
+    }
     let file = std::fs::File::open(&canon_p)?;
     let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "research path must be a regular file",
+        ));
+    }
     if meta.len() > MAX_RESEARCH_READ_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

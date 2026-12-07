@@ -1129,8 +1129,13 @@ impl<T: MpsScalar> U1MpsGen<T> {
     /// Correlador de Néel alternado de peldaños C_Néel(d) = (−1)^d ⟨(n_r − 1)(n_{r+d} − 1)⟩
     /// con n_r = n_{A,r} + n_{B,r} ∈ {0, 1, 2}, reutilizando entornos compartidos izquierda/derecha.
     pub fn rung_neel_correlator(&self, r0: usize, dist: usize) -> f64 {
-        let r1 = r0 + dist;
-        if self.l < 2 || 2 * r1 + 1 >= self.l {
+        let Some(r1) = r0.checked_add(dist) else {
+            return 0.0;
+        };
+        let Some(end_site) = r1.checked_mul(2).and_then(|v| v.checked_add(1)) else {
+            return 0.0;
+        };
+        if self.l < 2 || end_site >= self.l {
             return 0.0;
         }
         let contract = |l_mat: &[T], r_mat: &[T]| -> f64 {
@@ -1196,20 +1201,34 @@ impl<T: MpsScalar> U1MpsGen<T> {
     }
 
     pub fn entanglement_at(&self, bond: usize) -> f64 {
+        if bond == 0 || bond >= self.l {
+            return 0.0;
+        }
         let svs: &[f64] = if bond < self.bond_s.len() && !self.bond_s[bond].is_empty() {
             &self.bond_s[bond]
-        } else {
+        } else if bond == self.l / 2 {
             &self.center_s
+        } else {
+            return 0.0;
         };
-        let mut ent = 0.0;
+        if svs.iter().any(|s| !s.is_finite()) {
+            return f64::NAN;
+        }
         let norm2: f64 = svs.iter().map(|s| s * s).sum();
+        if !norm2.is_finite() {
+            return f64::NAN;
+        }
+        if norm2 <= 1e-30 {
+            return 0.0;
+        }
+        let mut ent = 0.0;
         for &s in svs {
-            let p = (s * s) / norm2.max(1e-30);
+            let p = (s * s) / norm2;
             if p > 1e-15 {
                 ent -= p * p.ln();
             }
         }
-        ent
+        ent.max(0.0)
     }
 }
 
@@ -1628,7 +1647,7 @@ pub fn run_via_c_continuum_and_scaling(include_nr32: bool, chi_u1: usize) -> Vec
 
     // --- 3. Contraste cuantitativo 3+1D Coulomb QED vs 1+1D Schwinger confinante ---
     let alpha_ir = 1.0 / 137.035999;
-    let ln_ratio = (1.22089e19f64 / 5.1099895e-4f64).ln();
+    let ln_ratio = (crate::util::E_PLANCK_GEV / 5.1099895e-4f64).ln();
     let alpha_uv_sm = alpha_ir / (1.0 - (3.0 * 2.0 * alpha_ir / (3.0 * PI)) * ln_ratio);
     let rg_factor_3d_ferm = (alpha_ir / alpha_uv_sm).powf(4.0 / 3.0);
     // Sector fotónico puro QED 1-especie (N_f = 1, b_0 = 2/(3π)), coherente con dmrg.rs:ratio_qed_analytic
@@ -1833,7 +1852,7 @@ pub fn tdvp_2site_step(
             let dr = mps.q_bonds[i + 2].len();
             let valid = u1_valid_two_site(&mps.q_bonds[i], &mps.q_bonds[i + 2]);
             if valid.is_empty() {
-                continue;
+                return;
             }
             let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &valid);
             let ctx = U1TwoSiteCtx {
@@ -1848,7 +1867,7 @@ pub fn tdvp_2site_step(
             let psi_next = krylov_expm_complex(&v0, half_dt, 10, |x, y| {
                 u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
             });
-            let (new_q, new_a, new_b, _) = u1_svd_split_two_site(
+            let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
                 &valid,
@@ -1861,6 +1880,12 @@ pub fn tdvp_2site_step(
             mps.q_bonds[i + 1] = new_q;
             mps.tensors[i] = new_a;
             mps.tensors[i + 1] = new_b;
+            if i + 1 < mps.bond_s.len() {
+                mps.bond_s[i + 1] = s_vec.clone();
+            }
+            if i + 1 == l / 2 {
+                mps.center_s = s_vec;
+            }
 
             if going_right {
                 l_env[i + 1] = u1_update_left(&l_env[i], &mps.tensors[i], dl, k_new, &mpo.sites[i]);

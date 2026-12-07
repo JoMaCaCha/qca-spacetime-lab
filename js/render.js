@@ -21,6 +21,7 @@ import {
   ensureViews,
   resizeDiag,
   applyPointer,
+  drawVortexRings,
 } from './state.js';
 import {
   phase9Frame,
@@ -60,24 +61,42 @@ export function drawDiag() {
   if (S.hist.length > 1) {
     const ipr = S.hist.map((h) => h.ipr);
     const ns = S.hist.map((h) => h.n);
-    const imax = Math.max(2, ...ipr) * 1.1;
-    const nmax = Math.max(1, ...ns) * 1.1;
+    const finiteIpr = ipr.filter(Number.isFinite);
+    const finiteNs = ns.filter(Number.isFinite);
+    const imax = Math.max(2, ...finiteIpr) * 1.1;
+    const nmax = Math.max(1, ...finiteNs) * 1.1;
     const X = (i) => pad + i / (S.hist.length - 1) * half;
     dctx.strokeStyle = '#6cb6ff';
     dctx.lineWidth = 1.5 * dpr;
     dctx.beginPath();
+    let penDown = false;
     ipr.forEach((v, i) => {
+      if (!Number.isFinite(v)) {
+        penDown = false;
+        return;
+      }
       const y = pad + topBand + (1 - v / imax) * plotH;
-      if (i) dctx.lineTo(X(i), y);
-      else dctx.moveTo(X(i), y);
+      if (penDown) dctx.lineTo(X(i), y);
+      else {
+        dctx.moveTo(X(i), y);
+        penDown = true;
+      }
     });
     dctx.stroke();
     dctx.strokeStyle = '#f0883e';
     dctx.beginPath();
+    penDown = false;
     ns.forEach((v, i) => {
+      if (!Number.isFinite(v)) {
+        penDown = false;
+        return;
+      }
       const y = pad + topBand + (1 - v / nmax) * plotH;
-      if (i) dctx.lineTo(X(i), y);
-      else dctx.moveTo(X(i), y);
+      if (penDown) dctx.lineTo(X(i), y);
+      else {
+        dctx.moveTo(X(i), y);
+        penDown = true;
+      }
     });
     dctx.stroke();
     const iy = pad + topBand + (1 - (1 + 1 / S.nc) / imax) * plotH;
@@ -92,8 +111,13 @@ export function drawDiag() {
     const solLbl = tr('sol_max') + Math.round(nmax / 1.1);
     dctx.fillStyle = '#6cb6ff';
     dctx.fillText(iprLbl, pad + 6 * dpr, pad + 28 * dpr);
+    const solX = pad + 18 * dpr + dctx.measureText(iprLbl).width;
     dctx.fillStyle = '#f0883e';
-    dctx.fillText(solLbl, pad + 18 * dpr + dctx.measureText(iprLbl).width, pad + 28 * dpr);
+    if (solX + dctx.measureText(solLbl).width <= pad + half - 4 * dpr) {
+      dctx.fillText(solLbl, solX, pad + 28 * dpr);
+    } else {
+      dctx.fillText(solLbl, pad + 6 * dpr, pad + 42 * dpr);
+    }
   }
 
   const x1 = 2 * pad + half;
@@ -206,22 +230,10 @@ export function drawOverlay() {
     }
   }
   if (S.u.higgs_mode() === 1 && S.hvort) {
-    for (const [x, y, q] of S.hvort) {
-      octx.lineWidth = 2 * dpr;
-      octx.strokeStyle = q > 0 ? '#ffffff' : '#000000';
-      octx.beginPath();
-      octx.arc(x * sx, y * sy, 5 * dpr, 0, 2 * Math.PI);
-      octx.stroke();
-    }
+    drawVortexRings(octx, S.hvort, sx, sy, dpr);
   }
   if (S.scenario === 1) {
-    for (const [x, y, q] of S.vort) {
-      octx.lineWidth = 2 * dpr;
-      octx.strokeStyle = q > 0 ? '#ffffff' : '#000000';
-      octx.beginPath();
-      octx.arc(x * sx, y * sy, 5 * dpr, 0, 2 * Math.PI);
-      octx.stroke();
-    }
+    drawVortexRings(octx, S.vort, sx, sy, dpr);
   }
   phase7Overlay(sx, sy, dpr);
   phase11Overlay(sx, sy, dpr);

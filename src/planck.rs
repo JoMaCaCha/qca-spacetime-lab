@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 /// Energía de Planck (GeV) y cotas de LHAASO (subluminales) para n = 1 y n = 2.
-const E_PLANCK: f64 = 1.22089e19;
+use crate::util::E_PLANCK_GEV as E_PLANCK;
 const E_QG1: f64 = 1.0e20;
 const E_QG2: f64 = 6.9e11;
 
@@ -108,10 +108,8 @@ pub(crate) fn walk_omega(walk: u32, k: [f64; 3]) -> f64 {
             (s2 + w * w).sqrt()
         }
         _ => {
-            // fotón de Mlodinow y Brun (2025), ec. (42)
-            let (c, s) = (k.map(f64::cos), k.map(f64::sin));
-            let x = (c[0] * c[1] + c[0] * c[2] + c[1] * c[2] + s[0] * s[1] * s[2] - 1.0) / 2.0;
-            x.clamp(-1.0, 1.0).acos()
+            // fotón de Mlodinow y Brun (2025), ec. (42), sin cancelación cerca de k = 0
+            crate::util::acos_mlodinow_brun(k)
         }
     }
 }
@@ -327,8 +325,11 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
         clamp_finite(k[2], -PI, PI, 0.1),
     ];
     let steps = steps.clamp(100, 100_000);
-    let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt().max(1e-12);
-    let kh = [k[0] / kn, k[1] / kn, k[2] / kn];
+    let kn_raw = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
+    if !kn_raw.is_finite() || kn_raw < 1e-12 {
+        return [0.0; 4];
+    }
+    let kh = [k[0] / kn_raw, k[1] / kn_raw, k[2] / kn_raw];
     let mk = [-k[0], -k[1], -k[2]];
     let (wk, wm) = (walk_omega(5, k), walk_omega(5, mk));
     let (rk, rm) = (mb_rotation(k), mb_rotation(mk));
@@ -382,8 +383,15 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
     let apply = |r: &M3, f: &[C; 3]| -> [C; 3] { [0, 1, 2].map(|i| (0..3).map(|j| f[j] * r[i][j]).sum()) };
     let (mut ts, mut angs) = (Vec::new(), Vec::new());
     let mut prev = 0.0f64;
+    // Paso de muestreo adaptativo: garantiza |Δ(2θ)| ≤ 0,5 rad < π para evitar aliasing en k grandes
+    let rate = (wk - wm).abs();
+    let sample_stride = if rate > 1e-12 {
+        ((0.5 / rate).floor() as usize).clamp(1, 10)
+    } else {
+        10
+    };
     for t in 0..=steps {
-        if t.is_multiple_of(10) {
+        if t.is_multiple_of(sample_stride) {
             let fmc: Vec<C> = fm.iter().map(|c| c.conj()).collect();
             let (p1, p2) = (proj(&up, &fk), proj(&um, &fmc));
             let fpos: Vec<C> = p1.iter().zip(&p2).map(|(a, b)| *a + *b).collect();
@@ -419,8 +427,9 @@ pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 
     let coin = coin_matrix(m, nc);
     let norm = (n[0] * n[0] + n[1] * n[1] + if dim == 3 { n[2] * n[2] } else { 0.0 }).sqrt().max(1e-300);
     let nh = [n[0] / norm, n[1] / norm, if dim == 3 { n[2] / norm } else { 0.0 }];
-    let kmax = k_over_m * m;
-    let steps = 2000usize;
+    let kmax = (k_over_m * m).min(200.0);
+    // Adapta el número de pasos para garantizar dk ≤ 0,02 << 2π (sin saltos de zona de Brillouin)
+    let steps = ((kmax * 1.01 / 0.02).ceil() as usize).clamp(2000, 10_000);
     let dk = kmax * 1.01 / steps as f64;
     let mut v: Vec<C> = vec![C::new(1.0 / (nc as f64).sqrt(), 0.0); nc];
     let mut om_prev = m;

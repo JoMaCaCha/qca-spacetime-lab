@@ -5,7 +5,7 @@ Independent Python / NumPy / SciPy verification of Pathway B
 
   1. Exact exhaustive enumeration over all N! 2-orders for N = 4, 5, 6, 7:
      - Verifies the 2D Benincasa-Dowker action S_BD = N - 2 N_1 + 4 N_2 - 2 N_3
-       (exact chain value S_BD = 2, exact antichain value S_BD = N).
+       (exact chain value S_BD = N for N >= 3, exact antichain value S_BD = N).
      - Verifies the exact beta = 0 expectation E[r] = 1/2 => d_MM = 2.000000000
        via the Myrheim-Meyer relation r = Gamma(d+1) Gamma(d/2) / (2 Gamma(3d/2)).
      - Verifies the 1-loop Sorkin-Johnston scalar action
@@ -37,11 +37,10 @@ import numpy as np
 from scipy.optimize import brentq
 from scipy.special import gamma as gamma_fn
 
-
-def check(cond: bool, msg: str) -> None:
-    """Runtime verification check that cannot be stripped by `python -O`."""
-    if not cond:
-        raise AssertionError(msg)
+try:
+    from scripts._common import check
+except ImportError:
+    from _common import check
 
 
 def myrheim_meyer_r(d: float) -> float:
@@ -158,22 +157,40 @@ def verify_exact_small_n() -> None:
         check(abs(dmm - 2.0) < 1e-11, f"N={n}: expected d_MM=2.0, got {dmm}")
         check(max_sj_diff < 1e-12, f"N={n}: SJ dense vs recursion mismatch {max_sj_diff}")
 
-        # Verify exact canonical moments at beta = 0.25 from exact g(S_BD)
-        beta = 0.25
+        # Verify exact canonical partition function moments at beta = +0.25 and beta = -0.25
+        # under the Surya (2012) / Rust weight exp(+beta * S_BD) from exact g(S_BD).
         ss = np.array(sorted(dos.keys()), dtype=np.float64)
         gs = np.array([dos[int(s)] for s in ss], dtype=np.float64)
-        log_w = np.log(gs) - beta * ss
-        log_w -= np.max(log_w)
-        probs = np.exp(log_w)
-        probs /= np.sum(probs)
-        mean_s = float(np.dot(probs, ss))
-        var_s = float(np.dot(probs, (ss - mean_s) ** 2))
-        m4_s = float(np.dot(probs, (ss - mean_s) ** 4))
-        binder = 1.0 - m4_s / (3.0 * var_s * var_s)
-        check(var_s > 0.0 and math.isfinite(binder) and binder <= 2.0 / 3.0 + 1e-12,
-              f"N={n}: invalid canonical moments var={var_s}, B4={binder}")
-        print(f"  N={n} ({n_perm:4d} 2-orders): E[r]={mean_r:.6f} -> d_MM={dmm:.6f}, "
-              f"max|SJ_dense-SJ_rec|={max_sj_diff:.2e}, <S>(beta=0.25)={mean_s:.3f}, B4={binder:.3f}")
+
+        def canonical_moments(beta_val: float) -> tuple[float, float, float, float, float]:
+            log_w = np.log(gs) + beta_val * ss
+            log_w -= np.max(log_w)
+            probs = np.exp(log_w)
+            probs /= np.sum(probs)
+            mu = float(np.dot(probs, ss))
+            var = float(np.dot(probs, (ss - mu) ** 2))
+            m4 = float(np.dot(probs, (ss - mu) ** 4))
+            chi = var / float(n)
+            cv = beta_val * beta_val * chi
+            b4 = 1.0 - m4 / (3.0 * var * var)
+            return mu, chi, cv, b4, var
+
+        mean_s, chi_s, c_v, binder, var_s = canonical_moments(0.25)
+        mean_neg, _, _, binder_neg, var_neg = canonical_moments(-0.25)
+        check(
+            var_s > 0.0 and chi_s > 0.0 and c_v > 0.0 and math.isfinite(binder) and binder <= 2.0 / 3.0 + 1e-12,
+            f"N={n}: invalid canonical moments var={var_s}, chi_S={chi_s}, C_v={c_v}, B4={binder}",
+        )
+        check(
+            mean_s > 0.0 and mean_neg < 0.0 and var_neg > 0.0 and math.isfinite(binder_neg),
+            f"N={n}: wrong Boltzmann sign — expected <S>(+0.25) > 0 and <S>(-0.25) < 0, "
+            f"got {mean_s:.4f} and {mean_neg:.4f}",
+        )
+        print(
+            f"  N={n} ({n_perm:4d} 2-orders): E[r]={mean_r:.6f} -> d_MM={dmm:.6f}, "
+            f"max|SJ_dense-SJ_rec|={max_sj_diff:.2e}, <S>(+0.25)={mean_s:+.3f}, "
+            f"<S>(-0.25)={mean_neg:+.3f}, chi_S={chi_s:.3f}, C_v={c_v:.3f}, B4={binder:.3f}"
+        )
 
 
 def verify_fss_datasets(data_dir: pathlib.Path) -> None:
@@ -239,7 +256,8 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     check(wl_ms_path.exists(), f"Missing {wl_ms_path}")
     check(large_nf_path.exists(), f"Missing {large_nf_path}")
 
-    wl_rows = list(csv.DictReader(wl_ms_path.open("r", encoding="utf-8", newline="")))
+    with wl_ms_path.open("r", encoding="utf-8", newline="") as fh:
+        wl_rows = list(csv.DictReader(fh))
     check(len(wl_rows) >= 6, f"Expected >= 6 WL multiseed rows, got {len(wl_rows)}")
     for r in wl_rows:
         n = int(r["N"])

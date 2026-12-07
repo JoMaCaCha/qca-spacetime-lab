@@ -15,6 +15,7 @@ import {
   CancelledError,
   nextFrame,
   fmt,
+  unpackVortices,
 } from './utils.js';
 import {
   tr,
@@ -73,6 +74,7 @@ export const S = {
   tool: 'inject',
   units: 'lattice',
   pointer: null,
+  pointerId: null,
   rightDown: false,
   shiftDrag: null,
   hist: [],
@@ -136,11 +138,11 @@ export const S = {
 };
 
 export const viewCanvas = typeof document !== 'undefined' ? $('view') : null;
-export const vctx = viewCanvas ? viewCanvas.getContext('2d') : null;
+export const vctx = viewCanvas && typeof viewCanvas.getContext === 'function' ? viewCanvas.getContext('2d') : null;
 export const overlay = typeof document !== 'undefined' ? $('overlay') : null;
-export const octx = overlay ? overlay.getContext('2d') : null;
+export const octx = overlay && typeof overlay.getContext === 'function' ? overlay.getContext('2d') : null;
 export const diag = typeof document !== 'undefined' ? $('diag') : null;
-export const dctx = diag ? diag.getContext('2d') : null;
+export const dctx = diag && typeof diag.getContext === 'function' ? diag.getContext('2d') : null;
 
 export function markDirty() {
   S.dirty = true;
@@ -249,6 +251,14 @@ export function haltWithFatalError(err) {
   S.u = null;
   S.plU = null;
   S.memBuf = null;
+  S.imageData = null;
+  S.imgPtr = 0;
+  clearAnalogTimer();
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  cancelActiveWork();
   if (S.rafId !== null && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(S.rafId);
     S.rafId = null;
@@ -269,11 +279,10 @@ export function showToast(t, level = 'w-info') {
   S.toastLevel = level === 'w-warn' ? 'w-warn' : 'w-info';
   clearTimeout(toastTimer);
   if (S.u && hudUpdater) hudUpdater();
-  markDirty();
   toastTimer = setTimeout(() => {
+    toastTimer = null;
     S.toast = null;
     if (S.u && hudUpdater) hudUpdater();
-    markDirty();
   }, 3500);
 }
 
@@ -377,6 +386,13 @@ export function resetHistory() {
   S.hist = [];
   S.firstSeen.clear();
   S.inspectId = null;
+  const insp = $('insp-body');
+  if (insp) {
+    const sp = document.createElement('span');
+    sp.className = 'hint';
+    sp.textContent = tr('insp_hint');
+    insp.replaceChildren(sp);
+  }
   S.sol = [];
   S.solCount = 0;
   S.solVersion++;
@@ -431,6 +447,7 @@ export function depthAt(x, y) {
 
 export function resetPointerState() {
   S.pointer = null;
+  S.pointerId = null;
   S.rightDown = false;
   S.shiftDrag = null;
   markDirty();
@@ -463,12 +480,27 @@ export function applyPointer() {
 }
 
 // ---------------------------------------------------------------- analysis, HUD & diagnostics
+export function readHiggsVortices(u = S.u, cap = 4096) {
+  if (!u) return [];
+  const n = Math.min(u.higgs_vortex_count(), cap);
+  if (!(n > 0)) return [];
+  return unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n);
+}
+
+export function drawVortexRings(ctx, list, sx, sy, dpr, radius = 5) {
+  if (!ctx || !list || !list.length) return;
+  ctx.lineWidth = 2 * dpr;
+  for (const [x, y, q] of list) {
+    ctx.strokeStyle = q > 0 ? '#ffffff' : '#000000';
+    ctx.beginPath();
+    ctx.arc(x * sx, y * sy, radius * dpr, 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+}
+
 export function refreshVortices() {
-  const n = S.u.analyze_vortices();
-  const count = Math.min(n, 4096);
-  const d = f32view(S.u.vortex_data_ptr(), 3 * count);
-  S.vort = [];
-  for (let k = 0; k < count; k++) S.vort.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]);
+  const count = Math.min(S.u.analyze_vortices(), 4096);
+  S.vort = count > 0 ? unpackVortices(f32view(S.u.vortex_data_ptr(), 3 * count), count) : [];
   S.vortCharge = S.u.total_topological_charge();
   S.vortImprinted = S.u.imprinted_vortex_count();
 }

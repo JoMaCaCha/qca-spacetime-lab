@@ -5,6 +5,7 @@ import {
   linFit,
   fmt,
   e3,
+  unruhModeTemperature,
 } from '../utils.js';
 
 export function registerWilsonSkyrmeAnalog(api) {
@@ -172,10 +173,16 @@ async function hawkingMap(u, eng, ramp, t, stride, ctx, p0, p1) {
   if (!u.hawking_begin(eng, ramp, t, stride)) {
     throw new Error(u.take_message() || 'hawking_begin failed');
   }
-  let f = 0;
-  while (f < 1) { f = u.hawking_advance(2); ctx.progress(p0 + (p1 - p0) * f); await nextFrame(); }
-  const n = u.hawking_map_size();
-  return { n, rows: Array.from(u.hawking_rows()), g: Float64Array.from(f64view(u.hawking_map_ptr(), n * n)), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
+  try {
+    let f = 0;
+    while (f < 1) { f = u.hawking_advance(2); ctx.progress(p0 + (p1 - p0) * f); await nextFrame(); }
+    const n = u.hawking_map_size();
+    return { n, rows: Array.from(u.hawking_rows()), g: Float64Array.from(f64view(u.hawking_map_ptr(), n * n)), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
+  } finally {
+    if (typeof u.hawking_cancel === 'function') {
+      try { u.hawking_cancel(); } catch (_) { /* ignore */ }
+    }
+  }
 }
 addExperiment({
   id: 101, title: 'Resonancia paramétrica del fondo', desc: 'Espectro de Floquet–Bogoliubov del fondo uniforme (ρ̄ = 0,5, E_max = 1) por bloques en q: la tasa máxima frente a m de 0,2 a 1,5 con g = −0,01 en la tira (16 384 valores de q), en 2D (1024²) y en 3D (96³), en unidades de c_s/ξ = √2·ρ̄f′; y la tira de 4096 celdas (m = 0,5, g = −0,03) con ruido de 10⁻⁹, cuyo modo de Fourier dominante debe crecer en q ≈ 1,17 a la tasa de los bloques. Tarda ~1 minuto.',
@@ -326,7 +333,7 @@ addExperiment({
     const rows = [], sets = [];
     const lev = async (dt) => {
       const lv = Array.from(await runInWorker('unruh_occupations', [100, dt])), out = [];
-      for (let k = 0; k < 10; k++) out.push({ x: lv[2 * k], n: lv[2 * k + 1], T: lv[2 * k] / Math.log((1 - lv[2 * k + 1]) / lv[2 * k + 1]) });
+      for (let k = 0; k < 10; k++) out.push({ x: lv[2 * k], n: lv[2 * k + 1], T: unruhModeTemperature(lv[2 * k], lv[2 * k + 1]) });
       return out;
     };
     const h = await lev(0); sets.push({ pts: h, label: 'hamiltoniano' });

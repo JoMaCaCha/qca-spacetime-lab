@@ -817,3 +817,683 @@ fn t239_p3_scenario_state_algebra_and_cholesky_invariants() {
     let half_ld = cholesky_half_log_det_lower(&mut pd, 2);
     assert!((half_ld - 6.0f64.ln()).abs() < 1e-14);
 }
+
+#[test]
+fn t240_p0_audit_fixes() {
+    use crate::mps::Mps;
+    use rustfft::num_complex::Complex;
+    use std::f64::consts::PI;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // C-01: Contracción de entornos derechos en MPS complejos en forma canónica izquierda (sin canonizar a derecha)
+    let inv_s2 = 1.0 / 2.0f64.sqrt();
+    let mps = Mps {
+        l: 2,
+        dl: vec![1, 2],
+        dr: vec![2, 1],
+        // A0(s=0) = [1/√2, i/√2], A0(s=1) = [1/√2, -i/√2]; A1(s=0) = [1, i]^T, A1(s=1) = [0, 0]^T
+        // Estado exacto: |ψ⟩ = √2 |10⟩ => ⟨σ^z_0⟩ = -1.0, ⟨σ^z_1⟩ = +1.0, ⟨σ^+_0 σ^-_1 + h.c.⟩ = 0.0
+        a: vec![
+            vec![cx(inv_s2, 0.0), cx(0.0, inv_s2), cx(inv_s2, 0.0), cx(0.0, -inv_s2)],
+            vec![cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 1.0), cx(0.0, 0.0)],
+        ],
+        bond_s: vec![vec![1.0]],
+    };
+    let sz = mps.expect_sz();
+    assert!(
+        (sz[0] + 1.0).abs() < 1e-14 && (sz[1] - 1.0).abs() < 1e-14,
+        "C-01: MPS complejo canónico izquierdo debe dar ⟨σ^z⟩=(-1, +1), obtenido {:?}",
+        sz
+    );
+    // Estado con ⟨σ^+_0 σ^-_1 + h.c.⟩ != 0 en forma canónica izquierda compleja:
+    // |ψ⟩ = (|01⟩ + i|10⟩)/√2 tiene ⟨σ^+_0 σ^-_1 + σ^-_0 σ^+_1⟩ = 0 y (|01⟩ + |10⟩)/√2 tiene +1.
+    // A0(0) = [1, 0], A0(1) = [0, i]; A1(0) = [0, -i]^T, A1(1) = [1, 0]^T => |ψ⟩ = |01⟩ + |10⟩
+    let mps_xy = Mps {
+        l: 2,
+        dl: vec![1, 2],
+        dr: vec![2, 1],
+        a: vec![
+            vec![cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(0.0, 1.0)],
+            vec![cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, -1.0), cx(0.0, 0.0)],
+        ],
+        bond_s: vec![vec![1.0]],
+    };
+    let (e_xy, _) = mps_xy.schwinger_energy(1.0, 0.0, 0.0, &[0, 0]);
+    assert!(
+        (e_xy - 1.0).abs() < 1e-14,
+        "C-01: energía XY compleja sobre (|01⟩+|10⟩)/√2 debe ser +1.0, obtenido {e_xy}"
+    );
+
+    // C-02: Proyección longitudinal vs transversal en analyze_growing_mode para k oblicuo (π/2, -π/2)
+    let make_field_snapshot = |w: usize, h: usize, longitudinal: bool| -> Vec<f64> {
+        let n = w * h;
+        let kx = 0.5 * PI;
+        let ky = -0.5 * PI;
+        // Para E_a(r) = Re[amp_a * exp(i(kx*x + ky*y))], el modo (kx, ky) tiene Ê_a = (n/2)*amp_a.
+        // d = (1 - e^{-i kx}, 1 - e^{-i ky}) = (1 + i, 1 - i).
+        // Longitudinal: amp = d* = (1 - i, 1 + i) => d·amp = |d|^2 != 0.
+        // Transversal:  amp = (1 - i, -(1 + i)) => d·amp = (1+i)(1-i) - (1-i)(1+i) = 0.
+        let (ax, ay) = if longitudinal { (cx(1.0, -1.0), cx(1.0, 1.0)) } else { (cx(1.0, -1.0), cx(-1.0, -1.0)) };
+        let mut frame = vec![0.0f64; 2 * n];
+        for y in 0..h {
+            for x in 0..w {
+                let ph = Complex::from_polar(1.0, kx * x as f64 + ky * y as f64);
+                let i = y * w + x;
+                frame[i] = (ax * ph).re;
+                frame[n + i] = (ay * ph).re;
+            }
+        }
+        frame
+    };
+    let mut ulon = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    let mut utrn = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    let flon = make_field_snapshot(16, 16, true);
+    let ftrn = make_field_snapshot(16, 16, false);
+    for _ in 0..8 {
+        ulon.modes.frames.push_back(flon.clone());
+        utrn.modes.frames.push_back(ftrn.clone());
+    }
+    let mlon = ulon.analyze_growing_mode(0.5);
+    let mtrn = utrn.analyze_growing_mode(0.5);
+    assert!(
+        mlon[3] > 0.999 && mtrn[3] < 1e-12,
+        "C-02: fracción longitudinal invertida en k=(π/2,-π/2): lon={}, trn={}",
+        mlon[3],
+        mtrn[3]
+    );
+
+    // C-03: free_vortex_profile satura en 1.0 para r >= 20ξ (sin caer a la pared en 40ξ) y add_disk_wall preserva interior si rad/ξ > 200
+    let (vh, vtab) = crate::ergo::free_vortex_profile(1, 1.0);
+    assert!(
+        vtab.last().copied().unwrap_or(0.0) > 0.99,
+        "C-03: free_vortex_profile no debe incluir la caída de la pared en 40ξ (last={:?}, h={vh})",
+        vtab.last()
+    );
+    let mut uv = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, -0.5, 1.0);
+    uv.set_scenario(1);
+    uv.set_g(-0.5);
+    uv.seed_uniform_background(0.5, 0.0, 1);
+    uv.imprint_vortex_radial(10.0, 10.0, 1);
+    let far_rho = uv.density(uv.idx(42, 42, 0)) as f64;
+    assert!(
+        far_rho > 0.45,
+        "C-03: fondo superfluido a r >> 20ξ destruido tras imprint_vortex_radial: rho={far_rho}"
+    );
+    // add_disk_wall con rad / xi > 200 (aquí g grande => xi muy pequeño) no debe vaciar la corona interior ni r = 0
+    let mut ud = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, -10.0, 1.0);
+    ud.set_scenario(1);
+    ud.set_g(-10.0);
+    ud.seed_uniform_background(0.5, 0.0, 1);
+    ud.add_disk_wall(32.0, 32.0, 28.0);
+    let center_rho = ud.density(ud.idx(32, 32, 0)) as f64;
+    let inner_rho = ud.density(ud.idx(32 + 20, 32, 0)) as f64;
+    assert!(
+        center_rho > 0.45 && inner_rho > 0.45,
+        "C-03: add_disk_wall vació el interior para rad/ξ > 200 (centro={center_rho}, r=20={inner_rho})"
+    );
+
+    // C-04: Estabilidad CFL de gravity_wave_step con amortiguamiento centrado en el borde c_g = 0.999/√dim y η alto
+    for &(eta, cg) in &[(0.02f32, 0.999 / 2.0f32.sqrt()), (0.5f32, 0.7f32), (1.0f32, 0.999 / 2.0f32.sqrt())] {
+        let mut ug = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+        ug.set_gravity(2, 1e-6);
+        ug.set_gravity_speed(cg, eta);
+        ug.inject_energy_blob(8, 8, 0, 2.0, 10.0);
+        ug.step_n(200);
+        let rng_phi = ug.gravity_phi_range();
+        assert!(
+            rng_phi.is_finite() && rng_phi < 1e4,
+            "C-04: onda gravitatoria inestable para cg={cg}, eta={eta}: phi_range={rng_phi}"
+        );
+    }
+
+    // C-05: sm_apply_zprime_hop preserva exactamente las leyes de Gauss SU(3)×SU(2)×U(1)_Y con bosones dinámicos
+    let mut usm = QuantumSpacetimeUniverse::new(6, 6, 6, 0.0, 0.0, 1.0);
+    usm.set_scenario(6);
+    usm.set_scenario_sm(3, true, true, 0.6, 0.4, 0.8);
+    let ym = usm.random_yukawa_matrices(11, false);
+    usm.set_yukawa_matrices_sm(&ym[0..18], &ym[18..36], &ym[36..54]);
+    usm.set_sm_bosons_dynamic(true);
+    usm.seed_sm_random(0.05, 99);
+    usm.set_sm_zprime_field(2, 0.15, 0.12);
+    usm.step_n(4);
+    let gr = usm.sm_gauss_residuals();
+    assert!(
+        gr.iter().all(|&v| v.is_finite() && v < 1e-11),
+        "C-05: Z' con bosones dinámicos violó la ley de Gauss: {:?}",
+        gr
+    );
+
+    // C-06: set_uniform_colour_b desde modos Higgs 1 y 2 reasigna búferes y permite step() sin panic
+    for hmode in [1u32, 2u32] {
+        let mut ub = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+        ub.set_higgs(hmode, 1.0, 0.01);
+        ub.set_uniform_colour_b(1, 0.01);
+        ub.step_n(2);
+        assert!(ub.charged_gluon_energy().is_finite());
+        assert!(ub.gauss_residual().is_finite() && ub.gauss_residual() < 1e-10);
+    }
+
+    // C-07: copy_gauge_from no debe hacer panic cuando difieren los tamaños auxiliares (YmField::new vs new_minimal)
+    let mut ua = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    ua.set_gauge_group(2);
+    let mut ub = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    ub.set_gauge_group(2);
+    ub.ym = crate::yangmills::YmField::new_minimal(2, ub.dim, ub.n);
+    ua.copy_gauge_from(&ub);
+    ub.copy_gauge_from(&ua);
+    assert_eq!(ua.ym.u.len(), ub.ym.u.len());
+
+    // C-08: skyrme_init llamado directamente desde Modelo Estándar (escenario 6) desactiva SM y activa Skyrme
+    let mut us = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    us.set_scenario(6);
+    assert!(us.sm.active);
+    us.skyrme_init(1, 0.5, 2.0);
+    assert!(!us.sm.active, "C-08: skyrme_init debe desactivar SM");
+    assert_eq!(us.scenario(), 8);
+    assert_eq!(us.engine, crate::ActiveEngine::Skyrme);
+    assert_eq!(us.time_step(), 0);
+    us.step();
+    assert_eq!(us.time_step(), 1);
+    assert!(us.skyrme_energy().is_finite());
+}
+
+/// Regresión integral de auditoría P1 (álgebra lineal, física numérica, FFI, I/O y máquinas de estado).
+#[test]
+fn t241_p1_audit_fixes() {
+    use rustfft::num_complex::Complex;
+    let cx = Complex::new;
+
+    // 1. linalg::schur_eig: bloque de Jordan [[0,1],[0,0]] y escalado Wilkinson a 1e200
+    let jordan = vec![cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0)];
+    let ej = crate::linalg::eig(jordan, 2);
+    assert_eq!(ej.values.len(), 2);
+    assert!(ej.values.iter().all(|v| v.re.is_finite() && v.im.is_finite() && v.norm() < 1e-12));
+    assert!(ej.vectors.iter().all(|vec| vec.iter().all(|z| z.re.is_finite() && z.im.is_finite())));
+    let big = vec![cx(1e200, 0.0), cx(1e200, 0.0), cx(0.0, 0.0), cx(2e200, 0.0)];
+    let eb = crate::linalg::eig(big, 2);
+    assert!(eb.values.iter().all(|v| v.re.is_finite() && v.im.is_finite()));
+
+    // 2. linalg::hermitian_eigvals: matriz multiescala (1e6 y 1e-12) y gran escala (1e200)
+    let multi = vec![
+        cx(1e6, 0.0), cx(0.0, 0.0), cx(0.0, 0.0),
+        cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, 0.0),
+        cx(0.0, 0.0), cx(0.0, 0.0), cx(1e-12, 0.0),
+    ];
+    let ev_m = crate::linalg::hermitian_eigvals(multi, 3);
+    assert!((ev_m[0] - 1e-12).abs() < 1e-24, "autovalor pequeño destruido: {:?}", ev_m);
+    assert!((ev_m[1] - 1.0).abs() < 1e-12 && (ev_m[2] - 1e6).abs() < 1e-6);
+    let huge_h = vec![
+        cx(1e200, 0.0), cx(0.5e200, 0.0), cx(0.0, 0.0),
+        cx(0.5e200, 0.0), cx(2e200, 0.0), cx(0.5e200, 0.0),
+        cx(0.0, 0.0), cx(0.5e200, 0.0), cx(3e200, 0.0),
+    ];
+    let ev_h = crate::linalg::hermitian_eigvals(huge_h, 3);
+    assert!(ev_h.iter().all(|v| v.is_finite() && *v > 0.0), "hermitian_eigvals 1e200: {:?}", ev_h);
+
+    // 3. metric.rs: Ω y geodésica estables sin cancelación en cc = -50 (x* = -98, M = 1)
+    let om_near = crate::metric::schwarzschild_omega(-98.0, 1.0);
+    let expected_om = (-50.0_f64).exp().sqrt();
+    assert!(om_near.is_finite() && (om_near / expected_om - 1.0).abs() < 1e-6, "Ω cerca del horizonte: {om_near} vs {expected_om}");
+    let u_m = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let geo = u_m.schwarzschild_geodesic(-98.0, 1.0, 10);
+    assert_eq!(geo.len(), 11);
+    assert!(geo[10] < geo[0] && geo[10].is_finite(), "geodésica debe caer hacia el horizonte: {:?}", &geo[..3]);
+
+    // 4. open_quantum.rs: RK4 subpasos en pozo doble rígido + partición Strang en Wigner cuártico rígido
+    let dw = crate::open_quantum::run_false_vacuum_lockdown(crate::open_quantum::DoubleWellConfig {
+        lambda: 5.0,
+        v: 3.0,
+        eps: 0.0,
+        hbar: 0.5,
+        gamma_dec: 0.0,
+        monitor_kind: 0,
+        t_max: 100.0,
+        steps: 400,
+    });
+    assert!(dw.len() >= 10);
+    assert!(dw[5] < dw[6], "energía inicial debe estar por debajo de la barrera: {} vs {}", dw[5], dw[6]);
+    assert_eq!(dw[7], 0.0, "trayectoria clásica sub-barrera no debe cruzar por explosión RK4: cl_cross={}", dw[7]);
+    let (w_sum, w_grid) = crate::open_quantum::run_wigner_open_oscillator(crate::open_quantum::WignerOscConfig {
+        omega: 1.0,
+        xi: 0.0,
+        g3: 0.0,
+        g4: 1.5,
+        gamma_phi: 0.1,
+        gamma_th: 0.2,
+        n_th: 0.5,
+        init_kind: 1,
+        alpha0: 0.8,
+        t_max: 2.0,
+        steps: 20,
+        grid_n: 24,
+        lim: 4.0,
+    });
+    assert!(w_sum.iter().all(|v| v.is_finite()), "Wigner Strang rígido debe ser finito: {:?}", w_sum);
+    assert!(w_grid.iter().all(|v| v.is_finite()));
+
+    // 5. frontier.rs: detección de cierre en ε = π y c_cone mínimo en los 3 ejes
+    let f_aniso = crate::frontier::scan_3d_lightlike_walk_impl(0.0, 0.0, 1.5, false, 16);
+    assert!(f_aniso[4] < 0.15, "c_cone debe tomar el mínimo entre ejes (z tiene cos 1,5 ≈ 0,07): {}", f_aniso[4]);
+    let f_pi = crate::frontier::scan_3d_lightlike_walk_impl(std::f64::consts::FRAC_PI_2, 0.0, 0.0, false, 16);
+    assert!(f_pi[0] < 1e-2, "dobladores en ε=π deben detectarse como cierre de hueco: {}", f_pi[0]);
+
+    // 6. analog.rs: invariantes gaussianos sin desbordamiento en compresión fuerte
+    let u_an = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    let cmp = u_an.gaussian_same_purity_comparison(2.5, 1.0, 0.1, 0.5, 6.0);
+    assert_eq!(cmp.len(), 9);
+    assert!(cmp.iter().all(|v| v.is_finite()), "gaussian_same_purity_comparison debe evitar overflow: {:?}", cmp);
+
+    // 7. planck.rs: grover_speed con k_over_m grande y photon_rotation sin aliasing + k=0
+    let gs = crate::planck::grover_speed(2, 1.0, 100.0, [1.0, 0.0, 0.0]);
+    assert!(gs.is_finite() && gs.abs() <= 1.05, "grover_speed estable: {gs}");
+    assert_eq!(crate::planck::photon_rotation([0.0, 0.0, 0.0], 200), [0.0; 4]);
+    let pr = crate::planck::photon_rotation([1.1, 0.7, 0.4], 400);
+    assert!(pr.iter().all(|v| v.is_finite()) && (pr[0] - pr[1]).abs() < 1e-2, "photon_rotation sin aliasing: {:?}", pr);
+
+    // 8. noncubic_pheno.rs: hermitian_eig complejo degenerado ortonormal y ordenado + guarda l=0
+    let h_deg = vec![
+        cx(2.0, 0.0), cx(0.0, -1.0), cx(0.0, 0.0),
+        cx(0.0, 1.0), cx(2.0, 0.0), cx(0.0, 0.0),
+        cx(0.0, 0.0), cx(0.0, 0.0), cx(3.0, 0.0),
+    ];
+    let (ev_nc, v_nc) = crate::noncubic_pheno::hermitian_eig(h_deg, 3);
+    assert_eq!(ev_nc.len(), 3);
+    assert!(ev_nc[0] <= ev_nc[1] + 1e-12 && ev_nc[1] <= ev_nc[2] + 1e-12);
+    for a in 0..3 {
+        for b in 0..3 {
+            let dot: Complex<f64> = (0..3).map(|r| v_nc[r * 3 + a].conj() * v_nc[r * 3 + b]).sum();
+            let exp = if a == b { 1.0 } else { 0.0 };
+            assert!((dot - cx(exp, 0.0)).norm() < 1e-10, "base hermítica no ortonormal ({a},{b}): {dot}");
+        }
+    }
+    let ks_empty = crate::noncubic_pheno::kaplan_sen_edge_modes(&[], &[], 0);
+    assert!(ks_empty.omega_left.is_nan());
+
+    // 9. mps.rs: cero recorte falso de flujo en vacío de Néel
+    let mut mps_neel = crate::mps::Mps::neel_vacuum(6);
+    let clipped = mps_neel.apply_schwinger_electric_mpo_with_cutoff(cx(0.1, 0.0), &[0; 6], 4, 16, 1e-12);
+    assert_eq!(clipped, 0, "vacío de Néel no debe reportar flujo recortado espurio: {clipped}");
+
+    // 10. unruh.rs: core_half_radius en campo uniforme devuelve NaN (omite capas vacías)
+    let mut u_un = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, -0.01, 1.0);
+    u_un.set_capacity(0.0);
+    u_un.seed_uniform_background(1.0, 0.0, 1);
+    let chr = u_un.core_half_radius();
+    assert!(chr[0].is_nan() && (chr[1] - 1.0).abs() < 1e-4, "campo uniforme no debe tener R_1/2 finito: {:?}", chr);
+
+    // 11. twd.rs: inject_twd_packet con masa negativa en k=0 inyecta norma no nula
+    let mut u_twd = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_twd.set_scenario_bare(7);
+    assert!(u_twd.buffer_read.is_empty(), "set_scenario_bare(7) no debe asignar búfer Grover");
+    u_twd.set_scenario_twd(-0.5, 1.0, 0.2, 0.0, false);
+    u_twd.inject_twd_packet(3.0, 3.0, 3.0, 1.5, 0.0, 0.0, 0.0, 1.0);
+    assert!(u_twd.twd_norm() > 0.5, "inject_twd_packet con m < 0, k = 0 debe inyectar norma: {}", u_twd.twd_norm());
+
+    // 12. vortex.rs: coordenadas fuera de [-4L, 5L] envueltas antes de las imágenes
+    let mut u_v = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, -0.03, 1.0);
+    u_v.set_scenario(1);
+    u_v.seed_uniform_background(0.5, 0.0, 7);
+    u_v.imprint_vortex(1000.5, -500.5, 1);
+    u_v.imprint_vortex(1016.5, -500.5, -1);
+    assert!(u_v.detect_vortices(0) >= 2, "vórtices con coordenadas grandes deben detectarse tras envolver");
+
+    // 13. higgs.rs + em.rs + lib.rs: CFL clamp, rechazo set_em(0) en Higgs abeliano, limpieza al cambiar escenario
+    let mut u_h = QuantumSpacetimeUniverse::new(12, 12, 1, 0.5, 0.1, 1.0);
+    u_h.set_higgs(1, 1000.0, 1000.0);
+    assert_eq!(u_h.higgs_mode(), 1);
+    u_h.set_em(0, 0.1, 0.25);
+    assert_eq!(u_h.em_mode(), 2, "set_em(0) debe rechazarse con Higgs abeliano activo");
+    assert!(!u_h.take_message().is_empty());
+    u_h.step_n(5);
+    assert!(u_h.higgs_energy().is_finite(), "Higgs con parámetros extremos acotados debe permanecer finito");
+    u_h.set_scenario(0);
+    assert_eq!(u_h.higgs_mode(), 0);
+    assert_eq!(u_h.em_mode(), 0, "salir de Higgs abeliano mediante set_scenario(0) debe reiniciar em.mode");
+    assert!(u_h.take_message().is_empty(), "set_scenario tras Higgs no debe dejar aviso falso");
+
+    // 14. walls.rs: set_yukawa con v mínimo y m_h grande permanece finito
+    let mut u_w = QuantumSpacetimeUniverse::new(16, 16, 1, 0.1, 0.0, 1.0);
+    u_w.set_scenario(2);
+    u_w.inject_dirac_packet(8.0, 8.0, 2.0, 0.2, 0.0, 1);
+    u_w.set_yukawa(2, 10.0, 1e-3, 2.0);
+    u_w.step_n(20);
+    assert!(u_w.total_norm().is_finite());
+
+    // 15. walk.rs: capacity_pass con e_cap diminuto y bolsillo imposible (sin DoS 200k)
+    let mut u_c = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_c.set_capacity(1e-32);
+    u_c.inject_wavepacket(4, 4, 0, 1.5, 1e-30, 0.0, 0.0, 0.0, 0.0);
+    let norm_before = u_c.total_norm();
+    u_c.step();
+    assert!((u_c.total_norm() - norm_before).abs() <= 1e-35 * norm_before.max(1e-40) + 1e-34);
+    let mut u_dos = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_dos.set_capacity(1.0);
+    u_dos.seed_uniform_background(1.02, 0.0, 1);
+    u_dos.step();
+    assert!(u_dos.cap_last_iters <= 2001, "capacity_pass imposible debe cortar en <=2001 iters: {}", u_dos.cap_last_iters);
+
+    // 16. research_io.rs: rechazo de nombre > 200 bytes
+    let long_name = format!("{}.csv", "a".repeat(205));
+    assert!(crate::research_io::read_research_file_result(&long_name).is_err());
+
+    // 17. plasma.rs: analyze_growing_mode_x con frames nulos devuelve NaN
+    let mut u_p = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_p.modes.frames = vec![vec![0.0; 2 * u_p.n]; 10].into();
+    let pg = u_p.analyze_growing_mode_x(0);
+    assert!(pg.iter().all(|v| v.is_nan()), "campo nulo debe devolver NaN en analyze_growing_mode_x: {:?}", pg);
+
+    // 18. weyl.rs: weyl_pump_run sincroniza flujo z con kz en t = 0
+    let mut u_wy = QuantumSpacetimeUniverse::new(4, 4, 1, 0.0, 0.0, 1.0);
+    u_wy.set_scenario(3);
+    u_wy.set_em(1, 1.0, 0.25);
+    u_wy.set_uniform_magnetic_field(1);
+    let pump = u_wy.weyl_pump_run(0.2, 0.02, 4, 2);
+    assert!(pump.len() >= 6 && pump.iter().all(|v| v.is_finite()));
+    assert!(pump[2].abs() > 0.1, "weyl_pump_run t=0 debe reportar flujo sincronizado no nulo: {:?}", &pump[..3]);
+}
+
+#[test]
+fn t242_p2_audit_fixes() {
+    use rustfft::num_complex::Complex;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // 1. util::par_map_indexed sin Mutex preserva orden exacto
+    let items: Vec<usize> = (0..64).collect();
+    let mapped = crate::util::par_map_indexed(&items, |idx, &v| idx * 100 + v * 3);
+    assert_eq!(mapped.len(), 64);
+    for (i, &val) in mapped.iter().enumerate() {
+        assert_eq!(val, i * 103);
+    }
+
+    // 2. walls::clear_dirac_mass libera búferes de masa variable y Yukawa
+    let mut uw = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    uw.set_scenario(2);
+    uw.set_yukawa(2, 0.3, 1.0, 0.3);
+    assert!(!uw.dmass.m.is_empty() && !uw.dmass.phi.is_empty());
+    uw.clear_dirac_mass();
+    assert!(!uw.dmass.active);
+    assert!(uw.dmass.m.is_empty() && uw.dmass.m.capacity() == 0);
+    assert!(uw.dmass.phi.is_empty() && uw.dmass.phi.capacity() == 0);
+    assert!(uw.dmass.pi.is_empty() && uw.dmass.pi.capacity() == 0);
+    assert!(uw.dmass.src_buf.is_empty() && uw.dmass.src_buf.capacity() == 0);
+
+    // 3. gravity::set_gravity_sine con mode == 0 solo asigna phi_ext (no phi/phi_prev/gbuf/poisson_kernel)
+    let mut ug = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    ug.set_gravity_sine(0.05);
+    assert!(ug.grav.has_ext && ug.grav.phi_ext.len() == 256);
+    assert!(ug.grav.phi.is_empty() && ug.grav.phi_prev.is_empty());
+    assert!(ug.grav.gbuf.is_empty() && ug.grav.poisson_kernel.is_empty());
+    ug.set_gravity_sine(0.0);
+    assert!(!ug.grav.has_ext && ug.grav.phi_ext.is_empty() && ug.grav.phi_ext.capacity() == 0);
+
+    // 4. linalg: diag_sym_tridiag (QL O(m^2)), expm_c64(NaN), cholesky truncado, lanczos_restart_vec dim > 32
+    let m_tri = 12usize;
+    let alphas: Vec<f64> = (0..m_tri).map(|i| 2.0 + 0.1 * i as f64).collect();
+    let betas = vec![-0.5; m_tri - 1];
+    let (vals, vecs) = crate::linalg::diag_sym_tridiag(&alphas, &betas);
+    assert_eq!(vals.len(), m_tri);
+    assert!(vals.windows(2).all(|w| w[0] <= w[1] + 1e-12));
+    for (k, &lam) in vals.iter().enumerate() {
+        let v = &vecs[k];
+        let mut res2 = 0.0;
+        for i in 0..m_tri {
+            let mut tv = alphas[i] * v[i];
+            if i > 0 {
+                tv += betas[i - 1] * v[i - 1];
+            }
+            if i + 1 < m_tri {
+                tv += betas[i] * v[i + 1];
+            }
+            res2 += (tv - lam * v[i]).powi(2);
+        }
+        assert!(res2.sqrt() < 1e-12, "residuo propio QL excesivo en modo {k}: {}", res2.sqrt());
+    }
+    let exp_nan = crate::linalg::expm_c64(&[cx(f64::NAN, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(1.0, 0.0)], 2);
+    assert!(exp_nan.iter().all(|z| z.re.is_nan() && z.im.is_nan()), "expm_c64(NaN) debe devolver NaN, no I");
+    let mut trunc = vec![1.0, 0.0, 0.0];
+    assert!(crate::linalg::cholesky_half_log_det_lower(&mut trunc, 2).is_nan());
+    let mut basis40 = Vec::new();
+    for i in 0..36 {
+        let mut e = vec![0.0; 40];
+        e[i] = 1.0;
+        basis40.push(e);
+    }
+    let restart = crate::linalg::lanczos_restart_vec(40, 0, &basis40);
+    assert!(restart.is_some(), "lanczos_restart_vec debe encontrar vector ortogonal para dim=40 con 36 ejes ocupados");
+
+    // 5. util: mm_dim_2d(NaN), fit_linear subnormal, dispersión sin cancelación cerca de k = 0
+    assert!(crate::util::mm_dim_2d(f64::NAN).is_nan());
+    let xs_tiny = [1e-180, 2e-180, 3e-180, 4e-180];
+    let ys_tiny = [2e-180, 4e-180, 6e-180, 8e-180];
+    let (a_tiny, b_tiny) = crate::util::fit_linear(&xs_tiny, &ys_tiny);
+    assert!((b_tiny - 2.0).abs() < 1e-12 && a_tiny.abs() < 1e-185, "fit_linear subnormal falló: a={a_tiny}, b={b_tiny}");
+    let k_small = [1e-8, 2e-8, 2e-8];
+    let kmag = (1e-16_f64 + 4e-16 + 4e-16).sqrt();
+    let om_mb = crate::util::acos_mlodinow_brun(k_small);
+    let om_sc = crate::util::acos_sc_fixed(k_small[0], k_small[1], k_small[2]);
+    let om_prod = crate::util::acos_cos_prod(1e-8, 2e-8);
+    assert!(((om_mb - kmag) / kmag).abs() < 1e-6, "acos_mlodinow_brun en k=1e-8 perdió precisión: {om_mb} vs {kmag}");
+    assert!(((om_sc - kmag) / kmag).abs() < 1e-6, "acos_sc_fixed en k=1e-8 perdió precisión: {om_sc} vs {kmag}");
+    assert!(((om_prod - (1e-16_f64 + 4e-16).sqrt()) / (1e-16_f64 + 4e-16).sqrt()).abs() < 1e-12);
+
+    // 6. research_io: Welford O(1) bootstrap + umbrales relativos en señal de amplitud diminuta + roundtrip atómico
+    let small_sig: Vec<f64> = (0..64).map(|i| 1e-18 * (1.0 + (0.2 * i as f64).sin())).collect();
+    let tau_small = crate::research_io::integrated_autocorr_time(&small_sig);
+    assert!(tau_small.is_finite() && tau_small > 0.5, "tau_int en señal 1e-18 debe detectar autocorrelación: {tau_small}");
+    let xs_s: Vec<f64> = (0..10).map(|i| 1e-18 * i as f64).collect();
+    let ys_s: Vec<f64> = xs_s.iter().map(|&x| 3.0 * x + 1e-18).collect();
+    let (_, b_s, r2_s) = crate::research_io::lin_fit_r2(&xs_s, &ys_s);
+    assert!((b_s - 3.0).abs() < 1e-12 && (r2_s - 1.0).abs() < 1e-12, "lin_fit_r2 en 1e-18 falló: b={b_s}, r2={r2_s}");
+    let (mu_b, err_b) = crate::research_io::block_bootstrap_mean_err(&small_sig, 4, 64, 42);
+    assert!(mu_b.is_finite() && err_b.is_finite() && err_b > 0.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fname = format!("_p2_atomic_roundtrip_{}.tmp", std::process::id());
+        let payload = "alpha,beta\n1,2\n";
+        crate::research_io::write_research_file(&fname, payload).expect("roundtrip write");
+        let got = crate::research_io::read_research_file_result(&fname).expect("roundtrip read");
+        let _ = std::fs::remove_file(std::path::Path::new("datos_investigacion").join(&fname));
+        assert_eq!(got, payload);
+    }
+
+    // 7. via_b_causal_pt: parse_pt_checkpoint_json estricto (concatenación, duplicados, basura tras ']', betas fuera de rango)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let valid = r#"{"n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(valid, 2, 0, 2).is_some());
+        let concat = format!("{valid}{valid}");
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(&concat, 2, 0, 2).is_none());
+        let dup_key = r#"{"n_elem":2,"n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(dup_key, 2, 0, 2).is_none());
+        let junk_after = r#"{"n_elem":2,"matter_mode":0,"betas":[0.0,0.5]JUNK,"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(junk_after, 2, 0, 2).is_none());
+        let beta_oob = r#"{"n_elem":2,"matter_mode":0,"betas":[0.0,99.0],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(beta_oob, 2, 0, 2).is_none());
+    }
+
+    // 8. spacetime: muestreo uniforme a lo largo de todo el diamante causal (no solo el tercio inferior)
+    let cs = crate::spacetime::run_causal_set_analysis(360, 0.5, 2, 123);
+    let keep = cs[6] as usize;
+    assert_eq!(keep, 120);
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for i in 0..keep {
+        let tv = cs[7 + 2 * i + 1];
+        t_min = t_min.min(tv);
+        t_max = t_max.max(tv);
+    }
+    assert!(t_max > 0.35 && t_min < -0.35, "muestreo del diamante debe cubrir todo el rango temporal: [{t_min}, {t_max}]");
+
+    // 9. em.rs: set_absorbing_layer en tira 1D (h == 1) no amortigua el interior
+    let mut u_strip = QuantumSpacetimeUniverse::new(32, 1, 1, 0.5, 0.0, 1.0);
+    u_strip.set_em(2, 0.1, 0.25);
+    u_strip.set_absorbing_layer(3, 0.5);
+    assert!(u_strip.em.absorb[0] > 0.0 && u_strip.em.absorb[31] > 0.0);
+    assert_eq!(u_strip.em.absorb[16], 0.0, "el interior de una tira 32x1 no debe amortiguarse por el eje degenerado h=1");
+
+    // 10. higgs.rs: pin_higgs_phase omite celdas nulas; monopole_flux acota half en el toro; seed_vacuum_bubble rechaza sesgo espinodal
+    let mut u_h = QuantumSpacetimeUniverse::new(12, 12, 1, 0.5, 0.0, 1.0);
+    u_h.set_higgs(1, 1.0, 0.04);
+    u_h.higgs.phi[0] = 0.0;
+    u_h.higgs.phi[1] = 0.0;
+    u_h.pin_higgs_phase(0.0, 0.0, 0.5);
+    assert_eq!(u_h.higgs.pinned[0], 0, "pin_higgs_phase debe omitir celdas con |φ| ≈ 0");
+    u_h.set_higgs_bias(5.0);
+    u_h.seed_vacuum_bubble(6.0, 6.0, 0.0, 3.0, 1.0);
+    assert!(!u_h.take_message().is_empty(), "seed_vacuum_bubble sobre el espinodal debe avisar");
+    let mut u_h3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_h3.set_adjoint_higgs(1.0, 0.04, 0.5);
+    u_h3.seed_thooft_polyakov(4.0, 4.0, 4.0);
+    assert_eq!(u_h3.monopole_flux(4.0, 4.0, 4.0, 0), 0.0);
+    let fl_clamped = u_h3.monopole_flux(4.0, 4.0, 4.0, 4);
+    let fl_safe = u_h3.monopole_flux(4.0, 4.0, 4.0, 3);
+    assert!((fl_clamped - fl_safe).abs() < 1e-12, "monopole_flux(half=L/2) debe acotarse para no envolver y cancelarse: {fl_clamped} vs {fl_safe}");
+
+    // 11. dirac2d_berry sin subdesbordamiento en points grandes + guard points==0
+    assert!(crate::dirac2d::dirac2d_berry(0.2, 0.5, 0).is_nan());
+    let b5000 = crate::dirac2d::dirac2d_berry(0.2, 0.5, 5000);
+    assert!(b5000.is_finite() && b5000 >= 0.0);
+
+    // 12. mps/dmrg entanglement_entropy propaga NaN y no devuelve negativos
+    let mut mps_nan = crate::mps::Mps::neel_vacuum(4);
+    mps_nan.bond_s[0] = vec![f64::NAN];
+    assert!(mps_nan.entanglement_entropy(0).is_nan());
+    let (_, mut dmrg_nan) = crate::dmrg::run_dmrg(&crate::dmrg::SparseMpo::xxz(4, 1.0, 1.0), 4, 1, 7);
+    dmrg_nan.bond_s[0] = vec![f64::NAN];
+    assert!(dmrg_nan.entanglement_entropy(0).is_nan());
+
+    // 13. lib.rs: clear() limpia autocorr/modes y restaura vacío de Higgs; reset_lab_buffers preserva escenario 10
+    let mut u_cl = QuantumSpacetimeUniverse::new(12, 12, 1, 0.5, 0.0, 1.0);
+    u_cl.inject_energy_blob(6, 6, 0, 2.0, 10.0);
+    u_cl.start_autocorrelation(7);
+    u_cl.modes.frames.push_back(vec![1.0; 4]);
+    u_cl.clear();
+    assert!(!u_cl.autocorr.active && u_cl.autocorr.count == 0 && u_cl.modes.frames.is_empty());
+    u_cl.set_higgs(1, 1.0, 0.04);
+    u_cl.higgs.phi[0] = -0.5;
+    u_cl.higgs.pi[0] = 0.25;
+    u_cl.clear();
+    assert!((u_cl.higgs.phi[0] - 1.0).abs() < 1e-12 && u_cl.higgs.pi[0] == 0.0);
+
+    let mut u_an = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_an.set_scenario(10);
+    u_an.set_analog_setup(2);
+    u_an.reset_lab_buffers();
+    assert_eq!(u_an.an.setup, 2, "reset_lab_buffers no debe borrar an.setup en escenario 10");
+
+    // 14. seed.rs: seed_random_soup en SU(3) produce campo finito sin pico extra
+    let mut u_su3 = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.1, 1.0);
+    u_su3.set_gauge_group(3);
+    u_su3.seed_random_soup(0.25, 99);
+    assert!(u_su3.total_norm().is_finite() && u_su3.total_norm() > 0.0);
+}
+
+#[test]
+fn t243_p3_arch_refactor() {
+    // 1. SplitMix64::next_usize_bounded sin sesgo + snapshot/from_snapshot con spare de Box-Muller
+    let mut rng = crate::rng::SplitMix64::new(0x5EED_C0DE);
+    assert_eq!(rng.next_usize_bounded(0), 0);
+    assert_eq!(rng.next_usize_bounded(1), 0);
+    let mut buckets = [0usize; 7];
+    for _ in 0..7000 {
+        let v = rng.next_usize_bounded(7);
+        assert!(v < 7);
+        buckets[v] += 1;
+    }
+    for &c in &buckets {
+        assert!(c > 750 && c < 1250, "distribución next_usize_bounded(7) sesgada: {buckets:?}");
+    }
+    // Generar una gaussiana deja un spare en el RNG; snapshot + from_snapshot debe replicar la siguiente secuencia
+    let _first = rng.gauss();
+    let (st, sp) = rng.snapshot();
+    assert!(sp.is_some());
+    let expected = [rng.gauss(), rng.gauss(), rng.next_f64()];
+    let mut restored = crate::rng::SplitMix64::from_snapshot(st, sp);
+    let actual = [restored.gauss(), restored.gauss(), restored.next_f64()];
+    assert_eq!(actual, expected, "from_snapshot debe preservar exactamente el spare gaussiano");
+
+    // 2. theta_ref en f64: precisión tras 100 000 pasos sin deriva de f32
+    let mut u_phase = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    let mass = u_phase.mass() as f64;
+    let mut manual_theta = 0.0f64;
+    for _ in 0..100_000 {
+        manual_theta = crate::util::wrap_angle(manual_theta + mass);
+    }
+    u_phase.theta_ref = manual_theta;
+    let exact = crate::util::wrap_angle(100_000.0 * mass);
+    let diff = crate::util::wrap_angle(u_phase.theta_ref - exact).abs();
+    assert!(diff < 1e-8, "theta_ref f64 derivó tras 100k pasos: diff={diff:.3e}");
+
+    // 3. crate::linalg::expm8 consolidado: unitariedad para generador antihermítico + propagación de NaN
+    use crate::linalg::C as Lc;
+    let mut gen: crate::linalg::G8 = [[Lc::ZERO; 8]; 8];
+    for i in 0..8 {
+        gen[i][i] = Lc::new(0.0, 0.1 * (i as f64 + 1.0));
+        if i + 1 < 8 {
+            gen[i][i + 1] = Lc::new(0.15, -0.05);
+            gen[i + 1][i] = Lc::new(-0.15, -0.05);
+        }
+    }
+    let u8 = crate::linalg::expm8(&gen);
+    let mut max_unit_err = 0.0f64;
+    for i in 0..8 {
+        for j in 0..8 {
+            let mut sum = Lc::ZERO;
+            for row in &u8 {
+                sum += row[i].conj() * row[j];
+            }
+            let target = if i == j { Lc::ONE } else { Lc::ZERO };
+            let err = ((sum.re - target.re).powi(2) + (sum.im - target.im).powi(2)).sqrt();
+            max_unit_err = max_unit_err.max(err);
+        }
+    }
+    assert!(max_unit_err < 1e-12, "expm8 perdió unitariedad: err={max_unit_err:.3e}");
+    let mut bad_gen = gen;
+    bad_gen[0][0] = Lc::new(f64::NAN, 0.0);
+    let u8_nan = crate::linalg::expm8(&bad_gen);
+    assert!(u8_nan[0][0].re.is_nan(), "expm8 debe propagar NaN");
+
+    // 4. CausalBitMask unificado (u64 <= 64 y u128 > 64): cadenas y anticadenas exactas
+    for &n in &[16usize, 72usize] {
+        let chain: Vec<usize> = (0..n).collect();
+        let (s_ch, rel_ch, n1_ch) = crate::via_b_causal_pt::eval_2order_bd_only(&chain);
+        assert_eq!(rel_ch, n * (n - 1) / 2);
+        assert_eq!(n1_ch, n - 1);
+        assert!((s_ch - n as f64).abs() < 1e-12, "cadena N={n}: S_BD={s_ch}");
+
+        let anti: Vec<usize> = (0..n).rev().collect();
+        let (s_an, rel_an, n1_an) = crate::via_b_causal_pt::eval_2order_bd_only(&anti);
+        assert_eq!(rel_an, 0);
+        assert_eq!(n1_an, 0);
+        assert!((s_an - n as f64).abs() < 1e-12, "anticadena N={n}: S_BD={s_an}");
+
+        let mut sc = crate::via_b_causal_pt::OrderEvalScratch::new(n, true);
+        let res = crate::via_b_causal_pt::eval_2order_bd_and_sj(&chain, 0.8, true, &mut sc);
+        assert!((res.s_bd - n as f64).abs() < 1e-12 && res.s_mat.is_finite() && res.s_mat >= 0.0);
+    }
+
+    // 5. YmField::reunitarize_periodic restaura norma unitaria de enlaces SU(2) cada 100 pasos
+    let mut uy = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    uy.set_gauge_group(2);
+    uy.set_em(2, 0.3, 0.25);
+    // Perturbar el primer enlace SU(2) (matriz 2×2: [[1.05, 0], [0, 1.05]])
+    uy.ym.u[0] = 1.05;
+    uy.ym.u[6] = 1.05;
+    uy.ym.reunit_counter = 99;
+    let n_links = uy.ym.u.len() / 8;
+    uy.ym.reunitarize_periodic(n_links);
+    let m0 = &uy.ym.u[0..8];
+    let det_re = m0[0] * m0[6] - m0[1] * m0[7] - (m0[2] * m0[4] - m0[3] * m0[5]);
+    assert!((det_re - 1.0).abs() < 1e-6, "reunitarize_periodic no renormalizó SU(2): det={det_re}");
+
+    // 6. research_io::mean_and_sem + constante canónica E_PLANCK_GEV
+    assert_eq!(crate::research_io::mean_and_sem(&[]), (0.0, 0.0));
+    assert_eq!(crate::research_io::mean_and_sem(&[3.5]), (3.5, 0.0));
+    let (mu, sem) = crate::research_io::mean_and_sem(&[2.0, 4.0, 6.0, 8.0]);
+    assert!((mu - 5.0).abs() < 1e-12);
+    // std = sqrt(20/3), sem = sqrt(20/3)/2 = sqrt(5/3)
+    assert!((sem - (5.0f64 / 3.0).sqrt()).abs() < 1e-12);
+    assert!((crate::util::E_PLANCK_GEV - 1.22089e19).abs() < 1.0);
+}

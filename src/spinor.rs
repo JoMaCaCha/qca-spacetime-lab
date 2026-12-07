@@ -457,6 +457,10 @@ impl QuantumSpacetimeUniverse {
             });
         if !self.check_mode_budget(bytes, "espinores 3D/Weyl") {
             self.sw = SpinorWalk::new();
+            if self.scenario == 3 || (self.scenario == 2 && self.dim == 3) {
+                self.scenario = 0;
+                self.nc = self.nc_max;
+            }
             self.sync_engine();
             return;
         }
@@ -480,6 +484,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.sw.parts.clear();
         self.sw.part_centers.clear();
+        self.sw.part_flux.clear();
         self.sw.flux = [0.0; 3];
     }
 
@@ -1539,6 +1544,7 @@ impl QuantumSpacetimeUniverse {
         if !on {
             self.sw.parts.clear();
             self.sw.part_centers.clear();
+            self.sw.part_flux.clear();
         }
     }
 
@@ -1802,23 +1808,46 @@ impl QuantumSpacetimeUniverse {
         if p.len() != len {
             p.resize(len, 0.0);
         }
-        p.copy_from_slice(&self.sw.psi);
         let mut tmp = std::mem::take(&mut self.sw.tmp);
         if tmp.len() != len {
             tmp.resize(len, 0.0);
         }
         let parity = if self.sw.alternating() { (self.t & 1) as usize } else { 0 };
-        self.sw_step_buffer(&mut p, &mut tmp, parity);
-        let mut ov = cx(0.0, 0.0);
-        let mut nn = 0.0;
-        for k in 0..len / 2 {
-            let (a, b) = (cx(self.sw.psi[2 * k], self.sw.psi[2 * k + 1]), cx(p[2 * k], p[2 * k + 1]));
-            ov += a.conj() * b;
-            nn += a.norm_sqr();
-        }
+        let energy = if self.sw.distinct && !self.sw.parts.is_empty() {
+            let parts = std::mem::take(&mut self.sw.parts);
+            let mut total = 0.0;
+            for part in &parts {
+                if part.len() != len {
+                    continue;
+                }
+                p.copy_from_slice(part);
+                self.sw_step_buffer(&mut p, &mut tmp, parity);
+                let mut ov = cx(0.0, 0.0);
+                let mut nn = 0.0;
+                for k in 0..len / 2 {
+                    let (a, b) = (cx(part[2 * k], part[2 * k + 1]), cx(p[2 * k], p[2 * k + 1]));
+                    ov += a.conj() * b;
+                    nn += a.norm_sqr();
+                }
+                total += -ov.arg() * nn;
+            }
+            self.sw.parts = parts;
+            total
+        } else {
+            p.copy_from_slice(&self.sw.psi);
+            self.sw_step_buffer(&mut p, &mut tmp, parity);
+            let mut ov = cx(0.0, 0.0);
+            let mut nn = 0.0;
+            for k in 0..len / 2 {
+                let (a, b) = (cx(self.sw.psi[2 * k], self.sw.psi[2 * k + 1]), cx(p[2 * k], p[2 * k + 1]));
+                ov += a.conj() * b;
+                nn += a.norm_sqr();
+            }
+            -ov.arg() * nn
+        };
         self.sw.tmp = tmp;
         self.sw.energy_buf = p;
-        -ov.arg() * nn
+        energy
     }
 
     /// max |ρ_a − ρ_b| entre el estado de este universo y el de otro con la misma malla (copia con

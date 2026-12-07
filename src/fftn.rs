@@ -56,10 +56,11 @@ impl<T: FftNum> FftN<T> {
         }
         let zero = Complex::new(T::zero(), T::zero());
         let max_line = h_plan.max(d_plan);
+        let tile_len = max_line.checked_mul(TILE).unwrap_or(0);
         FftN {
-            w,
-            h,
-            d,
+            w: if tile_len == 0 { 0 } else { w },
+            h: if tile_len == 0 { 0 } else { h },
+            d: if tile_len == 0 { 0 } else { d },
             fx,
             ix,
             fy,
@@ -67,7 +68,7 @@ impl<T: FftNum> FftN<T> {
             fz,
             iz,
             scratch: vec![zero; s.max(1)],
-            tile_buf: vec![zero; max_line * TILE],
+            tile_buf: vec![zero; tile_len],
         }
     }
 

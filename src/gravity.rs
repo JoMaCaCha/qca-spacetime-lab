@@ -77,18 +77,17 @@ impl Gravity {
 }
 
 impl QuantumSpacetimeUniverse {
-    /// Reserva de forma diferida los búferes del modo gravedad y el núcleo de Poisson.
-    pub(crate) fn ensure_gravity_buffers(&mut self) {
+    /// Reserva únicamente el búfer de potencial externo `phi_ext` (sin asignar campos dinámicos).
+    pub(crate) fn ensure_ext_gravity_buffer(&mut self) {
         let n = self.n;
-        if self.grav.phi.len() != n {
-            self.grav.phi.resize(n, 0.0);
-        }
-        if self.grav.phi_prev.len() != n {
-            self.grav.phi_prev.resize(n, 0.0);
-        }
         if self.grav.phi_ext.len() != n {
             self.grav.phi_ext.resize(n, 0.0);
         }
+    }
+
+    /// Reserva los búferes de Poisson (`gbuf` y `poisson_kernel`) bajo demanda.
+    pub(crate) fn ensure_poisson_buffers(&mut self) {
+        let n = self.n;
         if self.grav.gbuf.len() != n {
             self.grav.gbuf.resize(n, Complex::new(0.0, 0.0));
         }
@@ -110,6 +109,18 @@ impl QuantumSpacetimeUniverse {
             }
             self.grav.poisson_kernel = kernel;
         }
+    }
+
+    /// Reserva de forma diferida los búferes del modo gravedad dinámico (`phi`, `phi_prev`) y Poisson.
+    pub(crate) fn ensure_gravity_buffers(&mut self) {
+        let n = self.n;
+        if self.grav.phi.len() != n {
+            self.grav.phi.resize(n, 0.0);
+        }
+        if self.grav.phi_prev.len() != n {
+            self.grav.phi_prev.resize(n, 0.0);
+        }
+        self.ensure_poisson_buffers();
     }
 
     pub(crate) fn update_phi_minmax(&mut self) {
@@ -135,7 +146,12 @@ impl QuantumSpacetimeUniverse {
 
     /// Resuelve −∇²_red Φ = 4π(ρ − ⟨ρ⟩) por FFT para la densidad `rho` (N_celdas) y deja Φ en `out`.
     pub(crate) fn poisson_solve(&mut self, rho_source: PoissonSource, out_ext: bool) {
-        self.ensure_gravity_buffers();
+        if out_ext {
+            self.ensure_ext_gravity_buffer();
+            self.ensure_poisson_buffers();
+        } else {
+            self.ensure_gravity_buffers();
+        }
         let n = self.n;
         let mut buf = std::mem::take(&mut self.grav.gbuf);
         match rho_source {
@@ -211,21 +227,27 @@ impl QuantumSpacetimeUniverse {
                 self.grav.exp_stopped = true;
             }
             let phase = self.grav.gamma0 as f64 * a * (self.grav.phi_max - self.grav.phi_min) as f64;
-            if phase >= EXPANSION_STOP_FRACTION * self.mass as f64 {
+            if !phase.is_finite() || phase >= EXPANSION_STOP_FRACTION * self.mass as f64 {
                 self.grav.exp_stopped = true;
                 self.set_message("Expansión detenida: γ_ef·(max Φ − min Φ) ya no es pequeña frente a m (§2.6).");
             }
-            self.grav.exp_a = a;
+            if a.is_finite() && phase.is_finite() {
+                self.grav.exp_a = a;
+            }
         }
     }
 
-    /// Variante onda: integrador de dos niveles con amortiguamiento η, local y causal.
+    /// Variante onda: integrador de dos niveles con amortiguamiento centrado η, local y causal.
+    /// El esquema `(1 + η/2)·Φ_{t+1} = 2·Φ_t − (1 − η/2)·Φ_{t-1} + c_g²·(∇²Φ_t + 4π(ρ_t − ρ̄))`
+    /// conserva exactamente el límite CFL `c_g < 1/√dim` para todo `η ≥ 0`.
     fn gravity_wave_step(&mut self) {
         self.ensure_gravity_buffers();
         let (w, h, d) = (self.w, self.h, self.d);
         let mean = self.mean_density() as f32;
         let c2 = self.grav.cg * self.grav.cg;
-        let damp = 1.0 - self.grav.eta;
+        let half_eta = 0.5 * self.grav.eta;
+        let inv_den = 1.0 / (1.0 + half_eta);
+        let damp_prev = 1.0 - half_eta;
         let four_pi = 4.0 * std::f32::consts::PI;
         let phi = std::mem::take(&mut self.grav.phi);
         let mut prev = std::mem::take(&mut self.grav.phi_prev);
@@ -246,7 +268,7 @@ impl QuantumSpacetimeUniverse {
                         lap += phi[(zm * h + y) * w + x] + phi[(zp * h + y) * w + x] - 2.0 * p;
                     }
                     let src = four_pi * (self.density(i) - mean);
-                    prev[i] = p + damp * (p - prev[i]) + c2 * (lap + src);
+                    prev[i] = (2.0 * p - damp_prev * prev[i] + c2 * (lap + src)) * inv_den;
                 }
             }
         }
@@ -293,8 +315,10 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let use_grav = self.grav.mode != 0 || self.grav.has_ext;
-        if use_grav {
+        if self.grav.mode != 0 {
             self.ensure_gravity_buffers();
+        } else if self.grav.has_ext {
+            self.ensure_ext_gravity_buffer();
         }
         let mut fft = self.em_fft();
         let mut kin = vec![0.0f64; n];
@@ -511,7 +535,7 @@ impl QuantumSpacetimeUniverse {
         self.grav.exp_c = (8.0 * PI * self.grav.gamma0 as f64 * rho / (3.0 * m_star)).sqrt();
         self.grav.exp_a = 1.0;
         self.grav.exp_tau = 0.0;
-        self.grav.exp_a_max = if a_max.is_finite() && a_max > 1.0 { a_max as f64 } else { 10.0 };
+        self.grav.exp_a_max = if a_max.is_finite() && a_max > 1.0 { (a_max as f64).clamp(1.0, 1e6) } else { 10.0 };
         self.grav.exp_on = true;
         self.grav.exp_stopped = false;
     }
@@ -544,8 +568,9 @@ impl QuantumSpacetimeUniverse {
         if !(x.is_finite() && y.is_finite() && z.is_finite() && mass.is_finite() && sigma.is_finite()) || sigma <= 0.0 {
             return;
         }
-        self.ensure_gravity_buffers();
-        self.poisson_solve(PoissonSource::Gaussian { x: x as f64, y: y as f64, z: z as f64, mass: mass as f64, sigma: sigma as f64 }, true);
+        let mass = (mass as f64).clamp(-1e6, 1e6);
+        let sigma = (sigma as f64).clamp(1e-3, 1e4);
+        self.poisson_solve(PoissonSource::Gaussian { x: x as f64, y: y as f64, z: z as f64, mass, sigma }, true);
         self.update_phi_minmax();
     }
 
@@ -555,16 +580,15 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if amplitude == 0.0 {
-            self.grav.phi_ext.iter_mut().for_each(|v| *v = 0.0);
-            self.grav.has_ext = false;
-            self.update_phi_minmax();
+            self.clear_external_gravity();
             return;
         }
-        self.ensure_gravity_buffers();
+        self.ensure_ext_gravity_buffer();
+        let amp = (amplitude as f64).clamp(-1e6, 1e6);
         let w = self.w as f64;
         for (i, dst) in self.grav.phi_ext.iter_mut().enumerate().take(self.n) {
             let x = (i % self.w) as f64;
-            *dst = (amplitude as f64 * (2.0 * PI * x / w).sin()) as f32;
+            *dst = (amp * (2.0 * PI * x / w).sin()) as f32;
         }
         self.grav.has_ext = true;
         self.update_phi_minmax();

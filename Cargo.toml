@@ -2,6 +2,7 @@
 name = "qca_spacetime_lab"
 version = "1.1.2"
 edition = "2021"
+rust-version = "1.88"
 description = "QCA Spacetime Lab: computational laboratory for 3+1D quantum cellular automata, discrete spacetime (causal sets), and 1+1D tensor-network lattice QFT in Rust + WebAssembly"
 repository = "https://github.com/JoMaCaCha/qca-spacetime-lab"
 license = "MIT"
@@ -18,6 +19,12 @@ rustfft = { version = "6", features = ["wasm_simd"] }
 wasm-opt = ["-Os", "--enable-simd", "--enable-bulk-memory", "--enable-reference-types", "--enable-nontrapping-float-to-int"]
 
 [profile.release]
+opt-level = 3
+lto = "thin"
+strip = "none"
+
+[profile.wasm-release]
+inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1

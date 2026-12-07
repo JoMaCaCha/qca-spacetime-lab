@@ -18,11 +18,20 @@
     pEn.className = 'boot-err-en';
     pEn.textContent = 'You opened index.html directly via file://. Browsers block ES modules, Web Workers, and WebAssembly over file:// due to CORS. Serve this folder over HTTP (e.g. python -m http.server 8000) and open http://localhost:8000.';
 
-    root.append(h2, pEs, pEn);
-    document.body.replaceChildren(root);
+    root.appendChild(h2);
+    root.appendChild(pEs);
+    root.appendChild(pEn);
+    if (typeof document.body.replaceChildren === 'function') {
+      document.body.replaceChildren(root);
+    } else {
+      while (document.body.firstChild) {
+        document.body.removeChild(document.body.firstChild);
+      }
+      document.body.appendChild(root);
+    }
   }
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', showFileProtocolError, { once: true });
+    document.addEventListener('DOMContentLoaded', showFileProtocolError);
   } else {
     showFileProtocolError();
   }

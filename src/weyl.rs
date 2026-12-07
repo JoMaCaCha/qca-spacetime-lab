@@ -342,17 +342,17 @@ impl QuantumSpacetimeUniverse {
     #[allow(clippy::too_many_arguments)]
     pub fn inject_weyl_chiral_packet(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, chirality: i32, half_width: f32, steps: u32) {
         self.message.clear();
-        if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 {
-            self.set_message("El filtro de la rama quiral necesita el escenario Weyl 3D con orden fijo o bombeos.");
+        if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 || self.ncol != 1 {
+            self.set_message("El filtro de la rama quiral necesita el escenario Weyl 3D U(1) con orden fijo o bombeos.");
             return;
         }
         if ![x, y, z, sigma, kx, ky, kz, half_width].iter().all(|v| v.is_finite()) || sigma <= 0.0 || half_width <= 0.0 {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        let max_steps: u32 = 20_000;
+        let max_steps: u32 = ((25_000_000usize / self.n.max(1)).clamp(8, 2_000)) as u32;
         #[cfg(not(target_arch = "wasm32"))]
-        let max_steps: u32 = 200_000;
+        let max_steps: u32 = ((200_000_000usize / self.n.max(1)).clamp(8, 20_000)) as u32;
         let chir = if chirality < 0 { -1 } else { 1 };
         let c0 = [x as f64, y as f64, z as f64];
         let (b, _) = self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize);
@@ -363,16 +363,16 @@ impl QuantumSpacetimeUniverse {
     /// se lleva la rama quiral del nodo dado, con el mismo filtro que `inject_weyl_chiral_packet`.
     #[allow(clippy::too_many_arguments)]
     pub fn weyl_chiral_fraction(&mut self, x: f32, y: f32, z: f32, sigma: f32, kx: f32, ky: f32, kz: f32, chirality: i32, half_width: f32, steps: u32) -> f64 {
-        if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 {
+        if !self.sw.active || !self.sw.weyl || self.dim != 3 || self.sw.variant == 1 || self.ncol != 1 {
             return f64::NAN;
         }
         if ![x, y, z, sigma, kx, ky, kz, half_width].iter().all(|v| v.is_finite()) || sigma <= 0.0 || half_width <= 0.0 {
             return f64::NAN;
         }
         #[cfg(target_arch = "wasm32")]
-        let max_steps: u32 = 20_000;
+        let max_steps: u32 = ((25_000_000usize / self.n.max(1)).clamp(8, 2_000)) as u32;
         #[cfg(not(target_arch = "wasm32"))]
-        let max_steps: u32 = 200_000;
+        let max_steps: u32 = ((200_000_000usize / self.n.max(1)).clamp(8, 20_000)) as u32;
         let chir = if chirality < 0 { -1 } else { 1 };
         let c0 = [x as f64, y as f64, z as f64];
         self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize).1
@@ -385,7 +385,7 @@ impl QuantumSpacetimeUniverse {
     /// el solapamiento baja de 0,98, que es lo que pasa junto a los cruces. Devuelve
     /// [k_z, ε, solapamiento] por punto aceptado. Cada punto cuesta una diagonalización de 2N × 2N.
     pub fn weyl_adiabatic_branch(&mut self, kz0: f32, kz1: f32, dk: f32, eps0: f32) -> Vec<f64> {
-        if !self.sw.weyl || self.dim != 2 || self.sw.variant == 1 {
+        if !self.sw.weyl || self.dim != 2 || self.sw.variant == 1 || self.ncol != 1 {
             return Vec::new();
         }
         if !(kz0.is_finite() && kz1.is_finite() && dk.is_finite() && eps0.is_finite()) {
@@ -470,21 +470,35 @@ impl QuantumSpacetimeUniverse {
             iters += 1;
             let step = h.min((k1 - kz).abs());
             let e = spectrum(self, kz + dir * step);
-            let mut best = (0usize, 0.0f64);
+            // Agrupar autovalores degenerados antes de elegir la rama de máximo solapamiento
+            let mut visited = vec![false; n2];
+            let mut best_rep = 0usize;
+            let mut best_v = prev.clone();
+            let mut best_ov = -1.0f64;
             for i in 0..n2 {
-                let ov: C = e.vectors[i].iter().zip(prev.iter()).map(|(a, b)| b.conj() * a).sum();
-                if ov.norm() > best.1 {
-                    best = (i, ov.norm());
+                if visited[i] {
+                    continue;
+                }
+                let li = e.values[i];
+                for (j, slot) in visited.iter_mut().enumerate().take(n2).skip(i) {
+                    if (e.values[j] - li).norm() <= 1e-6 {
+                        *slot = true;
+                    }
+                }
+                let (cand_v, cand_ov) = project(&e, i, &prev);
+                if cand_ov > best_ov {
+                    best_ov = cand_ov;
+                    best_rep = i;
+                    best_v = cand_v;
                 }
             }
-            let (v, ov) = project(&e, best.0, &prev);
-            if ov < 0.98 && h > dk / 32.0 {
+            if best_ov < 0.98 && h > dk / 32.0 {
                 h *= 0.5;
                 continue;
             }
             kz += dir * step;
-            out.extend([kz, -e.values[best.0].arg(), ov]);
-            prev = v;
+            out.extend([kz, -e.values[best_rep].arg(), best_ov]);
+            prev = best_v;
             h = (2.0 * h).min(dk);
         }
         self.sw.kz = saved;
@@ -496,7 +510,7 @@ impl QuantumSpacetimeUniverse {
     /// `every` pasos se guardan [k_z, ε, v_z], con ε = −arg⟨ψ|F(k_z)|ψ⟩ (la cuasi-energía
     /// instantánea) y v_z el flujo exacto del subpaso z (la velocidad media).
     pub fn weyl_pump_run(&mut self, kz0: f32, rate: f32, steps: u32, every: u32) -> Vec<f64> {
-        if !self.sw.weyl || self.dim != 2 || self.sw.variant == 1 {
+        if !self.sw.weyl || self.dim != 2 || self.sw.variant == 1 || self.ncol != 1 {
             return Vec::new();
         }
         if !(kz0.is_finite() && rate.is_finite()) {
@@ -545,13 +559,25 @@ impl QuantumSpacetimeUniverse {
         let mut out = Vec::new();
         let ev = every.max(1);
         for t in 0..=steps {
-            self.sw.kz = kz0 as f64 + rate as f64 * t as f64;
-            if t.is_multiple_of(ev) {
-                let eps = self.spinor_matter_energy();
-                out.extend([self.sw.kz, eps, self.sw.flux[2]]);
-            }
+            let kz = kz0 as f64 + rate as f64 * t as f64;
+            self.sw.kz = kz;
+            let sample_eps = if t.is_multiple_of(ev) {
+                Some(self.spinor_matter_energy())
+            } else {
+                None
+            };
             if t < steps {
                 self.step();
+            } else if sample_eps.is_some() {
+                // Medir el flujo z instantáneo en kz(steps) sin alterar el estado final ni self.t
+                let saved_psi = self.sw.psi.clone();
+                let saved_t = self.t;
+                self.step();
+                self.sw.psi = saved_psi;
+                self.t = saved_t;
+            }
+            if let Some(eps) = sample_eps {
+                out.extend([kz, eps, self.sw.flux[2]]);
             }
         }
         self.sw.kz = saved_kz;

@@ -6,7 +6,7 @@ import {
   S,
   setWasm,
   renderBootError,
-  showFatalBanner,
+  haltWithFatalError,
   unitsHint,
   resizeDiag,
 } from './state.js';
@@ -47,7 +47,7 @@ async function boot() {
     }
   } catch (err) {
     console.error('Boot initialization failed:', err);
-    showFatalBanner(err);
+    haltWithFatalError(err);
   }
 }
 

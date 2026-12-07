@@ -214,7 +214,8 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
         2 => nq.clamp(2, 2048),
         _ => nq.clamp(2, 128),
     };
-    let half = nq.div_ceil(2);
+    // Incluir el modo de Nyquist j = nq/2 (q = π) cuando nq es par y offset == 0
+    let half = if offset == 0.0 { nq / 2 + 1 } else { nq.div_ceil(2) };
     let qv = |j: usize| 2.0 * PI * (j as f64 + offset) / nq as f64;
     let mut best = (0.0f64, [0.0f64; 3]);
     let mut eval = |q: [f64; 3]| {
@@ -1391,25 +1392,30 @@ impl QuantumSpacetimeUniverse {
         let sig_a = gaussian_two_mode_final(0.0, la, ga, nt, 0.0, tm, steps);
         let inv_a = gaussian_invariants(&sig_a);
         let target_pur = inv_a.0;
+        if !target_pur.is_finite() {
+            return vec![f64::NAN; 9];
+        }
         // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
         // Expande dinámicamente la cota superior para evitar saturación en γ_diff = 50 con baños fuertes
         let mut lo = 0.0f64;
         let mut hi = 50.0f64;
-        if target_pur.is_finite() {
-            while hi < 1e9 {
-                let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
-                let pur = gaussian_invariants(&s).0;
-                if !pur.is_finite() || pur <= target_pur {
-                    break;
-                }
-                lo = hi;
-                hi *= 2.0;
+        while hi < 1e9 {
+            let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
+            let pur = gaussian_invariants(&s).0;
+            if !pur.is_finite() || pur <= target_pur {
+                break;
             }
+            lo = hi;
+            hi *= 2.0;
         }
         for _ in 0..80 {
             let mid = 0.5 * (lo + hi);
             let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, mid, tm, steps);
             let pur = gaussian_invariants(&s).0;
+            if !pur.is_finite() {
+                hi = mid;
+                continue;
+            }
             if pur > target_pur {
                 lo = mid;
             } else {
@@ -1479,22 +1485,28 @@ fn symp4_min_eigval(s: [f64; 16]) -> (f64, [f64; 4]) {
         return (f64::NAN, ev);
     }
     let lam = [raw_ev[0].max(0.0), raw_ev[1].max(0.0), raw_ev[2].max(0.0), raw_ev[3].max(0.0)];
-    let p_prod = (lam[0] * lam[1]).sqrt() * (lam[2] * lam[3]).sqrt();
-    // Δ = ν_+² + ν_-² = Σ_{i<j} λ_i λ_j (Qᵀ Ω Q)_{ij}², con Ω_{01}=1, Ω_{10}=-1, Ω_{23}=1, Ω_{32}=-1
-    let mut delta = 0.0f64;
+    let scale = ev[3].max(0.0);
+    if scale <= 1e-300 || !scale.is_finite() {
+        return (0.0, ev);
+    }
+    // Escalar autovalores por ev[3] antes de multiplicar pares para evitar desbordamiento f64::MAX
+    let ls = [lam[0] / scale, lam[1] / scale, lam[2] / scale, lam[3] / scale];
+    let p_prod_s = (ls[0] * ls[1]).sqrt() * (ls[2] * ls[3]).sqrt();
+    // Δ / scale² = Σ_{i<j} (λ_i/scale)(λ_j/scale) (Qᵀ Ω Q)_{ij}²
+    let mut delta_s = 0.0f64;
     for i in 0..4 {
         for j in (i + 1)..4 {
             let qoq = (q[i] * q[4 + j] - q[4 + i] * q[j]) + (q[8 + i] * q[12 + j] - q[12 + i] * q[8 + j]);
-            delta += lam[i] * lam[j] * qoq * qoq;
+            delta_s += ls[i] * ls[j] * qoq * qoq;
         }
     }
-    if !(delta.is_finite() && p_prod.is_finite()) {
+    if !(delta_s.is_finite() && p_prod_s.is_finite()) {
         return (f64::NAN, ev);
     }
-    let s_plus = (delta + 2.0 * p_prod).max(0.0).sqrt();
-    let s_minus = (delta - 2.0 * p_prod).max(0.0).sqrt();
-    let nu_plus = 0.5 * (s_plus + s_minus);
-    let nu_minus = if nu_plus > 1e-300 { p_prod / nu_plus } else { 0.0 };
+    let s_plus = (delta_s + 2.0 * p_prod_s).max(0.0).sqrt();
+    let s_minus = (delta_s - 2.0 * p_prod_s).max(0.0).sqrt();
+    let nu_plus_s = 0.5 * (s_plus + s_minus);
+    let nu_minus = if nu_plus_s > 1e-300 { scale * (p_prod_s / nu_plus_s) } else { 0.0 };
     (nu_minus, ev)
 }
 
@@ -1508,11 +1520,14 @@ fn gaussian_invariants(sig: &[f64; 16]) -> (f64, f64, f64, f64, f64) {
     if !nu_minus.is_finite() {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
-    let i4_sqrt = (ev[0].max(0.0) * ev[1].max(0.0)).sqrt() * (ev[2].max(0.0) * ev[3].max(0.0)).sqrt();
-    if !i4_sqrt.is_finite() || i4_sqrt <= 0.0 {
+    if ev.iter().any(|&v| !v.is_finite() || v <= 0.0) {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
-    let purity = (1.0 / (4.0 * i4_sqrt)).min(1.0);
+    let log_i4_sqrt = 0.5 * (ev[0].ln() + ev[1].ln() + ev[2].ln() + ev[3].ln());
+    if !log_i4_sqrt.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let purity = (-(log_i4_sqrt + 4.0_f64.ln())).exp().min(1.0);
     // Transpuesta parcial Λ Σ Λ con Λ = diag(1, 1, 1, −1)
     let mut st = *sig;
     for k in 0..3 {

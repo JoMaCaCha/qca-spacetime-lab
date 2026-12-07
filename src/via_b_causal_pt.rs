@@ -39,75 +39,188 @@ pub(crate) struct Causal2OrderMetrics {
     pub n_rel: usize,
 }
 
+/// Máscara de bits para relaciones causales en 2-órdenes (monomorfizada a `u64` para N ≤ 64 y `u128` hasta N ≤ 128).
+trait CausalBitMask: Copy + Eq + std::ops::BitAnd<Output = Self> + std::ops::BitOrAssign {
+    const ZERO: Self;
+    fn bit(idx: usize) -> Self;
+    fn is_zero(self) -> bool;
+    fn has_bit(self, idx: usize) -> bool;
+    fn pop_lsb(&mut self) -> usize;
+    fn ones(self) -> u32;
+}
+
+impl CausalBitMask for u64 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn bit(idx: usize) -> Self {
+        1u64 << idx
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+    #[inline(always)]
+    fn has_bit(self, idx: usize) -> bool {
+        ((self >> idx) & 1) != 0
+    }
+    #[inline(always)]
+    fn pop_lsb(&mut self) -> usize {
+        let j = self.trailing_zeros() as usize;
+        *self &= *self - 1;
+        j
+    }
+    #[inline(always)]
+    fn ones(self) -> u32 {
+        self.count_ones()
+    }
+}
+
+impl CausalBitMask for u128 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn bit(idx: usize) -> Self {
+        1u128 << idx
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+    #[inline(always)]
+    fn has_bit(self, idx: usize) -> bool {
+        ((self >> idx) & 1) != 0
+    }
+    #[inline(always)]
+    fn pop_lsb(&mut self) -> usize {
+        let j = self.trailing_zeros() as usize;
+        *self &= *self - 1;
+        j
+    }
+    #[inline(always)]
+    fn ones(self) -> u32 {
+        self.count_ones()
+    }
+}
+
+#[inline]
+fn build_fut_past<M: CausalBitMask, const CAP: usize>(perm: &[usize]) -> ([M; CAP], [M; CAP], usize) {
+    let n = perm.len();
+    let mut fut = [M::ZERO; CAP];
+    let mut past = [M::ZERO; CAP];
+    let mut n_rel = 0usize;
+    for i in 0..n {
+        let pi = perm[i];
+        let mut fi = M::ZERO;
+        for (j, &pj) in perm.iter().enumerate().skip(i + 1) {
+            if pi < pj {
+                fi |= M::bit(j);
+                past[j] |= M::bit(i);
+                n_rel += 1;
+            }
+        }
+        fut[i] = fi;
+    }
+    (fut, past, n_rel)
+}
+
+#[inline]
+fn count_bd_intervals<M: CausalBitMask>(n: usize, fut: &[M], past: &[M]) -> (i64, i64, i64) {
+    let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+    for &fi in fut.iter().take(n) {
+        let mut mask = fi;
+        while !mask.is_zero() {
+            let j = mask.pop_lsb();
+            match (fi & past[j]).ones() {
+                0 => n1 += 1,
+                1 => n2 += 1,
+                2 => n3 += 1,
+                _ => {}
+            }
+        }
+    }
+    (n1, n2, n3)
+}
+
+#[inline]
+fn eval_2order_bd_only_typed<M: CausalBitMask, const CAP: usize>(perm: &[usize]) -> (f64, usize, usize) {
+    let (fut, past, n_rel) = build_fut_past::<M, CAP>(perm);
+    let (n1, n2, n3) = count_bd_intervals(perm.len(), &fut, &past);
+    let s_bd = (perm.len() as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
+    (s_bd, n_rel, n1 as usize)
+}
+
+#[inline]
+fn eval_2order_bd_and_sj_typed<M: CausalBitMask, const CAP: usize>(
+    perm: &[usize],
+    c_mass: f64,
+    gr: &mut [f64],
+    d_col: &mut [f64],
+) -> (f64, usize) {
+    let n = perm.len();
+    let (fut, past, n_rel) = build_fut_past::<M, CAP>(perm);
+    let (n1, n2, n3) = count_bd_intervals(n, &fut, &past);
+    for j in 1..n {
+        let pj = past[j];
+        let gr_col = &mut gr[(j * n)..((j + 1) * n)];
+        for i in (0..j).rev() {
+            if !pj.has_bit(i) {
+                continue;
+            }
+            let mut val = 0.5;
+            let mut mid = fut[i] & pj;
+            while !mid.is_zero() {
+                let k = mid.pop_lsb();
+                val -= c_mass * gr_col[k];
+            }
+            gr_col[i] = val;
+        }
+    }
+    for (i, &fi) in fut.iter().enumerate().take(n) {
+        let mut mask = fi;
+        while !mask.is_zero() {
+            let j = mask.pop_lsb();
+            let g = gr[j * n + i];
+            d_col[j * n + i] = g;
+            d_col[i * n + j] = -g;
+        }
+    }
+    ((n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64, n_rel)
+}
+
+#[inline]
+fn eval_2order_ising_typed<M: CausalBitMask, const CAP: usize>(perm: &[usize], spins: &[i8]) -> (f64, f64, usize) {
+    let n = perm.len();
+    let (fut, past, n_rel) = build_fut_past::<M, CAP>(perm);
+    let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
+    let mut e_ising = 0i64;
+    for i in 0..n {
+        let si = spins[i] as i64;
+        let mut mask = fut[i];
+        while !mask.is_zero() {
+            let j = mask.pop_lsb();
+            match (fut[i] & past[j]).ones() {
+                0 => {
+                    n1 += 1;
+                    e_ising -= si * spins[j] as i64;
+                }
+                1 => n2 += 1,
+                2 => n3 += 1,
+                _ => {}
+            }
+        }
+    }
+    let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
+    (s_bd, e_ising as f64, n_rel)
+}
+
 /// Evalúa solo `(S_BD, n_rel, n1)` en un 2-orden `perm` (ruta rápida `u64` para N ≤ 64, `u128` hasta 128).
 #[inline]
 pub(crate) fn eval_2order_bd_only(perm: &[usize]) -> (f64, usize, usize) {
     let n = perm.len();
     assert!(n <= 128, "eval_2order_bd_only requiere N <= 128 (recibido {n})");
     if n <= 64 {
-        let mut fut = [0u64; 64];
-        let mut past = [0u64; 64];
-        let mut n_rel = 0usize;
-        for i in 0..n {
-            let pi = perm[i];
-            let mut fi = 0u64;
-            for j in (i + 1)..n {
-                if pi < perm[j] {
-                    fi |= 1u64 << j;
-                    past[j] |= 1u64 << i;
-                    n_rel += 1;
-                }
-            }
-            fut[i] = fi;
-        }
-        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-        for &fi in fut.iter().take(n) {
-            let mut mask = fi;
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                match (fi & past[j]).count_ones() {
-                    0 => n1 += 1,
-                    1 => n2 += 1,
-                    2 => n3 += 1,
-                    _ => {}
-                }
-            }
-        }
-        let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
-        (s_bd, n_rel, n1 as usize)
+        eval_2order_bd_only_typed::<u64, 64>(perm)
     } else {
-        let mut fut = [0u128; 128];
-        let mut past = [0u128; 128];
-        let mut n_rel = 0usize;
-        for i in 0..n {
-            let pi = perm[i];
-            let mut fi = 0u128;
-            for j in (i + 1)..n {
-                if pi < perm[j] {
-                    fi |= 1u128 << j;
-                    past[j] |= 1u128 << i;
-                    n_rel += 1;
-                }
-            }
-            fut[i] = fi;
-        }
-        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-        for &fi in fut.iter().take(n) {
-            let mut mask = fi;
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                match (fi & past[j]).count_ones() {
-                    0 => n1 += 1,
-                    1 => n2 += 1,
-                    2 => n3 += 1,
-                    _ => {}
-                }
-            }
-        }
-        let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
-        (s_bd, n_rel, n1 as usize)
+        eval_2order_bd_only_typed::<u128, 128>(perm)
     }
 }
 
@@ -123,7 +236,11 @@ pub(crate) fn eval_2order_bd_and_sj(
 ) -> Causal2OrderMetrics {
     let n = perm.len();
     if n == 0 || n > 128 || !m_scalar.is_finite() {
-        return Causal2OrderMetrics { s_bd: 0.0, s_mat: 0.0, n_rel: 0 };
+        return Causal2OrderMetrics {
+            s_bd: if !m_scalar.is_finite() { f64::NAN } else { 0.0 },
+            s_mat: if !m_scalar.is_finite() { f64::NAN } else { 0.0 },
+            n_rel: 0,
+        };
     }
     if !need_matter {
         let (s_bd, n_rel, _) = eval_2order_bd_only(perm);
@@ -144,119 +261,9 @@ pub(crate) fn eval_2order_bd_and_sj(
     let c_mass = 0.5 * m_scalar * m_scalar;
 
     let (s_bd, n_rel) = if n <= 64 {
-        let mut fut = [0u64; 64];
-        let mut past = [0u64; 64];
-        let mut n_rel = 0usize;
-        for i in 0..n {
-            let pi = perm[i];
-            let mut fi = 0u64;
-            for j in (i + 1)..n {
-                if pi < perm[j] {
-                    fi |= 1u64 << j;
-                    past[j] |= 1u64 << i;
-                    n_rel += 1;
-                }
-            }
-            fut[i] = fi;
-        }
-        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-        for &fi in fut.iter().take(n) {
-            let mut mask = fi;
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                match (fi & past[j]).count_ones() {
-                    0 => n1 += 1,
-                    1 => n2 += 1,
-                    2 => n3 += 1,
-                    _ => {}
-                }
-            }
-        }
-        for j in 1..n {
-            let pj = past[j];
-            for i in (0..j).rev() {
-                if ((pj >> i) & 1) == 0 {
-                    continue;
-                }
-                let mut val = 0.5;
-                let mut mid = fut[i] & pj;
-                while mid != 0 {
-                    let k = mid.trailing_zeros() as usize;
-                    mid &= mid - 1;
-                    val -= c_mass * gr[k * n + j];
-                }
-                gr[i * n + j] = val;
-            }
-        }
-        for i in 0..n {
-            let mut mask = fut[i];
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let g = gr[i * n + j];
-                d_col[j * n + i] = g;
-                d_col[i * n + j] = -g;
-            }
-        }
-        ((n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64, n_rel)
+        eval_2order_bd_and_sj_typed::<u64, 64>(perm, c_mass, gr, d_col)
     } else {
-        let mut fut = [0u128; 128];
-        let mut past = [0u128; 128];
-        let mut n_rel = 0usize;
-        for i in 0..n {
-            let pi = perm[i];
-            let mut fi = 0u128;
-            for j in (i + 1)..n {
-                if pi < perm[j] {
-                    fi |= 1u128 << j;
-                    past[j] |= 1u128 << i;
-                    n_rel += 1;
-                }
-            }
-            fut[i] = fi;
-        }
-        let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-        for &fi in fut.iter().take(n) {
-            let mut mask = fi;
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                match (fi & past[j]).count_ones() {
-                    0 => n1 += 1,
-                    1 => n2 += 1,
-                    2 => n3 += 1,
-                    _ => {}
-                }
-            }
-        }
-        for j in 1..n {
-            let pj = past[j];
-            for i in (0..j).rev() {
-                if ((pj >> i) & 1) == 0 {
-                    continue;
-                }
-                let mut val = 0.5;
-                let mut mid = fut[i] & pj;
-                while mid != 0 {
-                    let k = mid.trailing_zeros() as usize;
-                    mid &= mid - 1;
-                    val -= c_mass * gr[k * n + j];
-                }
-                gr[i * n + j] = val;
-            }
-        }
-        for i in 0..n {
-            let mut mask = fut[i];
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let g = gr[i * n + j];
-                d_col[j * n + i] = g;
-                d_col[i * n + j] = -g;
-            }
-        }
-        ((n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64, n_rel)
+        eval_2order_bd_and_sj_typed::<u128, 128>(perm, c_mass, gr, d_col)
     };
 
     // M = I + Δ^T Δ (triángulo inferior) y factorización de Cholesky compartida
@@ -289,6 +296,9 @@ fn eval_2order_fast_scratch(
 /// permitiendo giros locales de espines de Ising en O(deg) con `ΔE = 2 · s_i · Σ_{j ~ i} s_j`.
 fn build_link_adj(perm: &[usize]) -> [u128; 128] {
     let n = perm.len();
+    if n == 0 || n > 128 {
+        return [0u128; 128];
+    }
     let mut fut = [0u128; 128];
     let mut past = [0u128; 128];
     for i in 0..n {
@@ -333,7 +343,7 @@ fn ising_spin_sweep_fixed_order(
     }
     let adj = adj_slot.get_or_insert_with(|| build_link_adj(perm));
     for _ in 0..(n / 2) {
-        let idx = (rng.next_u64() as usize) % n;
+        let idx = rng.next_usize_bounded(n);
         let si = spins[idx] as i64;
         let mut nb_sum = 0i64;
         let mut mask = adj[idx];
@@ -356,43 +366,14 @@ fn ising_spin_sweep_fixed_order(
 /// de materia clásica de Ising (benchmark estilo Glaser–Surya).
 fn eval_2order_with_ising(perm: &[usize], spins: &[i8]) -> (f64, f64, usize) {
     let n = perm.len();
-    assert!(n <= 128 && spins.len() >= n, "eval_2order_with_ising requiere N <= 128 y spins.len() >= N");
-    let mut fut = [0u128; 128];
-    let mut past = [0u128; 128];
-    let mut n_rel = 0usize;
-    for i in 0..n {
-        let pi = perm[i];
-        let mut fi = 0u128;
-        for j in (i + 1)..n {
-            if pi < perm[j] {
-                fi |= 1u128 << j;
-                past[j] |= 1u128 << i;
-                n_rel += 1;
-            }
-        }
-        fut[i] = fi;
+    if n == 0 || n > 128 || spins.len() < n {
+        return (f64::NAN, f64::NAN, 0);
     }
-    let (mut n1, mut n2, mut n3) = (0i64, 0i64, 0i64);
-    let mut e_ising = 0i64;
-    for i in 0..n {
-        let si = spins[i] as i64;
-        let mut mask = fut[i];
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            match (fut[i] & past[j]).count_ones() {
-                0 => {
-                    n1 += 1;
-                    e_ising -= si * spins[j] as i64;
-                }
-                1 => n2 += 1,
-                2 => n3 += 1,
-                _ => {}
-            }
-        }
+    if n <= 64 {
+        eval_2order_ising_typed::<u64, 64>(perm, spins)
+    } else {
+        eval_2order_ising_typed::<u128, 128>(perm, spins)
     }
-    let s_bd = (n as i64 - 2 * n1 + 4 * n2 - 2 * n3) as f64;
-    (s_bd, e_ising as f64, n_rel)
 }
 
 /// Resultado de un punto de la escalera de *Parallel Tempering* (1 réplica β_m).
@@ -473,7 +454,7 @@ pub fn run_parallel_tempering_2d(
     for r in 0..m_rep {
         let mut p: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
+            let j = rng.next_usize_bounded(i + 1);
             p.swap(i, j);
         }
         let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
@@ -506,8 +487,8 @@ pub fn run_parallel_tempering_2d(
         for r in 0..m_rep {
             let beta = betas[r];
             for _ in 0..moves_per_sweep {
-                let a = (rng.next_u64() as usize) % n;
-                let mut b = (rng.next_u64() as usize) % (n - 1);
+                let a = rng.next_usize_bounded(n);
+                let mut b = rng.next_usize_bounded(n - 1);
                 if b >= a {
                     b += 1;
                 }
@@ -811,6 +792,70 @@ pub(crate) fn parse_pt_checkpoint_json(
         return None;
     }
 
+    // Validación estructural del objeto raíz: rechaza objetos concatenados (`{...}{...}`),
+    // escapes inválidos, llaves desbalanceadas y claves duplicadas en el nivel raíz.
+    {
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        let mut depth = 0i32;
+        let mut root_keys: Vec<&[u8]> = Vec::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                    // Si el objeto raíz se cierra antes del último byte, hay tokens concatenados o basura.
+                    if depth == 0 && i + 1 != bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i;
+                    i += 1;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            let &esc = bytes.get(i + 1)?;
+                            if !esc.is_ascii() {
+                                return None;
+                            }
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    if depth == 1 && trimmed[i..].trim_start().starts_with(':') {
+                        let key_slice = &bytes[start..i];
+                        if root_keys.contains(&key_slice) {
+                            return None;
+                        }
+                        root_keys.push(key_slice);
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+
     // Busca `"clave"` únicamente en posición de clave de objeto JSON (tras `{` o `,` fuera de strings).
     let after_key_colon = |key: &str| -> Option<&str> {
         let bytes = trimmed.as_bytes();
@@ -926,8 +971,8 @@ pub(crate) fn parse_pt_checkpoint_json(
         let mut tok = String::new();
         let mut saw_ws_after_tok = false;
         let mut expect_val = false;
-        let mut closed = false;
-        for ch in rest.chars() {
+        let mut closed_at = None;
+        for (pos, ch) in rest.char_indices() {
             match ch {
                 ']' => {
                     if !tok.is_empty() {
@@ -939,7 +984,7 @@ pub(crate) fn parse_pt_checkpoint_json(
                     } else if expect_val {
                         return None;
                     }
-                    closed = true;
+                    closed_at = Some(pos + 1);
                     break;
                 }
                 ',' => {
@@ -975,7 +1020,9 @@ pub(crate) fn parse_pt_checkpoint_json(
                 _ => return None,
             }
         }
-        if !closed {
+        let end_idx = closed_at?;
+        let trailing = rest[end_idx..].trim_start();
+        if !matches!(trailing.as_bytes().first(), Some(b',' | b'}')) {
             return None;
         }
         Some(vals)
@@ -994,8 +1041,8 @@ pub(crate) fn parse_pt_checkpoint_json(
         let mut saw_ws_after_num = false;
         let mut expect_elem = false;
         let mut need_row_sep = false;
-        let mut closed = false;
-        for ch in rest.chars() {
+        let mut closed_at = None;
+        for (pos, ch) in rest.char_indices() {
             match ch {
                 '[' => {
                     if depth == 0 {
@@ -1025,7 +1072,7 @@ pub(crate) fn parse_pt_checkpoint_json(
                             return None;
                         }
                         depth = 0;
-                        closed = true;
+                        closed_at = Some(pos + 1);
                         break;
                     } else {
                         return None;
@@ -1064,14 +1111,22 @@ pub(crate) fn parse_pt_checkpoint_json(
                 _ => return None,
             }
         }
-        if !closed || depth != 0 {
+        let end_idx = closed_at?;
+        if depth != 0 {
+            return None;
+        }
+        let trailing = rest[end_idx..].trim_start();
+        if !matches!(trailing.as_bytes().first(), Some(b',' | b'}')) {
             return None;
         }
         Some(rows)
     };
 
     let betas = parse_f64_array("\"betas\"")?;
-    if betas.len() != m_rep || !betas.windows(2).all(|w| w[0] <= w[1]) {
+    if betas.len() != m_rep
+        || !betas.iter().all(|b| b.is_finite() && (-10.0..=10.0).contains(b))
+        || !betas.windows(2).all(|w| w[0] <= w[1])
+    {
         return None;
     }
     let p_rows = parse_matrix("\"perms\"")?;
@@ -1188,16 +1243,34 @@ struct PtEnsemble {
     r_cur: Vec<usize>,
 }
 
+/// Inicializa `m_rep` permutaciones aleatorias (Fisher-Yates sin sesgo) y configuraciones de espín ±1.
+fn init_random_replicas(m_rep: usize, n: usize, rng: &mut SplitMix64) -> (Vec<Vec<usize>>, Vec<Vec<i8>>) {
+    let mut ps = Vec::with_capacity(m_rep);
+    let mut ss = Vec::with_capacity(m_rep);
+    for _ in 0..m_rep {
+        let mut p: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = rng.next_usize_bounded(i + 1);
+            p.swap(i, j);
+        }
+        let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+        ps.push(p);
+        ss.push(sp);
+    }
+    (ps, ss)
+}
+
 /// Versión extendida de `run_parallel_tempering_adaptive` con reanudación explícita (`resume: bool`)
 /// desde `datos_investigacion/checkpoints/<tag>.json`.
 pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunResult {
     let PtAdaptiveConfig { n_elem, base_betas, zero_idx, sweeps, matter_mode, seed, ckpt_tag, resume } = cfg;
     let n = n_elem.clamp(12, 96);
-    let sanitized_base: Vec<f64> = if base_betas.len() >= 2 {
+    let mut sanitized_base: Vec<f64> = if base_betas.len() >= 2 {
         base_betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect()
     } else {
         VIA_B_BETAS_20.to_vec()
     };
+    sanitized_base.sort_by(f64::total_cmp);
     let m_rep = sanitized_base.len();
     let zero_idx = zero_idx.min(m_rep - 1);
     let mut betas = sanitized_base;
@@ -1244,53 +1317,15 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                     );
                     PT_CHECKPOINT_IO_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     preserve_corrupt_ckpt = true;
-                    let mut ps = Vec::with_capacity(m_rep);
-                    let mut ss = Vec::with_capacity(m_rep);
-                    for _ in 0..m_rep {
-                        let mut p: Vec<usize> = (0..n).collect();
-                        for i in (1..n).rev() {
-                            let j = (rng.next_u64() as usize) % (i + 1);
-                            p.swap(i, j);
-                        }
-                        let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-                        ps.push(p);
-                        ss.push(sp);
-                    }
-                    (ps, ss)
+                    init_random_replicas(m_rep, n, &mut rng)
                 }
-                CkptLoadOutcome::NotFound => {
-                    let mut ps = Vec::with_capacity(m_rep);
-                    let mut ss = Vec::with_capacity(m_rep);
-                    for _ in 0..m_rep {
-                        let mut p: Vec<usize> = (0..n).collect();
-                        for i in (1..n).rev() {
-                            let j = (rng.next_u64() as usize) % (i + 1);
-                            p.swap(i, j);
-                        }
-                        let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-                        ps.push(p);
-                        ss.push(sp);
-                    }
-                    (ps, ss)
-                }
+                CkptLoadOutcome::NotFound => init_random_replicas(m_rep, n, &mut rng),
             }
         };
         #[cfg(target_arch = "wasm32")]
         let state_pair = {
             let _ = resume;
-            let mut ps = Vec::with_capacity(m_rep);
-            let mut ss = Vec::with_capacity(m_rep);
-            for _ in 0..m_rep {
-                let mut p: Vec<usize> = (0..n).collect();
-                for i in (1..n).rev() {
-                    let j = (rng.next_u64() as usize) % (i + 1);
-                    p.swap(i, j);
-                }
-                let sp: Vec<i8> = (0..n).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-                ps.push(p);
-                ss.push(sp);
-            }
-            (ps, ss)
+            init_random_replicas(m_rep, n, &mut rng)
         };
         state_pair
     };
@@ -1327,8 +1362,8 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                     rng: &mut SplitMix64| {
         for (r, &beta) in betas_ref.iter().enumerate().take(m_rep) {
             for _ in 0..moves_per_sweep {
-                let a = (rng.next_u64() as usize) % n;
-                let mut b = (rng.next_u64() as usize) % (n - 1);
+                let a = rng.next_usize_bounded(n);
+                let mut b = rng.next_usize_bounded(n - 1);
                 if b >= a {
                     b += 1;
                 }
@@ -1537,7 +1572,8 @@ pub fn run_via_b_fss_suite_ex(
     let runs: Vec<PtRunResult> = par_map(&tasks, |&(idx, n, m, sw)| {
         #[cfg(not(target_arch = "wasm32"))]
         let tag = if save_ckpt {
-            Some(format!("via_b_N{}_m{}", n, if m < 0 { "ising".to_string() } else { m.to_string() }))
+            let n_clamped = n.clamp(12, 96);
+            Some(format!("via_b_N{}_m{}", n_clamped, if m < 0 { "ising".to_string() } else { m.to_string() }))
         } else {
             None
         };
@@ -1706,9 +1742,15 @@ pub fn run_via_b_wang_landau_2d(
     // el valle de coexistencia y el pico cristalino de Surya en β_c sin bines inalcanzables!
     let s_top_mult: i64 = if n <= 24 { 12 } else if n <= 32 { 14 } else if n <= 40 { 15 } else { 17 };
     let s_lo: i64 = -(n as i64);
-    let s_hi: i64 = (n as i64) * s_top_mult;
+    let s_hi_raw: i64 = (n as i64) * s_top_mult;
     let n_bins: usize = 28;
-    let bin_w_f = (s_hi - s_lo) as f64 / n_bins as f64;
+    // S_BD comparte siempre la paridad de N (salta en pasos de 2): fijar el ancho de bin a un entero
+    // par 2k garantiza exactamente k enteros permitidos por bin sin sesgo diente de sierra.
+    let span_raw = (s_hi_raw - s_lo).max(2 * n_bins as i64);
+    let k_per_bin = (span_raw + 2 * n_bins as i64 - 1) / (2 * n_bins as i64);
+    let bin_w_int: i64 = 2 * k_per_bin;
+    let s_hi: i64 = s_lo + bin_w_int * n_bins as i64;
+    let bin_w_f = bin_w_int as f64;
     let to_bin = |s: f64| -> Option<usize> {
         if s < s_lo as f64 || s >= s_hi as f64 {
             None
@@ -1721,7 +1763,7 @@ pub fn run_via_b_wang_landau_2d(
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 20) ^ ((nf as u64) * 0x9E37_79B9));
     let mut perm: Vec<usize> = (0..n).collect();
     for i in (1..n).rev() {
-        let j = (rng.next_u64() % (i + 1) as u64) as usize;
+        let j = rng.next_usize_bounded(i + 1);
         perm.swap(i, j);
     }
     let need_mat = nf > 0;
@@ -1734,7 +1776,7 @@ pub fn run_via_b_wang_landau_2d(
             break;
         }
         for i in (1..n).rev() {
-            let j = (rng.next_u64() % (i + 1) as u64) as usize;
+            let j = rng.next_usize_bounded(i + 1);
             perm.swap(i, j);
         }
         let e = eval_2order_fast_scratch(&perm, m_scalar, need_mat, &mut sc);
@@ -1759,8 +1801,8 @@ pub fn run_via_b_wang_landau_2d(
         total_st += 1;
         h_st.fill(0);
         for step in 1..=stage_budget {
-            let a = (rng.next_u64() % n as u64) as usize;
-            let mut b = (rng.next_u64() % (n - 1) as u64) as usize;
+            let a = rng.next_usize_bounded(n);
+            let mut b = rng.next_usize_bounded(n - 1);
             if b >= a {
                 b += 1;
             }
@@ -1828,8 +1870,8 @@ pub fn run_via_b_wang_landau_2d(
     let mut bin_hist = vec![0u64; n_bins];
     let prod_steps = (steps_per_stage * 14).max(20000);
     for _ in 0..prod_steps {
-        let a = (rng.next_u64() % n as u64) as usize;
-        let mut b = (rng.next_u64() % (n - 1) as u64) as usize;
+        let a = rng.next_usize_bounded(n);
+        let mut b = rng.next_usize_bounded(n - 1);
         if b >= a {
             b += 1;
         }
@@ -1917,12 +1959,14 @@ pub fn run_via_b_wang_landau_2d(
     let mut binder_min = f64::INFINITY;
     for step in 0..=175 {
         let beta = step as f64 * 0.002;
-        let (_, chi, b4, _, _, _, _) = eval_beta(beta);
+        let (mean_s_per_n, chi, b4, _, _, _, _) = eval_beta(beta);
         if chi > best_chi {
             best_chi = chi;
             beta_c = beta;
         }
-        if b4 < binder_min {
+        // Evitar la explosión artificial de curtosis cuando la cola cristalina se aplasta contra s_hi
+        let mean_s = mean_s_per_n * n as f64;
+        if mean_s >= s_lo as f64 + bin_w_f && mean_s <= s_hi as f64 - bin_w_f && b4 < binder_min {
             binder_min = b4;
         }
     }
@@ -2006,7 +2050,7 @@ pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -
         let mut rng = SplitMix64::new(seed ^ ((idx as u64 + 1) * 0x9E37_79B9));
         let mut perm: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
-            let j = (rng.next_u64() % (i + 1) as u64) as usize;
+            let j = rng.next_usize_bounded(i + 1);
             perm.swap(i, j);
         }
         let pairs_tot = (n * (n - 1)) as f64;
@@ -2017,8 +2061,8 @@ pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -
         let mut d_hist = Vec::with_capacity(sweeps - therm);
         for sw in 0..sweeps {
             for _ in 0..moves {
-                let a = (rng.next_u64() % n as u64) as usize;
-                let mut b = (rng.next_u64() % (n - 1) as u64) as usize;
+                let a = rng.next_usize_bounded(n);
+                let mut b = rng.next_usize_bounded(n - 1);
                 if b >= a {
                     b += 1;
                 }
@@ -2060,7 +2104,7 @@ pub fn run_via_b_large_nf_point(
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 18) ^ ((nf as u64) * 0x9E37_79B9));
     let mut perm: Vec<usize> = (0..n).collect();
     for i in (1..n).rev() {
-        let j = (rng.next_u64() % (i + 1) as u64) as usize;
+        let j = rng.next_usize_bounded(i + 1);
         perm.swap(i, j);
     }
     let pairs_tot = (n * (n - 1)) as f64;
@@ -2071,8 +2115,8 @@ pub fn run_via_b_large_nf_point(
     let mut d_hist = Vec::with_capacity(sweeps - therm);
     for sw in 0..sweeps {
         for _ in 0..moves {
-            let a = (rng.next_u64() % n as u64) as usize;
-            let mut b = (rng.next_u64() % (n - 1) as u64) as usize;
+            let a = rng.next_usize_bounded(n);
+            let mut b = rng.next_usize_bounded(n - 1);
             if b >= a {
                 b += 1;
             }

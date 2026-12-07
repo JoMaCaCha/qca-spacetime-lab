@@ -20,7 +20,7 @@ use crate::linalg::{
 };
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, pauli_eigenbasis};
-use crate::sun::{quat_load, quat_reunitarize, quat_store, Mat, C};
+use crate::sun::{Mat, C};
 use crate::util::min_image;
 use crate::yangmills::YmField;
 use crate::QuantumSpacetimeUniverse;
@@ -85,10 +85,22 @@ pub struct Sm {
 }
 
 /// Enlace de un salto: U₂, U₃ (con color dinámico) y las fases de U(1)_Y de los cinco campos.
+#[derive(Clone, Copy)]
 struct HopLink {
     u2: Mat,
     u3: Option<Mat>,
     ph: [C; 5],
+}
+
+impl HopLink {
+    #[inline(always)]
+    fn with_conj_ph(self) -> Self {
+        HopLink {
+            u2: self.u2,
+            u3: self.u3,
+            ph: self.ph.map(|z| z.conj()),
+        }
+    }
 }
 
 /// Campos eléctricos mutables sobre los que se restan directamente las corrientes de cada salto
@@ -291,9 +303,10 @@ impl QuantumSpacetimeUniverse {
 
     fn sm_apply_spin(&self, psi: &mut [f64], m: &M2) {
         let nt = self.sm_nt();
+        let nfields = if self.sm.quarks { 5 } else { 2 };
         for cell in 0..self.n {
             for g in 0..self.sm.ng {
-                for f in FIELDS.iter() {
+                for f in FIELDS.iter().take(nfields) {
                     let blk = f.ni * f.nc;
                     let base = cell * nt + g * NGF + f.off;
                     for j in 0..blk {
@@ -362,83 +375,117 @@ impl QuantumSpacetimeUniverse {
             }
             v
         };
-        for i in 0..n {
-            let im = self.nb(i, a, -1);
-            let ip = self.nb(i, a, 1);
-            let (lm, l) = (a * n + im, a * n + i);
-            let fwd = self.sm_hop_link(lm, gp * self.em.a[lm], 1.0, colour);
-            let bwd = self.sm_hop_link(l, gp * self.em.a[l], -1.0, colour);
-            let mut jy_l = 0.0f64;
-            let mut j2_l = [0.0f64; 3];
-            if cur3 {
-                rho3.a = [cx(0.0, 0.0); 9];
+        let (w, h, d) = (self.w, self.h, self.d);
+        let (outer_a, outer_b, axis_len) = match a {
+            0 => (d, h, w),
+            1 => (d, w, h),
+            _ => (h, w, d),
+        };
+        if axis_len == 0 {
+            return;
+        }
+        let cell_of = |oa: usize, ob: usize, step: usize| -> usize {
+            match a {
+                0 => (oa * h + ob) * w + step,
+                1 => (oa * h + step) * w + ob,
+                _ => (step * h + oa) * w + ob,
             }
-            for g in 0..self.sm.ng {
-                for (fi, f) in FIELDS.iter().enumerate().take(nfields) {
-                    let blk = f.ni * f.nc;
-                    for s in 0..2 {
-                        let dir = Self::sm_dir(f, s);
-                        let base = g * NGF + f.off + s * blk;
-                        let (mut v, k, dag) = if dir > 0 { (load(im, base, blk), &fwd, false) } else { (load(ip, base, blk), &bwd, true) };
-                        if f.ni == 2 {
-                            for c in 0..f.nc {
-                                let w = [v[c], v[f.nc + c], cx(0.0, 0.0)];
-                                let r = if dag { k.u2.apply_dag(&w) } else { k.u2.apply(&w) };
-                                v[c] = r[0];
-                                v[f.nc + c] = r[1];
-                            }
-                        }
-                        if let (3, Some(u3)) = (f.nc, &k.u3) {
-                            for iso in 0..f.ni {
-                                let w = [v[iso * 3], v[iso * 3 + 1], v[iso * 3 + 2]];
-                                let r = if dag { u3.apply_dag(&w) } else { u3.apply(&w) };
-                                v[iso * 3..iso * 3 + 3].copy_from_slice(&r);
-                            }
-                        }
-                        let ph = k.ph[fi];
-                        let o = 2 * (i * nt + base);
-                        for (j, &vj) in v.iter().enumerate().take(blk) {
-                            let z = vj * ph;
-                            dst[o + 2 * j] = z.re;
-                            dst[o + 2 * j + 1] = z.im;
-                        }
-                        if has_cur {
-                            // lo que sale de r hacia +a, sin transportar; lo que llega de r + â, ya en el marco de r
-                            let (c, sg) = if dir > 0 { (load(i, base, blk), 1.0) } else { (v, -1.0) };
-                            let nrm: f64 = c[..blk].iter().map(|z| z.norm_sqr()).sum();
-                            jy_l += sg * gp * f.y * nrm;
-                            if f.ni == 2 {
-                                for cc in 0..f.nc {
-                                    alg2.charge(&[c[cc], c[f.nc + cc], cx(0.0, 0.0)], &mut t);
-                                    for (j2q, &tq) in j2_l.iter_mut().zip(&t) {
-                                        *j2q += sg * tq;
+        };
+        for oa in 0..outer_a {
+            for ob in 0..outer_b {
+                let last_cell = cell_of(oa, ob, axis_len - 1);
+                let last_l = a * n + last_cell;
+                let last_link = self.sm_hop_link(last_l, gp * self.em.a[last_l], 1.0, colour);
+                let mut fwd = last_link;
+                for step in 0..axis_len {
+                    let i = cell_of(oa, ob, step);
+                    let im = cell_of(oa, ob, if step == 0 { axis_len - 1 } else { step - 1 });
+                    let ip = cell_of(oa, ob, if step + 1 == axis_len { 0 } else { step + 1 });
+                    let l = a * n + i;
+                    let cur = if step + 1 == axis_len {
+                        last_link
+                    } else {
+                        self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour)
+                    };
+                    let bwd = cur.with_conj_ph();
+                    let mut jy_l = 0.0f64;
+                    let mut j2_l = [0.0f64; 3];
+                    if cur3 {
+                        rho3.a = [cx(0.0, 0.0); 9];
+                    }
+                    for g in 0..self.sm.ng {
+                        for (fi, f) in FIELDS.iter().enumerate().take(nfields) {
+                            let blk = f.ni * f.nc;
+                            for s in 0..2 {
+                                let dir = Self::sm_dir(f, s);
+                                let base = g * NGF + f.off + s * blk;
+                                let (mut v, k, dag) = if dir > 0 {
+                                    (load(im, base, blk), &fwd, false)
+                                } else {
+                                    (load(ip, base, blk), &bwd, true)
+                                };
+                                if f.ni == 2 {
+                                    for c in 0..f.nc {
+                                        let wv = [v[c], v[f.nc + c], cx(0.0, 0.0)];
+                                        let r = if dag { k.u2.apply_dag(&wv) } else { k.u2.apply(&wv) };
+                                        v[c] = r[0];
+                                        v[f.nc + c] = r[1];
                                     }
                                 }
-                            }
-                            if cur3 && f.nc == 3 {
-                                for iso in 0..f.ni {
-                                    let w = &c[iso * 3..iso * 3 + 3];
-                                    for (r, &w_r) in w.iter().enumerate() {
-                                        let wr = w_r * sg;
-                                        for (dst, &wq) in rho3.a[r * 3..r * 3 + 3].iter_mut().zip(w.iter()) {
-                                            *dst += wr * wq.conj();
+                                if let (3, Some(u3)) = (f.nc, &k.u3) {
+                                    for iso in 0..f.ni {
+                                        let wv = [v[iso * 3], v[iso * 3 + 1], v[iso * 3 + 2]];
+                                        let r = if dag { u3.apply_dag(&wv) } else { u3.apply(&wv) };
+                                        v[iso * 3..iso * 3 + 3].copy_from_slice(&r);
+                                    }
+                                }
+                                let ph = k.ph[fi];
+                                let o = 2 * (i * nt + base);
+                                for (j, &vj) in v.iter().enumerate().take(blk) {
+                                    let z = vj * ph;
+                                    dst[o + 2 * j] = z.re;
+                                    dst[o + 2 * j + 1] = z.im;
+                                }
+                                if has_cur {
+                                    // lo que sale de r hacia +a, sin transportar; lo que llega de r + â, ya en el marco de r
+                                    let (c, sg) = if dir > 0 { (load(i, base, blk), 1.0) } else { (v, -1.0) };
+                                    let nrm: f64 = c[..blk].iter().map(|z| z.norm_sqr()).sum();
+                                    jy_l += sg * gp * f.y * nrm;
+                                    if f.ni == 2 {
+                                        for cc in 0..f.nc {
+                                            alg2.charge(&[c[cc], c[f.nc + cc], cx(0.0, 0.0)], &mut t);
+                                            for (j2q, &tq) in j2_l.iter_mut().zip(&t) {
+                                                *j2q += sg * tq;
+                                            }
+                                        }
+                                    }
+                                    if cur3 && f.nc == 3 {
+                                        for iso in 0..f.ni {
+                                            let wv = &c[iso * 3..iso * 3 + 3];
+                                            for (r, &w_r) in wv.iter().enumerate() {
+                                                let wr = w_r * sg;
+                                                for (dst_r, &wq) in rho3.a[r * 3..r * 3 + 3].iter_mut().zip(wv.iter()) {
+                                                    *dst_r += wr * wq.conj();
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
-            if let Some(cur) = currents.as_deref_mut() {
-                cur.em_e[l] -= jy_l;
-                for (q, &j2q) in j2_l.iter().enumerate() {
-                    cur.ym_e[l * 3 + q] -= g2 * j2q;
-                }
-                if cur3 {
-                    for q in 0..8 {
-                        cur.ym3_e[l * 8 + q] -= gs2 * alg3.tr_t(q, &rho3).re;
+                    if let Some(cur_e) = currents.as_deref_mut() {
+                        cur_e.em_e[l] -= jy_l;
+                        for (q, &j2q) in j2_l.iter().enumerate() {
+                            cur_e.ym_e[l * 3 + q] -= g2 * j2q;
+                        }
+                        if cur3 {
+                            for q in 0..8 {
+                                cur_e.ym3_e[l * 8 + q] -= gs2 * alg3.tr_t(q, &rho3).re;
+                            }
+                        }
                     }
+                    fwd = cur;
                 }
             }
         }
@@ -513,15 +560,7 @@ impl QuantumSpacetimeUniverse {
             for _ in 0..s {
                 self.higgs_doublet_substep(dt);
             }
-            self.ym.reunit_counter = self.ym.reunit_counter.wrapping_add(1);
-            if self.ym.reunit_counter.is_multiple_of(100) {
-                for l in 0..dim * n {
-                    let m = &mut self.ym.u[8 * l..8 * l + 8];
-                    let mut q = quat_load(m);
-                    quat_reunitarize(&mut q);
-                    quat_store(&q, m);
-                }
-            }
+            self.ym.reunitarize_periodic(dim * n);
             if colour {
                 std::mem::swap(&mut self.ym, &mut self.sm.ym3);
                 self.ym_substeps();
@@ -940,9 +979,10 @@ impl QuantumSpacetimeUniverse {
         }
         let ng = self.sm.ng;
         for (sec, yv) in [y_e, y_d, y_u].into_iter().enumerate() {
+            let yv = (yv as f64).clamp(-10.0, 10.0);
             let mut y = vec![cx(0.0, 0.0); ng * ng];
             for k in 0..ng {
-                y[k * ng + k] = cx(yv as f64, 0.0);
+                y[k * ng + k] = cx(yv, 0.0);
             }
             self.sm_set_sector(sec, y);
         }
@@ -1159,6 +1199,7 @@ impl QuantumSpacetimeUniverse {
         if !self.sm.active || !amp.is_finite() {
             return;
         }
+        let amp = (amp as f64).clamp(-1e3, 1e3);
         let mut rng = SplitMix64::new(seed as u64 ^ 0x5EED5);
         let nt = self.sm_nt();
         for i in 0..self.n {
@@ -1169,8 +1210,8 @@ impl QuantumSpacetimeUniverse {
                     }
                     for j in 0..2 * f.ni * f.nc {
                         let k = i * nt + g * NGF + f.off + j;
-                        self.sm.psi[2 * k] += amp as f64 * rng.gauss();
-                        self.sm.psi[2 * k + 1] += amp as f64 * rng.gauss();
+                        self.sm.psi[2 * k] += amp * rng.gauss();
+                        self.sm.psi[2 * k + 1] += amp * rng.gauss();
                     }
                 }
             }
@@ -1249,7 +1290,11 @@ impl QuantumSpacetimeUniverse {
 
     /// Bosones dinámicos (por defecto) o fijos (enlaces y Higgs externos).
     pub fn set_sm_bosons_dynamic(&mut self, on: bool) {
+        let was = self.sm.bosons_dynamic;
         self.sm.bosons_dynamic = on;
+        if self.sm.active && on && !was {
+            self.sm_store_gauss_ref();
+        }
     }
 
     /// El empuje del Yukawa sobre Π (imprescindible para la ley de Gauss; se puede quitar para
@@ -1265,11 +1310,16 @@ impl QuantumSpacetimeUniverse {
         }
         let a = (axis as usize).min(self.dim - 1);
         let mut th = [0.0f64; 3];
-        th[(generator as usize).clamp(1, 3) - 1] = angle as f64;
+        th[(generator as usize).clamp(1, 3) - 1] = (angle as f64).clamp(-1e6, 1e6);
+        let ay = (ay as f64).clamp(-1e6, 1e6);
         let u = self.ym.alg.exp_minus_i(&th);
         for i in 0..self.n {
             self.ym.set_link(a * self.n + i, &u);
-            self.em.a[a * self.n + i] = ay as f64;
+            self.em.a[a * self.n + i] = ay;
+        }
+        self.em.ph_valid = false;
+        if self.sm.bosons_dynamic {
+            self.sm_store_gauss_ref();
         }
     }
 
@@ -1278,12 +1328,13 @@ impl QuantumSpacetimeUniverse {
         if !self.sm.active || !amp.is_finite() {
             return;
         }
+        let amp = (amp as f64).clamp(-1e3, 1e3);
         let mut rng = SplitMix64::new(seed as u64 ^ 0x4846);
         for v in self.higgs.phi.iter_mut() {
-            *v += amp as f64 * rng.gauss();
+            *v += amp * rng.gauss();
         }
         for v in self.higgs.pi.iter_mut() {
-            *v += amp as f64 * rng.gauss();
+            *v += amp * rng.gauss();
         }
         if self.sm.bosons_dynamic {
             self.sm_store_gauss_ref();
@@ -1513,8 +1564,10 @@ impl QuantumSpacetimeUniverse {
         vec![max_z_d, max_z_u, max_ckm_off, vmat[2][1].norm(), vmat[1][2].norm(), unit_err, (gz_diag_max - gz_diag_min).abs()]
     }
 
-    /// Fase 14: activa un campo externo BSM de bosón Z' con cambio de sabor b_L ↔ s_L (ángulo
-    /// `theta_bs`) y acoplamiento a μ_L (`theta_mu`) en los enlaces del eje `axis` (solo 3 generaciones).
+    /// Fase 14: activa un campo externo BSM de bosón Z' invariante bajo SU(2)_L con cambio de sabor
+    /// en el doblete de quarks Q_L (ángulo `theta_bs` en la base de masas de d_L: b_L ↔ s_L y su
+    /// compañero de doblete en u_L) y acoplamiento al doblete leptónico L_L (`theta_mu` en la base de
+    /// masas de e_L: μ_L y ν_μL) en los enlaces del eje `axis` (solo 3 generaciones).
     /// Con ambos ángulos en 0 se desactiva.
     pub fn set_sm_zprime_field(&mut self, axis: u32, theta_bs: f32, theta_mu: f32) {
         if !self.sm.active || self.sm.ng != 3 || !(theta_bs.is_finite() && theta_mu.is_finite()) {
@@ -1715,42 +1768,49 @@ impl QuantumSpacetimeUniverse {
             r
         };
         for i in 0..self.n {
-            // d_L: FIELDS[2], iso = 1, 3 colores
+            // Doblete completo Q_L = (u_L, d_L): FIELDS[2], iso ∈ {0, 1}, 3 colores.
+            // Rotar ambos componentes del doblete con la misma unitaria de sabor preserva
+            // exactamente la invariancia gauge SU(2)_L y las leyes de Gauss de SU(3)×SU(2)×U(1)_Y.
             if self.sm.quarks {
                 let f = FIELDS[2];
                 let blk = f.ni * f.nc;
                 for s in 0..2 {
                     let dag = Self::sm_dir(&f, s) < 0;
-                    for c in 0..3 {
-                        let mut v = [cx(0.0, 0.0); 3];
-                        for (g, vg) in v.iter_mut().enumerate() {
-                            let o = 2 * (i * nt + g * NGF + f.off + s * blk + 3 + c);
-                            *vg = cx(dst[o], dst[o + 1]);
-                        }
-                        let r = apply3(ud, dag, v);
-                        for (g, &rg) in r.iter().enumerate() {
-                            let o = 2 * (i * nt + g * NGF + f.off + s * blk + 3 + c);
-                            dst[o] = rg.re;
-                            dst[o + 1] = rg.im;
+                    for iso in 0..2 {
+                        for c in 0..3 {
+                            let lane = iso * 3 + c;
+                            let mut v = [cx(0.0, 0.0); 3];
+                            for (g, vg) in v.iter_mut().enumerate() {
+                                let o = 2 * (i * nt + g * NGF + f.off + s * blk + lane);
+                                *vg = cx(dst[o], dst[o + 1]);
+                            }
+                            let r = apply3(ud, dag, v);
+                            for (g, &rg) in r.iter().enumerate() {
+                                let o = 2 * (i * nt + g * NGF + f.off + s * blk + lane);
+                                dst[o] = rg.re;
+                                dst[o + 1] = rg.im;
+                            }
                         }
                     }
                 }
             }
-            // e_L: FIELDS[0], iso = 1, 1 color
+            // Doblete completo L_L = (ν_L, e_L): FIELDS[0], iso ∈ {0, 1}, 1 color.
             let fl = FIELDS[0];
             let blkl = fl.ni * fl.nc;
             for s in 0..2 {
                 let dag = Self::sm_dir(&fl, s) < 0;
-                let mut v = [cx(0.0, 0.0); 3];
-                for (g, vg) in v.iter_mut().enumerate() {
-                    let o = 2 * (i * nt + g * NGF + fl.off + s * blkl + 1);
-                    *vg = cx(dst[o], dst[o + 1]);
-                }
-                let r = apply3(ul, dag, v);
-                for (g, &rg) in r.iter().enumerate() {
-                    let o = 2 * (i * nt + g * NGF + fl.off + s * blkl + 1);
-                    dst[o] = rg.re;
-                    dst[o + 1] = rg.im;
+                for iso in 0..2 {
+                    let mut v = [cx(0.0, 0.0); 3];
+                    for (g, vg) in v.iter_mut().enumerate() {
+                        let o = 2 * (i * nt + g * NGF + fl.off + s * blkl + iso);
+                        *vg = cx(dst[o], dst[o + 1]);
+                    }
+                    let r = apply3(ul, dag, v);
+                    for (g, &rg) in r.iter().enumerate() {
+                        let o = 2 * (i * nt + g * NGF + fl.off + s * blkl + iso);
+                        dst[o] = rg.re;
+                        dst[o + 1] = rg.im;
+                    }
                 }
             }
         }

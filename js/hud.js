@@ -23,6 +23,7 @@ import {
   registerHudUpdater,
   U,
   refreshVortices,
+  readHiggsVortices,
 } from './state.js';
 import {
   phase9HUD,
@@ -50,17 +51,14 @@ export function refreshAnalysis(force = false) {
 
   if (phase8Analysis(stepChanged) || phase10Analysis(stepChanged) || phase11Analysis(stepChanged)) return true;
   if (S.u.higgs_mode() !== 0) {
-    S.hvort = [];
-    if (S.u.higgs_mode() === 1) {
-      const n = Math.min(S.u.higgs_vortex_count(), 4096);
-      const d = f32view(S.u.higgs_vortices_ptr(), 3 * n);
-      for (let k = 0; k < n; k++) S.hvort.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]);
-    }
+    S.hvort = S.u.higgs_mode() === 1 ? readHiggsVortices() : [];
     S.hist.push({ t, ipr: 0, n: S.hvort.length });
     if (S.hist.length > 600) S.hist.shift();
-    S.sol = [];
-    S.solCount = 0;
-    S.solVersion++;
+    if (S.sol.length !== 0 || S.solCount !== 0) {
+      S.sol = [];
+      S.solCount = 0;
+      S.solVersion++;
+    }
     return true;
   }
   if (phase7Analysis(stepChanged)) return true;
@@ -75,17 +73,21 @@ export function refreshAnalysis(force = false) {
     refreshVortices();
     S.hist.push({ t, ipr: S.u.ipr(), n: S.vort.length });
     if (S.hist.length > 600) S.hist.shift();
-    S.sol = [];
-    S.solCount = 0;
-    S.solVersion++;
+    if (S.sol.length !== 0 || S.solCount !== 0) {
+      S.sol = [];
+      S.solCount = 0;
+      S.solVersion++;
+    }
     return true;
   }
   if (S.scenario === 2) {
     S.hist.push({ t, ipr: S.u.ipr(), n: 0 });
     if (S.hist.length > 600) S.hist.shift();
-    S.sol = [];
-    S.solCount = 0;
-    S.solVersion++;
+    if (S.sol.length !== 0 || S.solCount !== 0) {
+      S.sol = [];
+      S.solCount = 0;
+      S.solVersion++;
+    }
     return true;
   }
   const n = S.u.analyze_solitons();
@@ -130,40 +132,59 @@ export function updateHUD() {
   const g = u.g();
   const emax = u.e_max();
   const cap = u.capacity();
+  const hm = S.scenario === 6 ? 0 : u.higgs_mode();
+  const needBaseNorms = hm === 0 && (S.scenario === 0 || S.scenario === 1);
+  const totalNorm = (needBaseNorms || S.scenario === 2) ? u.total_norm() : 0;
+  const maxDens = needBaseNorms ? u.max_density() : 0;
+  const capAct = needBaseNorms ? u.capacity_activity() : 0;
+  const effMass = needBaseNorms ? u.effective_mass() : 0;
   const ipr = S.hist.length ? S.hist[S.hist.length - 1].ipr : u.ipr();
   const iprInf = 1 + 1 / S.nc;
   const ratio = m > 0 ? g * emax / m : Infinity;
   const thalf = ratio > 0 && Number.isFinite(ratio) ? 1e3 * Math.pow(1 / ratio, 2.8) : Infinity;
+  const normStr = U.norm(totalNorm);
+  const maxEStr = fmt(maxDens, 3);
+  const capStr = cap > 0 ? fmt(cap, 1) : tr('no_cap');
+  const capPct = (100 * capAct).toFixed(1);
+  const effMassStr = fmt(effMass, 3);
   const lines = [
     `${S.dim}D  ${S.dim === 3 ? `${S.W}×${S.H}×${S.D}` : `${S.W}×${S.H}`}   ${S.paused ? '—' : S.fps.toFixed(0)} FPS   t = ${U.time(curStep)}   ${S.paused ? tr('paused_tag') : ''}`,
     bi(
-      `norma 𝒩 = ${U.norm(u.total_norm())}   E máx = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   tope activo en ${(100 * u.capacity_activity()).toFixed(1)} % de los pasos`,
-      `norm 𝒩 = ${U.norm(u.total_norm())}   max E = ${fmt(u.max_density(), 3)}   E_cap = ${cap > 0 ? fmt(cap, 1) : tr('no_cap')}   cap active in ${(100 * u.capacity_activity()).toFixed(1)}% of steps`,
+      `norma 𝒩 = ${normStr}   E máx = ${maxEStr}   E_cap = ${capStr}   tope activo en ${capPct} % de los pasos`,
+      `norm 𝒩 = ${normStr}   max E = ${maxEStr}   E_cap = ${capStr}   cap active in ${capPct}% of steps`,
     ),
     bi(
       `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${iprInf.toFixed(2)})`,
       `solitons = ${S.solCount}   IPR = ${fmt(ipr, 2)} (infinite-temperature noise: ${iprInf.toFixed(2)})`,
     ),
     bi(
-      `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
-      `m = ${U.energy(m)} (mass ${U.mass(m)})   m* = ${fmt(u.effective_mass(), 3)}   g·E_max/m = ${fmt(ratio, 3)}   rough half-life t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (2D base-model estimate)`,
+      `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${effMassStr}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
+      `m = ${U.energy(m)} (mass ${U.mass(m)})   m* = ${effMassStr}   g·E_max/m = ${fmt(ratio, 3)}   rough half-life t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (2D base-model estimate)`,
     ),
   ];
   if (S.scenario === 1) {
     const spont = Math.max(0, S.vort.length - S.vortImprinted);
+    const xiStr = U.len(u.healing_length());
+    const csStr = U.vel(u.sound_speed());
     lines[2] = bi(
       `vórtices = ${S.vort.length} (imprimidos ${S.vortImprinted}, espontáneos ${spont})   carga topológica total = ${S.vortCharge}`,
       `vortices = ${S.vort.length} (imprinted ${S.vortImprinted}, spontaneous ${spont})   total topological charge = ${S.vortCharge}`,
     );
     lines.push(bi(
-      `superfluido: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (el sonido hace de "luz" con velocidad c_s)`,
-      `superfluid: ξ = ${U.len(u.healing_length())}   c_s = ${U.vel(u.sound_speed())}   (sound acts as "light" at speed c_s)`,
+      `superfluido: ξ = ${xiStr}   c_s = ${csStr}   (el sonido hace de "luz" con velocidad c_s)`,
+      `superfluid: ξ = ${xiStr}   c_s = ${csStr}   (sound acts as "light" at speed c_s)`,
     ));
   }
   if (S.scenario === 2) {
+    const dNorm = fmt(totalNorm, 6);
+    const dCx = fmt(u.center_of_mass(0), 2);
+    const dCy = fmt(u.center_of_mass(1), 2);
+    const dSx = fmt(u.dirac_spin(0), 3);
+    const dSy = fmt(u.dirac_spin(1), 3);
+    const dSz = fmt(u.dirac_spin(2), 3);
     lines[2] = bi(
-      `Dirac 2D: norma = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`,
-      `Dirac 2D: norm = ${fmt(u.total_norm(), 6)}   ⟨x⟩ = ${fmt(u.center_of_mass(0), 2)}   ⟨y⟩ = ${fmt(u.center_of_mass(1), 2)}   ⟨σ⟩ = (${fmt(u.dirac_spin(0), 3)}, ${fmt(u.dirac_spin(1), 3)}, ${fmt(u.dirac_spin(2), 3)})`,
+      `Dirac 2D: norma = ${dNorm}   ⟨x⟩ = ${dCx}   ⟨y⟩ = ${dCy}   ⟨σ⟩ = (${dSx}, ${dSy}, ${dSz})`,
+      `Dirac 2D: norm = ${dNorm}   ⟨x⟩ = ${dCx}   ⟨y⟩ = ${dCy}   ⟨σ⟩ = (${dSx}, ${dSy}, ${dSz})`,
     );
     lines[3] = bi(
       `m = ${U.energy(m)} (masa ${U.mass(m)})   c = 1 celda/paso   ω(k = 0) = m`,
@@ -174,17 +195,17 @@ export function updateHUD() {
       'unit-norm wavepackets (one particle each)',
     );
   }
-  const hm = S.scenario === 6 ? 0 : u.higgs_mode();
   if (hm !== 0) {
     const ms = u.higgs_masses();
     const ge = u.higgs_gauss_residuals();
+    const hEn = fmt(u.higgs_energy(), 4);
     const hName = bi(
       ['', 'abeliano U(1)', 'electrodébil SU(2)×U(1)', "adjunto SU(2) ('t Hooft–Polyakov)"][hm],
       ['', 'Abelian U(1)', 'electroweak SU(2)×U(1)', "adjoint SU(2) ('t Hooft–Polyakov)"][hm],
     );
     lines[1] = bi(
-      `Higgs ${hName}: la materia está en pausa   energía = ${fmt(u.higgs_energy(), 4)}   residuo de Gauss = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
-      `Higgs ${hName}: matter paused   energy = ${fmt(u.higgs_energy(), 4)}   Gauss residual = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
+      `Higgs ${hName}: la materia está en pausa   energía = ${hEn}   residuo de Gauss = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
+      `Higgs ${hName}: matter paused   energy = ${hEn}   Gauss residual = ${e3(ge[0])}${hm === 2 ? ` (SU(2)), ${e3(ge[1])} (U(1))` : ''}`,
     );
     if (hm === 1) {
       const r = ms[0] > 0 ? ms[1] / ms[0] : NaN;
@@ -209,9 +230,10 @@ export function updateHUD() {
       const R = Math.max(4, Math.floor(S.W / 2) - 5);
       const hg = (typeof u.higgs_g === 'function' && u.higgs_g() > 0) ? u.higgs_g() : readFinite('s-hg', 0.5, 0.05, 1);
       const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(c, c, c, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
+      const mFlux = fmt(u.monopole_flux(c, c, c, R), 4);
       lines[2] = bi(
-        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`,
-        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${fmt(u.monopole_flux(c, c, c, R), 4)} × 4π/g`,
+        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${mFlux} × 4π/g`,
+        `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${mFlux} × 4π/g`,
       );
     }
     const magLbl = $('chk-compact').checked
@@ -223,30 +245,39 @@ export function updateHUD() {
     lines[3] = `c = √κ = ${fmt(Math.sqrt(u.em_kappa()), 3)}   s = ${u.field_substeps()}   ${magLbl}${relLbl}`;
   }
   if (S.scenario === 2 && S.wallX != null) {
+    const wf = fmt(u.wall_fraction(Math.round(S.wallX), 8), 3);
     lines.push(bi(
-      `pared en x = ${fmt(S.wallX, 1)}: fracción de la norma a menos de 8 celdas = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   velocidad a lo largo de ella = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} celdas/paso`,
-      `wall at x = ${fmt(S.wallX, 1)}: norm fraction within 8 cells = ${fmt(u.wall_fraction(Math.round(S.wallX), 8), 3)}   speed along wall = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} cells/step`,
+      `pared en x = ${fmt(S.wallX, 1)}: fracción de la norma a menos de 8 celdas = ${wf}   velocidad a lo largo de ella = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} celdas/paso`,
+      `wall at x = ${fmt(S.wallX, 1)}: norm fraction within 8 cells = ${wf}   speed along wall = ${fmt(S.wallTrack ? S.wallTrack.v : NaN, 3)} cells/step`,
     ));
   }
-  if (u.em_mode() !== 0 && hm === 0 && S.scenario !== 6) {
+  const emMode = u.em_mode();
+  if (emMode !== 0 && hm === 0 && S.scenario !== 6) {
     const res = u.gauss_residual();
     const rms = u.em_e_rms();
-    const emKind = u.em_mode() === 1 ? bi('estático', 'static') : bi('dinámico', 'dynamic');
+    const emQ = fmt(u.em_q(), 4);
+    const emCg = fmt(Math.sqrt(u.em_kappa()), 3);
+    const emSubs = u.field_substeps();
+    const emEnergy = u.em_energy();
+    const emEnergyStr = e3(emEnergy);
+    const gg = u.gauge_group();
+    const emKind = emMode === 1 ? bi('estático', 'static') : bi('dinámico', 'dynamic');
     let el = bi(
-      `U(1) ${emKind}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   residuo de Gauss = ${e3(res)}   energía del campo = ${e3(u.em_energy())}   E rms = ${e3(rms)}`,
-      `U(1) ${emKind}: q = ${fmt(u.em_q(), 4)}   c_γ = ${fmt(Math.sqrt(u.em_kappa()), 3)} c   s = ${u.field_substeps()}   Gauss residual = ${e3(res)}   field energy = ${e3(u.em_energy())}   E rms = ${e3(rms)}`,
+      `U(1) ${emKind}: q = ${emQ}   c_γ = ${emCg} c   s = ${emSubs}   residuo de Gauss = ${e3(res)}   energía del campo = ${emEnergyStr}   E rms = ${e3(rms)}`,
+      `U(1) ${emKind}: q = ${emQ}   c_γ = ${emCg} c   s = ${emSubs}   Gauss residual = ${e3(res)}   field energy = ${emEnergyStr}   E rms = ${e3(rms)}`,
     );
-    if (S.scenario === 2 && S.dim === 2 && u.gauge_group() === 1) {
+    if (S.scenario === 2 && S.dim === 2 && gg === 1) {
       const bp = u.dirac_band_population();
       el += bi(
         `   población de la banda +1 = ${bp < 0 ? '— (A no uniforme)' : fmt(bp, 4)}`,
         `   +1 band population = ${bp < 0 ? '— (non-uniform A)' : fmt(bp, 4)}`,
       );
     }
-    if (u.gauge_group() > 1) {
-      el = el.replace('U(1)', `SU(${u.gauge_group()})`) + bi(
-        `   energía por enlace = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`,
-        `   energy per link = ${e3(u.em_energy() / (S.dim * S.W * S.H * S.D))}`,
+    if (gg > 1) {
+      const perLink = e3(emEnergy / (S.dim * S.W * S.H * S.D));
+      el = el.replace('U(1)', `SU(${gg})`) + bi(
+        `   energía por enlace = ${perLink}`,
+        `   energy per link = ${perLink}`,
       );
     }
     lines.push(el);
@@ -262,12 +293,14 @@ export function updateHUD() {
   if (gmode !== 0) {
     const ge = u.gravity_gamma();
     const dphi = u.gravity_phi_range();
+    const gSpd = gmode === 2 ? fmt(u.gravity_speed(), 2) : '';
     let gl = bi(
-      `gravedad ${gmode === 1 ? 'estática' : `onda (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
-      `gravity ${gmode === 1 ? 'static' : `wave (c_g = ${fmt(u.gravity_speed(), 2)} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
+      `gravedad ${gmode === 1 ? 'estática' : `onda (c_g = ${gSpd} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
+      `gravity ${gmode === 1 ? 'static' : `wave (c_g = ${gSpd} c)`}   γ = ${e3(ge)}   γ·ΔΦ/m = ${fmt(gravRatio, 4)}`,
     );
-    if (u.scale_factor() !== 1 || $('chk-exp').checked) {
-      gl += `   a(τ) = ${fmt(u.scale_factor(), 3)}   γ_ef·(max Φ − min Φ) = ${fmt(ge * dphi, 4)} rad${u.expansion_stopped() ? bi(' (expansión detenida)', ' (expansion halted)') : ''}`;
+    const sf = u.scale_factor();
+    if (sf !== 1 || $('chk-exp').checked) {
+      gl += `   a(τ) = ${fmt(sf, 3)}   γ_ef·(max Φ − min Φ) = ${fmt(ge * dphi, 4)} rad${u.expansion_stopped() ? bi(' (expansión detenida)', ' (expansion halted)') : ''}`;
     }
     lines.push(gl);
   }
@@ -303,7 +336,7 @@ export function updateHUD() {
     )]);
   }
   const capRatio = readFinite('s-cap', 20, 0, 60);
-  if (capRatio > 0 && capRatio < 15) {
+  if (S.scenario === 0 && u.gauge_group() === 1 && capRatio > 0 && capRatio < 15) {
     warn.push(['w-warn', bi(
       'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).',
       'Cap too low: suppresses soliton emergence (E_cap/E_max < 15, §2.5).',
@@ -398,7 +431,14 @@ export function updateHUD() {
 // ---------------------------------------------------------------- particle inspector & population table
 export function updateInspector() {
   const el = $('insp-body');
-  if (!el || S.inspectId === null || !S.u) return;
+  if (!el || !S.u) return;
+  if (S.inspectId === null) {
+    const span = document.createElement('span');
+    span.className = 'hint';
+    span.textContent = tr('insp_hint');
+    el.replaceChildren(span);
+    return;
+  }
   const s = S.sol.find((o) => o.id === S.inspectId);
   if (!s) {
     const span = document.createElement('span');
@@ -451,7 +491,13 @@ export function updatePopulation(force = false) {
       btn.type = 'button';
       btn.className = 'sort-btn';
       btn.dataset.k = k;
-      btn.textContent = `${label}${isSorted ? (S.sortDir > 0 ? ' ▲' : ' ▼') : ''}`;
+      btn.textContent = label;
+      if (isSorted) {
+        const arrow = document.createElement('span');
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = S.sortDir > 0 ? ' ▲' : ' ▼';
+        btn.append(arrow);
+      }
       th.append(btn);
       trEl.append(th);
     }
@@ -460,11 +506,22 @@ export function updatePopulation(force = false) {
 
   const popSig = `${S.solVersion}|${S.dim}|${S.sortKey}|${S.sortDir}|${S.units}|${lang}`;
   if (!force && popSig === S.popSig) return;
+  const labDetails = typeof table.closest === 'function' ? table.closest('details') : null;
+  if (!force && labDetails && labDetails.open === false) return;
   S.popSig = popSig;
 
   const types = tr('sol_types');
   const rows = S.sol.map((s) => ({ ...s, v: Math.hypot(s.vx, s.vy, s.vz) }));
-  rows.sort((a, b) => S.sortDir * ((a[S.sortKey] ?? 0) - (b[S.sortKey] ?? 0)));
+  rows.sort((a, b) => {
+    const av = a[S.sortKey];
+    const bv = b[S.sortKey];
+    const af = Number.isFinite(av);
+    const bf = Number.isFinite(bv);
+    if (!af && !bf) return 0;
+    if (!af) return 1;
+    if (!bf) return -1;
+    return S.sortDir * (av - bv);
+  });
   const frag = document.createDocumentFragment();
   for (const s of rows.slice(0, 200)) {
     const trEl = document.createElement('tr');

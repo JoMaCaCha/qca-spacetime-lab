@@ -57,8 +57,18 @@ self.addEventListener('message', (ev) => {
       }
     } finally {
       if (!fatal && !dead && labU && typeof labU.reset_lab_buffers === 'function') {
-        try { labU.reset_lab_buffers(); } catch (_) { /* ignore */ }
+        try {
+          labU.reset_lab_buffers();
+        } catch (resetErr) {
+          if (typeof WebAssembly !== 'undefined' && resetErr instanceof WebAssembly.RuntimeError) {
+            dead = true;
+            labU = null;
+            wasmMod = null;
+            wasmReady = null;
+            self.close();
+          }
+        }
       }
     }
-  });
+  }).catch(() => { /* keep taskQueue alive after unexpected errors */ });
 });

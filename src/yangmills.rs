@@ -110,6 +110,28 @@ impl YmField {
         self.mag_density.fill(0.0);
         self.reunit_counter = 0;
     }
+
+    /// Incrementa el contador y reunitariza todos los enlaces cada 100 pasos (SU(2) por cuaterniones, SU(3) por Gram–Schmidt).
+    pub(crate) fn reunitarize_periodic(&mut self, links: usize) {
+        self.reunit_counter = self.reunit_counter.wrapping_add(1);
+        if !self.reunit_counter.is_multiple_of(100) {
+            return;
+        }
+        if self.n == 2 {
+            for l in 0..links {
+                let m = &mut self.u[8 * l..8 * l + 8];
+                let mut q = quat_load(m);
+                quat_reunitarize(&mut q);
+                quat_store(&q, m);
+            }
+        } else {
+            for l in 0..links {
+                let mut u = self.link(l);
+                u.reunitarize();
+                self.set_link(l, &u);
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -306,23 +328,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.ym.reunit_counter = self.ym.reunit_counter.wrapping_add(1);
-        if self.ym.reunit_counter.is_multiple_of(100) {
-            if self.ym.n == 2 {
-                for l in 0..links {
-                    let m = &mut self.ym.u[8 * l..8 * l + 8];
-                    let mut q = quat_load(m);
-                    quat_reunitarize(&mut q);
-                    quat_store(&q, m);
-                }
-            } else {
-                for l in 0..links {
-                    let mut u = self.ym.link(l);
-                    u.reunitarize();
-                    self.ym.set_link(l, &u);
-                }
-            }
-        }
+        self.ym.reunitarize_periodic(links);
     }
 
     /// Paso del campo tras la materia (modo dinámico): Ẽ −= q²·J y los subpasos.
@@ -470,7 +476,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.after_matter_step();
         self.t = self.t.wrapping_add(1);
-        self.theta_ref = crate::util::wrap_angle32(self.theta_ref + self.mass);
+        self.theta_ref = crate::util::wrap_angle(self.theta_ref + self.mass as f64);
     }
 
     /// Paso de los quarks de Dirac 2D (§2.14): la caminata de Dirac con enlaces SU(N).
@@ -847,6 +853,7 @@ impl QuantumSpacetimeUniverse {
             && colour.iter().all(|c| c.re.is_finite() && c.im.is_finite()))
             || sigma <= 0.0
             || amount <= 0.0
+            || !matches!(self.engine, crate::ActiveEngine::Grover | crate::ActiveEngine::Dirac2d)
             || !self.has_matter_read()
         {
             return;
@@ -1337,9 +1344,25 @@ impl QuantumSpacetimeUniverse {
         self.copy_em_from(other);
         if self.ncol > 1 && other.ym.u.len() == self.ym.u.len() {
             self.ym.u.copy_from_slice(&other.ym.u);
-            self.ym.e.copy_from_slice(&other.ym.e);
-            self.ym.rho_ext.copy_from_slice(&other.ym.rho_ext);
-            self.ym.g_ref.copy_from_slice(&other.ym.g_ref);
+            if other.ym.e.len() == self.ym.e.len() {
+                self.ym.e.copy_from_slice(&other.ym.e);
+            } else {
+                self.ym.e.fill(0.0);
+            }
+            if other.ym.rho_ext.len() == self.ym.rho_ext.len() {
+                self.ym.rho_ext.copy_from_slice(&other.ym.rho_ext);
+            } else if other.ym.rho_ext.is_empty() {
+                self.ym.rho_ext.fill(0.0);
+            } else {
+                self.ym.rho_ext = other.ym.rho_ext.clone();
+            }
+            if other.ym.g_ref.len() == self.ym.g_ref.len() {
+                self.ym.g_ref.copy_from_slice(&other.ym.g_ref);
+            } else if other.ym.g_ref.is_empty() {
+                self.ym.g_ref.fill(0.0);
+            } else {
+                self.ym.g_ref = other.ym.g_ref.clone();
+            }
         }
         self.buffer_read.copy_from_slice(&other.buffer_read);
     }
@@ -1554,12 +1577,13 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub(crate) fn add_dirac_colour_packet(&mut self, x0: f64, y0: f64, sigma: f64, kx: f64, ky: f64, col: [C; 3]) {
-        if !(x0.is_finite()
-            && y0.is_finite()
-            && sigma.is_finite()
-            && kx.is_finite()
-            && ky.is_finite()
-            && col.iter().all(|c| c.re.is_finite() && c.im.is_finite()))
+        if !matches!(self.engine, crate::ActiveEngine::Dirac2d)
+            || !(x0.is_finite()
+                && y0.is_finite()
+                && sigma.is_finite()
+                && kx.is_finite()
+                && ky.is_finite()
+                && col.iter().all(|c| c.re.is_finite() && c.im.is_finite()))
             || sigma <= 0.0
         {
             return;

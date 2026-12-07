@@ -115,8 +115,8 @@ impl QuantumSpacetimeUniverse {
         if !self.has_matter_read() {
             return;
         }
-        let rho = if rho.is_finite() { rho.max(0.0) as f64 } else { 0.5 };
-        let noise = if noise.is_finite() { noise.max(0.0) as f64 } else { 0.0 };
+        let rho = if rho.is_finite() { (rho as f64).clamp(0.0, 1e6) } else { 0.5 };
+        let noise = if noise.is_finite() { (noise as f64).clamp(0.0, 1e3) } else { 0.0 };
         let mut rng = SplitMix64::new(seed as u64 ^ 0x5EED_BA5E);
         let namp = self.namp();
         let stride = self.stride();
@@ -157,6 +157,8 @@ impl QuantumSpacetimeUniverse {
         }
         let q = q_clamped as f64;
         let (w, h) = (self.w as f64, self.h as f64);
+        let xw = (x as f64).rem_euclid(w);
+        let yw = (y as f64).rem_euclid(h);
         let xi_raw = self.healing_length();
         let xi = if xi_raw.is_finite() && xi_raw > 0.0 { xi_raw } else { 1.0 };
         let stride = self.stride();
@@ -164,17 +166,17 @@ impl QuantumSpacetimeUniverse {
         // Calcula el plano 2D de fase periódica (81 imágenes) y perfil una sola vez y reutiliza en z.
         for cy in 0..self.h {
             let py = cy as f64;
-            let dy = min_image(py - y as f64, h);
+            let dy = min_image(py - yw, h);
             for cx in 0..self.w {
                 let px = cx as f64;
                 let mut th = 0.0f64;
                 for jy in -4..=4 {
-                    let yj = py - y as f64 - jy as f64 * h;
+                    let yj = py - yw - jy as f64 * h;
                     for ix in -4..=4 {
-                        th += yj.atan2(px - x as f64 - ix as f64 * w);
+                        th += yj.atan2(px - xw - ix as f64 * w);
                     }
                 }
-                let dx = min_image(px - x as f64, w);
+                let dx = min_image(px - xw, w);
                 let r = (dx * dx + dy * dy).sqrt();
                 let prof = r / (r * r + xi * xi).sqrt();
                 let (sn, cs) = (q * th).sin_cos();

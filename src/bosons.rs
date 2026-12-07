@@ -86,6 +86,7 @@ impl QuantumSpacetimeUniverse {
         self.ym.e.iter_mut().for_each(|v| *v = 0.0);
         self.em.e.iter_mut().for_each(|v| *v = 0.0);
         self.em.a.iter_mut().for_each(|v| *v = 0.0);
+        self.em.compact = false;
         self.em.ph_valid = false;
         self.bos.record = false;
         self.t = 0;
@@ -592,6 +593,7 @@ impl QuantumSpacetimeUniverse {
         self.higgs = crate::higgs::HiggsField::new();
         self.fl = crate::flavour::Flavour::new();
         self.e_cap = 0.0;
+        self.sync_engine();
         self.clear();
         self.em.mode = 2;
         self.em.substeps = self.em.substeps.max(2);

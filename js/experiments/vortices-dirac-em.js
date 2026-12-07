@@ -13,6 +13,7 @@ import {
   fmt,
   e3,
   pct,
+  unpackVortices,
 } from '../utils.js';
 
 export function registerVorticesDiracEm(api, helpers) {
@@ -26,7 +27,7 @@ export function registerVorticesDiracEm(api, helpers) {
   const { tracker, auxUniverse, MS2, MS3, setEMUI, emOn } = helpers;
 
 // ---------------------------------------------------------------- experimentos "hacia el modelo estándar" (§3.5)
-function readVortices(u) { const n = u.analyze_vortices(); const d = f32view(u.vortex_data_ptr(), 3 * n); const out = []; for (let k = 0; k < n; k++) out.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]); return out; }
+function readVortices(u) { const n = u.analyze_vortices(); return unpackVortices(f32view(u.vortex_data_ptr(), 3 * n), n); }
 function vortexPair(d, grid = '2d-256') {
   const u = scenarioUniverse(grid, 1); u.seed_uniform_background(0.5, 1e-3, 11);
   u.imprint_vortex(S.W / 2 - d / 2, S.H / 2, 1); u.imprint_vortex(S.W / 2 + d / 2, S.H / 2, -1); return u;

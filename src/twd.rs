@@ -13,7 +13,8 @@
 //! cuasi-energías no llegan a ±π: no hay pseudo-dobladores. El precio: avanza dt celdas por paso, no una.
 //! El término de Wilson mezcla L y R: sirve para teorías vectoriales, no para el W quiral.
 
-use crate::linalg::{eig, expm_c64};
+use crate::linalg::{eig, expm8};
+pub use crate::linalg::G8;
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, dirac_matrix, m4_zero, M4};
 use crate::sun::C;
@@ -21,22 +22,6 @@ use crate::util::{clamp_finite, min_image};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
-
-pub type G8 = [[C; 8]; 8];
-
-/// exp(A) de una matriz 8×8 delegada a `crate::linalg::expm_c64`.
-fn expm8(a: &G8) -> G8 {
-    let mut flat = [cx(0.0, 0.0); 64];
-    for (i, row) in a.iter().enumerate() {
-        flat[i * 8..(i + 1) * 8].copy_from_slice(row);
-    }
-    let out = expm_c64(&flat, 8);
-    let mut res = [[cx(0.0, 0.0); 8]; 8];
-    for (i, row) in res.iter_mut().enumerate() {
-        row.copy_from_slice(&out[i * 8..(i + 1) * 8]);
-    }
-    res
-}
 
 /// Compuertas del motor: g₀ = exp(−iτ·h_j) por dirección (τ = dt/2) y el paso local.
 #[derive(Clone)]
@@ -211,23 +196,18 @@ pub fn box_step_matrix(bx: &TwdBox, gates: &TwdGates, m: f64, ph: &[C], simple: 
 /// los grupos degenerados), ordenados por cuasi-energía ε = −arg λ.
 pub fn unitary_eigen(mat: Vec<C>, d: usize) -> (Vec<f64>, Vec<Vec<C>>) {
     let e = eig(mat, d);
+    if e.values.len() < d || e.vectors.len() < d {
+        return (Vec::new(), Vec::new());
+    }
     let eps: Vec<f64> = e.values.iter().map(|l| -l.arg()).collect();
     let mut order: Vec<usize> = (0..d).collect();
     order.sort_by(|&i, &j| eps[i].total_cmp(&eps[j]));
-    let mut vecs: Vec<Vec<C>> = Vec::with_capacity(d);
-    let mut vals = Vec::with_capacity(d);
-    for &i in &order {
-        let mut v = e.vectors[i].clone();
-        for b in &vecs {
-            let ov: C = b.iter().zip(&v).map(|(x, y)| x.conj() * y).sum();
-            for (vv, bb) in v.iter_mut().zip(b) {
-                *vv -= ov * bb;
-            }
-        }
-        let nr: f64 = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
-        v.iter_mut().for_each(|z| *z /= nr);
-        vecs.push(v);
-        vals.push(eps[i]);
+    let vals: Vec<f64> = order.iter().map(|&i| eps[i]).collect();
+    let raw: Vec<Vec<C>> = order.iter().map(|&i| e.vectors[i].clone()).collect();
+    let mut vecs = crate::linalg::orthonormalize_columns(&raw, 1e-12);
+    // Rellenar solo si algún bloque degenerado colapsó numéricamente
+    while vecs.len() < d {
+        vecs.push(raw[vecs.len()].clone());
     }
     (vals, vecs)
 }
@@ -478,12 +458,18 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let en = (mw * mw + k.iter().map(|v| v.sin().powi(2)).sum::<f64>()).sqrt().max(1e-12);
-        // P₊·(1, 0, 0, 0) = ½(e₀ + H·e₀/E)
+        // P₊·e_c = ½(e_c + H·e_c/E): probar e₀ primero y caer a e₂ cuando m_W < 0 en k = 0 (P₊·e₀ = 0)
         let mut sp = [cx(0.0, 0.0); 4];
-        for (a, spa) in sp.iter_mut().enumerate() {
-            *spa = (hk[a][0] / en + if a == 0 { cx(1.0, 0.0) } else { cx(0.0, 0.0) }) * 0.5;
+        let mut s2 = 0.0f64;
+        for &c_idx in &[0usize, 2, 1, 3] {
+            for (a, spa) in sp.iter_mut().enumerate() {
+                *spa = (hk[a][c_idx] / en + if a == c_idx { cx(1.0, 0.0) } else { cx(0.0, 0.0) }) * 0.5;
+            }
+            s2 = sp.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+            if s2 > 1e-6 {
+                break;
+            }
         }
-        let s2: f64 = sp.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
         if s2 <= 1e-30 {
             return;
         }
@@ -721,7 +707,11 @@ impl QuantumSpacetimeUniverse {
         let gates = TwdGates::new(m as f64, 1.0, dt);
         let k0 = [k_perp as f64, 0.0, -1.2 * qe.signum()];
         let bx = cell_box([2.0 * k0[0], 2.0 * k0[1], 2.0 * k0[2]]);
-        let steps = ((2.4 / (qe.abs() * dt)).round() as usize).clamp(1, 50_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = 15_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 50_000usize;
+        let steps = ((2.4 / (qe.abs() * dt)).round() as usize).clamp(1, max_steps);
         let mut ph = [cx(1.0, 0.0); 24];
         let u0 = box_step_matrix(&bx, &gates, gates.m, &ph, false);
         let (eps, vecs) = unitary_eigen(u0, 32);

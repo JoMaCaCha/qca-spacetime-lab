@@ -301,13 +301,15 @@ pub(crate) fn radial_bdg(charge: u32, rd_over_xi: f64, ell: u32, emax: f64) -> (
 }
 
 /// Perfil radial libre (pared lejana a 40ξ) del vórtice de carga κ, en una tabla r/ξ → F.
+/// Normaliza a 1 en r = 20ξ (zona asintótica interior, antes de la capa de la pared en 40ξ) y
+/// trunca la tabla allí para que `table_at` sature en 1.0 para todo r ≥ 20ξ.
 pub(crate) fn free_vortex_profile(charge: u32, emax: f64) -> (f64, Vec<f64>) {
     let h = 0.05;
     let rad = Radial { n: 800, h, rho: 0.5, emax };
     let f = rad.profile(charge as f64);
-    // normaliza a 1 lejos del núcleo (antes de la capa de la pared)
-    let fref = f[(20.0 / h) as usize].max(1e-12);
-    (h, f.iter().map(|v| v / fref).collect())
+    let i_ref = ((20.0 / h) as usize).min(f.len().saturating_sub(1));
+    let fref = f[i_ref].max(1e-12);
+    (h, f[..=i_ref].iter().map(|v| v / fref).collect())
 }
 
 /// Perfil de la capa de la pared (κ = 0) en un disco de R/ξ.
@@ -354,22 +356,24 @@ impl QuantumSpacetimeUniverse {
         let xi = self.analog_xi();
         let (h, tab) = free_vortex_profile(q.unsigned_abs(), self.e_max as f64);
         let (w, hh) = (self.w as f64, self.h as f64);
+        let xw = x.rem_euclid(w);
+        let yw = y.rem_euclid(hh);
         let stride = self.stride();
         let namp = self.namp();
         // Calcula el plano 2D de fase periódica (81 imágenes) y perfil radial una sola vez y reutiliza en z.
         for cy in 0..self.h {
             let py = cy as f64;
-            let dy = min_image(py - y, hh);
+            let dy = min_image(py - yw, hh);
             for cx in 0..self.w {
                 let px = cx as f64;
                 let mut th = 0.0f64;
                 for jy in -4..=4 {
-                    let yj = py - y - jy as f64 * hh;
+                    let yj = py - yw - jy as f64 * hh;
                     for ix in -4..=4 {
-                        th += yj.atan2(px - x - ix as f64 * w);
+                        th += yj.atan2(px - xw - ix as f64 * w);
                     }
                 }
-                let dx = min_image(px - x, w);
+                let dx = min_image(px - xw, w);
                 let r = (dx * dx + dy * dy).sqrt();
                 let prof = table_at(h, &tab, r / xi);
                 let (sn, cs) = (q as f64 * th).sin_cos();
@@ -454,7 +458,8 @@ impl QuantumSpacetimeUniverse {
         let max_rad = (self.w.max(self.h) as f64 * 2.0).max(2.0);
         let (cx, cy, rad) = (cx as f64, cy as f64, (radius as f64).min(max_rad));
         let xi = self.analog_xi().max(1e-3);
-        let (h, tab) = wall_profile((rad / xi).clamp(1.0, 200.0), self.e_max as f64);
+        let wall_rad = (rad / xi).clamp(1.0, 200.0);
+        let (h, tab) = wall_profile(wall_rad, self.e_max as f64);
         let stride = self.stride();
         let mut wrote_wall = false;
         for i in 0..self.n {
@@ -470,7 +475,10 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
             } else if self.has_matter_read() {
-                let p = table_at(h, &tab, r / xi) as f32;
+                // Medido desde el muro hacia dentro para preservar la capa de curación junto a r = rad
+                // incluso cuando rad / ξ > 200 (evita vaciar la corona exterior o perforar r = 0).
+                let r_eff = (wall_rad - (rad - r) / xi).max(0.5 * h);
+                let p = table_at(h, &tab, r_eff) as f32;
                 for k in 0..stride {
                     self.buffer_read[i * stride + k] *= p;
                 }

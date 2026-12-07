@@ -46,10 +46,13 @@ pub fn e_eff_sat(e: f32, e_max: f32) -> f32 {
     }
 }
 
+/// Energía de Planck en GeV (constante física compartida entre módulos de fenomenología LV).
+pub const E_PLANCK_GEV: f64 = 1.22089e19;
+
 /// (cos x, sin x) con reducción de rango a [−π/4, π/4] y polinomios de Taylor de grado 8/9.
 /// El par se renormaliza para que |e^{ix}| = 1 a precisión de f32: así la fase no lineal
 /// conserva la norma exactamente (§4.2). Protegido ante entradas no finitas o `|x| > 4096`.
-#[inline(always)]
+#[inline]
 pub fn fast_cos_sin(x: f32) -> (f32, f32) {
     if !x.is_finite() {
         return (1.0, 0.0);
@@ -84,7 +87,7 @@ pub fn fast_cos_sin(x: f32) -> (f32, f32) {
 /// Calcula 4 pares (cos x_i, sin x_i) renormalizados en paralelo, con respaldo escalar seguro ante
 /// valores no finitos o `|x| > 4096`. Solo usa operaciones puras sobre registros `v128`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
+#[inline]
 pub(crate) fn fast_cos_sin_x4(x: core::arch::wasm32::v128) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
     use core::arch::wasm32::*;
     // Comprobar si los 4 carriles son finitos y |x| <= 4096 (NaN produce falso en f32x4_le).
@@ -145,21 +148,6 @@ pub fn wrap_angle(a: f64) -> f64 {
         x += 2.0 * PI;
     } else if x > PI {
         x -= 2.0 * PI;
-    }
-    x
-}
-
-/// Envuelve un ángulo en f32 a (−π, π].
-#[inline]
-pub fn wrap_angle32(a: f32) -> f32 {
-    if !a.is_finite() {
-        return 0.0;
-    }
-    let mut x = a % (2.0 * PI32);
-    if x <= -PI32 {
-        x += 2.0 * PI32;
-    } else if x > PI32 {
-        x -= 2.0 * PI32;
     }
     x
 }
@@ -247,7 +235,10 @@ pub fn lgamma_approx(x: f64) -> f64 {
 /// Dimensión de Myrheim–Meyer a partir de la fracción de ordenación `r = 2 R / (N (N − 1))`
 /// mediante bisección de f(d) = Γ(d+1) Γ(d/2) / (2 Γ(3d/2)).
 pub fn mm_dim_2d(r: f64) -> f64 {
-    if !r.is_finite() || r <= 0.01 {
+    if !r.is_finite() {
+        return f64::NAN;
+    }
+    if r <= 0.01 {
         return 6.0;
     }
     if r >= 0.999 {
@@ -338,23 +329,66 @@ pub fn fit_quadratic(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     (a, b, c)
 }
 
-/// Ajuste lineal y = a + b·x; devuelve (a, b).
+/// Ajuste lineal y = a + b·x escalado en x para evitar desbordamiento/subdesbordamiento en `sxx`; devuelve (a, b).
 pub fn fit_linear(xs: &[f64], ys: &[f64]) -> (f64, f64) {
     let len = xs.len().min(ys.len());
     if len == 0 {
         return (0.0, 0.0);
     }
+    if !xs[..len].iter().all(|v| v.is_finite()) || !ys[..len].iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN);
+    }
     let n = len as f64;
     let mx = xs[..len].iter().sum::<f64>() / n;
     let my = ys[..len].iter().sum::<f64>() / n;
+    let scale_x = xs[..len].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
+    if scale_x <= 0.0 || !scale_x.is_finite() {
+        return (my, 0.0);
+    }
+    let inv_sx = 1.0 / scale_x;
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     for (&x, &y) in xs[..len].iter().zip(&ys[..len]) {
-        sxx += (x - mx) * (x - mx);
-        sxy += (x - mx) * (y - my);
+        let u = (x - mx) * inv_sx;
+        sxx += u * u;
+        sxy += u * (y - my);
     }
-    let b = if sxx > 0.0 { sxy / sxx } else { 0.0 };
+    let b = if sxx > 0.0 { (sxy / sxx) * inv_sx } else { 0.0 };
     (my - b * mx, b)
+}
+
+/// Ángulo `arccos(q[0])` de un cuaternión unitario sin cancelación cerca de `q[0] → 1`.
+#[inline]
+pub fn acos_quat(q: [f64; 4]) -> f64 {
+    q[1].hypot(q[2]).hypot(q[3]).atan2(q[0])
+}
+
+/// `arccos(cos(a) · cos(b))` exacto sin cancelación `1 − cos` cerca de `a = b = 0`.
+#[inline]
+pub fn acos_cos_prod(a: f64, b: f64) -> f64 {
+    let sa2 = (0.5 * a).sin().powi(2);
+    let sb2 = (0.5 * b).sin().powi(2);
+    2.0 * (sa2 + sb2 - 2.0 * sa2 * sb2).clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// Dispersión del fotón de Mlodinow–Brun (2025) sin cancelación `arccos(1 − ε)` cerca de `k = 0`.
+#[inline]
+pub fn acos_mlodinow_brun(k: [f64; 3]) -> f64 {
+    let ux = 2.0 * (0.5 * k[0]).sin().powi(2);
+    let uy = 2.0 * (0.5 * k[1]).sin().powi(2);
+    let uz = 2.0 * (0.5 * k[2]).sin().powi(2);
+    let one_minus_x = 0.5 * (2.0 * (ux + uy + uz) - (ux * uy + ux * uz + uy * uz) - k[0].sin() * k[1].sin() * k[2].sin());
+    2.0 * (0.5 * one_minus_x).clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// `arccos(cos(kx)cos(ky)cos(kz) + sin(kx)sin(ky)sin(kz))` sin cancelación cerca de `k = 0`.
+#[inline]
+pub fn acos_sc_fixed(kx: f64, ky: f64, kz: f64) -> f64 {
+    let ux = 2.0 * (0.5 * kx).sin().powi(2);
+    let uy = 2.0 * (0.5 * ky).sin().powi(2);
+    let uz = 2.0 * (0.5 * kz).sin().powi(2);
+    let one_minus_a0 = ux + uy + uz - (ux * uy + ux * uz + uy * uz) + ux * uy * uz - kx.sin() * ky.sin() * kz.sin();
+    2.0 * (0.5 * one_minus_a0).clamp(0.0, 1.0).sqrt().asin()
 }
 
 /// Resuelve un sistema 3×3 por eliminación de Gauss con pivoteo parcial.
@@ -585,7 +619,6 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
 #[cfg(not(target_arch = "wasm32"))]
 pub fn par_map_indexed<T: Sync, R: Send, F: Fn(usize, &T) -> R + Sync>(items: &[T], work: F) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
 
     let total = items.len();
     if total == 0 {
@@ -599,26 +632,34 @@ pub fn par_map_indexed<T: Sync, R: Send, F: Fn(usize, &T) -> R + Sync>(items: &[
         return items.iter().enumerate().map(|(idx, item)| work(idx, item)).collect();
     }
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<R>>> = (0..total).map(|_| Mutex::new(None)).collect();
     let work_ref = &work;
+    let mut slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
+    let per_thread_est = total.div_ceil(n_threads);
     std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
         for _ in 0..n_threads {
-            s.spawn(|| loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    break;
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local: Vec<(usize, R)> = Vec::with_capacity(per_thread_est);
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    local.push((idx, work_ref(idx, &items[idx])));
                 }
-                let val = work_ref(idx, &items[idx]);
-                if let Ok(mut guard) = slots[idx].lock() {
-                    *guard = Some(val);
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                for (idx, val) in local {
+                    slots[idx] = Some(val);
                 }
-            });
+            }
         }
     });
-    slots
-        .into_iter()
-        .filter_map(|m| m.into_inner().ok().flatten())
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Versión secuencial de `par_map_indexed` para `wasm32`.

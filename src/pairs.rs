@@ -380,22 +380,14 @@ impl Ring {
         if e.values.len() != nn || e.vectors.len() != nn {
             return [f64::NAN, f64::NAN];
         }
-        // base ortonormal de cada subespacio (Gram–Schmidt por si hay degeneraciones)
+        // base ortonormal DGKS (doble pasada) de cada subespacio
         let mut order: Vec<usize> = (0..nn).collect();
         let eps: Vec<f64> = e.values.iter().map(|l| -l.arg()).collect();
         order.sort_by(|&i, &j| eps[i].total_cmp(&eps[j]));
-        let mut basis: Vec<Vec<C64>> = Vec::with_capacity(nn);
-        for &i in &order {
-            let mut v = e.vectors[i].clone();
-            for b in &basis {
-                let ov: C64 = b.iter().zip(&v).map(|(x, y)| x.conj() * y).sum();
-                for (vv, bb) in v.iter_mut().zip(b) {
-                    *vv -= ov * bb;
-                }
-            }
-            let nr: f64 = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
-            v.iter_mut().for_each(|z| *z /= nr);
-            basis.push(v);
+        let raw_vecs: Vec<Vec<C64>> = order.iter().map(|&i| e.vectors[i].clone()).collect();
+        let basis = crate::linalg::orthonormalize_columns(&raw_vecs, 1e-12);
+        if basis.len() != nn {
+            return [f64::NAN, f64::NAN];
         }
         let (mut pairs, mut energy) = (0.0, 0.0);
         for psi in &self.modes {
@@ -1055,8 +1047,14 @@ impl QuantumSpacetimeUniverse {
         if e.values.len() < 3 || e.vectors.len() < 3 {
             return 0.0;
         }
-        let lam: Vec<f64> = e.values.iter().map(|l| l.re).collect();
-        let vecs = e.vectors;
+        let mut ord = [0usize, 1, 2];
+        ord.sort_by(|&i, &j| e.values[i].re.total_cmp(&e.values[j].re));
+        let lam: Vec<f64> = ord.iter().map(|&i| e.values[i].re).collect();
+        let raw_vecs: Vec<Vec<C64>> = ord.iter().map(|&i| e.vectors[i].clone()).collect();
+        let vecs = crate::linalg::orthonormalize_columns(&raw_vecs, 1e-12);
+        if vecs.len() < 3 {
+            return f64::NAN;
+        }
         let lmax = lam.iter().fold(0.0f64, |m, l| m.max(l.abs())).max(1e-6);
         let ge = (g_e as f64).abs();
         let lw = Lazy::new(clamp_finite(m as f64, -10.0, 10.0, 0.1), clamp_finite(theta as f64, -PI, PI, 0.0));

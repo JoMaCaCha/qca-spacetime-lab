@@ -240,6 +240,10 @@ impl QuantumSpacetimeUniverse {
         self.autocorr.ensure_buf();
         let n = self.n;
         let st = 2 * self.sw_namp();
+        let need = n.saturating_mul(st);
+        if st == 0 || self.sw.psi.len() < need || self.buffer_read.len() < need {
+            return;
+        }
         let mut rng = SplitMix64::new(seed as u64 ^ 0xAC0F);
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
         let plane = self.w * self.h;
@@ -267,7 +271,7 @@ impl QuantumSpacetimeUniverse {
                 self.sw.psi[i * st + k] = rng.gauss();
             }
         }
-        if self.has_walls {
+        if self.has_walls && self.wall.len() >= n {
             for i in 0..n {
                 if self.wall[i] != 0 {
                     for k in 0..st {
@@ -282,7 +286,7 @@ impl QuantumSpacetimeUniverse {
             *v *= s;
         }
         self.sw_mirror();
-        self.autocorr.psi0 = self.buffer_read[..n * st].to_vec();
+        self.autocorr.psi0 = self.buffer_read[..need].to_vec();
         self.autocorr.count = 0;
         self.autocorr.spec_count = 0;
         self.autocorr.bins = 0;

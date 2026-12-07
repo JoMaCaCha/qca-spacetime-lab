@@ -7,7 +7,7 @@
 //!   - Nueva pareja n = 4: Fermión Iso-SC+FCC Wilson–Dirac (r = 2/√3, Yoshida–Suzuki S₄ en
 //!     compuertas estrictamente locales de 2 sitios) + Fotón Yee-4 S₄.
 
-use crate::linalg::eig;
+use crate::linalg::{eig, expm8};
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, dirac_matrix, m4_zero, M4};
 use crate::sun::C;
@@ -16,68 +16,6 @@ use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
-
-/// Exponencial exacta de una matriz 8×8 por escalado y cuadrados con serie de Taylor de 18 términos.
-fn expm8_iso(a: &G8) -> G8 {
-    let mut nrm = 0.0f64;
-    for r in a.iter() {
-        let row_sum: f64 = r.iter().map(|z| z.norm()).sum();
-        if !row_sum.is_finite() {
-            let mut id = [[cx(0.0, 0.0); 8]; 8];
-            for (i, row) in id.iter_mut().enumerate() {
-                row[i] = cx(1.0, 0.0);
-            }
-            return id;
-        }
-        nrm = nrm.max(row_sum);
-    }
-    let s = if nrm > 0.5 { ((nrm / 0.5).log2().ceil() as i32).clamp(0, 64) } else { 0 };
-    let sc = 0.5f64.powi(s);
-    let mut b = *a;
-    for r in b.iter_mut() {
-        for z in r.iter_mut() {
-            *z *= sc;
-        }
-    }
-    let mul = |x: &G8, y: &G8| -> G8 {
-        let mut r = [[cx(0.0, 0.0); 8]; 8];
-        for i in 0..8 {
-            for k in 0..8 {
-                if x[i][k] == cx(0.0, 0.0) {
-                    continue;
-                }
-                for j in 0..8 {
-                    r[i][j] += x[i][k] * y[k][j];
-                }
-            }
-        }
-        r
-    };
-    let mut res = [[cx(0.0, 0.0); 8]; 8];
-    let mut term = [[cx(0.0, 0.0); 8]; 8];
-    for i in 0..8 {
-        res[i][i] = cx(1.0, 0.0);
-        term[i][i] = cx(1.0, 0.0);
-    }
-    for k in 1..=18 {
-        term = mul(&term, &b);
-        let f = 1.0 / k as f64;
-        for r in term.iter_mut() {
-            for z in r.iter_mut() {
-                *z *= f;
-            }
-        }
-        for (res_r, term_r) in res.iter_mut().zip(&term) {
-            for (rv, &tv) in res_r.iter_mut().zip(term_r) {
-                *rv += tv;
-            }
-        }
-    }
-    for _ in 0..s {
-        res = mul(&res, &res);
-    }
-    res
-}
 
 /// Construye la compuerta unitaria 8×8 de dos sitios exp(−i τ h) con h = [[diag, M†], [M, diag]].
 /// Al incluir diag = (r/2) β directamente en los enlaces SC, cada enlace cumple h_SC(k=0) = 0:
@@ -96,7 +34,7 @@ fn bond_gate_from_m(mm: &M4, diag_r: f64, tau: f64) -> G8 {
             }
         }
     }
-    expm8_iso(&a8)
+    expm8(&a8)
 }
 
 /// Las 9 direcciones de enlace del QCA isotrópico SC+FCC (3 SC + 6 FCC diagonales de cara):
@@ -494,21 +432,13 @@ fn published_photon_omega(model: usize, k: [f64; 3]) -> f64 {
     match model {
         0 => {
             // Mlodinow & Brun (PRD 112, 074513, 2025): rotación 6c SO(3) de orden fijo R_z R_y R_x
-            let tr = kx.cos() * ky.cos()
-                + kx.cos() * kz.cos()
-                + ky.cos() * kz.cos()
-                + kx.sin() * ky.sin() * kz.sin();
-            (0.5 * (tr - 1.0)).clamp(-1.0, 1.0).acos()
+            crate::util::acos_mlodinow_brun(k)
         }
         2 => {
             // Eon, Di Molfetta, Magnifico & Arrighi (Quantum 7, 1179, 2023): QCA QED split-step 3D
             // de orden fijo U_z(k_z/2) U_y(k_y/2) U_x(k_x/2) en SU(2); comparte asimetría CPT-impar
             // O(k_x k_y k_z / |k|) pero con dispersión O(k²) distinta y doblador en (π, π, π).
-            let (sx, cx_) = (0.5 * kx).sin_cos();
-            let (sy, cy_) = (0.5 * ky).sin_cos();
-            let (sz, cz_) = (0.5 * kz).sin_cos();
-            let half_tr = (cx_ * cy_ * cz_ + sx * sy * sz).clamp(-1.0, 1.0);
-            2.0 * half_tr.acos()
+            2.0 * crate::util::acos_sc_fixed(0.5 * kx, 0.5 * ky, 0.5 * kz)
         }
         1 => {
             // BCC compuesto: 4 ejes (±1,±1,±1)/√3 en orden fijo (mismo patrón j = 3 CPT-impar)
@@ -526,7 +456,7 @@ fn published_photon_omega(model: usize, k: [f64; 3]) -> f64 {
                     q[0] * b[3] + q[1] * b[2] - q[2] * b[1] + q[3] * b[0],
                 ];
             }
-            q[0].clamp(-1.0, 1.0).acos()
+            crate::util::acos_quat(q)
         }
         3 => {
             // Eon et al. palindrómico: salto de rana cúbico SC (sin dobladores, CPT-par, anisótropo O(k²))

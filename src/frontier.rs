@@ -177,13 +177,16 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
             u1
         };
         let tr = 0.5 * (u[0][0] + u[1][1]);
-        // Cuasi-energía por paso en [0, π]: con alt (2 pasos), dividimos entre 2
+        // Distancia a un cierre de hueco Floquet (tanto en ε = 0 como en ε = π): min(ε, π − ε)
         let e = tr.re.clamp(-1.0, 1.0).acos();
-        if alt { 0.5 * e } else { e }
+        let gap = e.min(PI - e);
+        if alt { 0.5 * gap } else { gap }
     };
 
-    // Velocidad del cono físico en k = (0,02, 0, 0)
-    let c_cone = step_u(0.02, 0.0, 0.0) / 0.02;
+    // Velocidad mínima del cono físico en los tres ejes en |k| = 0,02
+    let c_cone = (step_u(0.02, 0.0, 0.0) / 0.02)
+        .min(step_u(0.0, 0.02, 0.0) / 0.02)
+        .min(step_u(0.0, 0.0, 0.02) / 0.02);
     let mut eps_min = f64::INFINITY;
     let mut k_best = [0.0; 3];
     let mut n_low = 0usize;
@@ -270,6 +273,9 @@ pub fn search_3d_lightlike_obstruction(grid_n: usize) -> Vec<f64> {
     });
 
     let mut best = (-1.0f64, 0.0, 0.0, 0.0, 0.0);
+    if gs_sym[4] > 0.25 && gs_sym[0] > best.0 {
+        best = (gs_sym[0], 0.4, 0.4, 0.4, gs_sym[4]);
+    }
     for r in results {
         // Exigimos un cono físico no degenerado (c > 0,25)
         if r.4 > 0.25 && r.0 > best.0 {
@@ -524,7 +530,7 @@ pub fn fermion_cpt_cohen_glashow_bounds() -> Vec<f64> {
     // de energía de dispersión es ΔE = ½·|A₁|·E²/E_P ⇒ parámetro de Cohen–Glashow δ_CG = |A₁|·E/E_P.
     let a1_rms = 2.0 / (105.0f64).sqrt();
     let m_e = 0.51099895e-3f64; // GeV
-    let e_planck = 1.22089e19f64; // GeV
+    let e_planck = crate::util::E_PLANCK_GEV; // GeV
     // Umbral de Cohen–Glashow (PRL 107, 181803, 2011): ν → ν e⁺ e⁻ cuando δ_CG(E) ≥ 4 m_e² / E²
     // ⇒ E_th = (4 m_e² · E_P / (|A₁| · dx_lP))^{1/3}
     let e_th_at_lp = (4.0 * m_e * m_e * e_planck / a1_rms).cbrt();

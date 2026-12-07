@@ -11,8 +11,10 @@ import {
   nextFrame,
   fmt,
   e3,
+  unruhModeTemperature,
 } from './utils.js';
 import {
+  bi,
   tr,
 } from './i18n.js';
 import {
@@ -26,7 +28,9 @@ import {
   markRenderDirty,
   markOverlayDirty,
   isBusy,
+  haltWithFatalError,
   resetPlLabBuffers,
+  readHiggsVortices,
   showToast,
   runInWorker,
   cancelActiveWork,
@@ -133,9 +137,9 @@ export const SLIDER_SPECS = [
   ['s-hg', () => {}, 2, false],
   ['s-hgp', () => {}, 2, false],
   ['s-wm', () => {}, 2, false],
-  ['s-yy', () => {}, 2, false],
-  ['s-yv', () => {}, 2, false],
-  ['s-ymh', () => {}, 2, false],
+  ['s-yy', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
+  ['s-yv', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
+  ['s-ymh', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
   ['s-kv', () => {}, 2, false],
   ['s-cg', (v) => S.u && S.u.set_gravity_speed(v, 0.02), 2, true],
   ['s-vd', () => {}, 0, false],
@@ -221,7 +225,16 @@ export function bindPreBootUI() {
   document.querySelectorAll('#exp-toolbar .filter-btn').forEach((b) => {
     b.addEventListener('click', () => setExperimentFilter(b.dataset.filter));
   });
-  if ($('exp-search')) $('exp-search').addEventListener('input', applyExperimentFilter);
+  if ($('exp-search')) {
+    let searchTimer = null;
+    $('exp-search').addEventListener('input', () => {
+      if (searchTimer !== null) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        applyExperimentFilter();
+      }, 150);
+    });
+  }
   if ($('btn-jump-research')) {
     $('btn-jump-research').addEventListener('click', () => {
       const labDet = document.querySelector('#lab > details');
@@ -276,33 +289,62 @@ export function bindPreBootUI() {
   initExperiments();
 }
 
-// ---------------------------------------------------------------- post-boot simulation controls (H-6)
-export function bindSimulationControls() {
-  for (const [id, fn, digits, mutates, dirtyKind] of SLIDER_SPECS) {
-    bindSlider(id, fn, digits, mutates, dirtyKind);
+// ---------------------------------------------------------------- shared busy-button & simulation guards
+function reportBusyError(statusEl, err) {
+  if (err instanceof CancelledError) {
+    if (statusEl) statusEl.textContent = tr('exp_cancelled');
+    return;
   }
+  console.error(err);
+  if (statusEl) statusEl.textContent = `${tr('exp_error')} ${err && err.message ? err.message : err}`;
+  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+    haltWithFatalError(err);
+  }
+}
 
-  const gravSlider = $('s-gamma-g');
-  const gravOut = $('o-gamma-g');
-  gravSlider.addEventListener('input', (e) => {
-    if (e.isTrusted && (isBusy() || S.crashed)) return;
-    gravOut.textContent = gravGamma().toExponential(1);
-    applyGravity();
+function bindBusyButton({ id, tag, statusId, busyText, guard, onBefore, fn, onFinally }) {
+  $(id).addEventListener('click', async () => {
+    if (!S.u || S.crashed || isBusy()) return;
+    if (guard && !guard()) return;
+    const statusEl = statusId ? $(statusId) : null;
+    const state = onBefore ? onBefore() : undefined;
+    setBusy(true, tag);
+    if (statusEl && busyText !== undefined) {
+      statusEl.textContent = typeof busyText === 'function' ? busyText() : busyText;
+    }
+    try {
+      await fn(statusEl, state);
+    } catch (err) {
+      reportBusyError(statusEl, err);
+    } finally {
+      if (onFinally) onFinally(state);
+      setBusy(false);
+    }
   });
+}
 
+function bindEmAndGaugeControls(setPlacement) {
   // EM controls
   $('em-mode').addEventListener('change', () => { if (!S.u || S.crashed || isBusy()) return; applyEM(); });
   $('btn-tube').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.u.em_mode() === 0) { showToast('Activa primero el campo (estático o dinámico).', 'w-warn'); return; }
-    S.place = 'tube';
-    showToast('Haz clic en la plaqueta del tubo de flujo (el compensador −Φ se pone media malla más abajo).');
+    if (S.u.em_mode() === 0) { showToast(bi('Activa primero el campo (estático o dinámico).', 'Enable the EM field first (static or dynamic).'), 'w-warn'); return; }
+    if (S.place === 'tube') { setPlacement(null); return; }
+    setPlacement('tube');
+    showToast(bi(
+      'Haz clic en la plaqueta del tubo de flujo (el compensador −Φ se pone media malla más abajo). Pulsa Esc para cancelar.',
+      'Click on the plaquette for the flux tube (the −Φ compensator is placed half a grid below). Press Esc to cancel.',
+    ));
   });
   $('btn-charge').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.u.em_mode() === 0) { showToast('Activa primero el campo.', 'w-warn'); return; }
-    S.place = 'charge';
-    showToast('Haz clic donde quieras la carga externa fija.');
+    if (S.u.em_mode() === 0) { showToast(bi('Activa primero el campo.', 'Enable the EM field first.'), 'w-warn'); return; }
+    if (S.place === 'charge') { setPlacement(null); return; }
+    setPlacement('charge');
+    showToast(bi(
+      'Haz clic donde quieras la carga externa fija. Pulsa Esc para cancelar.',
+      'Click where you want to place the fixed external charge. Press Esc to cancel.',
+    ));
   });
   $('btn-bfield').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -362,8 +404,9 @@ export function bindSimulationControls() {
   $('btn-quark').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     if (S.u.em_mode() === 0) { $('em-mode').value = '2'; applyEM(); }
-    S.place = 'quark';
-    showToast('Haz clic donde quieras el quark estático.');
+    if (S.place === 'quark') { setPlacement(null); return; }
+    setPlacement('quark');
+    showToast(bi('Haz clic donde quieras el quark estático. Pulsa Esc para cancelar.', 'Click where you want to place the static quark. Press Esc to cancel.'));
   });
   $('btn-gpulse').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -382,10 +425,14 @@ export function bindSimulationControls() {
   $('btn-ctube').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     if (S.u.em_mode() === 0) { $('em-mode').value = '1'; applyEM(); }
-    S.place = 'ctube';
-    showToast('Haz clic en la plaqueta del tubo de color.');
+    if (S.place === 'ctube') { setPlacement(null); return; }
+    setPlacement('ctube');
+    showToast(bi('Haz clic en la plaqueta del tubo de color. Pulsa Esc para cancelar.', 'Click on the plaquette for the color flux tube. Press Esc to cancel.'));
   });
 
+}
+
+function bindHiggsAndWallsControls() {
   // Higgs controls
   $('higgs-mode').addEventListener('change', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -483,6 +530,9 @@ export function bindSimulationControls() {
     resetHistory();
   });
 
+}
+
+function bindGravityAndSimControls() {
   // Gravity controls
   $('grav-mode').addEventListener('change', () => { if (!S.u || S.crashed || isBusy()) return; applyGravity(); });
   $('chk-exp').addEventListener('change', (e) => {
@@ -498,6 +548,16 @@ export function bindSimulationControls() {
       S.u.set_expansion(false, 10);
     }
     markDirty();
+  });
+  $('amax')?.addEventListener('change', () => {
+    if (!S.u || S.crashed || isBusy()) return;
+    if ($('chk-exp')?.checked && readInt('grav-mode', 0, 0, 2) === 1) {
+      S.u.set_expansion(true, readFinite('amax', 10, 1.5, 100));
+      markDirty();
+    }
+  });
+  $('lab')?.querySelector('details')?.addEventListener('toggle', (e) => {
+    if (e.target.open && S.u && !S.crashed) updatePopulation(true);
   });
 
   // Main simulation controls
@@ -539,7 +599,7 @@ export function bindSimulationControls() {
   });
   $('btn-soup').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; seedSoup(); });
   $('btn-pause').addEventListener('click', () => {
-    if (!S.u || S.crashed) return;
+    if (!S.u || S.crashed || isBusy()) return;
     S.paused = !S.paused;
     updatePauseLabel();
     updateHUD();
@@ -564,7 +624,7 @@ export function bindSimulationControls() {
   $('units').addEventListener('change', (e) => {
     S.units = e.target.value;
     unitsHint();
-    if (S.u) {
+    if (S.u && !S.crashed && !isBusy()) {
       S.lastHudText = '';
       updateHUD();
       updateInspector();
@@ -590,13 +650,19 @@ export function bindSimulationControls() {
     });
   }
   $('s-slice').addEventListener('input', (e) => {
-    if (!S.u || S.crashed) return;
+    if (!S.u || S.crashed || isBusy()) return;
     S.slice = parseInt(e.target.value, 10);
     $('o-slice').textContent = String(S.slice);
     S.u.set_view(S.view, S.slice);
+    if (S.u.higgs_mode() === 1) {
+      S.hvort = readHiggsVortices();
+      markOverlayDirty();
+    }
     markRenderDirty();
   });
+}
 
+function bindPhase7Controls() {
   // Phase 7 controls
   const orderBtns = $('order-seg').querySelectorAll('button');
   for (const b of orderBtns) {
@@ -686,6 +752,9 @@ export function bindSimulationControls() {
   $('btn-kpa').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; applyKaplan(); S.u.inject_kaplan_packet(0, 4); markDirty(); });
   $('btn-kpb').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; applyKaplan(); S.u.inject_kaplan_packet(1, 4); markDirty(); });
 
+}
+
+function bindPhase8Controls() {
   // Phase 8 controls
   $('btn-sm-apply').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6) return;
@@ -743,30 +812,29 @@ export function bindSimulationControls() {
     markDirty();
   });
 
+}
+
+function bindPhase9To11Controls() {
   // Phase 9 controls (Pair Lab + boson production)
-  $('btn-pl').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy()) return;
-    S.plBusy = true;
-    S.plStop = false;
-    S.cancelRequested = false;
-    setBusy(true, 'pl');
-    $('pl-status').textContent = tr('computing');
-    try {
+  bindBusyButton({
+    id: 'btn-pl',
+    tag: 'pl',
+    statusId: 'pl-status',
+    busyText: () => tr('computing'),
+    onBefore: () => {
+      S.plBusy = true;
+      S.plStop = false;
+      S.cancelRequested = false;
+    },
+    fn: async () => {
       await nextFrame();
       await plCompute();
-    } catch (e) {
-      if (e instanceof CancelledError) {
-        $('pl-status').textContent = tr('exp_cancelled');
-      } else {
-        console.error(e);
-        $('pl-status').textContent = `${tr('exp_error')} ${e && e.message ? e.message : e}`;
-      }
-    } finally {
+    },
+    onFinally: () => {
       S.plBusy = false;
       S.plStop = false;
-      resetPlLabBuffers();
-      setBusy(false);
-    }
+      if (!S.crashed) resetPlLabBuffers();
+    },
   });
   $('btn-hosc').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -809,28 +877,26 @@ export function bindSimulationControls() {
     S.u.skyrme_set_centered(e.target.checked);
     markDirty();
   });
-  $('btn-anw').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy()) return;
-    setBusy(true, 'anw');
-    $('anw-out').textContent = 'calculando perfil radial…';
-    try {
+  bindBusyButton({
+    id: 'btn-anw',
+    tag: 'anw',
+    statusId: 'anw-out',
+    busyText: 'calculando perfil radial…',
+    fn: async (statusEl) => {
       const q = Array.from(await runInWorker('skyrme_radial_quantization', []));
       setSafeRichText(
-        $('anw-out'),
+        statusEl,
         `Perfil radial (R = 30): E = ${fmt(q[0], 5)} × 12π² (referencia 1,232), cola C/r² con C = ${fmt(q[6], 4)}. Rotor rígido: M_N = M + 3/(8λ) y M_Δ = M + 15/(8λ), con M = ${fmt(q[0] * 12 * Math.PI ** 2 / 4, 2)}·F_π/e y λ = (2π/3)·Λ/(e³F_π), Λ = ${fmt(q[1], 2)}. Ajustando a 938,9 y 1232 MeV: e = ${fmt(q[2], 3)}, F_π = ${fmt(q[3], 1)} MeV (el físico es 186), masa clásica ${fmt(q[4], 1)} MeV y radio isoescalar ${fmt(q[5], 3)} fm (Adkins, Nappi y Witten: 5,45, 129, 865 y 0,59). <b>Con la masa física del pión y sin la aproximación de rotor rígido, ningún par (e, F_π) reproduce el nucleón y la Δ (Battye, Krusch y Sutcliffe, 2005)</b>: el acuerdo es en parte un artefacto de la aproximación.`,
       );
-    } catch (err) {
-      $('anw-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
-      setBusy(false);
-    }
+    },
   });
   $('btn-flq').addEventListener('click', () => { if (!S.u || S.crashed || isBusy() || S.scenario !== 9) return; flqConfigure(); });
-  $('btn-chidx').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy()) return;
-    setBusy(true, 'chidx');
-    $('chidx-out').textContent = tr('computing');
-    try {
+  bindBusyButton({
+    id: 'btn-chidx',
+    tag: 'chidx',
+    statusId: 'chidx-out',
+    busyText: () => tr('computing'),
+    fn: async (statusEl) => {
       const out = [];
       for (const [lat, name] of [[0, 'red cuadrada 27×27'], [1, 'alfombra 27×27']]) {
         for (const j of [0, 0.5]) {
@@ -838,12 +904,8 @@ export function bindSimulationControls() {
           out.push(`${name}${j ? ', saltos aleatorios' : ''}: ${c[3]} modos casi nulos (${c[0]} de quiralidad +, ${c[1]} de −), suma ${fmt(c[2], 3)}`);
         }
       }
-      $('chidx-out').textContent = out.join('; ') + '. Una sola especie daría 3.';
-    } catch (err) {
-      $('chidx-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
-      setBusy(false);
-    }
+      statusEl.textContent = out.join('; ') + '. Una sola especie daría 3.';
+    },
   });
 
   // Phase 11 controls (Analog gravity)
@@ -862,11 +924,13 @@ export function bindSimulationControls() {
     S.an.info = Array.from(S.u.strip_info());
     markDirty();
   });
-  $('btn-an-bdg').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy() || S.scenario !== 10 || !S.an || S.an.setup !== 0) return;
-    setBusy(true, 'an-bdg');
-    $('an-out').textContent = 'iteración de potencia del BdG del continuo (60 000 pasos)…';
-    try {
+  bindBusyButton({
+    id: 'btn-an-bdg',
+    tag: 'an-bdg',
+    statusId: 'an-out',
+    busyText: 'iteración de potencia del BdG del continuo (60 000 pasos)…',
+    guard: () => S.scenario === 10 && Boolean(S.an) && S.an.setup === 0,
+    fn: async (statusEl) => {
       const r = await runInWorker('bdg_power_rate', [60000], {
         setup: [['acoustic_strip_init', [512, 16, -0.02, -0.0025, 10, 1.4]]],
       });
@@ -874,69 +938,65 @@ export function bindSimulationControls() {
       const i = a.a.map((v, k) => [a.t[k], v]).filter(([, v]) => v >= 1e-4 && v <= 1e-2);
       let slope = NaN;
       if (i.length > 5) slope = linFit(i.map((p) => p[0]), i.map((p) => Math.log(p[1]))).b;
-      $('an-out').textContent = `BdG del continuo con la banda de la caminata: ${e3(r)} por paso (referencia 2,851·10⁻⁴; jacobiana de la caminata 2,844·10⁻⁴). Pendiente de ln(desviación) entre 10⁻⁴ y 10⁻²: ${Number.isFinite(slope) ? e3(slope) : 'aún sin datos'}.`;
-    } catch (err) {
-      $('an-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
-      setBusy(false);
-    }
+      statusEl.textContent = `BdG del continuo con la banda de la caminata: ${e3(r)} por paso (referencia 2,851·10⁻⁴; jacobiana de la caminata 2,844·10⁻⁴). Pendiente de ln(desviación) entre 10⁻⁴ y 10⁻²: ${Number.isFinite(slope) ? e3(slope) : 'aún sin datos'}.`;
+    },
   });
-  $('btn-an-hawk').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy() || S.scenario !== 10 || !S.an || S.an.setup !== 1 || S.an.busy) return;
-    const u = S.u;
-    const eng = readInt('an-eng', 0, 0, 1);
-    const t = readInt('an-t', 16000, 100, 50000);
-    const ramp = $('an-ramp').checked ? 6000 : 0;
-    const stride = readInt('an-stride', 2, 1, 32);
-    S.an.busy = true;
-    setBusy(true, 'an-hawk');
-    try {
+  bindBusyButton({
+    id: 'btn-an-hawk',
+    tag: 'an-hawk',
+    statusId: 'an-out',
+    guard: () => S.scenario === 10 && Boolean(S.an) && S.an.setup === 1 && !S.an.busy,
+    onBefore: () => {
+      S.an.busy = true;
+      return {
+        u: S.u,
+        eng: readInt('an-eng', 0, 0, 1),
+        t: readInt('an-t', 16000, 100, 50000),
+        ramp: $('an-ramp').checked ? 6000 : 0,
+        stride: readInt('an-stride', 2, 1, 32),
+      };
+    },
+    fn: async (statusEl, { u, eng, t, ramp, stride }) => {
       if (!u.hawking_begin(eng, ramp, t, stride)) {
         const msg = u.take_message() || 'Error al iniciar el mapa de Hawking.';
         showToast(msg, 'w-warn');
-        $('an-out').textContent = msg;
+        statusEl.textContent = msg;
         return;
       }
       const t0 = performance.now();
       let f = 0;
       while (f < 1) {
         if (S.u !== u || S.cancelRequested) {
-          if (typeof u.hawking_cancel === 'function') {
-            try { u.hawking_cancel(); } catch (_) { /* ignore */ }
-          }
-          $('an-out').textContent = 'Cálculo del mapa Hawking cancelado.';
+          statusEl.textContent = 'Cálculo del mapa Hawking cancelado.';
           return;
         }
         f = u.hawking_advance(stride === 1 ? 1 : 2);
-        $('an-out').textContent = `propagando hacia atrás las filas de δn: ${(100 * f).toFixed(0)} % (${((performance.now() - t0) / 1000).toFixed(0)} s)`;
+        statusEl.textContent = `propagando hacia atrás las filas de δn: ${(100 * f).toFixed(0)} % (${((performance.now() - t0) / 1000).toFixed(0)} s)`;
         markDirty();
         await nextFrame();
       }
-      if (S.u !== u || S.cancelRequested) {
-        if (typeof u.hawking_cancel === 'function') {
-          try { u.hawking_cancel(); } catch (_) { /* ignore */ }
-        }
-        return;
-      }
+      if (S.u !== u || S.cancelRequested) return;
       S.an.lobe = Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001));
       S.an.mapT = t;
       S.an.mapRamp = ramp;
       const v = Array.from(u.hawking_vacuum_info());
       const lb = S.an.lobe;
-      $('an-out').textContent = `${eng ? 'Continuo' : 'Caminata'}, paso ${t}, ${ramp ? 'rampa de 6000 pasos' : 'salto brusco'}: vacío con Tr Σ₀/2N = ${fmt(v[0], 4)} (≥ ½; ${v[1]} modos de norma positiva fuera de la banda plana). Promedio por rayos desde el horizonte (aguas arriba 0,0061): mínimo en v_d = ${fmt(lb[0], 4)} con ξG/ρ̄ = ${e3(lb[1])} (referencia en el paso 16 000: 0,0030 y −2,05·10⁻²). ${((performance.now() - t0) / 1000).toFixed(0)} s.`;
+      statusEl.textContent = `${eng ? 'Continuo' : 'Caminata'}, paso ${t}, ${ramp ? 'rampa de 6000 pasos' : 'salto brusco'}: vacío con Tr Σ₀/2N = ${fmt(v[0], 4)} (≥ ½; ${v[1]} modos de norma positiva fuera de la banda plana). Promedio por rayos desde el horizonte (aguas arriba 0,0061): mínimo en v_d = ${fmt(lb[0], 4)} con ξG/ρ̄ = ${e3(lb[1])} (referencia en el paso 16 000: 0,0030 y −2,05·10⁻²). ${((performance.now() - t0) / 1000).toFixed(0)} s.`;
       markDirty();
-    } catch (err) {
-      $('an-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
+    },
+    onFinally: ({ u }) => {
+      if (!S.crashed && u && typeof u.hawking_cancel === 'function') {
+        try { u.hawking_cancel(); } catch (_) { /* ignore */ }
+      }
       if (S.an) S.an.busy = false;
-      setBusy(false);
-    }
+    },
   });
-  $('btn-an-bdgr').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy()) return;
-    setBusy(true, 'an-bdgr');
-    $('an-out').textContent = 'BdG radial…';
-    try {
+  bindBusyButton({
+    id: 'btn-an-bdgr',
+    tag: 'an-bdgr',
+    statusId: 'an-out',
+    busyText: 'BdG radial…',
+    fn: async (statusEl) => {
       const rows = [];
       for (const r of [7.2, 8.8, 9.5, 10.3, 12.1, 19.3]) {
         const a = Array.from(await runInWorker('vortex_radial_bdg', [2, r, 2]));
@@ -947,47 +1007,51 @@ export function bindSimulationControls() {
         const a = Array.from(await runInWorker('vortex_radial_bdg', [k, 24, 1]));
         e.push(fmt(a[0], 3));
       }
-      $('an-out').textContent = `Ergorregión r_e/ξ = ${e.join(', ')} para κ = 1, 2 y 3 (referencia 1,60, 3,17 y 4,68). Tasa Im ω/(ρ̄f′) del modo ℓ = 2 de κ = 2: ${rows.join('; ')} (referencia 0, 0,028, 0,041, 0,027, 0 y 0,017).`;
-    } catch (err) {
-      $('an-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
-      setBusy(false);
-    }
+      statusEl.textContent = `Ergorregión r_e/ξ = ${e.join(', ')} para κ = 1, 2 y 3 (referencia 1,60, 3,17 y 4,68). Tasa Im ω/(ρ̄f′) del modo ℓ = 2 de κ = 2: ${rows.join('; ')} (referencia 0, 0,028, 0,041, 0,027, 0 y 0,017).`;
+    },
   });
-  $('btn-an-unruh').addEventListener('click', async () => {
-    if (!S.u || S.crashed || isBusy()) return;
-    setBusy(true, 'an-unruh');
-    $('an-out').textContent = tr('computing');
-    try {
+  bindBusyButton({
+    id: 'btn-an-unruh',
+    tag: 'an-unruh',
+    statusId: 'an-out',
+    busyText: () => tr('computing'),
+    fn: async (statusEl) => {
       const ell = readInt('an-ell', 100, 10, 300);
       const dt = readFinite('an-dt', 0, 0, 2);
       const lv = Array.from(await runInWorker('unruh_occupations', [ell, dt]));
       const pts = [];
       for (let k = 0; k < 10; k++) {
-        pts.push({ x: lv[2 * k], n: lv[2 * k + 1], T: lv[2 * k] / Math.log((1 - lv[2 * k + 1]) / lv[2 * k + 1]) });
+        const occ = lv[2 * k + 1];
+        pts.push({ x: lv[2 * k], n: occ, T: unruhModeTemperature(lv[2 * k], occ) });
       }
       S.an = S.an || { setup: 4 };
       S.an.unruh = pts;
-      $('an-out').textContent = `ℓ = ${ell}, ${dt ? `mar de Floquet con dt = ${dt}` : 'mar del hamiltoniano'}: temperatura de cada nivel ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (referencia 1,000; con dt = 0,1, 0,25 y 0,5: 0,999, 0,996 y 0,984).`;
+      statusEl.textContent = `ℓ = ${ell}, ${dt ? `mar de Floquet con dt = ${dt}` : 'mar del hamiltoniano'}: temperatura de cada nivel ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (referencia 1,000; con dt = 0,1, 0,25 y 0,5: 0,999, 0,996 y 0,984).`;
       unruhPlot($('an-canvas'), [{ pts, label: dt ? `Floquet dt = ${dt}` : 'hamiltoniano' }]);
       markDirty();
-    } catch (err) {
-      $('an-out').textContent = err instanceof CancelledError ? tr('exp_cancelled') : `${tr('exp_error')} ${String(err?.message ?? err)}`;
-    } finally {
-      setBusy(false);
-    }
+    },
   });
+}
 
+function bindPointerAndResizeControls(setPlacement) {
   // Canvas pointer events
   viewCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  viewCanvas.addEventListener('pointercancel', resetPointerState);
-  viewCanvas.addEventListener('lostpointercapture', resetPointerState);
+  viewCanvas.addEventListener('pointercancel', (e) => {
+    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
+    resetPointerState();
+  });
+  viewCanvas.addEventListener('lostpointercapture', (e) => {
+    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
+    resetPointerState();
+  });
   viewCanvas.addEventListener('pointerdown', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
+    if (S.pointerId !== null && S.pointerId !== e.pointerId) return;
+    S.pointerId = e.pointerId;
     try { viewCanvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
     const c = cellOf(e);
     if (e.button === 2) { S.rightDown = true; paintBarrier(c); markDirty(); return; }
-    if (e.button !== 0) return;
+    if (e.button !== 0) { S.pointerId = null; return; }
     if (S.place) {
       const z = depthAt(c.x, c.y);
       const maxGen = S.ncol === 2 ? 3 : 8;
@@ -995,23 +1059,29 @@ export function bindSimulationControls() {
       else if (S.place === 'quark') S.u.add_static_colour_charge(c.x, c.y, z, readFinite('qamt', 600, -1e6, 1e6), readInt('inj-colour', 0, 0, 2));
       else if (S.place === 'ctube') S.u.set_colour_flux_tube(c.x, c.y, readFinite('s-ctheta', 2 * Math.PI, 0, 4 * Math.PI), readInt('cgen', 3, 1, maxGen) - 1);
       else S.u.add_static_charge(c.x, c.y, z, readFinite('chg', 10, -1e6, 1e6), 2);
-      S.place = null;
+      setPlacement(null);
+      S.pointerId = null;
       markDirty();
       return;
     }
     if (S.scenario === 1) {
       imprintNeutral(c.fx, c.fy, e.shiftKey ? -1 : 1);
-      showToast('Se ha añadido la carga opuesta en el punto antípoda: la carga total en el toro debe ser 0.');
+      showToast(bi(
+        'Se ha añadido la carga opuesta en el punto antípoda: la carga total en el toro debe ser 0.',
+        'Added the opposite charge at the antipodal point: total topological charge on the torus must be 0.',
+      ));
+      S.pointerId = null;
       return;
     }
     if (e.shiftKey && S.scenario <= 6) { S.shiftDrag = { x0: c.fx, y0: c.fy, x1: c.fx, y1: c.fy }; markOverlayDirty(); return; }
-    if (phase11Click(c)) { markDirty(); return; }
-    if (phase10Click(c)) { markDirty(); return; }
-    if (phase8Click(c)) { markDirty(); return; }
-    if (phase7Click(c)) { markDirty(); return; }
+    if (phase11Click(c)) { S.pointerId = null; markDirty(); return; }
+    if (phase10Click(c)) { S.pointerId = null; markDirty(); return; }
+    if (phase8Click(c)) { S.pointerId = null; markDirty(); return; }
+    if (phase7Click(c)) { S.pointerId = null; markDirty(); return; }
     if (S.scenario === 2) {
       if (S.u.gauge_group() > 1) S.u.inject_dirac_colour_packet(c.fx, c.fy, readFinite('s-dsig', 12, 3, 60), 0, 0, readInt('inj-colour', 0, 0, 2));
       else S.u.inject_dirac_packet(c.fx, c.fy, readFinite('s-dsig', 12, 3, 60), 0, 0, readInt('dirac-band', 1, -1, 1));
+      S.pointerId = null;
       markDirty();
       return;
     }
@@ -1024,6 +1094,7 @@ export function bindSimulationControls() {
         updateInspector();
         markOverlayDirty();
       }
+      S.pointerId = null;
       return;
     }
     S.pointer = c;
@@ -1031,15 +1102,18 @@ export function bindSimulationControls() {
   });
   viewCanvas.addEventListener('pointermove', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
+    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
     if (!S.shiftDrag && !S.rightDown && !S.pointer) return;
     const c = cellOf(e);
     if (S.shiftDrag) { S.shiftDrag.x1 = c.fx; S.shiftDrag.y1 = c.fy; markOverlayDirty(); return; }
     if (S.rightDown) { paintBarrier(c); markDirty(); return; }
     if (S.pointer) { S.pointer = c; markDirty(); }
   });
-  viewCanvas.addEventListener('pointerup', () => {
+  viewCanvas.addEventListener('pointerup', (e) => {
+    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
     if (!S.u || S.crashed || isBusy()) {
       S.pointer = null;
+      S.pointerId = null;
       S.rightDown = false;
       S.shiftDrag = null;
       return;
@@ -1055,6 +1129,7 @@ export function bindSimulationControls() {
       const y = Math.floor(d.y0);
       if (phase8Drag(d, kx, ky) || phase7Drag(d, kx, ky)) {
         S.pointer = null;
+        S.pointerId = null;
         S.rightDown = false;
         markDirty();
         return;
@@ -1066,21 +1141,38 @@ export function bindSimulationControls() {
       markDirty();
     }
     S.pointer = null;
+    S.pointerId = null;
     S.rightDown = false;
   });
 
-  // ResizeObserver for canvas container and diagnostics canvas (M-6)
+  // ResizeObserver for canvas container and diagnostics canvas coalesced into a single rAF (M-6)
   if (typeof ResizeObserver !== 'undefined') {
+    let pendingWrap = false;
+    let pendingDiag = false;
+    let roRaf = null;
+    const flushResize = () => {
+      roRaf = null;
+      if (pendingWrap) {
+        pendingWrap = false;
+        resizeOverlay();
+        markOverlayDirty();
+      }
+      if (pendingDiag) {
+        pendingDiag = false;
+        resizeDiag();
+        if (S.u && !S.crashed && !isBusy()) drawDiag();
+        redrawVisibleExperimentPlots();
+      }
+    };
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        if (entry.target === $('canvas-wrap')) {
-          resizeOverlay();
-          markOverlayDirty();
-        } else if (entry.target === diag) {
-          resizeDiag();
-          if (S.u) drawDiag();
-          redrawVisibleExperimentPlots();
-        }
+        if (entry.target === $('canvas-wrap')) pendingWrap = true;
+        else if (entry.target === diag) pendingDiag = true;
+      }
+      if (roRaf === null) {
+        roRaf = typeof requestAnimationFrame === 'function'
+          ? requestAnimationFrame(flushResize)
+          : setTimeout(flushResize, 16);
       }
     });
     if ($('canvas-wrap')) ro.observe($('canvas-wrap'));
@@ -1094,4 +1186,48 @@ export function bindSimulationControls() {
       markOverlayDirty();
     });
   }
+}
+
+// ---------------------------------------------------------------- post-boot simulation controls (H-6)
+export function bindSimulationControls() {
+  for (const [id, fn, digits, mutates, dirtyKind] of SLIDER_SPECS) {
+    bindSlider(id, fn, digits, mutates, dirtyKind);
+  }
+
+  const gravSlider = $('s-gamma-g');
+  const gravOut = $('o-gamma-g');
+  gravSlider.addEventListener('input', (e) => {
+    if (e.isTrusted && (isBusy() || S.crashed)) return;
+    gravOut.textContent = gravGamma().toExponential(1);
+    applyGravity();
+  });
+
+  const PLACE_BTNS = [
+    ['btn-tube', 'tube'],
+    ['btn-charge', 'charge'],
+    ['btn-quark', 'quark'],
+    ['btn-ctube', 'ctube'],
+  ];
+  const setPlacement = (mode) => {
+    S.place = mode || null;
+    for (const [id, tag] of PLACE_BTNS) {
+      const btn = $(id);
+      if (btn) btn.setAttribute('aria-pressed', S.place === tag ? 'true' : 'false');
+    }
+  };
+  setPlacement(S.place);
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && S.place) {
+      setPlacement(null);
+      showToast(bi('Modo de colocación cancelado.', 'Placement mode cancelled.'), 'w-info');
+    }
+  });
+
+  bindEmAndGaugeControls(setPlacement);
+  bindHiggsAndWallsControls();
+  bindGravityAndSimControls();
+  bindPhase7Controls();
+  bindPhase8Controls();
+  bindPhase9To11Controls();
+  bindPointerAndResizeControls(setPlacement);
 }

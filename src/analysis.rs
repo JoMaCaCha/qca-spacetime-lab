@@ -75,7 +75,10 @@ impl SolitonAnalyzer {
     pub fn ensure_buffers(&mut self, n: usize) {
         if self.labels.len() != n {
             self.labels = vec![-1; n];
-            self.stack = Vec::with_capacity(n);
+            self.stack.clear();
+            if self.stack.capacity() > 4096 {
+                self.stack.shrink_to_fit();
+            }
         }
         if self.stats.is_empty() {
             self.stats = vec![0.0; MAX_SOLITONS * SOLITON_FIELDS];
@@ -102,6 +105,10 @@ impl SolitonAnalyzer {
         self.prev_valid = false;
         self.next_id = 1;
         self.labels.iter_mut().for_each(|v| *v = -1);
+        self.stack.clear();
+        if self.stack.capacity() > 4096 {
+            self.stack.shrink_to_fit();
+        }
     }
 }
 
@@ -306,6 +313,11 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         self.sol.ensure_buffers(n);
         let thr = DETECT_FACTOR * self.mean_density() as f32;
+        if !thr.is_finite() || thr <= 0.0 {
+            self.sol.count = 0;
+            self.match_solitons();
+            return 0;
+        }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let mut labels = std::mem::take(&mut self.sol.labels);
         let mut stack = std::mem::take(&mut self.sol.stack);
@@ -316,7 +328,8 @@ impl QuantumSpacetimeUniverse {
             if count >= MAX_SOLITONS {
                 break;
             }
-            if labels[start] != -1 || self.density(start) <= thr || is_wall(self, start) {
+            let d_start = self.density(start);
+            if labels[start] != -1 || !d_start.is_finite() || d_start <= thr || is_wall(self, start) {
                 continue;
             }
             let label = count as i32;
@@ -343,9 +356,12 @@ impl QuantumSpacetimeUniverse {
                     acc[2 + 2 * a] += e64 * th.sin();
                 }
                 for j in self.neighbors6(i) {
-                    if j != usize::MAX && labels[j] == -1 && self.density(j) > thr && !is_wall(self, j) {
-                        labels[j] = label;
-                        stack.push(j as u32);
+                    if j != usize::MAX && labels[j] == -1 && !is_wall(self, j) {
+                        let dj = self.density(j);
+                        if dj.is_finite() && dj > thr {
+                            labels[j] = label;
+                            stack.push(j as u32);
+                        }
                     }
                 }
             }
@@ -417,7 +433,7 @@ impl QuantumSpacetimeUniverse {
             self.sol.stats[base + 8] = ((self.sol.rg2[s] / norm - shift2).max(0.0)).sqrt() as f32;
             self.sol.stats[base + 9] = self.sol.peak[s].0;
             let (sr, si) = self.sum_psi_at(self.sol.peak[s].1 as usize);
-            self.sol.cur_phase[s] = (si as f64).atan2(sr as f64) + self.theta_ref as f64;
+            self.sol.cur_phase[s] = (si as f64).atan2(sr as f64) + self.theta_ref;
         }
         self.sol.labels = labels;
         self.sol.stack = stack;
@@ -783,6 +799,7 @@ impl QuantumSpacetimeUniverse {
             vec![0.0; d]
         };
         let norm = 1.0 / self.n as f64;
+        let mut spec_acc = vec![0.0f64; self.spectrum_len];
         for (z, &kz) in kz_tab.iter().enumerate() {
             let kz2 = kz * kz;
             for (y, &ky) in ky_tab.iter().enumerate() {
@@ -792,16 +809,20 @@ impl QuantumSpacetimeUniverse {
                     let kk = (kyz2 + kx * kx).sqrt();
                     let bin = (kk / dk).round() as usize;
                     if bin < self.spectrum_len {
-                        self.spectrum[bin] += (buf[row + x].norm_sqr() as f64 * norm) as f32;
+                        spec_acc[bin] += buf[row + x].norm_sqr() as f64 * norm;
                         self.spectrum_count[bin] += 1;
                     }
                 }
             }
         }
-        for (sp, &cnt) in self.spectrum.iter_mut().zip(&self.spectrum_count).take(self.spectrum_len) {
-            if cnt > 0 {
-                *sp /= cnt as f32;
-            }
+        for ((sp, &acc), &cnt) in self
+            .spectrum
+            .iter_mut()
+            .zip(&spec_acc)
+            .zip(&self.spectrum_count)
+            .take(self.spectrum_len)
+        {
+            *sp = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
         }
         self.cbuf = buf;
     }

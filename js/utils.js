@@ -139,21 +139,35 @@ export function solve3(m, r) {
   return solveN(m, r);
 }
 
-/** Quadratic fit y = a + b x + c x². */
+/** Quadratic fit y = a + b x + c x² (centered & scaled in x for numerical stability). */
 export function quadFit(xs, ys) {
   const n = Math.min(xs ? xs.length : 0, ys ? ys.length : 0);
   if (n < 3) return { a: NaN, b: NaN, c: NaN };
+  let mx = 0;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(xs[i]) || !Number.isFinite(ys[i])) return { a: NaN, b: NaN, c: NaN };
+    mx += xs[i];
+  }
+  mx /= n;
+  let sx = 0;
+  for (let i = 0; i < n; i++) sx = Math.max(sx, Math.abs(xs[i] - mx));
+  if (!(sx > 0 && Number.isFinite(sx))) return { a: NaN, b: NaN, c: NaN };
+  const invSx = 1 / sx;
   const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
   const r = [0, 0, 0];
   for (let i = 0; i < n; i++) {
-    const f = [1, xs[i], xs[i] * xs[i]];
+    const u = (xs[i] - mx) * invSx;
+    const f = [1, u, u * u];
     for (let a = 0; a < 3; a++) {
       for (let b = 0; b < 3; b++) m[a][b] += f[a] * f[b];
       r[a] += f[a] * ys[i];
     }
   }
   const p = solve3(m, r);
-  return { a: p[0], b: p[1], c: p[2] };
+  const c = p[2] * invSx * invSx;
+  const b = p[1] * invSx - 2 * c * mx;
+  const a = p[0] - p[1] * mx * invSx + c * mx * mx;
+  return { a, b, c };
 }
 
 export function quad3(ts, ys) {
@@ -188,8 +202,8 @@ export function sinFitDrift(ts, ys, wlo, whi) {
     const f = fit(w);
     if (f.s < best.s) best = { s: f.s, w };
   }
-  let a = best.w - (whi - wlo) / N;
-  let b = best.w + (whi - wlo) / N;
+  let a = Math.max(wlo, best.w - (whi - wlo) / N);
+  let b = Math.min(whi, best.w + (whi - wlo) / N);
   const g = 0.6180339887;
   for (let it = 0; it < 50; it++) {
     const c = b - g * (b - a);
@@ -197,7 +211,7 @@ export function sinFitDrift(ts, ys, wlo, whi) {
     if (fit(c).s < fit(d).s) b = d;
     else a = c;
   }
-  const w = (a + b) / 2;
+  const w = Math.min(whi, Math.max(wlo, (a + b) / 2));
   const p = fit(w).p;
   return { w, amp: Math.hypot(p[2], p[3]), drift: p[1] };
 }
@@ -228,8 +242,8 @@ export function sinFit(ts, ys, wlo, whi) {
     const r = resid(w);
     if (r.s < best.s) best = { s: r.s, w };
   }
-  let a = best.w - (whi - wlo) / N;
-  let b = best.w + (whi - wlo) / N;
+  let a = Math.max(wlo, best.w - (whi - wlo) / N);
+  let b = Math.min(whi, best.w + (whi - wlo) / N);
   const g = 0.6180339887;
   for (let it = 0; it < 50; it++) {
     const c = b - g * (b - a);
@@ -237,7 +251,7 @@ export function sinFit(ts, ys, wlo, whi) {
     if (resid(c).s < resid(d).s) b = d;
     else a = c;
   }
-  const w = (a + b) / 2;
+  const w = Math.min(whi, Math.max(wlo, (a + b) / 2));
   return { w, amp: resid(w).amp };
 }
 
@@ -413,7 +427,15 @@ export function circularCentroid(ys, L) {
   return (((c0 + s1 / ys.length) % L) + L) % L;
 }
 
-export const nextFrame = () => new Promise((r) => requestAnimationFrame(r));
+export const nextFrame = () => new Promise((r) => {
+  if (typeof document !== 'undefined' && document.hidden) {
+    setTimeout(r, 0);
+  } else if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(r);
+  } else {
+    setTimeout(r, 0);
+  }
+});
 
 export const fmt = (x, d = 4) => {
   if (typeof x !== 'number' || !Number.isFinite(x)) return '—';
@@ -424,3 +446,27 @@ export const fmt = (x, d = 4) => {
 
 export const e3 = (x) => (Number.isFinite(x) ? x.toExponential(2) : '—');
 export const pct = (x) => (Number.isFinite(x) ? `${(100 * x).toFixed(3)} %` : '—');
+
+/**
+ * Unpack flat `[x, y, q, ...]` vortex triples from a numeric view.
+ * Clamps safely to `Math.min(count, Math.floor(view.length / 3))`.
+ */
+export function unpackVortices(view, count) {
+  if (!view || !(count > 0)) return [];
+  const n = Math.min(Math.floor(count), Math.floor(view.length / 3));
+  const out = new Array(n);
+  for (let k = 0; k < n; k++) {
+    out[k] = [view[3 * k], view[3 * k + 1], view[3 * k + 2]];
+  }
+  return out;
+}
+
+/**
+ * Effective Unruh mode temperature T = x / ln((1 - occ) / occ) in units of 1 / (2*pi).
+ * Returns NaN when inputs are non-finite or when `occ` lies outside (0, 1) / hits log(1) = 0.
+ */
+export function unruhModeTemperature(x, occ) {
+  if (!Number.isFinite(x) || !Number.isFinite(occ) || occ <= 1e-15 || occ >= 1 - 1e-15) return NaN;
+  const denom = Math.log((1 - occ) / occ);
+  return (Number.isFinite(denom) && Math.abs(denom) > 1e-15) ? x / denom : NaN;
+}

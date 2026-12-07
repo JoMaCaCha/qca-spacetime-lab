@@ -13,6 +13,7 @@ import {
   besselK0,
   forgacsF,
   leapOmega,
+  unpackVortices,
 } from '../utils.js';
 
 export function registerHiggsWalls(api, helpers) {
@@ -29,7 +30,7 @@ export function registerHiggsWalls(api, helpers) {
 
 /** Universo del laboratorio con el U(1) dinámico (q, κ = 0,25, s), listo para set_higgs. */
 function gaugeUniverse(ctx, grid, q, s = 1) { const u = ctx.universe(grid); u.set_field_substeps(s); u.set_em(2, q, 0.25); return u; }
-function higgsVortices(u) { const n = u.higgs_vortex_count(), d = f32view(u.higgs_vortices_ptr(), 3 * n); const out = []; for (let k = 0; k < n; k++) out.push([d[3 * k], d[3 * k + 1], d[3 * k + 2]]); return out; }
+function higgsVortices(u) { const n = u.higgs_vortex_count(); return unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n); }
 const BPS_UNIT = 2 * Math.PI * 0.25;
 /** n cuantos de flujo uniforme relajados (q, energía compacta, η = 0,02). */
 async function relaxedFlux(ctx, grid, q, lam, nflux, steps, p0, p1, label, noise = 0.01, free = 0) {

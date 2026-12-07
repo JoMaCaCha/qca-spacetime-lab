@@ -150,7 +150,9 @@ impl QuantumSpacetimeUniverse {
                 ex_m += wy * rx;
                 ey_m += wy * ry;
             }
-            let dot = d[0].conj() * ex_m + d[1].conj() * ey_m;
+            // Con Ê(k) = Σ_r e^{-ik·r} E(r) y d_a = 1 − e^{-ik_a}, un campo longitudinal cumple
+            // Ê_a ∝ d_a* y su proyección hermítica (d*)† · Ê es d_0·Ê_x + d_1·Ê_y (divergencia).
+            let dot = d[0] * ex_m + d[1] * ey_m;
             lon += dot.norm_sqr() / dn.max(1e-300);
             tot += ex_m.norm_sqr() + ey_m.norm_sqr();
             tbuf[t] = if use_x { ex_m } else { ey_m };

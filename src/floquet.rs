@@ -54,7 +54,6 @@ pub struct Floquet {
     pub mask: Vec<bool>,
     pub psi: Vec<C>,
     pub tmp: Vec<C>,
-    pub disorder: Vec<f64>,
     pub disorder_phase: Vec<C>,
     pub periods: u32,
 }
@@ -67,7 +66,6 @@ impl Floquet {
             mask: Vec::new(),
             psi: Vec::new(),
             tmp: Vec::new(),
-            disorder: Vec::new(),
             disorder_phase: Vec::new(),
             periods: 0,
         }
@@ -191,6 +189,9 @@ pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, e
     }
     let e1 = hermitian_eigvals(dd, n);
     let e2 = hermitian_eigvals(ddt, n);
+    if e1.iter().any(|v| !v.is_finite()) || e2.iter().any(|v| !v.is_finite()) {
+        return [f64::NAN; 4];
+    }
     let thr = eps * eps;
     let np = e1.iter().filter(|&&v| v < thr).count() as f64;
     let nm = e2.iter().filter(|&&v| v < thr).count() as f64;
@@ -211,8 +212,9 @@ impl QuantumSpacetimeUniverse {
         let dis = crate::util::clamp_finite(disorder as f64, 0.0, 1.0, 0.0);
         if dis > 0.0 {
             let mut rng = SplitMix64::new(0xD150);
-            f.disorder = (0..l * l).map(|_| PI * dis * (2.0 * rng.next_f64() - 1.0)).collect();
-            f.disorder_phase = f.disorder.iter().map(|&ph| C::from_polar(1.0, ph)).collect();
+            f.disorder_phase = (0..l * l)
+                .map(|_| C::from_polar(1.0, PI * dis * (2.0 * rng.next_f64() - 1.0)))
+                .collect();
         }
         f.active = true;
         self.scenario = 9;

@@ -606,6 +606,9 @@ impl QuantumSpacetimeUniverse {
     /// alrededor de z (el canal atractivo, B = 2), perfil inicial tosco f = π·e^{−r/1,2}, en una malla
     /// cúbica de ±half_box con paso h. El vacío queda fijo en las dos capas del borde.
     pub fn skyrme_init(&mut self, baryons: u32, h: f32, half_box: f32) {
+        if self.scenario != 8 || self.sm.active || self.higgs.mode != 0 || self.fl.active || self.sw.active {
+            self.set_scenario_core(8, false);
+        }
         let mut h = clamp_finite(h as f64, 0.05, 5.0, 0.15);
         let half = clamp_finite(half_box as f64, 1.0, 20.0, 5.0);
         let n_raw = (2.0 * half / h).round() as usize + 1;
@@ -664,6 +667,7 @@ impl QuantumSpacetimeUniverse {
         sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
         sky.refresh_density();
         self.scenario = 8;
+        self.t = 0;
         self.scenario_state = crate::ScenarioState::Skyrme(Box::new(sky));
         self.sync_engine();
     }

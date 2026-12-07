@@ -24,19 +24,27 @@ export function createExperimentHelpers(api) {
 
   function auxUniverse(w, h, d, m = 0.5, g = 0.1) {
     const a = new Universe(w, h, d, m, g, 1);
-    a.set_neighbor_coupling(0);
-    a.set_capacity(0);
-    return a;
+    try {
+      a.set_neighbor_coupling(0);
+      a.set_capacity(0);
+      return a;
+    } catch (err) {
+      a.free();
+      throw err;
+    }
   }
 
   function setEMUI(mode, q, kappa, s) {
     $('em-mode').value = String(mode);
-    $('s-subs').value = s;
-    $('o-subs').textContent = s;
-    $('s-q').value = q;
-    $('o-q').textContent = q.toFixed(4);
-    $('s-cgam').value = Math.sqrt(kappa);
-    $('o-cgam').textContent = Math.sqrt(kappa).toFixed(2);
+    const subsEl = $('s-subs');
+    subsEl.value = String(s);
+    $('o-subs').textContent = subsEl.value;
+    const qEl = $('s-q');
+    qEl.value = String(q);
+    $('o-q').textContent = Number(qEl.value).toFixed(4);
+    const cgamEl = $('s-cgam');
+    cgamEl.value = String(Math.sqrt(kappa));
+    $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
   }
 
   function emOn(u, mode, q, kappa, s = 1) {

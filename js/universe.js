@@ -7,6 +7,9 @@ import {
   readInt,
 } from './utils.js';
 import {
+  bi,
+} from './i18n.js';
+import {
   Universe,
   S,
   viewCanvas,
@@ -79,13 +82,21 @@ export function setBusy(on, source = null) {
   }
 
   if (!on && S.u && !S.crashed) {
-    const sc = S.scenario;
-    if ($('s-m')) $('s-m').disabled = sc >= 3;
-    if ($('s-g')) $('s-g').disabled = sc >= 2;
-    if ($('s-emax')) $('s-emax').disabled = sc >= 2;
-    if ($('s-alpha')) $('s-alpha').disabled = sc >= 2;
-    if ($('s-cap')) $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
-    if (sc === 0) higgsUI(S.u.higgs_mode());
+    try {
+      const sc = S.scenario;
+      if ($('s-m')) $('s-m').disabled = sc >= 3;
+      if ($('s-g')) $('s-g').disabled = sc >= 2;
+      if ($('s-emax')) $('s-emax').disabled = sc >= 2;
+      if ($('s-alpha')) $('s-alpha').disabled = sc >= 2;
+      if ($('s-cap')) $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
+      if (sc === 0) higgsUI(S.u.higgs_mode());
+    } catch (err) {
+      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+        haltWithFatalError(err);
+        return;
+      }
+      console.error('setBusy UI sync failed:', err);
+    }
   }
   markDirty();
 }
@@ -157,12 +168,23 @@ export function createUniverse(grid, opts = {}) {
         nc: S.u.channels(),
         grid: '2d-128',
         memBuf: null,
+        imageData: null,
+        imgPtr: 0,
+        place: null,
+        vort: [],
+        hvort: [],
+        autoSpec: null,
+        autoCollect: 0,
+        lightTraj: [],
+        nordHist: [],
+        an: null,
       });
       if (viewCanvas) {
         viewCanvas.width = S.W;
         viewCanvas.height = S.H;
       }
       setCanvasAspect(S.W, S.H);
+      resetHistory();
     } catch (fallbackErr) {
       haltWithFatalError(fallbackErr);
     }
@@ -285,6 +307,10 @@ export function scenarioUniverse(grid, sc, opts = {}) {
 
 export function seedSoup() {
   if (!S.u) return;
+  if (S.scenario !== 0) {
+    showToast(bi('La sopa primordial solo aplica en el escenario Materia.', 'Primordial soup is only available in the Matter scenario.'), 'w-info');
+    return;
+  }
   let s = parseInt($('seed').value, 10);
   if (!Number.isFinite(s)) s = Math.random() * 2 ** 31;
   s = s >>> 0;
@@ -329,12 +355,31 @@ export function applyEM() {
   if (!S.u) return;
   const s = readInt('s-subs', 1, 1, 4);
   S.u.set_field_substeps(s);
-  $('s-cgam').max = (s / Math.sqrt(S.dim)).toFixed(3);
+  const cgamEl = $('s-cgam');
+  if (cgamEl) {
+    cgamEl.max = (s / Math.sqrt(S.dim)).toFixed(3);
+    if ($('o-cgam')) $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
+  }
   const mode = readInt('em-mode', 0, 0, 2);
   S.u.set_em(mode, readFinite('s-q', 0.004, 0, 2), emKappa());
   S.emRmsHist = [];
   S.lastEmRmsStep = -1;
   markDirty();
+}
+
+export function updateEmHint() {
+  const el = $('em-hint');
+  if (!el) return;
+  const dirac = S.scenario === 2 || S.scenario === 3;
+  el.textContent = dirac
+    ? bi(
+      'Escenario Dirac con U(1): κ = 1 y s = 2, así que c_γ = c, el mismo cono de luz que la materia (§2.10). Es la electrodinámica clásica de una onda de espín ½: no hay pares (la norma se conserva) ni QED.',
+      'Dirac scenario with U(1): κ = 1 and s = 2, so c_γ = c, sharing the light cone with matter (§2.10). Classical electrodynamics of a spin-½ wave: no pair creation (norm is conserved) and not QED.',
+    )
+    : bi(
+      'Electromagnetismo clásico real: invariancia gauge y ley de Gauss exactas en la red, fotones y efecto Aharonov–Bohm sobre la onda de materia. No es QED: no hay creación de pares ni correcciones cuánticas. En el escenario materia el fotón viaja a c_γ = √κ = 0,5·c, no a c (§1.1).',
+      'True classical electromagnetism: exact lattice gauge invariance and Gauss’s law, photons, and Aharonov–Bohm effect on the matter wave. Not QED: no pair creation or quantum loops. In the Matter scenario photons travel at c_γ = √κ = 0.5·c, not c (§1.1).',
+    );
 }
 
 export function emDefaults() {
@@ -345,9 +390,9 @@ export function emDefaults() {
   sliderSet('s-subs', dirac ? 2 : 1);
   sliderSet('s-q', dirac ? 1 : 0.004);
   sliderSet('s-cgam', dirac ? 1 : 0.5);
-  $('em-hint').textContent = dirac
-    ? 'Escenario Dirac con U(1): κ = 1 y s = 2, así que c_γ = c, el mismo cono de luz que la materia (§2.10). Es la electrodinámica clásica de una onda de espín ½: no hay pares (la norma se conserva) ni QED.'
-    : 'Electromagnetismo clásico real: invariancia gauge y ley de Gauss exactas en la red, fotones y efecto Aharonov–Bohm sobre la onda de materia. No es QED: no hay creación de pares ni correcciones cuánticas. En el escenario materia el fotón viaja a c_γ = √κ = 0,5·c, no a c (§1.1).';
+  if ($('o-q')) $('o-q').textContent = Number($('s-q').value).toFixed(4);
+  if ($('o-cgam')) $('o-cgam').textContent = Number($('s-cgam').value).toFixed(2);
+  updateEmHint();
 }
 
 export function colourOptions(n) {
@@ -363,20 +408,44 @@ export function colourOptions(n) {
   sel.replaceChildren(...opts);
 }
 
-export function applyGroupUI() {
+/** Pure UI synchronization for gauge group state (does not mutate S.u). */
+export function syncGroupUI() {
   if (!S.u) return;
   const n = S.u.gauge_group();
   S.ncol = n;
-  $('sun-tools').hidden = n === 1 || S.scenario !== 0;
+  if ($('sun-tools')) $('sun-tools').hidden = n === 1 || S.scenario !== 0;
   if ($('row-inj-colour')) {
     $('row-inj-colour').hidden = !(n > 1 && (S.scenario === 0 || S.scenario === 2));
   }
   colourOptions(n);
-  if (!isBusy()) $('s-cap').disabled = n > 1 && S.scenario === 0;
+  if (!isBusy() && $('s-cap')) $('s-cap').disabled = n > 1 && S.scenario === 0;
+  if (n > 1 && S.scenario === 0 && $('s-q')) {
+    $('s-q').max = '0.05';
+  }
+  if (typeof S.u.em_q === 'function' && $('s-q')) {
+    const q = S.u.em_q();
+    if (Number.isFinite(q)) {
+      $('s-q').value = String(q);
+      if ($('o-q')) $('o-q').textContent = q.toFixed(4);
+    }
+  }
+  if (typeof S.u.field_substeps === 'function' && $('s-subs')) {
+    const subs = S.u.field_substeps();
+    if (Number.isFinite(subs)) {
+      $('s-subs').value = String(subs);
+      if ($('o-subs')) $('o-subs').textContent = String(Math.round(subs));
+    }
+  }
+}
+
+export function applyGroupUI() {
+  if (!S.u) return;
+  const n = S.u.gauge_group();
+  syncGroupUI();
   if (n > 1) sliderSet('s-spf', 1);
   if (n > 1 && S.scenario === 0) {
     sliderSet('s-subs', 2);
-    $('s-q').max = '0.05';
+    if ($('s-q')) $('s-q').max = '0.05';
     sliderSet('s-q', 0.007);
   }
   if (n > 1 && S.scenario === 2) {
@@ -515,8 +584,43 @@ export function syncControlsFromUniverse() {
   const hm = S.scenario === 6 ? 0 : S.u.higgs_mode();
   if ($('higgs-mode')) $('higgs-mode').value = String(hm);
   higgsUI(hm);
-  scenarioPanels(S.scenario);
-  applyGroupUI();
+  syncPanelsUI(S.scenario);
+  syncGroupUI();
+}
+
+/** Pure panel visibility synchronization (does not clear overlays or mutate S.u). */
+export function syncPanelsUI(sc) {
+  const d3 = S.dim === 3;
+  if ($('p-vortex')) $('p-vortex').hidden = sc !== 1;
+  if ($('p-dirac')) $('p-dirac').hidden = !(sc === 2 || sc === 3);
+  if ($('p-dirac3d')) $('p-dirac3d').hidden = !(sc === 2 && d3);
+  if ($('p-weyl')) $('p-weyl').hidden = sc !== 3;
+  if ($('row-kz')) $('row-kz').hidden = !(sc === 3 && !d3);
+  if ($('p-nord')) $('p-nord').hidden = !(sc === 2 && !d3);
+  if ($('p-light')) $('p-light').hidden = sc !== 4;
+  if ($('p-kaplan')) $('p-kaplan').hidden = sc !== 5;
+  if ($('p-sm')) $('p-sm').hidden = sc !== 6;
+  if ($('p-flavour')) $('p-flavour').hidden = !(sc === 2 && !d3);
+  if ($('p-twd')) $('p-twd').hidden = sc !== 7;
+  if ($('p-sky')) $('p-sky').hidden = sc !== 8;
+  if ($('p-flq')) $('p-flq').hidden = sc !== 9;
+  if ($('p-analog')) $('p-analog').hidden = sc !== 10;
+  if ($('p-em')) $('p-em').hidden = !(sc === 0 || sc === 2 || sc === 3);
+  if ($('p-grav')) $('p-grav').hidden = sc !== 0 && sc !== 1;
+  if ($('p-higgs')) $('p-higgs').hidden = sc !== 0;
+  if ($('p-walls')) $('p-walls').hidden = !(sc === 2 && !d3);
+  if ($('dirac-colour-tools')) $('dirac-colour-tools').hidden = sc !== 2;
+  if ($('row-group')) $('row-group').hidden = sc !== 0;
+  if ($('row-inj-colour')) {
+    $('row-inj-colour').hidden = !(S.ncol > 1 && (sc === 0 || sc === 2));
+  }
+  if (!isBusy()) {
+    if ($('s-m')) $('s-m').disabled = sc >= 3;
+    if ($('s-g')) $('s-g').disabled = sc >= 2;
+    if ($('s-emax')) $('s-emax').disabled = sc >= 2;
+    if ($('s-alpha')) $('s-alpha').disabled = sc >= 2;
+  }
+  weylWarning();
 }
 
 export function scenarioPanels(sc) {
@@ -524,36 +628,7 @@ export function scenarioPanels(sc) {
     clearAnalogTimer();
     S.an = null;
   }
-  const d3 = S.dim === 3;
-  $('p-vortex').hidden = sc !== 1;
-  $('p-dirac').hidden = !(sc === 2 || sc === 3);
-  $('p-dirac3d').hidden = !(sc === 2 && d3);
-  $('p-weyl').hidden = sc !== 3;
-  $('row-kz').hidden = !(sc === 3 && !d3);
-  $('p-nord').hidden = !(sc === 2 && !d3);
-  $('p-light').hidden = sc !== 4;
-  $('p-kaplan').hidden = sc !== 5;
-  $('p-sm').hidden = sc !== 6;
-  $('p-flavour').hidden = !(sc === 2 && !d3);
-  $('p-twd').hidden = sc !== 7;
-  $('p-sky').hidden = sc !== 8;
-  $('p-flq').hidden = sc !== 9;
-  $('p-analog').hidden = sc !== 10;
-  $('p-em').hidden = !(sc === 0 || sc === 2 || sc === 3);
-  $('p-grav').hidden = sc !== 0 && sc !== 1;
-  $('p-higgs').hidden = sc !== 0;
-  $('p-walls').hidden = !(sc === 2 && !d3);
-  $('dirac-colour-tools').hidden = sc !== 2;
-  $('row-group').hidden = sc !== 0;
-  if ($('row-inj-colour')) {
-    $('row-inj-colour').hidden = !(S.ncol > 1 && (sc === 0 || sc === 2));
-  }
-  if (!isBusy()) {
-    $('s-m').disabled = sc >= 3;
-    $('s-g').disabled = sc >= 2;
-    $('s-emax').disabled = sc >= 2;
-    $('s-alpha').disabled = sc >= 2;
-  }
+  syncPanelsUI(sc);
   S.flavourOn = false;
   S.autoSpec = null;
   S.autoCollect = 0;
@@ -562,15 +637,18 @@ export function scenarioPanels(sc) {
   S.stringOn = false;
   S.bandPop = undefined;
   S.skyB = undefined;
-  weylWarning();
 }
 
 export function weylWarning() {
   const el = $('weyl-warn');
   if (!el) return;
   const fixed = readInt('weyl-var', 0, 0, 2) === 0;
-  const msg = (fixed ? '<b>Orden fijo:</b> es anisótropo y supera c fuera de los ejes (velocidad de grupo hasta 1,22; exacta en los ejes). ' : '')
-    + 'La quiralidad neta es 0 en cada cuasi-energía: el compañero de cada nodo está en la misma cuasi-energía (Nielsen–Ninomiya, también en las redes de Floquet). La caminata no tiene un fermión de Weyl sin compañero; el de Higashikawa et al. vive en media zona, que no es local. La anomalía es cuántica.';
+  const msg = bi(
+    (fixed ? '<b>Orden fijo:</b> es anisótropo y supera c fuera de los ejes (velocidad de grupo hasta 1,22; exacta en los ejes). ' : '')
+      + 'La quiralidad neta es 0 en cada cuasi-energía: el compañero de cada nodo está en la misma cuasi-energía (Nielsen–Ninomiya, también en las redes de Floquet). La caminata no tiene un fermión de Weyl sin compañero; el de Higashikawa et al. vive en media zona, que no es local. La anomalía es cuántica.',
+    (fixed ? '<b>Fixed order:</b> anisotropic and superluminal off-axis (group velocity up to 1.22; exact along axes). ' : '')
+      + 'Net chirality is 0 at every quasi-energy: each node’s partner lies at the same quasi-energy (Nielsen–Ninomiya, including Floquet lattices). The walk has no unpaired Weyl fermion; Higashikawa et al.’s lives on half the Brillouin zone and is non-local. The chiral anomaly is quantum.',
+  );
   setSafeRichText(el, msg);
 }
 
@@ -583,6 +661,10 @@ export function imprintNeutral(x, y, q) {
 
 export function collision(phase) {
   if (!S.u || S.crashed || isBusy()) return;
+  if (S.scenario !== 0) {
+    showToast(bi('Las colisiones de paquetes solo aplican en el escenario Materia.', 'Wavepacket collisions are only available in the Matter scenario.'), 'w-info');
+    return;
+  }
   S.u.clear();
   resetHistory();
   const cx = S.W / 2;

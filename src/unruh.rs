@@ -220,89 +220,9 @@ fn sea_correlation(ell: usize, m: f64, r: f64, dt: f64, nk: usize) -> Vec<C> {
     cmat
 }
 
-/// Diagonalización implícita QL de una matriz real simétrica tridiagonal (diagonal `d`, subdiagonal
-/// `e` con `e[n-1] = 0`). Devuelve `(autovalores, Z)` con los autovectores en columnas de `Z`
-/// (almacenamiento por columnas, O(n²) en total).
-fn sym_tridiag_eig(mut d: Vec<f64>, mut e: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
-    let n = d.len();
-    if n == 0 || e.len() < n {
-        return (Vec::new(), Vec::new());
-    }
-    if !d.iter().all(|v| v.is_finite()) || !e[..n].iter().all(|v| v.is_finite()) {
-        return (vec![f64::NAN; n], vec![0.0; n * n]);
-    }
-    let mut z = vec![0.0f64; n * n];
-    for i in 0..n {
-        z[i * n + i] = 1.0;
-    }
-    let scale = d
-        .iter()
-        .chain(&e)
-        .fold(0.0f64, |acc, &x| acc.max(x.abs()))
-        .max(1e-300);
-    for l in 0..n {
-        let mut iter = 0usize;
-        loop {
-            let mut m = l;
-            while m + 1 < n {
-                let dd = d[m].abs() + d[m + 1].abs();
-                if !dd.is_finite() || e[m].abs() <= 1e-15 * dd || e[m].abs() <= 1e-30 * scale {
-                    break;
-                }
-                m += 1;
-            }
-            if m == l {
-                break;
-            }
-            iter += 1;
-            if iter > 100 || e[l].abs() < 1e-300 {
-                break;
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let mut r = g.hypot(1.0);
-            g = d[m] - d[l] + e[l] / (g + if g >= 0.0 { r.abs() } else { -r.abs() });
-            let (mut s, mut c, mut pv) = (1.0, 1.0, 0.0);
-            let mut i = m;
-            let mut early = false;
-            while i > l {
-                i -= 1;
-                let f = s * e[i];
-                let b = c * e[i];
-                r = f.hypot(g);
-                e[i + 1] = r;
-                if r == 0.0 {
-                    d[i + 1] -= pv;
-                    e[m] = 0.0;
-                    early = true;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - pv;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                pv = s * r;
-                d[i + 1] = g + pv;
-                g = c * r - b;
-                let col_i = i * n;
-                let col_ip1 = (i + 1) * n;
-                let (left, right) = z.split_at_mut(col_ip1);
-                let ci = &mut left[col_i..col_i + n];
-                let cip1 = &mut right[..n];
-                for (a, b) in ci.iter_mut().zip(cip1.iter_mut()) {
-                    let (zi, zip1) = (*a, *b);
-                    *a = c * zi - s * zip1;
-                    *b = s * zi + c * zip1;
-                }
-            }
-            if early {
-                continue;
-            }
-            d[l] -= pv;
-            e[l] = g;
-            e[m] = 0.0;
-        }
-    }
-    (d, z)
+/// Diagonalización implícita QL de una matriz real simétrica tridiagonal (delega en `linalg::sym_tridiag_ql`).
+fn sym_tridiag_eig(d: Vec<f64>, e: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    crate::linalg::sym_tridiag_ql(d, e)
 }
 
 /// Generador de Casini–Huerta de red para Wilson–Dirac con `r = 1`: bajo la transformación unitaria
@@ -513,95 +433,100 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
     let wv: Vec<f64> = rg.iter().map(|&x| 4.0 * PI * x * x * hh).collect();
     let mut phi = vec![0.0; n];
     let mut rhs_v = vec![0.0; n];
+    // Factorización LU de Thomas precalculada una sola vez (la matriz tridiagonal es constante)
     let mut cp = vec![0.0; n];
+    let mut inv_den = vec![0.0; n];
+    let mut thomas_ok = di[0].abs() > 1e-30 && di[0].is_finite();
+    if thomas_ok {
+        inv_den[0] = 1.0 / di[0];
+        cp[0] = up[0] * inv_den[0];
+        for i in 1..n {
+            let den = di[i] - lo[i] * cp[i - 1];
+            if !(den.abs() > 1e-30 && den.is_finite()) {
+                thomas_ok = false;
+                break;
+            }
+            inv_den[i] = 1.0 / den;
+            cp[i] = up[i] * inv_den[i];
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     let max_gp_iters = 40_000usize;
     #[cfg(not(target_arch = "wasm32"))]
     let max_gp_iters = 80_000usize;
     let mut prev_diff = f64::INFINITY;
     let mut relax = 1.0f64;
-    for it in 0..max_gp_iters {
-        // Φ(r) = M(<r)/r + ∫_r^∞ 4πρr′dr′
-        let mut inner = 0.0;
-        for i in 0..n {
-            let rho = u[i] * u[i];
-            phi[i] = (inner + 0.5 * rho * wv[i]) / rg[i];
-            inner += rho * wv[i];
-        }
-        let mut outer = 0.0;
-        for i in (0..n).rev() {
-            let rho = u[i] * u[i];
-            let own = rho * 4.0 * PI * rg[i] * hh;
-            phi[i] += outer + 0.5 * own;
-            outer += own;
-        }
-        // Desplazar el potencial por su mínimo impide overflow en exp(−dt·V) sin alterar la normalización L².
-        let mut pot_min = f64::INFINITY;
-        for i in 0..n {
-            let rho = u[i] * u[i];
-            let p = ga * f(rho) - gamma * phi[i];
-            rhs_v[i] = p;
-            if p < pot_min {
-                pot_min = p;
+    if thomas_ok {
+        for it in 0..max_gp_iters {
+            // Φ(r) = M(<r)/r + ∫_r^∞ 4πρr′dr′
+            let mut inner = 0.0;
+            for i in 0..n {
+                let rho = u[i] * u[i];
+                phi[i] = (inner + 0.5 * rho * wv[i]) / rg[i];
+                inner += rho * wv[i];
             }
-        }
-        if !pot_min.is_finite() {
-            break;
-        }
-        for i in 0..n {
-            rhs_v[i] = u[i] * (-dt * (rhs_v[i] - pot_min)).exp();
-        }
-        // Thomas (tridiagonal) con comprobación estricta antes de la sustitución hacia atrás
-        let mut sweep_ok = di[0].abs() > 1e-30 && di[0].is_finite();
-        if sweep_ok {
-            cp[0] = up[0] / di[0];
-            rhs_v[0] /= di[0];
+            let mut outer = 0.0;
+            for i in (0..n).rev() {
+                let rho = u[i] * u[i];
+                let own = rho * 4.0 * PI * rg[i] * hh;
+                phi[i] += outer + 0.5 * own;
+                outer += own;
+            }
+            // Desplazar el potencial por su mínimo impide overflow en exp(−dt·V) sin alterar la normalización L².
+            let mut pot_min = f64::INFINITY;
+            for i in 0..n {
+                let rho = u[i] * u[i];
+                let p = ga * f(rho) - gamma * phi[i];
+                rhs_v[i] = p;
+                if p < pot_min {
+                    pot_min = p;
+                }
+            }
+            if !pot_min.is_finite() {
+                break;
+            }
+            for i in 0..n {
+                rhs_v[i] = u[i] * (-dt * (rhs_v[i] - pot_min)).exp();
+            }
+            // Sustitución hacia delante y hacia atrás usando la factorización de Thomas precalculada
+            rhs_v[0] *= inv_den[0];
             for i in 1..n {
-                let den = di[i] - lo[i] * cp[i - 1];
-                if !(den.abs() > 1e-30 && den.is_finite()) {
-                    sweep_ok = false;
-                    break;
-                }
-                cp[i] = up[i] / den;
-                rhs_v[i] = (rhs_v[i] - lo[i] * rhs_v[i - 1]) / den;
+                rhs_v[i] = (rhs_v[i] - lo[i] * rhs_v[i - 1]) * inv_den[i];
             }
-        }
-        if !sweep_ok {
-            break;
-        }
-        for i in (0..n - 1).rev() {
-            rhs_v[i] -= cp[i] * rhs_v[i + 1];
-        }
-        let nn: f64 = rhs_v.iter().zip(&wv).map(|(a, w)| a * a * w).sum();
-        if !(nn > 1e-300 && nn.is_finite()) {
-            break;
-        }
-        let s = (n_tf / nn).sqrt();
-        let mut raw_diff = 0.0f64;
-        for i in 0..n {
-            raw_diff = raw_diff.max((rhs_v[i] * s - u[i]).abs());
-        }
-        if it > 40 && raw_diff > prev_diff * 1.02 {
-            relax = (relax * 0.7).max(0.15);
-        }
-        prev_diff = raw_diff;
-        let mut diff = 0.0f64;
-        for i in 0..n {
-            let v_next = (1.0 - relax) * u[i] + relax * (rhs_v[i] * s);
-            diff = diff.max((v_next - u[i]).abs());
-            u[i] = v_next;
-        }
-        if relax < 1.0 {
-            let nn2: f64 = u.iter().zip(&wv).map(|(a, w)| a * a * w).sum();
-            if nn2 > 1e-300 && nn2.is_finite() {
-                let s2 = (n_tf / nn2).sqrt();
-                for ui in &mut u {
-                    *ui *= s2;
+            for i in (0..n - 1).rev() {
+                rhs_v[i] -= cp[i] * rhs_v[i + 1];
+            }
+            let nn: f64 = rhs_v.iter().zip(&wv).map(|(a, w)| a * a * w).sum();
+            if !(nn > 1e-300 && nn.is_finite()) {
+                break;
+            }
+            let s = (n_tf / nn).sqrt();
+            let mut raw_diff = 0.0f64;
+            for i in 0..n {
+                raw_diff = raw_diff.max((rhs_v[i] * s - u[i]).abs());
+            }
+            if it > 40 && raw_diff > prev_diff * 1.02 {
+                relax = (relax * 0.7).max(0.15);
+            }
+            prev_diff = raw_diff;
+            let mut diff = 0.0f64;
+            for i in 0..n {
+                let v_next = (1.0 - relax) * u[i] + relax * (rhs_v[i] * s);
+                diff = diff.max((v_next - u[i]).abs());
+                u[i] = v_next;
+            }
+            if relax < 1.0 {
+                let nn2: f64 = u.iter().zip(&wv).map(|(a, w)| a * a * w).sum();
+                if nn2 > 1e-300 && nn2.is_finite() {
+                    let s2 = (n_tf / nn2).sqrt();
+                    for ui in &mut u {
+                        *ui *= s2;
+                    }
                 }
             }
-        }
-        if it > 200 && raw_diff < 1e-12 && diff < 1e-12 {
-            break;
+            if it > 200 && raw_diff < 1e-12 && diff < 1e-12 {
+                break;
+            }
         }
     }
     let gp_rho: Vec<f64> = u.iter().map(|v| v * v).collect();
@@ -759,17 +684,33 @@ impl QuantumSpacetimeUniverse {
                 cnt[b] += 1.0;
             }
         }
-        let prof: Vec<f64> = sum.iter().zip(&cnt).map(|(s, c)| if *c > 0.0 { s / c } else { 0.0 }).collect();
-        let rho0 = prof.first().copied().unwrap_or(0.0);
+        // Omitir capas radiales vacías (cnt[b] == 0) para no inventar ceros espurios en campos uniformes
+        let mut first_nonempty: Option<(usize, f64)> = None;
+        for b in 0..nb {
+            if cnt[b] > 0.0 {
+                first_nonempty = Some((b, sum[b] / cnt[b]));
+                break;
+            }
+        }
+        let Some((mut prev_b, rho0)) = first_nonempty else {
+            return vec![f64::NAN, 0.0];
+        };
+        let mut prev_val = rho0;
         let mut rh = f64::NAN;
-        for b in 1..nb {
-            if prof[b] <= 0.5 * rho0 {
-                let (r0, r1) = (b as f64 - 0.5, b as f64 + 0.5);
-                let d = prof[b - 1] - prof[b];
-                let t = if d.abs() > 1e-30 { (prof[b - 1] - 0.5 * rho0) / d } else { 0.0 };
+        for b in (prev_b + 1)..nb {
+            if cnt[b] <= 0.0 {
+                continue;
+            }
+            let cur_val = sum[b] / cnt[b];
+            if cur_val <= 0.5 * rho0 {
+                let (r0, r1) = (prev_b as f64 + 0.5, b as f64 + 0.5);
+                let d = prev_val - cur_val;
+                let t = if d.abs() > 1e-30 { (prev_val - 0.5 * rho0) / d } else { 0.0 };
                 rh = r0 + t * (r1 - r0);
                 break;
             }
+            prev_b = b;
+            prev_val = cur_val;
         }
         vec![rh, rho0]
     }

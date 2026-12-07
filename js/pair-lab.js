@@ -9,6 +9,7 @@ import {
   fmt,
   e3,
   gaussRand,
+  unruhModeTemperature,
 } from './utils.js';
 import {
   bi,
@@ -109,13 +110,15 @@ export async function plCompute() {
       checkStop();
     }
     const i = qs.indexOf(qe);
-    st.textContent = `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(meas[i] / pred[i], 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(u.pair_max_occupation(), 3)} ≤ 1)`;
+    const ratioSch = pred[i] > 0 ? meas[i] / pred[i] : NaN;
+    const safeLog10 = (v) => (Number.isFinite(v) && v > 0 ? Math.log10(Math.max(v, 1e-30)) : NaN);
+    st.textContent = `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(ratioSch, 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(u.pair_max_occupation(), 3)} ≤ 1)`;
     drawPlot(cv, {
       xlabel: 'q·E',
       ylabel: 'log₁₀ tasa',
       series: [
-        { x: qs, y: pred.map(Math.log10), label: mult === 2 ? '2 × continuo' : 'continuo (c_ef)', color: '#8b95a7', dash: true },
-        { x: qs, y: meas.map(Math.log10), label: 'mar lleno', points: true },
+        { x: qs, y: pred.map(safeLog10), label: mult === 2 ? '2 × continuo' : 'continuo (c_ef)', color: '#8b95a7', dash: true },
+        { x: qs, y: meas.map(safeLog10), label: 'mar lleno', points: true },
       ],
     });
   } else if (p === 'col') {
@@ -155,7 +158,8 @@ export async function plCompute() {
     const r = await runInWorker('pair_rate_decay_window', [kind, node, mf, mb, amp, 2000, qa, qb, 0.0004]);
     checkStop();
     const pr = decayPred(kind, mf, mb, amp);
-    let txt = `nodo ${nodeLabel(node)} (cuasi-energía ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pares por celda y paso = ${fmt(r / pr, 4)} × Γ·n (${e3(pr)}), en |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 pasos.`;
+    const ratioDec = pr > 0 ? r / pr : NaN;
+    let txt = `nodo ${nodeLabel(node)} (cuasi-energía ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pares por celda y paso = ${fmt(ratioDec, 4)} × Γ·n (${e3(pr)}), en |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 pasos.`;
     if (p === 'z') {
       const s2 = readFinite('s-pls2', 0.2312, 0, 0.5);
       const b = Array.from(f64view(u.z_branching_ptr(s2), 4));
@@ -205,7 +209,8 @@ export async function plCompute() {
       checkStop();
       const pts = [];
       for (let k = 0; k < 10; k++) {
-        pts.push({ x: lv[2 * k], n: lv[2 * k + 1], T: lv[2 * k] / Math.log((1 - lv[2 * k + 1]) / lv[2 * k + 1]) });
+        const occ = lv[2 * k + 1];
+        pts.push({ x: lv[2 * k], n: occ, T: unruhModeTemperature(lv[2 * k], occ) });
       }
       sets.push({ pts, label: dt ? 'mar de Floquet, dt = 0,25' : 'mar del hamiltoniano' });
     }
@@ -324,21 +329,25 @@ export function phase9HUD(lines) {
   if (S.diagSeries && S.diagSeries.kind === 'hosc' && u.higgs_mode() === 2) {
     const e = u.gauge_energy_split();
     const tot = e[2] + e[3] + e[4];
+    const pct = (v) => (tot > 1e-30 ? fmt(100 * v / tot, 1) : '0.0');
     lines.push(bi(
-      `energía: Higgs ${fmt(e[1], 4)}   eléctrica de gauge: W± ${fmt(100 * e[2] / tot, 1)} %, Z ${fmt(100 * e[3] / tot, 1)} %, fotón ${fmt(100 * e[4] / tot, 1)} % (total ${e3(tot)})`,
-      `energy: Higgs ${fmt(e[1], 4)}   gauge electric: W± ${fmt(100 * e[2] / tot, 1)}%, Z ${fmt(100 * e[3] / tot, 1)}%, photon ${fmt(100 * e[4] / tot, 1)}% (total ${e3(tot)})`,
+      `energía: Higgs ${fmt(e[1], 4)}   eléctrica de gauge: W± ${pct(e[2])} %, Z ${pct(e[3])} %, fotón ${pct(e[4])} % (total ${e3(tot)})`,
+      `energy: Higgs ${fmt(e[1], 4)}   gauge electric: W± ${pct(e[2])}%, Z ${pct(e[3])}%, photon ${pct(e[4])}% (total ${e3(tot)})`,
     ));
   }
   if (S.diagSeries && S.diagSeries.kind === 'emb' && u.higgs_mode() === 2) {
+    const cwE = e3(u.charged_w_energy());
+    const chMax = e3(u.charged_higgs_max());
     lines.push(bi(
-      `W cargados: energía ${e3(u.charged_w_energy())}   |Φ₁| máx (condensado) ${e3(u.charged_higgs_max())}`,
-      `charged W: energy ${e3(u.charged_w_energy())}   max |Φ₁| (condensate) ${e3(u.charged_higgs_max())}`,
+      `W cargados: energía ${cwE}   |Φ₁| máx (condensado) ${chMax}`,
+      `charged W: energy ${cwE}   max |Φ₁| (condensate) ${chMax}`,
     ));
   }
   if (S.diagSeries && S.diagSeries.kind === 'cmb') {
+    const cgE = e3(u.charged_gluon_energy());
     lines.push(bi(
-      `gluones cargados: energía ${e3(u.charged_gluon_energy())}`,
-      `charged gluons: energy ${e3(u.charged_gluon_energy())}`,
+      `gluones cargados: energía ${cgE}`,
+      `charged gluons: energy ${cgE}`,
     ));
   }
 }

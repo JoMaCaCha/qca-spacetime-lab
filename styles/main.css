@@ -657,6 +657,19 @@ canvas.plot {
 
 #canvas-wrap.ar-1-2 {
   aspect-ratio: 1 / 2;
+  max-height: min(72vh, 640px);
+  width: auto;
+  max-width: 100%;
+}
+
+@media (max-width: 480px) {
+  #diag {
+    height: 240px;
+  }
+
+  #canvas-wrap.ar-1-2 {
+    max-height: min(65vh, 520px);
+  }
 }
 
 #canvas-wrap.ar-2-1 {

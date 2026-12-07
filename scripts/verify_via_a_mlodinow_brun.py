@@ -28,14 +28,10 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-
-E_PLANCK_GEV = 1.22089e19
-
-
-def check(cond: bool, msg: str) -> None:
-    """Runtime verification check that cannot be stripped by `python -O`."""
-    if not cond:
-        raise AssertionError(msg)
+try:
+    from scripts._common import E_PLANCK_GEV, check
+except ImportError:
+    from _common import E_PLANCK_GEV, check
 
 # Kislat & Krawczynski (PRD 95, 083013, 2017), Table IV, j = 3 entries: (m, is_real, limit_95pct_GeV_inv)
 KK_J3_TABLE_IV = [

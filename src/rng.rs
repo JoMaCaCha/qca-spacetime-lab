@@ -48,6 +48,26 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
+    /// Entero uniforme en `[0, upper)` sin sesgo de módulo (método de Lemire con rechazo).
+    /// Devuelve `0` si `upper <= 1`.
+    #[inline]
+    pub fn next_usize_bounded(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        let range = upper as u64;
+        let mut prod = (self.next_u64() as u128) * (range as u128);
+        let mut low = prod as u64;
+        if low < range {
+            let threshold = range.wrapping_neg() % range;
+            while low < threshold {
+                prod = (self.next_u64() as u128) * (range as u128);
+                low = prod as u64;
+            }
+        }
+        (prod >> 64) as usize
+    }
+
     /// Uniforme en [0, 1).
     #[inline]
     pub fn next_f64(&mut self) -> f64 {

@@ -15,6 +15,35 @@ use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
+/// u = r/(2M) − 1 de la coordenada tortuga: x*/2M − 1 = u + ln u (sin cancelación cerca del horizonte).
+pub fn tortoise_u(xs: f64, m: f64) -> f64 {
+    if !(xs.is_finite() && m.is_finite()) || m <= 0.0 {
+        return 0.0;
+    }
+    let cc = xs / (2.0 * m) - 1.0;
+    if !cc.is_finite() {
+        return if xs > 0.0 { xs / (2.0 * m) } else { 0.0 };
+    }
+    if cc < -700.0 {
+        return 0.0;
+    }
+    let mut u = if cc > 1.0 { cc - cc.ln() } else { cc.exp().max(1e-300) };
+    for _ in 0..100 {
+        if !u.is_finite() || u <= 1e-300 {
+            u = 1e-300;
+            break;
+        }
+        let f = u + u.ln() - cc;
+        // Forma sin desbordamiento de 1/u: u - f / (1 + 1/u) = u - u*f / (1 + u)
+        let nu = u - u * f / (1.0 + u);
+        u = if !nu.is_finite() || nu <= 0.0 { (0.5 * u).max(1e-300) } else { nu };
+        if f.abs() < 1e-14 * cc.abs().max(1.0) {
+            break;
+        }
+    }
+    u
+}
+
 /// r(x*) de la coordenada tortuga: x*/2M − 1 = u + ln u con u = r/2M − 1 (Newton).
 pub fn tortoise_r(xs: f64, m: f64) -> f64 {
     if !(xs.is_finite() && m.is_finite()) || m <= 0.0 {
@@ -24,36 +53,19 @@ pub fn tortoise_r(xs: f64, m: f64) -> f64 {
     if !cc.is_finite() {
         return if xs > 0.0 { xs } else { 2.0 * m };
     }
-    if cc < -700.0 {
-        return 2.0 * m;
-    }
-    let mut u = if cc > 1.0 { cc - cc.ln() } else { cc.exp().max(1e-300) };
-    for _ in 0..100 {
-        if !u.is_finite() || u <= 1e-300 {
-            u = 1e-300;
-            break;
-        }
-        let f = u + u.ln() - cc;
-        let d = 1.0 + 1.0 / u;
-        let nu = u - f / d;
-        u = if !nu.is_finite() || nu <= 0.0 { (0.5 * u).max(1e-300) } else { nu };
-        if f.abs() < 1e-14 * cc.abs().max(1.0) {
-            break;
-        }
-    }
-    2.0 * m * (1.0 + u)
+    2.0 * m * (1.0 + tortoise_u(xs, m))
 }
 
-/// Ω = √(1 − 2M/r(x*)).
+/// Ω = √(1 − 2M/r(x*)) = √(u / (1 + u)), estable hasta u ≈ 10⁻³⁰⁰ cerca del horizonte.
 pub fn schwarzschild_omega(xs: f64, m: f64) -> f64 {
     if !(xs.is_finite() && m.is_finite()) || m <= 0.0 {
         return 0.0;
     }
-    let r = tortoise_r(xs, m);
-    if r <= 0.0 {
+    let u = tortoise_u(xs, m);
+    if !u.is_finite() || u <= 0.0 {
         return 0.0;
     }
-    (1.0 - 2.0 * m / r).max(0.0).sqrt()
+    (u / (1.0 + u)).sqrt()
 }
 
 impl QuantumSpacetimeUniverse {
@@ -139,19 +151,23 @@ impl QuantumSpacetimeUniverse {
         if !(x_star0.is_finite() && m.is_finite()) || m <= 0.0 {
             return Vec::new();
         }
+        #[cfg(target_arch = "wasm32")]
+        let steps = steps.min(20_000);
+        #[cfg(not(target_arch = "wasm32"))]
         let steps = steps.min(200_000);
         let o0 = schwarzschild_omega(x_star0 as f64, m);
         if !o0.is_finite() || o0 <= 1e-15 {
             return vec![x_star0 as f64; steps as usize + 1];
         }
         let inv_o0_2 = 1.0 / (o0 * o0);
-        // Analítica exacta: d(Ω²)/dx* = (2M/r²)(dr/dx*) = (2M/r²)(1 − 2M/r) ⇒ v̇ = −(M/r²)(1 − 2M/r)/Ω₀²
+        // Analítica exacta sin cancelación: v̇ = −(M/r²)(1 − 2M/r)/Ω₀² = −u / (4M·(1+u)³·Ω₀²)
         let acc = |x: f64| {
-            let r = tortoise_r(x, m);
-            if !r.is_finite() || r <= 2.0 * m {
+            let u = tortoise_u(x, m);
+            if !u.is_finite() || u <= 0.0 {
                 0.0
             } else {
-                -(m / (r * r)) * (1.0 - 2.0 * m / r) * inv_o0_2
+                let opu = 1.0 + u;
+                -(u / (4.0 * m * opu * opu * opu)) * inv_o0_2
             }
         };
         let (mut x, mut v) = (x_star0 as f64, 0.0f64);
