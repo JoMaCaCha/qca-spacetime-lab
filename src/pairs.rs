@@ -769,12 +769,12 @@ impl Default for PairLab {
 impl QuantumSpacetimeUniverse {
     /// Copia los observables y los perfiles del anillo a los búferes que lee JS.
     fn string_breaking_refresh(&mut self) {
-        if let Some(r) = self.pairs.ring.as_ref() {
-            self.pairs.out = r.observables().to_vec();
+        if let Some(r) = self.batch.pairs.ring.as_ref() {
+            self.batch.pairs.out = r.observables().to_vec();
             let d = r.density();
             let mut pr = r.e.clone();
             pr.extend(d.iter().map(|v| v - 1.0));
-            self.pairs.profiles = pr;
+            self.batch.pairs.profiles = pr;
         }
     }
 }
@@ -845,13 +845,13 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let n2 = count(&sea, qa, &mut maxo);
-        self.pairs.max_occ = maxo;
+        self.batch.pairs.max_occ = maxo;
         (n2 - n1) / (t2 - t1) as f64
     }
 
     /// Ocupación máxima de un modo en la última `pair_rate_schwinger` (nunca pasa de 1: Pauli).
     pub fn pair_max_occupation(&self) -> f64 {
-        self.pairs.max_occ
+        self.batch.pairs.max_occ
     }
 
     /// Velocidad de la banda en el hueco: ajuste de ε² = m² + c²·k² cerca de k = 0.
@@ -891,8 +891,8 @@ impl QuantumSpacetimeUniverse {
             out[t] = j;
             out[steps + t] = e;
         }
-        self.pairs.sea_run = out;
-        self.pairs.sea_run.as_ptr()
+        self.batch.pairs.sea_run = out;
+        self.batch.pairs.sea_run.as_ptr()
     }
 
     /// §3.21: el mar de la caminata convencional en un anillo de `cells` celdas con fases de enlace
@@ -932,7 +932,7 @@ impl QuantumSpacetimeUniverse {
         let mf = clamp_finite(m as f64, -10.0, 10.0, 0.1);
         let th = clamp_finite(theta as f64, -PI, PI, 0.0);
         let qf = clamp_finite(q as f64, -10.0, 10.0, 0.2);
-        self.pairs.ring = Some(Ring::new(n, mf, th, qf, d as usize));
+        self.batch.pairs.ring = Some(Ring::new(n, mf, th, qf, d as usize));
         self.string_breaking_refresh();
     }
 
@@ -944,23 +944,23 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let max_steps = 200_000u32;
         let steps = steps.min(max_steps);
-        if let Some(r) = self.pairs.ring.as_mut() {
+        if let Some(r) = self.batch.pairs.ring.as_mut() {
             for _ in 0..steps {
                 r.step();
             }
         }
         self.string_breaking_refresh();
-        self.pairs.out.as_ptr()
+        self.batch.pairs.out.as_ptr()
     }
 
     /// E(x) y n(x) − 1 del anillo (2N valores) para dibujarlos.
     pub fn string_breaking_profiles_ptr(&self) -> *const f64 {
-        self.pairs.profiles.as_ptr()
+        self.batch.pairs.profiles.as_ptr()
     }
 
     /// Celdas del anillo y posiciones de las cargas: [N, x₊, x₋, paso].
     pub fn string_breaking_info(&self) -> Vec<f64> {
-        match &self.pairs.ring {
+        match &self.batch.pairs.ring {
             Some(r) => vec![r.n as f64, r.xp as f64, r.xm as f64, r.t as f64],
             None => vec![0.0; 4],
         }
@@ -969,7 +969,7 @@ impl QuantumSpacetimeUniverse {
     /// Pares y energía de los fermiones (diagonalizando el operador de 2N×2N con los enlaces del
     /// momento): [pares, Σ ε de los modos ocupados].
     pub fn string_breaking_pairs(&self) -> Vec<f64> {
-        match &self.pairs.ring {
+        match &self.batch.pairs.ring {
             Some(r) => r.pairs_energy().to_vec(),
             None => vec![0.0; 2],
         }
@@ -1013,8 +1013,8 @@ impl QuantumSpacetimeUniverse {
 
     /// Fracciones del Z a nivel árbol: [invisible, hadrones, leptones cargados, Γ(νν̄)/Γ(ℓ⁺ℓ⁻)].
     pub fn z_branching_ptr(&mut self, s2w: f32) -> *const f64 {
-        self.pairs.z_branch = z_branching(clamp_finite(s2w as f64, 0.0, 1.0, 0.231)).to_vec();
-        self.pairs.z_branch.as_ptr()
+        self.batch.pairs.z_branch = z_branching(clamp_finite(s2w as f64, 0.0, 1.0, 0.231)).to_vec();
+        self.batch.pairs.z_branch.as_ptr()
     }
 
     /// §2.23: quarks en un campo de color constante en 1D, SU(3) completo: U = exp(−i·θ(t)·n·T) con
@@ -1302,16 +1302,19 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             let mat2 = braket(&vp, &udag_du_vm).norm_sqr();
-            let w_lat = (2.0 * eps.sin()).abs().max(1e-12);
-            let w_pair = 2.0 * eps;
-            // Contribución de este modo a (2/π) ∫ χ″(ω)/ω dω
-            let contrib = (qf * qf / l as f64) * 2.0 * mat2 / (w_lat * w_lat * w_pair);
+            let s_eps = eps.sin().abs().max(1e-12);
+            let w_lat = 2.0 * s_eps;
+            // Relación de dispersión exacta en tiempo discreto (círculo de Floquet ω ∈ [−π, π]):
+            // χ′(0) = (1/π) ∫ χ″(ω)·cot(ω/2) dω, con ω_res = 2·min(ε, π−ε) y signo cos(ε) que
+            // refleja la inversión de banda en el doblador π (donde θ = 0 cancela exactamente χ′(0) = 0).
+            let w_pair = (2.0 * eps.min(PI - eps)).max(1e-12);
+            let contrib = (qf * qf / l as f64) * mat2 * (eps.cos() / s_eps) / (w_lat * w_lat);
             chi_kk += contrib;
             if w_pair <= 2.0 * two_m {
                 chi_thr += contrib;
             }
         }
-        let frac_thr = if chi_kk > 0.0 { chi_thr / chi_kk } else { 0.0 };
+        let frac_thr = if chi_kk.abs() > 1e-12 { chi_thr / chi_kk } else { 0.0 };
         let shift_4pct = 0.04 * frac_thr;
         vec![chi_kk, chi_cont, frac_thr, shift_4pct, two_m, c_ef]
     }

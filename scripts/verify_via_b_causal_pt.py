@@ -38,9 +38,9 @@ from scipy.optimize import brentq
 from scipy.special import gamma as gamma_fn
 
 try:
-    from scripts._common import check
+    from scripts._common import check, max_propagating_nan
 except ImportError:
-    from _common import check
+    from _common import check, max_propagating_nan
 
 
 def myrheim_meyer_r(d: float) -> float:
@@ -52,7 +52,7 @@ def myrheim_meyer_dim(r: float) -> float:
         return math.inf
     if r >= 1.0:
         return 1.0
-    return float(brentq(lambda d: myrheim_meyer_r(d) - r, 1.0, 20.0, xtol=1e-12))
+    return brentq(lambda d: myrheim_meyer_r(d) - r, 1.0, 20.0, xtol=1e-12)
 
 
 def causal_matrix_from_perm(perm: tuple[int, ...]) -> np.ndarray:
@@ -123,6 +123,22 @@ def lin_fit_r2(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float, float]:
     return intercept, slope, max(0.0, min(1.0, r2))
 
 
+def _canonical_moments(
+    beta_val: float, ss: np.ndarray, gs: np.ndarray, n: int
+) -> tuple[float, float, float, float, float]:
+    log_w = np.log(gs) + beta_val * ss
+    log_w -= np.max(log_w)
+    probs = np.exp(log_w)
+    probs /= np.sum(probs)
+    mu = float(np.dot(probs, ss))
+    var = float(np.dot(probs, (ss - mu) ** 2))
+    m4 = float(np.dot(probs, (ss - mu) ** 4))
+    chi = var / float(n)
+    cv = beta_val * beta_val * chi
+    b4 = 1.0 - m4 / (3.0 * var * var)
+    return mu, chi, cv, b4, var
+
+
 def verify_exact_small_n() -> None:
     print("[1/3] Exact exhaustive 2-order enumeration (N = 4, 5, 6, 7)...")
     for n in (4, 5, 6, 7):
@@ -148,35 +164,25 @@ def verify_exact_small_n() -> None:
             dos[s_bd] = dos.get(s_bd, 0) + 1
             if n <= 5 or idx % 40 == 0:
                 s_dense, s_rec = eval_sj_dense_and_recursive(c, 0.80)
-                check(math.isfinite(s_dense) and s_dense >= -1e-12, f"Invalid S_mat={s_dense}")
-                max_sj_diff = max(max_sj_diff, abs(s_dense - s_rec))
+                check(
+                    math.isfinite(s_dense) and math.isfinite(s_rec) and s_dense >= -1e-12 and s_rec >= -1e-12,
+                    f"Invalid S_mat: dense={s_dense}, rec={s_rec}",
+                )
+                max_sj_diff = max_propagating_nan(max_sj_diff, abs(s_dense - s_rec))
 
         mean_r = (2.0 * total_rel) / (n_perm * n * (n - 1))
         dmm = myrheim_meyer_dim(mean_r)
         check(abs(mean_r - 0.5) < 1e-14, f"N={n}: expected E[r]=0.5, got {mean_r}")
         check(abs(dmm - 2.0) < 1e-11, f"N={n}: expected d_MM=2.0, got {dmm}")
-        check(max_sj_diff < 1e-12, f"N={n}: SJ dense vs recursion mismatch {max_sj_diff}")
+        check(math.isfinite(max_sj_diff) and max_sj_diff < 1e-12, f"N={n}: SJ dense vs recursion mismatch {max_sj_diff}")
 
         # Verify exact canonical partition function moments at beta = +0.25 and beta = -0.25
         # under the Surya (2012) / Rust weight exp(+beta * S_BD) from exact g(S_BD).
         ss = np.array(sorted(dos.keys()), dtype=np.float64)
         gs = np.array([dos[int(s)] for s in ss], dtype=np.float64)
 
-        def canonical_moments(beta_val: float) -> tuple[float, float, float, float, float]:
-            log_w = np.log(gs) + beta_val * ss
-            log_w -= np.max(log_w)
-            probs = np.exp(log_w)
-            probs /= np.sum(probs)
-            mu = float(np.dot(probs, ss))
-            var = float(np.dot(probs, (ss - mu) ** 2))
-            m4 = float(np.dot(probs, (ss - mu) ** 4))
-            chi = var / float(n)
-            cv = beta_val * beta_val * chi
-            b4 = 1.0 - m4 / (3.0 * var * var)
-            return mu, chi, cv, b4, var
-
-        mean_s, chi_s, c_v, binder, var_s = canonical_moments(0.25)
-        mean_neg, _, _, binder_neg, var_neg = canonical_moments(-0.25)
+        mean_s, chi_s, c_v, binder, var_s = _canonical_moments(0.25, ss, gs, n)
+        mean_neg, _, _, binder_neg, var_neg = _canonical_moments(-0.25, ss, gs, n)
         check(
             var_s > 0.0 and chi_s > 0.0 and c_v > 0.0 and math.isfinite(binder) and binder <= 2.0 / 3.0 + 1e-12,
             f"N={n}: invalid canonical moments var={var_s}, chi_S={chi_s}, C_v={c_v}, B4={binder}",

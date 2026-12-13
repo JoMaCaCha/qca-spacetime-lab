@@ -157,7 +157,10 @@ export function drawDiag() {
       dctx.beginPath();
       let started = false;
       logs.forEach((v, i) => {
-        if (!Number.isFinite(v)) return;
+        if (!Number.isFinite(v)) {
+          started = false;
+          return;
+        }
         const x = x1 + (i + 1) * dk / kmax * half;
         const y = pad + ph - (v - lmin) / (lmax - lmin) * Math.max(1, ph - 20 * dpr);
         if (started) dctx.lineTo(x, y);

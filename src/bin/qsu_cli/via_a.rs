@@ -1,7 +1,9 @@
 //! Subcomandos de la Vía A (`via-a`, `via-a-chiral`, `via-a-yee4`).
 
 use crate::common::CliCtx;
-use qca_spacetime_lab::research_io::{escape_json_str, format_json_exp, format_json_f64};
+use qca_spacetime_lab::research_io::{
+    build_provenance_json_fields, escape_json_str, format_json_exp, format_json_f64,
+};
 use qca_spacetime_lab::via_a_qca4::{
     run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_realspace_n4_qca,
 };
@@ -34,9 +36,19 @@ pub fn run_via_a(ctx: &mut CliCtx) {
         "Fermion-IsoSCFCC-S2,{:.6e},{:.6e},{:.6e},0.0,0\n",
         out[6], out[4], out[5]
     ));
+    let s4_pass_n4 = u8::from(
+        out[9].is_finite()
+            && out[7].is_finite()
+            && out[8].is_finite()
+            && out[10].is_finite()
+            && out[9] < 1e-12
+            && out[7] < 5e-4
+            && out[8].abs() < 5e-4
+            && out[10] > 1.0,
+    );
     csv.push_str(&format!(
-        "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},1\n",
-        out[9], out[7], out[8], out[10]
+        "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},{}\n",
+        out[9], out[7], out[8], out[10], s4_pass_n4
     ));
     for (i, nm) in pnames.iter().enumerate() {
         let r = &out[(12 + 5 * i)..(12 + 5 * (i + 1))];
@@ -49,8 +61,9 @@ pub fn run_via_a(ctx: &mut CliCtx) {
             nm, r[0], r[1], r[2], r[3], r[4]
         ));
     }
+    let prov = build_provenance_json_fields();
     let json = format!(
-        "{{\n  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {}\n}}\n",
+        "{{\n{prov}  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {},\n  \"s4_pass_n4\": {}\n}}\n",
         escape_json_str("A"),
         format_json_f64(0.25, 2),
         format_json_f64(2.0 / 3.0f64.sqrt(), 16),
@@ -64,6 +77,7 @@ pub fn run_via_a(ctx: &mut CliCtx) {
         format_json_exp(out[7], 6),
         format_json_exp(out[8], 6),
         format_json_f64(out[10], 6),
+        s4_pass_n4,
     );
     ctx.save_research("via_a_qca_n4.csv", &csv);
     ctx.save_research("via_a_resumen.json", &json);
@@ -120,8 +134,9 @@ pub fn run_via_a_yee4(ctx: &mut CliCtx) {
         "  Birrefringencia 45° k=(2π/16)(2,1,1), T=10: Yee-4 fuga={:.2e} vs Mlodinow–Brun Δθ={:.4} rad ({:.0}× menor), drift_E={:.2e}",
         out[9], out[10], biref_ratio, out[11]
     );
+    let prov = build_provenance_json_fields();
     let json = format!(
-        "{{\n  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
+        "{{\n{prov}  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
         escape_json_str("A-Yee4"),
         format_json_exp(out[0], 6),
         format_json_exp(out[1], 6),

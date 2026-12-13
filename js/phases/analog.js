@@ -91,14 +91,33 @@ export function analogConfigure() {
     $('s-g').value = String(gg);
     $('o-g').textContent = gg.toFixed(5);
   } else {
-    $('o-g').textContent = 'perfil g(x)';
+    $('o-g').textContent = bi('perfil g(x)', 'g(x) profile');
   }
-  S.an = { setup: st, t: [], a: [], b: [], info: null, fluid: null, pts: null, linfo: null, re: null, lobe: null, unruh: null };
+  S.an = {
+    setup: st,
+    probeState: (st === 2 || st === 3) && !S.labRunning ? 'pending' : 'idle',
+    t: [],
+    a: [],
+    b: [],
+    info: null,
+    fluid: null,
+    pts: null,
+    linfo: null,
+    re: null,
+    lobe: null,
+    unruh: null,
+  };
   if (st <= 1) S.an.info = Array.from(u.strip_info());
   if (st === 2 || st === 3) {
     S.an.fluid = Array.from(u.analog_fluid_info(0));
     if (!S.labRunning) {
       let retries = 0;
+      const clearProbeOut = () => {
+        const el = $('an-out');
+        if (el && (el.textContent.startsWith('calculando la tasa') || el.textContent.startsWith('computing background'))) {
+          el.textContent = '';
+        }
+      };
       const runAnalogProbe = async () => {
         S.anTimer = null;
         if (S.crashed || S.scenario !== 10 || !S.an || S.an.setup !== st || S.u !== u) return;
@@ -106,6 +125,10 @@ export function analogConfigure() {
           if (retries < 4) {
             retries++;
             S.anTimer = setTimeout(runAnalogProbe, 250);
+          } else {
+            S.an.probeState = 'failed';
+            clearProbeOut();
+            markDirty();
           }
           return;
         }
@@ -121,8 +144,15 @@ export function analogConfigure() {
             if (S.crashed || S.scenario !== 10 || !S.an || S.an.setup !== st || S.u !== u) return;
             S.an.re = re;
           }
+          S.an.probeState = 'done';
+          clearProbeOut();
           markDirty();
         } catch (err) {
+          if (S.an && S.an.setup === st) {
+            S.an.probeState = 'failed';
+          }
+          clearProbeOut();
+          markDirty();
           if (err instanceof CancelledError) return;
           console.error('Analog background probe error:', err);
           if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
@@ -207,8 +237,8 @@ export function phase11HUD(lines) {
   if ((a.setup === 2 || a.setup === 3) && a.fluid) {
     const f = a.fluid;
     lines[1] = bi(
-      `superfluido: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   cuanto de circulación 2π/m* = ${fmt(f[6], 3)}   tasa paramétrica del fondo: ${Number.isFinite(f[7]) ? e3(f[7]) + ' por paso' : 'calculando…'}`,
-      `superfluid: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   circulation quantum 2π/m* = ${fmt(f[6], 3)}   background parametric rate: ${Number.isFinite(f[7]) ? e3(f[7]) + ' per step' : 'computing…'}`,
+      `superfluido: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   cuanto de circulación 2π/m* = ${fmt(f[6], 3)}   tasa paramétrica del fondo: ${Number.isFinite(f[7]) ? e3(f[7]) + ' por paso' : (a.probeState === 'pending' ? 'calculando…' : '—')}`,
+      `superfluid: m = ${fmt(f[0], 3)} (m* = ${fmt(f[1], 3)})   g = ${fmt(f[2], 5)}   ρ̄ = ${fmt(f[3], 2)}   ξ = ${fmt(f[4], 3)}   c_s = ${fmt(f[5], 5)}   circulation quantum 2π/m* = ${fmt(f[6], 3)}   background parametric rate: ${Number.isFinite(f[7]) ? e3(f[7]) + ' per step' : (a.probeState === 'pending' ? 'computing…' : '—')}`,
     );
     if (a.setup === 2) {
       const n = a.a.length;
@@ -265,9 +295,17 @@ export function phase11Diag(x1, y0, w, h) {
   const a = S.an;
   const dpr = window.devicePixelRatio || 1;
   if (a.setup === 4 && a.unruh && a.unruh.length > 0) {
-    drawAxes(dctx, x1, y0, w, h, 'Unruh: ocupación de los modos del generador frente a Fermi–Dirac (T = 1/2π)');
+    drawAxes(dctx, x1, y0, w, h, bi(
+      'Unruh: ocupación de los modos del generador frente a Fermi–Dirac (T = 1/2π)',
+      'Unruh: generator mode occupation vs. Fermi–Dirac (T = 1/2π)',
+    ));
     const X = (x) => x1 + (x + 8) / 16 * w;
     const Y = (n) => y0 + h - n * Math.max(1, h - 20 * dpr);
+    const mr = 3 * dpr;
+    dctx.save();
+    dctx.beginPath();
+    dctx.rect(x1, y0, w, h);
+    dctx.clip();
     dctx.strokeStyle = '#8b95a7';
     dctx.setLineDash([4 * dpr, 4 * dpr]);
     dctx.beginPath();
@@ -281,41 +319,64 @@ export function phase11Diag(x1, y0, w, h) {
     dctx.fillStyle = '#6cb6ff';
     for (const p of a.unruh) {
       if (!Number.isFinite(p.x) || !Number.isFinite(p.n)) continue;
-      dctx.fillRect(X(p.x) - 3, Y(p.n) - 3, 6, 6);
+      dctx.fillRect(X(p.x) - mr, Y(p.n) - mr, 2 * mr, 2 * mr);
     }
+    dctx.restore();
     return true;
   }
   if (a.setup === 1 && a.lobe && a.lobe.length >= 6) {
-    drawAxes(dctx, x1, y0, w, h, 'Hawking: promedio por rayos de ξG/ρ̄ desde el horizonte frente a la velocidad aguas abajo');
+    drawAxes(dctx, x1, y0, w, h, bi(
+      'Hawking: promedio por rayos de ξG/ρ̄ desde el horizonte frente a la velocidad aguas abajo',
+      'Hawking: horizon ray average of ξG/ρ̄ vs. downstream velocity',
+    ));
     const v = [];
     const g = [];
     for (let k = 4; k + 1 < a.lobe.length; k += 2) {
-      if (!Number.isFinite(a.lobe[k]) || !Number.isFinite(a.lobe[k + 1])) continue;
       v.push(a.lobe[k]);
       g.push(a.lobe[k + 1]);
     }
-    if (v.length >= 2) {
-      const gmin = Math.min(...g);
-      const gmax = Math.max(0, ...g);
-      const vSpan = v[v.length - 1] - v[0];
-      const X = (x) => x1 + (Math.abs(vSpan) > 1e-12 ? (x - v[0]) / vSpan * w : 0);
+    const finiteV = v.filter((x, i) => Number.isFinite(x) && Number.isFinite(g[i]));
+    const finiteG = g.filter((y, i) => Number.isFinite(v[i]) && Number.isFinite(y));
+    if (finiteV.length >= 2) {
+      const gmin = Math.min(...finiteG);
+      const gmax = Math.max(0, ...finiteG);
+      const v0 = finiteV[0];
+      const v1 = finiteV[finiteV.length - 1];
+      const vSpan = v1 - v0;
+      const X = (x) => x1 + (Math.abs(vSpan) > 1e-12 ? (x - v0) / vSpan * w : 0);
       const Y = (y) => y0 + 20 * dpr + (gmax - y) / Math.max(1e-12, gmax - gmin) * Math.max(1, h - 30 * dpr);
+      dctx.save();
+      dctx.beginPath();
+      dctx.rect(x1, y0, w, h);
+      dctx.clip();
       dctx.strokeStyle = '#6cb6ff';
       dctx.lineWidth = 1.5 * dpr;
       dctx.beginPath();
-      v.forEach((x, i) => (i ? dctx.lineTo(X(x), Y(g[i])) : dctx.moveTo(X(x), Y(g[i]))));
+      let st = false;
+      for (let i = 0; i < v.length; i++) {
+        if (!Number.isFinite(v[i]) || !Number.isFinite(g[i])) {
+          st = false;
+          continue;
+        }
+        if (st) dctx.lineTo(X(v[i]), Y(g[i]));
+        else { dctx.moveTo(X(v[i]), Y(g[i])); st = true; }
+      }
       dctx.stroke();
+      dctx.restore();
       dctx.fillStyle = '#8b95a7';
-      dctx.fillText(`v_d de ${v[0]} a ${v[v.length - 1]}; mínimo ${fmt(a.lobe[0], 4)} (${e3(a.lobe[1])})`, x1 + 6, y0 + h - 4 * dpr);
+      dctx.fillText(bi(
+        `v_d de ${v0} a ${v1}; mínimo ${fmt(a.lobe[0], 4)} (${e3(a.lobe[1])})`,
+        `v_d from ${v0} to ${v1}; min ${fmt(a.lobe[0], 4)} (${e3(a.lobe[1])})`,
+      ), x1 + 6 * dpr, y0 + h - 4 * dpr);
     }
     return true;
   }
   if (!a.t || a.t.length < 2) return false;
   const title = a.setup === 0
-    ? 'láser: log₁₀ de la desviación del fondo (discontinua: BdG)'
+    ? bi('láser: log₁₀ de la desviación del fondo (discontinua: BdG)', 'laser: log₁₀ background deviation (dashed: BdG)')
     : a.setup === 2
-      ? 'división: log₁₀ del cuadrupolo (azul) y del dipolo (naranja)'
-      : 'reconexión: distancia mínima δ entre las líneas';
+      ? bi('división: log₁₀ del cuadrupolo (azul) y del dipolo (naranja)', 'splitting: log₁₀ quadrupole (blue) and dipole (orange)')
+      : bi('reconexión: distancia mínima δ entre las líneas', 'reconnection: minimum line distance δ');
   drawAxes(dctx, x1, y0, w, h, title);
   const logy = a.setup !== 3;
   const ys = a.a.map((v) => (logy ? (v > 0 ? Math.log10(v) : NaN) : v));
@@ -329,13 +390,20 @@ export function phase11Diag(x1, y0, w, h) {
   const t1 = a.t[a.t.length - 1];
   const X = (t) => x1 + (t - t0) / Math.max(1, t1 - t0) * w;
   const Y = (l) => y0 + h - (l - lmin) / (lmax - lmin) * Math.max(1, h - 20 * dpr);
+  dctx.save();
+  dctx.beginPath();
+  dctx.rect(x1, y0, w, h);
+  dctx.clip();
   for (const [arr, col] of [[ys, '#6cb6ff'], [ys2, '#f0883e']]) {
     dctx.strokeStyle = col;
     dctx.lineWidth = 1.5 * dpr;
     dctx.beginPath();
     let st = false;
     arr.forEach((l, i) => {
-      if (!Number.isFinite(l)) return;
+      if (!Number.isFinite(l)) {
+        st = false;
+        return;
+      }
       if (st) dctx.lineTo(X(a.t[i]), Y(l));
       else { dctx.moveTo(X(a.t[i]), Y(l)); st = true; }
     });
@@ -355,6 +423,7 @@ export function phase11Diag(x1, y0, w, h) {
       dctx.setLineDash([]);
     }
   }
+  dctx.restore();
   dctx.fillStyle = '#8b95a7';
   dctx.fillText(`t = ${t0} … ${t1}`, x1 + w - 120 * dpr, y0 + h - 4 * dpr);
   return true;

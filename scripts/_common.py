@@ -37,6 +37,13 @@ def check(cond: bool, msg: str) -> None:
         raise AssertionError(msg)
 
 
+def max_propagating_nan(a: float, b: float) -> float:
+    """Return max(a, b) while propagating NaN instead of silently dropping it."""
+    if math.isnan(a) or math.isnan(b):
+        return math.nan
+    return a if a >= b else b
+
+
 def escape_latex(text: str) -> str:
     """Escape all LaTeX special characters in a single pass."""
     return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], text)
@@ -121,19 +128,25 @@ def set_pub_style(
     plt_mod.rcParams.update(params)
 
 
+def _default_file_mode() -> int:
+    """Compute standard file permissions honoring the current POSIX process umask."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 LF text via a sibling temporary file + os.replace."""
     if path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink destination: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
-        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
         if os.name != "nt":
-            os.chmod(tmp_path, 0o644)
+            os.chmod(tmp_path, _default_file_mode())
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -152,7 +165,7 @@ def atomic_save_fig(fig: Any, target: pathlib.Path) -> None:
     try:
         fig.savefig(tmp_path)
         if os.name != "nt":
-            os.chmod(tmp_path, 0o644)
+            os.chmod(tmp_path, _default_file_mode())
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

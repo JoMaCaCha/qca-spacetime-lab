@@ -281,6 +281,7 @@ impl RealMps {
 
 /// Actualiza el entorno izquierdo L[site+1] (forma `(d_w, dr, dr)`):
 /// L_next[wr, r', r] = Σ_{wl, l', l, s', s} L[wl, l', l] · A[l', s', r'] · W[wl, wr, s', s] · A[l, s, r].
+#[allow(clippy::too_many_arguments)]
 fn update_left_env(
     l_env: &[f64],
     dw_l: usize,
@@ -289,9 +290,11 @@ fn update_left_env(
     dr: usize,
     w_entries: &[(usize, usize, usize, usize, f64)],
     dw_r: usize,
+    scratch: &mut HeffScratch,
 ) -> Vec<f64> {
     // T[wl, s, l', r] = Σ_l L[wl, l', l] · A[l, s, r]
-    let mut t = vec![0.0; dw_l * 2 * dl * dr];
+    HeffScratch::reset(&mut scratch.t1, dw_l * 2 * dl * dr);
+    let t = &mut scratch.t1;
     for wl in 0..dw_l {
         for lp in 0..dl {
             let l_off = (wl * dl + lp) * dl;
@@ -311,7 +314,8 @@ fn update_left_env(
         }
     }
     // U[wr, s', l', r] = Σ_{wl, s} W[wl, wr, s', s] · T[wl, s, l', r]
-    let mut u = vec![0.0; dw_r * 2 * dl * dr];
+    HeffScratch::reset(&mut scratch.t2, dw_r * 2 * dl * dr);
+    let u = &mut scratch.t2;
     for &(wl, wr, sp, s, val) in w_entries {
         let t_base = (wl * 2 + s) * dl * dr;
         let u_base = (wr * 2 + sp) * dl * dr;
@@ -345,6 +349,7 @@ fn update_left_env(
 
 /// Actualiza el entorno derecho R[site] (forma `(d_w_l, dl, dl)`):
 /// R_prev[wl, l', l] = Σ_{wr, r', r, s', s} R[wr, r', r] · A[l', s', r'] · W[wl, wr, s', s] · A[l, s, r].
+#[allow(clippy::too_many_arguments)]
 fn update_right_env(
     r_env: &[f64],
     dw_r: usize,
@@ -353,9 +358,11 @@ fn update_right_env(
     dl: usize,
     w_entries: &[(usize, usize, usize, usize, f64)],
     dw_l: usize,
+    scratch: &mut HeffScratch,
 ) -> Vec<f64> {
     // T[wr, s, l, r'] = Σ_r A[l, s, r] · R[wr, r', r]
-    let mut t = vec![0.0; dw_r * 2 * dl * dr];
+    HeffScratch::reset(&mut scratch.t1, dw_r * 2 * dl * dr);
+    let t = &mut scratch.t1;
     for wr in 0..dw_r {
         for s in 0..2 {
             let t_base = (wr * 2 + s) * dl * dr;
@@ -373,7 +380,8 @@ fn update_right_env(
         }
     }
     // U[wl, s', l, r'] = Σ_{wr, s} W[wl, wr, s', s] · T[wr, s, l, r']
-    let mut u = vec![0.0; dw_l * 2 * dl * dr];
+    HeffScratch::reset(&mut scratch.t2, dw_l * 2 * dl * dr);
+    let u = &mut scratch.t2;
     for &(wl, wr, sp, s, val) in w_entries {
         let t_base = (wr * 2 + s) * dl * dr;
         let u_base = (wl * 2 + sp) * dl * dr;
@@ -403,16 +411,17 @@ fn update_right_env(
     out
 }
 
-/// Búferes temporales reutilizables para `apply_two_site_heff` (evita realocar en cada iteración de Lanczos).
+/// Búferes temporales reutilizables para `apply_two_site_heff` y actualizaciones de entornos.
 struct HeffScratch {
     t1: Vec<f64>,
     t2: Vec<f64>,
     t3: Vec<f64>,
+    theta0: Vec<f64>,
 }
 
 impl HeffScratch {
     fn new() -> Self {
-        HeffScratch { t1: Vec::new(), t2: Vec::new(), t3: Vec::new() }
+        HeffScratch { t1: Vec::new(), t2: Vec::new(), t3: Vec::new(), theta0: Vec::new() }
     }
 
     #[inline]
@@ -520,19 +529,19 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             }
         }
     }
-    let chi_max = chi_max.max(1);
+    let chi_max = chi_max.clamp(1, 256);
     let mut mps = RealMps::initial_neel_perturbed(l, seed);
 
     let mut l_envs: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
     let mut r_envs: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
     l_envs[0] = vec![1.0];
     r_envs[l] = vec![1.0];
+    let mut heff_scratch = HeffScratch::new();
     for i in (0..l).rev() {
-        r_envs[i] = update_right_env(&r_envs[i + 1], dw_at(i + 1), mps.dr[i], &mps.a[i], mps.dl[i], &mpo.entries[i], dw_at(i));
+        r_envs[i] = update_right_env(&r_envs[i + 1], dw_at(i + 1), mps.dr[i], &mps.a[i], mps.dl[i], &mpo.entries[i], dw_at(i), &mut heff_scratch);
     }
 
     let mut e_best = f64::INFINITY;
-    let mut heff_scratch = HeffScratch::new();
     let optimize_bond = |mps: &mut RealMps,
                          l_envs: &mut [Vec<f64>],
                          r_envs: &mut [Vec<f64>],
@@ -544,8 +553,10 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         let dl = mps.dl[i];
         let dm = mps.dr[i];
         let dr = mps.dr[i + 1];
-        // Tensor inicial de dos sitios Θ(l, s0, s1, r)
-        let mut theta0 = vec![0.0; dl * 4 * dr];
+        // Tensor inicial de dos sitios Θ(l, s0, s1, r) reutilizando búfer `theta0`
+        let th_len = dl * 4 * dr;
+        let mut theta0 = std::mem::take(&mut scratch.theta0);
+        HeffScratch::reset(&mut theta0, th_len);
         for ll in 0..dl {
             for s0 in 0..2 {
                 for m in 0..dm {
@@ -574,15 +585,16 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             dw: [dw_l, dw_m, dw_r],
             d: [dl, dr],
         };
-        let (e0, theta_opt) = lanczos_real_ground(dl * 4 * dr, &theta0, 14, |x, y| {
+        let (e0, theta_opt) = lanczos_real_ground(th_len, &theta0[..th_len], 14, |x, y| {
             apply_two_site_heff(x, y, &heff_ctx, scratch);
         });
+        scratch.theta0 = theta0;
         let rows = dl * 2;
         let cols = 2 * dr;
         let (u, svals, vt) = svd_real_tall(&theta_opt, rows, cols);
         let k_full = svals.len();
         if k_full == 0 {
-            return e0;
+            return f64::NAN;
         }
         let smax = svals.first().copied().unwrap_or(0.0).max(1e-30);
         let mut chi = 0usize;
@@ -613,7 +625,7 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
-            l_envs[i + 1] = update_left_env(&l_envs[i], dw_l, dl, &mps.a[i], chi, &mpo.entries[i], dw_m);
+            l_envs[i + 1] = update_left_env(&l_envs[i], dw_l, dl, &mps.a[i], chi, &mpo.entries[i], dw_m, scratch);
         } else {
             for r in 0..rows {
                 for c in 0..chi {
@@ -629,29 +641,35 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
-            r_envs[i + 1] = update_right_env(&r_envs[i + 2], dw_r, dr, &mps.a[i + 1], chi, &mpo.entries[i + 1], dw_m);
+            r_envs[i + 1] = update_right_env(&r_envs[i + 2], dw_r, dr, &mps.a[i + 1], chi, &mpo.entries[i + 1], dw_m, scratch);
         }
         e0
     };
 
-    let total_sweeps = sweeps.max(1);
+    let total_sweeps = sweeps.clamp(1, 64);
     for sw in 0..total_sweeps {
         let chi_cap = if sw == 0 && total_sweeps > 1 { (chi_max / 2).max(8).min(chi_max) } else { chi_max };
         for i in 0..(l - 1) {
             let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, true, chi_cap);
-            if e.is_finite() && e < e_best {
+            if !e.is_finite() {
+                return (f64::NAN, mps);
+            }
+            if e < e_best {
                 e_best = e;
             }
         }
         for i in (0..(l - 1)).rev() {
             let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, false, chi_cap);
-            if e.is_finite() && e < e_best {
+            if !e.is_finite() {
+                return (f64::NAN, mps);
+            }
+            if e < e_best {
                 e_best = e;
             }
         }
     }
     // Energía variacional exacta ⟨ψ|H|ψ⟩ del MPS truncado final en forma canónica derecha
-    let e_var = update_right_env(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1)[0];
+    let e_var = update_right_env(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1, &mut heff_scratch)[0];
     let e_out = if e_var.is_finite() {
         e_var
     } else if e_best.is_finite() {
@@ -790,6 +808,8 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
 /// al valor exacto de Bethe −3/8 = −0,375000 y extrayendo la carga central CFT de Calabrese–Cardy
 /// S_vN(ℓ) = (c/6) ln[(2L/π) sin(πℓ/L)] + s₀ (c = 1 exacto).
 pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
+    let chi_max = chi_max.clamp(2, 64);
+    let sweeps = sweeps.clamp(1, 16);
     let ls = [16usize, 24, 32, 48];
     let run_l = |idx: usize, l: usize| -> (f64, Vec<f64>) {
         let mpo = SparseMpo::xxz(l, 1.0, 0.5);
@@ -904,6 +924,9 @@ pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
 pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64, chi_max: usize) -> Vec<f64> {
     let nr = n_rungs.clamp(6, 16);
     let chi = chi_max.clamp(12, 48);
+    let v_a = clamp_finite(v_a, 0.05, 5.0, 1.0);
+    let v_b = clamp_finite(v_b, 0.05, 5.0, 0.5);
+    let g_ab = clamp_finite(g_ab, 0.0, 10.0, 0.5);
     // 1. DMRG desacoplado (g_AB = 0) frente a acoplado (g_AB > 0)
     // Corte entre peldaños (enlace impar 2*(nr/2)-1) para evitar partir un peldaño cuando nr es impar
     let mid_cut = (2 * (nr / 2)).saturating_sub(1);
@@ -983,7 +1006,7 @@ impl QuantumSpacetimeUniverse {
     /// crítica interactuante XXZ (Δ = 1/2, L = 16, 24, 32, 48) frente a la energía exacta de Bethe
     /// (−3/8 = −0,375000) y extracción de la carga central CFT de Calabrese–Cardy (c = 1).
     /// Devuelve `[e_inf, e_bethe, err_rel, c_cft, S_centro, e16, e24, e32, e48, n_pts, ell, S, chord, …]`.
-    pub fn dmrg_xxz_cft_scaling(&mut self, chi_max: u32, sweeps: u32) -> Vec<f64> {
+    pub fn dmrg_xxz_cft_scaling(&self, chi_max: u32, sweeps: u32) -> Vec<f64> {
         let chi = (chi_max as usize).clamp(12, 64);
         let sw = (sweeps as usize).clamp(2, 8);
         run_dmrg_xxz_cft_scaling(chi, sw)
@@ -992,7 +1015,7 @@ impl QuantumSpacetimeUniverse {
     /// Fase 16 (Collins et al. 2004 frente a Chadha y Nielsen 1983): DMRG de dos especies acopladas
     /// en 1+1D + integración exacta del flujo RG desde M_P hasta m_e en QED débil frente a sector fuerte.
     /// Devuelve `[dE_lig, zz_libre, zz_acopl, S_libre, S_acopl, ratio_QED, ratio_QED_exact, dc_fuerte_IR, gamma_min, n_pts, log10_mu, log10_dc_QED, log10_dc_fuerte, …]`.
-    pub fn two_species_lorentz_rg_study(&mut self, n_rungs: u32, v_a: f32, v_b: f32, g_ab: f32, chi_max: u32) -> Vec<f64> {
+    pub fn two_species_lorentz_rg_study(&self, n_rungs: u32, v_a: f32, v_b: f32, g_ab: f32, chi_max: u32) -> Vec<f64> {
         run_two_species_lorentz_rg(
             n_rungs as usize,
             clamp_finite(v_a as f64, 0.2, 2.0, 1.0),

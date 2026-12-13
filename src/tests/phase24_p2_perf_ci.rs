@@ -216,8 +216,9 @@ fn t227_mps_half_sweep_and_via_a_yee4_scratch_reuse() {
     let y4 = run_via_a_coupled_yee4_3d(0.25);
     assert!(y4.len() >= 13 && y4.iter().all(|v| v.is_finite()));
     assert!(y4[1] < 1e-12, "Gauss Yee-4 roto: {}", y4[1]);
+    assert!(y4[4] < 1.0 && y4[5] < 1.0, "Yee-2 debe ser sublumínico (leapfrog simétrico): {}, {}", y4[4], y4[5]);
     assert!(y4[11] < 1e-4, "deriva energía Yee-4 excesiva: {}", y4[11]);
-    assert!(y4[12] > 1000.0, "mejora de anisotropía Yee-4 insuficiente: {}", y4[12]);
+    assert!(y4[12] > 40.0, "mejora de anisotropía Yee-4 a igual |k| insuficiente: {}", y4[12]);
 }
 
 #[test]
@@ -243,4 +244,151 @@ fn t228_ising_adj_cache_and_weyl_boson_hotloops() {
     ub.set_uniform_em_b(1, 0.05);
     let g = ub.higgs_gauss_residuals();
     assert!(g[0].is_finite() && g[0] < 1e-10 && g[1].is_finite() && g[1] < 1e-10);
+}
+
+#[test]
+fn t234_p2_render_scratch_phase_cache_and_sm_parity() {
+    // 1. RenderScratch::ensure_gauge_b solo asigna gauge_b en 2D modo 4 (ahorro de ~22 MiB en 1024²)
+    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u.set_em(1, 0.5, 0.25);
+    u.set_uniform_magnetic_field(1);
+    u.set_render_mode(4);
+    u.render_rgba();
+    assert_eq!(u.render_scratch.gauge_b.len(), 256);
+    assert!(u.render_scratch.best_e.is_empty() && u.render_scratch.best_e.capacity() == 0);
+    assert!(u.render_scratch.bright.is_empty() && u.render_scratch.bright.capacity() == 0);
+
+    // 2. reset_lab_buffers() libera fft, cbuf, em.fft, sol.labels, render_scratch y spectrum_scratch
+    u.inject_energy_blob(8, 8, 0, 2.0, 8.0);
+    u.compute_power_spectrum();
+    u.analyze_solitons();
+    assert!(u.fft.is_some() && !u.cbuf.is_empty() && !u.sol.labels.is_empty());
+    u.reset_lab_buffers();
+    assert!(u.fft.is_none());
+    assert!(u.cbuf.is_empty() && u.cbuf.capacity() == 0);
+    assert!(u.em.fft.is_none());
+    assert!(u.sol.labels.is_empty() && u.sol.labels.capacity() == 0);
+    assert!(u.render_scratch.gauge_b.is_empty() && u.render_scratch.gauge_b.capacity() == 0);
+
+    // 3. Caché sw.ph_valid / em.phase_gen en U(1) estático e invalidación al mutar A
+    let mut uw = QuantumSpacetimeUniverse::new(8, 8, 1, 0.0, 0.0, 1.0);
+    uw.set_scenario(3);
+    uw.set_em(1, 1.0, 0.25);
+    uw.set_uniform_magnetic_field(1);
+    uw.inject_dirac_packet_3d(4.0, 4.0, 0.0, 1.5, 0.2, 0.0, 0.0, 1, 0);
+    uw.step();
+    assert!(uw.sw.ph_valid && uw.sw.ph_gen == uw.em.phase_gen);
+    let gen_before = uw.em.phase_gen;
+    uw.step();
+    assert_eq!(uw.em.phase_gen, gen_before, "U(1) estático sin E uniforme no debe invalidar phase_gen");
+    uw.set_link_a(0, 2, 2, 0, 0.35);
+    assert_ne!(uw.em.phase_gen, gen_before, "mutar em.a debe incrementar phase_gen");
+    uw.step();
+    assert_eq!(uw.sw.ph_gen, uw.em.phase_gen);
+
+    // 4. Modelo Estándar 3D: sm_hop_axis contiguo (z, y, x) conserva norma y ley de Gauss;
+    //    con bosons_dynamic=false y reaction=true, higgs.pi no cambia.
+    let mut usm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.0, 0.0, 1.0);
+    usm.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    usm.seed_sm_random(0.15, 234);
+    usm.sm_store_gauss_reference();
+    let n0: f64 = usm.sm.psi.iter().map(|v| v * v).sum();
+    usm.step_n(3);
+    let n1: f64 = usm.sm.psi.iter().map(|v| v * v).sum();
+    let g = usm.sm_gauss_residuals();
+    assert!((n1 - n0).abs() < 1e-11 * n0.max(1.0), "norma SM 3D no conservada: {n0} vs {n1}");
+    assert!(g.iter().all(|&v| v.is_finite() && v < 1e-11), "Gauss SM 3D roto: {g:?}");
+
+    usm.set_sm_bosons_dynamic(false);
+    usm.set_sm_higgs_reaction(true);
+    let pi_before = usm.higgs.pi.clone();
+    usm.step_n(2);
+    assert_eq!(usm.higgs.pi, pi_before, "higgs.pi no debe alterarse cuando bosons_dynamic=false");
+
+    // 5. centroid_axis envuelve center[axis] para evitar cancelación catastrófica con coordenadas f64 grandes
+    let mut uc = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    uc.inject_energy_blob(5, 7, 0, 1.0, 4.0);
+    uc.inject_energy_blob(6, 7, 0, 1.0, 0.5);
+    let c_small = uc.centroid_axis(0, 1, Some(([5.0, 7.0, 0.0], 3.0)));
+    let c_huge = uc.centroid_axis(0, 1, Some(([5.0 + 16.0 * 1.0e14, 7.0, 0.0], 3.0)));
+    assert!((c_small - 5.0).abs() > 0.05 && (c_small - c_huge).abs() < 1e-12, "centroid_axis perdió precisión: {c_small} vs {c_huge}");
+
+    // 6. max_density_in_sphere propaga NaN
+    let nan_off = uc.idx(5, 7, 0) * uc.stride();
+    uc.buffer_read[nan_off] = f32::NAN;
+    assert!(uc.max_density_in_sphere(5.0, 7.0, 0.0, 2.0).is_nan());
+
+    // 7. FftN::new valida checked_mul(TILE) antes de planificar
+    let bad_fft = crate::fftn::FftN::<f32>::new(1, usize::MAX / 2, 1);
+    assert_eq!(bad_fft.w, 0);
+}
+
+#[test]
+fn t235_p2_bootstrap_u1_contraction_and_provenance() {
+    use crate::mps::{schwinger_string_breaking_mps, SchwingerStringConfig};
+    use crate::research_io::{block_bootstrap_mean_err, build_provenance_json_fields, RESEARCH_SCHEMA_VERSION};
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo};
+
+    // 1. block_bootstrap_mean_err: rechaza NaN/Inf y coincide con suma directa O(n_boot*n)
+    let mut bad = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    bad[3] = f64::NAN;
+    let (bm, be) = block_bootstrap_mean_err(&bad, 2, 100, 7);
+    assert!(bm.is_nan() && be.is_nan(), "NaN debe devolver (NaN, NaN): ({bm}, {be})");
+    bad[3] = f64::INFINITY;
+    let (im, ie) = block_bootstrap_mean_err(&bad, 2, 100, 7);
+    assert!(im.is_nan() && ie.is_nan(), "Inf debe devolver (NaN, NaN): ({im}, {ie})");
+
+    let mut rng = SplitMix64::new(0xB007_2026);
+    let xs: Vec<f64> = (0..120).map(|_| 1.0e6 + rng.gauss()).collect();
+    let (m_fast, e_fast) = block_bootstrap_mean_err(&xs, 6, 200, 42);
+    // Referencia directa usando el mismo flujo PRNG
+    let n = xs.len();
+    let b = 6usize;
+    let n_blocks = n.div_ceil(b);
+    let max_start = n - b + 1;
+    let mut rng_ref = SplitMix64::new(42 ^ 0xB007_574A);
+    let mut samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let mut acc = 0.0;
+        let mut taken = 0usize;
+        for _ in 0..n_blocks {
+            let st = rng_ref.next_usize_bounded(max_start);
+            let len = b.min(n - taken);
+            for k in 0..len {
+                acc += xs[st + k];
+            }
+            taken += len;
+        }
+        samples.push(acc / taken as f64);
+    }
+    let (_, e_ref) = crate::research_io::mean_and_std(&samples);
+    assert!((m_fast - xs.iter().sum::<f64>() / n as f64).abs() < 1e-9);
+    assert!((e_fast - e_ref).abs() < 1e-8, "bootstrap prefix-sum divergió: fast={e_fast} vs ref={e_ref}");
+
+    // 2. Contracción por bloques de carga U(1) en U1Mps reproduce la energía exacta del MPO Schwinger 2f
+    let mpo = schwinger_2f_exact_mpo(4, 1.0, 0.45, 0.60);
+    let (e_dmrg, mps) = run_u1_dmrg(&mpo, 24, 4);
+    assert!(e_dmrg.is_finite() && e_dmrg < -1.0, "U1-DMRG falló: {e_dmrg}");
+    assert!(mps.entanglement_at(4).is_finite());
+
+    // 3. schwinger_string_breaking_mps con normalize_right_and_sweep_left(true) conserva energía real
+    let sb = schwinger_string_breaking_mps(SchwingerStringConfig {
+        l: 8,
+        w: 0.8,
+        m: 0.15,
+        j_coup: 0.9,
+        dist: 4,
+        chi_max: 16,
+        dt: 0.05,
+        steps: 10,
+    });
+    assert!(sb.len() >= 8 && sb.iter().all(|v| v.is_finite()));
+    assert!((sb[6] - sb[5]).abs() < 0.05 * sb[5].abs().max(1.0), "deriva de energía MPS excesiva: {} -> {}", sb[5], sb[6]);
+
+    // 4. Metadatos de proveniencia JSON válidos y no vacíos
+    let prov = build_provenance_json_fields();
+    assert!(prov.contains(&format!("\"schema_version\": \"{RESEARCH_SCHEMA_VERSION}\"")));
+    assert!(prov.contains("\"crate_version\": \""));
+    assert!(prov.contains("\"git_sha\": \""));
+    assert!(prov.contains("\"rustc_version\": \""));
 }

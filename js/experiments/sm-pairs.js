@@ -17,6 +17,7 @@ export function registerSmPairs(api, helpers) {
     scenarioUniverse,
     f64view,
     plLab,
+    runInWorker,
     SM_SPECIES,
     nodeLabel,
     nodeOdd,
@@ -211,9 +212,11 @@ addExperiment({
   async run(ctx) {
     const u = plLab(), rows = [], qs = [0.005, 0.01, 0.02, 0.04], c0 = u.lazy_walk_c_eff(0.1, 0), c3 = u.lazy_walk_c_eff(0.1, 0.3), conv = [], gs = [];
     for (const [j, qe] of qs.entries()) {
-      const r = u.pair_rate_schwinger(0.1, qe, 4096, 0), occ = u.pair_max_occupation(), p = 2 * schPred(0.1, qe, 1); conv.push(r);
+      const s0 = await runInWorker('pair_rate_schwinger', [0.1, qe, 4096, 0]);
+      const r = s0.rate, occ = s0.maxOcc, p = 2 * schPred(0.1, qe, 1); conv.push(r);
       rows.push({ label: `convencional, q·E = ${qe}`, pred: `2·(qE/2π)·e^(−πm²/qE) = ${e3(p)} ± 3 % (el 2: el hueco de Floquet en k = π)`, meas: `${e3(r)} (cociente ${fmt(r / p, 4)}); ocupación máxima ${fmt(occ, 3)}`, ok: Math.abs(r / p - 1) < 0.03 && occ <= 1 });
-      const g = u.pair_rate_schwinger(0.1, qe, 4096, 0.3), pg = schPred(0.1, qe, c3); gs.push(g);
+      const s3 = await runInWorker('pair_rate_schwinger', [0.1, qe, 4096, 0.3]);
+      const g = s3.rate, pg = schPred(0.1, qe, c3); gs.push(g);
       rows.push({ label: `Gupta y Short (θ = 0,3), q·E = ${qe}`, pred: `una especie, (qE/2π)·e^(−πm²/(c_ef·qE)) = ${e3(pg)} ± 2 %`, meas: `${e3(g)} (cociente ${fmt(g / pg, 4)})`, ok: Math.abs(g / pg - 1) < 0.02 });
       ctx.progress((j + 1) / 5); await nextFrame();
     }
@@ -307,7 +310,7 @@ addExperiment({
     for (const [j, d] of ['3', '8', 'r'].entries()) {
       const n = colourDir(d), lam = Array.from(u.colour_channel_charges(n));
       const pr = lam.reduce((s, l) => s + (Math.abs(l) > 1e-9 ? schPred(0.1, Math.abs(l) * 0.06, c) : 0), 0);
-      const r = u.pair_rate_colour_schwinger(n, 0.06, 0.1, 0.3, 2048); out.push(r);
+      const r = await runInWorker('pair_rate_colour_schwinger', [n, 0.06, 0.1, 0.3, 2048]); out.push(r);
       rows.push({ label: `campo a lo largo de ${d === 'r' ? 'una dirección aleatoria' : 'T' + (d === '3' ? '³' : '⁸')}`, pred: `Σ_i (|λ_i|gE/2π)·e^(−πm²/(c|λ_i|gE)) = ${e3(pr)} ± 1 %, con λ = ${lam.map(x => fmt(x, 3)).join(', ')} (Tr(n·T)² = ½; Tr(n·T)³ = ${fmt(cubicInv(lam), 3)})`, meas: `${e3(r)} (cociente ${fmt(r / pr, 4)})`, ok: Math.abs(r / pr - 1) < 0.01 });
       ctx.progress((j + 1) / 3); await nextFrame();
     }

@@ -65,10 +65,26 @@ pub fn eigvec2(u: &M2, lam: C64) -> [C64; 2] {
         [c(1.0, 0.0), c(0.0, 0.0)]
     };
     let n = (v[0].norm_sqr() + v[1].norm_sqr()).sqrt();
-    if n < 1e-300 {
+    if !n.is_finite() || n < 1e-300 {
         return [c(1.0, 0.0), c(0.0, 0.0)];
     }
-    [v[0] / n, v[1] / n]
+    let mut out = [v[0] / n, v[1] / n];
+    // Fijar un gauge de fase suave (componente 0 real no negativa, o componente 1 si |v[0]| ≈ 0)
+    // para evitar el salto discontinuo de π/2 al cambiar entre las ramas [b, -a] y [d, -cc] en k = 0.
+    let n0 = out[0].norm();
+    let phase = if n0 > 1e-12 {
+        out[0].conj() / n0
+    } else {
+        let n1 = out[1].norm();
+        if n1 > 1e-12 {
+            out[1].conj() / n1
+        } else {
+            c(1.0, 0.0)
+        }
+    };
+    out[0] *= phase;
+    out[1] *= phase;
+    out
 }
 
 /// Cuasi-energía positiva de la banda +1 en k (con la masa m).

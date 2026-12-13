@@ -335,7 +335,10 @@ export function updateHUD() {
       `Heating regime: g·E_max/m = ${ratio.toFixed(2)} > 0.4. Solitons form and melt; above ~0.9 everything dissolves into noise (§3, point 1).`,
     )]);
   }
-  const capRatio = readFinite('s-cap', 20, 0, 60);
+  const emaxVal = typeof u.e_max === 'function' ? u.e_max() : 0;
+  const capRatio = (typeof u.capacity === 'function' && emaxVal > 0)
+    ? (u.capacity() / emaxVal)
+    : readFinite('s-cap', 20, 0, 60);
   if (S.scenario === 0 && u.gauge_group() === 1 && capRatio > 0 && capRatio < 15) {
     warn.push(['w-warn', bi(
       'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).',
@@ -409,7 +412,7 @@ export function updateHUD() {
   phase8Warnings(warn);
   phase10Warnings(warn);
   phase11Warnings(warn);
-  if (S.toast) {
+  if (S.toast && !$('toast')) {
     const level = S.toastLevel === 'w-warn' ? 'w-warn' : 'w-info';
     warn.push([level, S.toast]);
   }
@@ -431,24 +434,35 @@ export function updateHUD() {
 // ---------------------------------------------------------------- particle inspector & population table
 export function updateInspector() {
   const el = $('insp-body');
-  if (!el || !S.u) return;
+  if (!el) return;
+  const lang = getLang();
   if (S.inspectId === null) {
+    const key = `none|${lang}`;
+    if (key === S.lastInspKey) return;
+    S.lastInspKey = key;
     const span = document.createElement('span');
     span.className = 'hint';
     span.textContent = tr('insp_hint');
     el.replaceChildren(span);
     return;
   }
+  if (!S.u) return;
   const s = S.sol.find((o) => o.id === S.inspectId);
   if (!s) {
+    const key = `missing|${lang}|${S.inspectId}`;
+    if (key === S.lastInspKey) return;
+    S.lastInspKey = key;
     const span = document.createElement('span');
     span.className = 'hint';
     span.textContent = tr('insp_missing', S.inspectId);
     el.replaceChildren(span);
     return;
   }
-  const v = Math.hypot(s.vx, s.vy, s.vz);
   const cap = S.u.capacity();
+  const key = `sol|${lang}|${S.units}|${S.dim}|${S.solVersion}|${s.id}|${cap}`;
+  if (key === S.lastInspKey) return;
+  S.lastInspKey = key;
+  const v = Math.hypot(s.vx, s.vy, s.vz);
   const types = tr('sol_types');
   const rows = [
     [tr('insp_id'), String(Math.round(s.id))],

@@ -806,6 +806,11 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         #[cfg(not(target_arch = "wasm32"))]
         const MAX_TOTAL_SUBSTEPS: usize = 500_000;
 
+        // Fallo rápido antes de asignar ni ejecutar trabajo si la estimación mínima ya excede el presupuesto
+        if n_outer.saturating_mul(n_sub_init) > MAX_TOTAL_SUBSTEPS {
+            return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
+        }
+
         let mut sc = LindbladScratch::new(nf);
         let mut k1 = vec![cx(0.0, 0.0); nf2];
         let mut k2 = vec![cx(0.0, 0.0); nf2];
@@ -852,12 +857,16 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     break;
                 }
                 let step_h = h.min(dt_outer - t_in);
-                rhs_into(&rho, &mut k1, true);
-                let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-                let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
-                if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
-                    stop_integration = true;
-                    break;
+                // En RK4 estándar `k1` se reutiliza en el paso; en Strang solo se comprueba estado
+                // estacionario periódicamente para evitar dos productos de matrices redundantes por subpaso.
+                if !use_strang || total_substeps.is_multiple_of(32) {
+                    rhs_into(&rho, &mut k1, true);
+                    let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                    let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
+                    if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
+                        stop_integration = true;
+                        break;
+                    }
                 }
 
                 if use_strang {
@@ -950,7 +959,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                         min_diag = min_diag.min(d);
                     }
                     let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
-                    (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-3 && min_diag >= -1e-2
+                    (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-3 && min_diag >= -1e-4
                 } else {
                     false
                 };
@@ -1552,15 +1561,15 @@ impl QuantumSpacetimeUniverse {
             grid_n: gn,
             lim: lm,
         });
-        self.oq.wigner = grid;
-        self.oq.wigner_n = gn;
-        self.oq.wigner_lim = lm;
+        self.batch.oq.wigner = grid;
+        self.batch.oq.wigner_n = gn;
+        self.batch.oq.wigner_lim = lm;
         summary
     }
 
     /// Diagnóstico de Reverse Physics (Carcassi, Landini y Aidala, arXiv:2411.00972):
     /// barrido del límite clásico de alta entropía sobre un gato de Schrödinger en baño térmico.
-    pub fn reverse_physics_high_entropy_limit(&mut self, alpha0: f32, gamma_th: f32, n_th: f32) -> Vec<f64> {
+    pub fn reverse_physics_high_entropy_limit(&self, alpha0: f32, gamma_th: f32, n_th: f32) -> Vec<f64> {
         run_reverse_physics_high_entropy_limit(alpha0 as f64, gamma_th as f64, n_th as f64)
     }
 
@@ -1573,17 +1582,17 @@ impl QuantumSpacetimeUniverse {
     /// Diagnóstico de Reverse Physics (Carcassi, Thrien y Aidala, quant-ph 2026):
     /// medida proyectiva no selectiva con degeneración (regla de Lüders) como equilibración de
     /// Lindblad frente al control unitario reversible.
-    pub fn reverse_physics_lindblad_measurement(&mut self, gamma: f32, t_max: f32) -> Vec<f64> {
+    pub fn reverse_physics_lindblad_measurement(&self, gamma: f32, t_max: f32) -> Vec<f64> {
         run_reverse_physics_lindblad_measurement(gamma as f64, t_max as f64)
     }
 
     /// Puntero a la última rejilla 2D de W(q, p) (grid_n × grid_n, filas en p y columnas en q).
     pub fn wigner_grid_ptr(&self) -> *const f64 {
-        self.oq.wigner.as_ptr()
+        self.batch.oq.wigner.as_ptr()
     }
 
     /// Lado N de la rejilla N × N de W(q, p).
     pub fn wigner_grid_size(&self) -> u32 {
-        self.oq.wigner_n as u32
+        self.batch.oq.wigner_n as u32
     }
 }

@@ -79,7 +79,7 @@ fn t134_schwinger_one_species() {
 #[test]
 fn t135_string_breaking() {
     let mut u = lab();
-    let obs = |u: &U| -> Vec<f64> { u.pairs.out[..5].to_vec() };
+    let obs = |u: &U| -> Vec<f64> { u.batch.pairs.out[..5].to_vec() };
     u.string_breaking_start(128, 0.3, 0.5, 0.4, 48);
     let (mut emax, mut gauss) = (0.0f64, 0.0f64);
     let mut qp = Vec::new();

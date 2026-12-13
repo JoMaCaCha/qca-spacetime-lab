@@ -26,14 +26,14 @@ impl SplitMix64 {
     }
 
     /// Captura el estado completo del generador, incluyendo el valor de reserva de Box–Muller.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub fn snapshot(&self) -> (u64, Option<f64>) {
         (self.state, self.spare)
     }
 
     /// Restaura exactamente el generador (estado y reserva Box–Muller) desde `snapshot()`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub fn from_snapshot(state: u64, spare: Option<f64>) -> Self {
         SplitMix64 { state, spare: spare.filter(|v| v.is_finite()) }

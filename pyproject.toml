@@ -40,7 +40,7 @@ video = [
 ]
 
 [tool.pyrefly]
-search-path = [".", "scripts"]
+search-path = [".", "scripts", "videos_divulgacion"]
 
 [tool.pyright]
-extraPaths = [".", "scripts"]
+extraPaths = [".", "scripts", "videos_divulgacion"]

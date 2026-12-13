@@ -592,18 +592,42 @@ impl QuantumSpacetimeUniverse {
                     }
                     total_energy += ce;
                 }
-                // Si el total supera el máximo admisible en toda la malla o si hay muros y la cola
-                // ya saturó un subconjunto conectado (estancamiento en bolsillo cerrado), cortar en 2000.
+                // Si el total supera el máximo admisible en toda la malla o si hay muros y el subconjunto
+                // tocado forma una bolsa cerrada topológicamente (sin vecinos abiertos fuera de la cola)
+                // cuya energía supera cap_hi por celda, cortar en 2000 para evitar DoS.
                 let touched_open = self.cap_touched_list.len();
                 let mut touched_energy = 0.0f64;
+                let mut is_closed_pocket = false;
                 if self.has_walls && touched_open > 0 {
+                    is_closed_pocket = true;
                     for &tc in &self.cap_touched_list {
-                        touched_energy += self.shadow_energy(tc as usize, stride);
+                        let cell = tc as usize;
+                        touched_energy += self.shadow_energy(cell, stride);
+                        if is_closed_pocket {
+                            let cx = cell % w;
+                            let cy = (cell / w) % h;
+                            let cz = cell / (w * h);
+                            let mut nbs = [0usize; 6];
+                            nbs[0] = self.idx(cx, if cy == 0 { h - 1 } else { cy - 1 }, cz);
+                            nbs[1] = self.idx(cx, if cy + 1 == h { 0 } else { cy + 1 }, cz);
+                            nbs[2] = self.idx(if cx == 0 { w - 1 } else { cx - 1 }, cy, cz);
+                            nbs[3] = self.idx(if cx + 1 == w { 0 } else { cx + 1 }, cy, cz);
+                            if NC == 6 {
+                                nbs[4] = self.idx(cx, cy, if cz == 0 { d - 1 } else { cz - 1 });
+                                nbs[5] = self.idx(cx, cy, if cz + 1 == d { 0 } else { cz + 1 });
+                            }
+                            for &nb in &nbs[..NC] {
+                                if nb != cell && self.wall[nb] == 0 && self.cap_touched[nb] == 0 {
+                                    is_closed_pocket = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 if !total_energy.is_finite()
                     || total_energy > (n_open as f64) * cap_hi
-                    || (self.has_walls && touched_open > 0 && touched_energy > (touched_open as f64) * cap_hi)
+                    || (is_closed_pocket && touched_energy > (touched_open as f64) * cap_hi)
                 {
                     iter_limit = 1999;
                 }

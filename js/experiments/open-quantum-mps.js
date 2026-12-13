@@ -24,7 +24,7 @@ const ENV_TERMS = ['φ', '−i∂φ', '∂²φ', 'i∂³φ', '∂⁴φ', 'ρφ',
 addExperiment({
   id: 108, title: 'La ecuación efectiva, aprendida de los datos', desc: 'Regresión dispersa (SINDy/PDE-FIND con STRidge) de la envolvente de la banda focalizante en una tira de 2048 celdas: campo de la banda con ρ̄ = 0,02 y k_c = 0,2, pasos 40–99, biblioteca de 11 términos. Con m = 0,3, 0,5, 0,8 y 1,2 (g = 0,1), con g = −0,05 y con α = 0,5: m* frente a dim·tan m, g, E_max, los términos descartados y la no linealidad con derivadas frente a −g/(8 sen²m).',
   async run(ctx) {
-    const rows = [], u = plLab(), ms = [0.3, 0.5, 0.8, 1.2], res = [];
+    const rows = [], ms = [0.3, 0.5, 0.8, 1.2], res = [];
     const get = async (m, g, a, s) => Array.from(await runInWorker('discover_envelope_equation', [m, g, a, s]));
     for (const [i, m] of ms.entries()) { res.push(await get(m, 0.1, 0, 1)); ctx.progress((i + 1) / 7, `m = ${m}`); await nextFrame(); }
     const mst = res.map(r => r[12]), pm = ms.map(m => 2 * Math.tan(m));
@@ -41,7 +41,8 @@ addExperiment({
     const ra = await get(0.5, 0.1, 0.5, 1), d = (ra[8] - res[1][8]) / 0.1;
     rows.push({ label: 'acoplamiento con los vecinos α = 0,5 (§2.2)', pred: 'añade −α/4·g = −0,125·g a (∂²ρ)φ (referencia −0,095·g, el mismo 0,76)', meas: `Δc/g = ${fmt(d, 3)}`, ok: d < -0.07 && d > -0.13 });
     ctx.progress(6 / 7, 'g = −0,05'); await nextFrame();
-    const rr = await get(0.5, -0.05, 0, 1), pr = Array.from(u.parametric_resonance(0.5, -0.05, 0.5, 1, 4096, 0));
+    const rr = await get(0.5, -0.05, 0, 1);
+    const pr = Array.from(await runInWorker('parametric_resonance', [0.5, -0.05, 0.5, 1, 4096, 0]));
     rows.push({ label: 'g = −0,05: el signo y el límite', pred: 'c_ρφ = +0,05 ± 2 %: una NLS repulsiva, con espectro de Bogoliubov real y estable; la caminata con ese signo hierve a ≈ 0,30·c_s/ξ por la resonancia de Floquet (§2.7)', meas: `c_ρφ = ${fmt(rr[5], 5)}; la caminata: ${e3(pr[0])} por paso en q = ${fmt(Math.min(pr[1], 2 * Math.PI - pr[1]), 3)} (${fmt(pr[4], 3)}·c_s/ξ); la ecuación aprendida: 0`, ok: Math.abs(rr[5] / 0.05 - 1) < 0.02 && pr[0] > 1e-4 });
     const r5 = res[1];
     return {

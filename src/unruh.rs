@@ -319,8 +319,12 @@ fn lane_emden(ga: f64, gamma: f64, rho0: f64, emax: f64, mean: f64) -> (Vec<f64>
     let mut tf_r = vec![0.0];
     let mut tf_rho = vec![rho0];
     let mut edge = f64::NAN;
+    #[cfg(target_arch = "wasm32")]
+    let max_iters = 60_000usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_iters = 200_000usize;
     let mut iters = 0usize;
-    while r < 1e4 && iters < 200_000 {
+    while r < 1e4 && iters < max_iters {
         iters += 1;
         let k1 = rhs(r, y);
         let k2 = rhs(r + 0.5 * dr, [y[0] + 0.5 * dr * k1[0], y[1] + 0.5 * dr * k1[1]]);
@@ -371,7 +375,10 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
     {
         return (vec![f64::NAN; 5], Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
-    let ga = g.abs().max(1e-12);
+    let ga = g.abs().clamp(1e-8, 1e3);
+    let gamma = gamma.clamp(1e-8, 1e3);
+    let mass_eff = mass_eff.clamp(1e-4, 1e4);
+    let rho0 = rho0.clamp(1e-6, 1e3);
     let f = |rho: f64| rho / (1.0 + rho / emax);
     let (tf_r, tf_rho, edge) = lane_emden(ga, gamma, rho0, emax, 0.0);
     let n_tf = shell_mass(&tf_r, &tf_rho);
@@ -451,7 +458,7 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let max_gp_iters = 40_000usize;
+    let max_gp_iters = 15_000usize;
     #[cfg(not(target_arch = "wasm32"))]
     let max_gp_iters = 80_000usize;
     let mut prev_diff = f64::INFINITY;
@@ -604,16 +611,18 @@ impl QuantumSpacetimeUniverse {
         {
             return vec![f64::NAN; 3];
         }
-        let ga = (self.g as f64).abs().max(1e-12);
+        let ga = (self.g as f64).abs().clamp(1e-8, 1e3);
+        let rho0_clamped = (rho0 as f64).clamp(1e-6, 1e3);
+        let gamma_clamped = gamma.clamp(1e-8, 1e3);
         let vol = self.n as f64;
         let mut mean = 0.0;
-        let (mut tr, mut trho, mut edge) = lane_emden(ga, gamma, rho0 as f64, self.e_max as f64, mean);
+        let (mut tr, mut trho, mut edge) = lane_emden(ga, gamma_clamped, rho0_clamped, self.e_max as f64, mean);
         for _ in 0..6 {
             mean = shell_mass(&tr, &trho) / vol;
-            if !mean.is_finite() || mean >= rho0 as f64 {
+            if !mean.is_finite() || mean >= rho0_clamped {
                 return vec![f64::NAN; 3];
             }
-            (tr, trho, edge) = lane_emden(ga, gamma, rho0 as f64, self.e_max as f64, mean);
+            (tr, trho, edge) = lane_emden(ga, gamma_clamped, rho0_clamped, self.e_max as f64, mean);
         }
         let n_tf = shell_mass(&tr, &trho);
         if !n_tf.is_finite() {

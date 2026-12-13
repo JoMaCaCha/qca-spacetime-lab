@@ -407,3 +407,160 @@ fn t222_residual_nan_propagation_and_vacuum_render() {
     ud.render_rgba();
     assert!(has_lit_pixel(&ud.image), "Dirac 2D SU(2) modo 4 en vacío salió 100 % negro");
 }
+
+#[test]
+fn t232_p1_physics_stability_and_guards() {
+    // 1. pairs.rs: kramers_kronig_vp_check usa núcleo exacto de Floquet cot(ε); en θ=0 (doblador π
+    //    invertido en sea_1d) cancela exactamente χ′(0)=0 en concordancia con la respuesta real, y en
+    //    θ=0.3 coincide con el apantallamiento real a < 0.5 %
+    let u_kk = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    let kk0 = u_kk.kramers_kronig_vp_check(0.10, 0.0, 0.1);
+    assert!(kk0.len() >= 6 && kk0.iter().all(|v| v.is_finite()), "KK con θ=0 devolvió no finito: {kk0:?}");
+    assert!(kk0[0].abs() < 1e-10, "con θ=0 en sea_1d la cancelación Floquet debe dar χ′_KK(0)≈0, obtenido {}", kk0[0]);
+    let kk3 = u_kk.kramers_kronig_vp_check(0.10, 0.3, 0.1);
+    let vp_low = u_kk.vacuum_polarization_spectrum(0.10, 0.3, 0.1, 0.04, 1e-4, 256, 400);
+    assert!(
+        (kk3[0] / vp_low[0] - 1.0).abs() < 0.08,
+        "KK Floquet en θ=0.3 debe coincidir con RT de baja frecuencia: kk={} vs rt={}",
+        kk3[0],
+        vp_low[0]
+    );
+
+    // 2. bosons.rs: floquet_exponent con resonancia extrema (ln ρ ≈ 727 > ln f64::MAX ≈ 709)
+    //    no desborda a 0.0 gracias al reescalado logarítmico simultáneo
+    let mut u_fl = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_fl.set_field_substeps(4);
+    u_fl.set_em(2, 0.0, 2.0);
+    u_fl.set_electroweak_couplings(4.0, 0.1);
+    u_fl.set_higgs(2, 1.0, 0.05);
+    u_fl.set_higgs_oscillation(1.5, 1e-4, 42);
+    let mu_res = u_fl.floquet_exponent(0.0, 0);
+    assert!(mu_res.is_finite() && mu_res > 1.0, "floquet_exponent desbordó o colapsó en resonancia fuerte: {mu_res}");
+
+    // 3. dirac2d.rs: gauge de fase suave sin salto de π/2 al cruzar k = 0
+    let up = crate::dirac2d::dirac2d_matrix(0.3, 1e-6, 0.0);
+    let um = crate::dirac2d::dirac2d_matrix(0.3, -1e-6, 0.0);
+    let (_, vp) = crate::dirac2d::su2_band(&up, 1);
+    let (_, vm) = crate::dirac2d::su2_band(&um, 1);
+    let diff = ((vp[0] - vm[0]).norm_sqr() + (vp[1] - vm[1]).norm_sqr()).sqrt();
+    assert!(diff < 1e-4, "discontinuidad de fase en dirac2d::eigvec2 al cruzar k=0: diff={diff}");
+
+    // 4. via_b_causal_pt.rs: m_scalar = NaN devuelve NaN; llaves/corchetes cruzados rechazados
+    let wl_nan = run_via_b_wang_landau_2d(20, 1, f64::NAN, 500, 7);
+    assert!(wl_nan.beta_c_wl.is_nan() && wl_nan.chi_peak_wl.is_nan());
+    let crossed = r#"{"n_elem":2,"matter_mode":0,"betas":[0.0,0.1},"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]]"#;
+    assert!(parse_pt_checkpoint_json(crossed, 2, 0, 2).is_none());
+
+    // 5. higgs.rs + em.rs: CFL al bajar subpasos y sesgo negativo en seed_vacuum_bubble
+    let mut u_hg = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_hg.set_field_substeps(4);
+    u_hg.set_em(2, 0.1, 0.25);
+    u_hg.set_higgs(1, 1.0, 3.0);
+    u_hg.set_field_substeps(1);
+    let s2 = 1.0_f64;
+    let c2 = u_hg.em_kappa();
+    assert!(u_hg.higgs.lambda <= 0.85 * (s2 - 2.0 * c2) + 1e-12, "λ excede CFL tras bajar subpasos: {}", u_hg.higgs.lambda);
+    u_hg.set_field_substeps(4);
+    u_hg.set_em(2, 0.0, 0.25);
+    u_hg.set_higgs(1, 1.0, 0.04);
+    u_hg.set_higgs_bias(-0.03);
+    u_hg.seed_vacuum_bubble(8.0, 8.0, 0.0, 3.0, 1.0);
+    let frac_neg = u_hg.higgs_true_vacuum_fraction();
+    assert!(
+        frac_neg > 0.05 && frac_neg < 0.40 && u_hg.higgs_phi_at(8, 8, 0, 0) < 0.0,
+        "burbuja con sesgo negativo debe centrar vacío verdadero en -v: frac={frac_neg}, center={}",
+        u_hg.higgs_phi_at(8, 8, 0, 0)
+    );
+
+    // 6. walk.rs: un muro lejano no debe abortar prematuramente capacity_pass en bolsillo abierto
+    let mut u_cap = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    u_cap.add_wall(0, 0, 0, 1, 1, 1);
+    u_cap.set_capacity(0.5);
+    u_cap.inject_energy_blob(16, 16, 0, 1.5, 300.0);
+    u_cap.step();
+    assert!(
+        u_cap.max_density() <= 0.5 * 1.05,
+        "capacity_pass abortó prematuramente con un muro lejano: max_density={}",
+        u_cap.max_density()
+    );
+
+    // 7. yangmills.rs & weyl.rs: copy_gauge_from copia sw.psi en 3D Dirac; weyl_pump_run no muta t ni em al final
+    let mut u_d1 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    u_d1.set_scenario(2);
+    u_d1.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.2, 0.0, 0.0, 1, 0);
+    let mut u_d2 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.copy_gauge_from(&u_d1);
+    assert!(
+        (u_d2.total_norm() - u_d1.total_norm()).abs() < 1e-12,
+        "copy_gauge_from omitió sw.psi: {} vs {}",
+        u_d2.total_norm(),
+        u_d1.total_norm()
+    );
+
+    let mut u_wp = QuantumSpacetimeUniverse::new(8, 8, 1, 0.0, 0.0, 1.0);
+    u_wp.set_scenario(3);
+    let pump = u_wp.weyl_pump_run(0.0, 0.05, 4, 2);
+    assert!(!pump.is_empty() && pump.iter().all(|v| v.is_finite()), "weyl_pump_run inválido: {pump:?}");
+    assert_eq!(u_wp.time_step(), 4, "weyl_pump_run dio paso extra en t == steps: t={}", u_wp.time_step());
+}
+
+#[test]
+fn t233_p1_dos_fft_and_teardown() {
+    // 1. spectral.rs: autocorrelation_spectrum usa relleno potencia de 2
+    let mut u_sp = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_sp.inject_wavepacket(8, 8, 0, 2.0, 1.0, 0.2, 0.0, 0.0, 0.0);
+    u_sp.start_autocorrelation_from_current();
+    u_sp.step_n(11); // nt = 12 => 4*12 = 48 => next_power_of_two = 64
+    let bins = u_sp.autocorrelation_spectrum();
+    assert!(bins >= 48 && bins.is_power_of_two(), "FFT de autocorrelación debe ser potencia de 2: bins={bins}");
+
+    // 2. open_quantum.rs: fallo rápido pre-bucle cuando n_outer * n_sub_init excede MAX_TOTAL_SUBSTEPS
+    let (obs, grid) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 20.0,
+        xi: 0.0,
+        g3: 0.0,
+        g4: 2.0,
+        gamma_phi: 20.0,
+        gamma_th: 20.0,
+        n_th: 10.0,
+        init_kind: 0,
+        alpha0: 0.0,
+        t_max: 40.0,
+        steps: 4000,
+        grid_n: 16,
+        lim: 4.0,
+    });
+    assert!(obs.iter().all(|v| v.is_nan()) && grid.iter().all(|v| v.is_nan()));
+
+    // 3. planck.rs: dirección nula devuelve NaN en lugar de vector cero camuflado
+    let u_pl = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    assert!(u_pl.grover_relativistic_speed(3, 0.1, 1.0, 0.0, 0.0, 0.0).is_nan());
+    assert!(u_pl.grover_relativistic_speed(2, 0.1, 1.0, 0.0, 0.0, 1.0).is_nan());
+
+    // 4. Teardown unificado: skyrme_init / floquet_anomalous_init desde SM limpian sm.active;
+    //    set_scenario desde SU(N) limpia em y vort; clear() limpia contadores de vórtices.
+    let mut u_sm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_sm.set_scenario(6);
+    u_sm.set_scenario_sm(1, true, true, 0.6, 0.35, 0.7);
+    assert!(u_sm.sm.active);
+    u_sm.floquet_anomalous_init(0, 8, 0.1);
+    assert!(!u_sm.sm.active && u_sm.higgs_mode() == 0 && u_sm.scenario() == 9);
+
+    let mut u_sn = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_sn.set_gauge_group(2);
+    u_sn.set_em(2, 0.3, 0.25);
+    u_sn.set_scenario(0);
+    assert_eq!(u_sn.gauge_group(), 1);
+    assert_eq!(u_sn.em_mode(), 0, "set_scenario desde SU(N) debe reiniciar em.mode");
+
+    let mut u_v = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, -0.03, 1.0);
+    u_v.set_scenario(1);
+    u_v.seed_uniform_background(0.5, 0.0, 1);
+    u_v.imprint_vortex(8.0, 8.0, 1);
+    assert!(u_v.vort.imprinted > 0);
+    u_v.clear();
+    assert_eq!(u_v.vort.imprinted, 0);
+    assert_eq!(u_v.vort.count, 0);
+    assert_eq!(u_v.vort.charge, 0);
+}

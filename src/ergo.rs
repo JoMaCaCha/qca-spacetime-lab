@@ -360,23 +360,58 @@ impl QuantumSpacetimeUniverse {
         let yw = y.rem_euclid(hh);
         let stride = self.stride();
         let namp = self.namp();
-        // Calcula el plano 2D de fase periódica (81 imágenes) y perfil radial una sola vez y reutiliza en z.
+        // Calcula el plano 2D de fase periódica (81 imágenes vía producto complejo normalizado, sin
+        // 81 llamadas a `atan2`) y perfil radial una sola vez y reutiliza en z.
         for cy in 0..self.h {
             let py = cy as f64;
             let dy = min_image(py - yw, hh);
             for cx in 0..self.w {
                 let px = cx as f64;
-                let mut th = 0.0f64;
+                let (mut pr, mut pi) = (1.0f64, 0.0f64);
                 for jy in -4..=4 {
                     let yj = py - yw - jy as f64 * hh;
+                    let (mut rr, mut ri) = (1.0f64, 0.0f64);
                     for ix in -4..=4 {
-                        th += yj.atan2(px - xw - ix as f64 * w);
+                        let xj = px - xw - ix as f64 * w;
+                        if xj != 0.0 || yj != 0.0 {
+                            let nr = rr * xj - ri * yj;
+                            ri = rr * yj + ri * xj;
+                            rr = nr;
+                        }
                     }
+                    let inv = (rr * rr + ri * ri).sqrt();
+                    if inv > 0.0 && inv.is_finite() {
+                        let (ur, ui) = (rr / inv, ri / inv);
+                        let nr = pr * ur - pi * ui;
+                        pi = pr * ui + pi * ur;
+                        pr = nr;
+                    }
+                }
+                let pnorm = (pr * pr + pi * pi).sqrt();
+                if pnorm > 0.0 && pnorm.is_finite() {
+                    pr /= pnorm;
+                    pi /= pnorm;
                 }
                 let dx = min_image(px - xw, w);
                 let r = (dx * dx + dy * dy).sqrt();
                 let prof = table_at(h, &tab, r / xi);
-                let (sn, cs) = (q as f64 * th).sin_cos();
+                // e^{i q θ} = (pr + i pi)^q mediante exponenciación entera exacta
+                let (mut cs, mut sn) = (1.0f64, 0.0f64);
+                let (mut br, mut bi) = if q >= 0 { (pr, pi) } else { (pr, -pi) };
+                let mut exp = q.unsigned_abs();
+                while exp > 0 {
+                    if (exp & 1) != 0 {
+                        let nr = cs * br - sn * bi;
+                        sn = cs * bi + sn * br;
+                        cs = nr;
+                    }
+                    exp >>= 1;
+                    if exp > 0 {
+                        let nr = br * br - bi * bi;
+                        bi *= 2.0 * br;
+                        br = nr;
+                    }
+                }
                 let (c, s) = (cs * prof, sn * prof);
                 for cz in 0..self.d {
                     let i = self.idx(cx, cy, cz);
@@ -546,7 +581,7 @@ impl QuantumSpacetimeUniverse {
     /// iteración de potencia (paso 0,25/(ρ̄f′)).
     pub fn vortex_radial_bdg(&mut self, charge: u32, rd_over_xi: f32, l: u32) -> *const f64 {
         #[cfg(target_arch = "wasm32")]
-        let max_rd = 28.0;
+        let max_rd = 18.0;
         #[cfg(not(target_arch = "wasm32"))]
         let max_rd = 40.0;
         let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);

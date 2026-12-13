@@ -199,24 +199,43 @@ pub(crate) const KK_LIMITS: [(usize, usize, bool, f64); 16] = [
     (3, 3, false, 5.8e-27),
 ];
 
+/// Constantes de normalización de los armónicos esféricos Y_jm para j ≤ 3, m ≥ 0.
+#[inline]
+fn ylm_norms() -> [f64; 10] {
+    let k = |num: f64| (num / PI).sqrt();
+    [
+        0.5 / PI.sqrt(),
+        k(3.0 / 4.0),
+        -k(3.0 / 8.0),
+        k(5.0 / 16.0),
+        -k(15.0 / 8.0),
+        k(15.0 / 32.0),
+        k(7.0 / 16.0),
+        -k(21.0 / 64.0),
+        k(105.0 / 32.0),
+        -k(35.0 / 64.0),
+    ]
+}
+
 /// Y_jm(n̂) complejos (Condon–Shortley) con j ≤ 3 y m ≥ 0, en el orden (0,0), (1,0), (1,1), (2,0), …, (3,3).
-fn ylm_all(n: [f64; 3]) -> [C; 10] {
+#[inline]
+fn ylm_all(n: [f64; 3], c: &[f64; 10]) -> [C; 10] {
     let (x, y, z) = (n[0], n[1], n[2]);
     let w = C::new(x, y);
     let w2 = w * w;
-    let r = |c: f64| C::new(c, 0.0);
-    let k = |num: f64| (num / PI).sqrt();
+    let z2 = z * z;
+    let r = |v: f64| C::new(v, 0.0);
     [
-        r(0.5 / PI.sqrt()),
-        r(k(3.0 / 4.0) * z),
-        w * (-k(3.0 / 8.0)),
-        r(k(5.0 / 16.0) * (3.0 * z * z - 1.0)),
-        w * (-k(15.0 / 8.0) * z),
-        w2 * k(15.0 / 32.0),
-        r(k(7.0 / 16.0) * (5.0 * z * z * z - 3.0 * z)),
-        w * (-k(21.0 / 64.0) * (5.0 * z * z - 1.0)),
-        w2 * (k(105.0 / 32.0) * z),
-        w2 * w * (-k(35.0 / 64.0)),
+        r(c[0]),
+        r(c[1] * z),
+        w * c[2],
+        r(c[3] * (3.0 * z2 - 1.0)),
+        w * (c[4] * z),
+        w2 * c[5],
+        r(c[6] * (5.0 * z2 - 3.0) * z),
+        w * (c[7] * (5.0 * z2 - 1.0)),
+        w2 * (c[8] * z),
+        w2 * w * c[9],
     ]
 }
 
@@ -247,13 +266,15 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
         return [f64::INFINITY, f64::INFINITY, 0.0];
     }
     let wq = 4.0 * PI / dirs.len() as f64;
+    let norms = ylm_norms();
     let mut rng = SplitMix64::from_state(0x9E37_79B9_7F4A_7C15);
     let project = |rot: &[[f64; 3]; 3]| -> [C; 10] {
         let mut kjm = [C::new(0.0, 0.0); 10];
         for (d, &a) in dirs.iter().zip(a1) {
             let s = [0, 1, 2].map(|i| rot[i][0] * d[0] + rot[i][1] * d[1] + rot[i][2] * d[2]);
-            for (acc, y) in kjm.iter_mut().zip(ylm_all(s)) {
-                *acc += y.conj() * (0.5 * a * wq);
+            let weight = 0.5 * a * wq;
+            for (acc, y) in kjm.iter_mut().zip(ylm_all(s, &norms)) {
+                *acc += y.conj() * weight;
             }
         }
         kjm
@@ -425,8 +446,14 @@ pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 
     ];
     let nc = 2 * dim as usize;
     let coin = coin_matrix(m, nc);
-    let norm = (n[0] * n[0] + n[1] * n[1] + if dim == 3 { n[2] * n[2] } else { 0.0 }).sqrt().max(1e-300);
-    let nh = [n[0] / norm, n[1] / norm, if dim == 3 { n[2] / norm } else { 0.0 }];
+    let raw_norm = (n[0] * n[0] + n[1] * n[1] + if dim == 3 { n[2] * n[2] } else { 0.0 }).sqrt();
+    if !raw_norm.is_finite() || raw_norm < 1e-12 {
+        return f64::NAN;
+    }
+    let nh = [n[0] / raw_norm, n[1] / raw_norm, if dim == 3 { n[2] / raw_norm } else { 0.0 }];
+    #[cfg(target_arch = "wasm32")]
+    let kmax = (k_over_m * m).min(40.0);
+    #[cfg(not(target_arch = "wasm32"))]
     let kmax = (k_over_m * m).min(200.0);
     // Adapta el número de pasos para garantizar dk ≤ 0,02 << 2π (sin saltos de zona de Brillouin)
     let steps = ((kmax * 1.01 / 0.02).ceil() as usize).clamp(2000, 10_000);
@@ -497,14 +524,17 @@ impl QuantumSpacetimeUniverse {
     /// §2.30: velocidad radial de la banda simétrica de la caminata de Grover con |k| = k_over_m·m en la
     /// dirección (nx, ny, nz). Con k ≫ m tiende a ‖n̂‖∞.
     pub fn grover_relativistic_speed(&self, dim: u32, m: f32, k_over_m: f32, nx: f32, ny: f32, nz: f32) -> f64 {
+        if ![m, k_over_m, nx, ny, nz].iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
         grover_speed(
             dim,
-            clamp_finite(m as f64, 1e-6, 1.5, 0.1),
-            clamp_finite(k_over_m as f64, 0.01, 1e4, 1.0),
+            (m as f64).clamp(1e-6, 1.5),
+            (k_over_m as f64).clamp(0.01, 1e4),
             [
-                clamp_finite(nx as f64, -1e6, 1e6, 1.0),
-                clamp_finite(ny as f64, -1e6, 1e6, 0.0),
-                clamp_finite(nz as f64, -1e6, 1e6, 0.0),
+                (nx as f64).clamp(-1e6, 1e6),
+                (ny as f64).clamp(-1e6, 1e6),
+                (nz as f64).clamp(-1e6, 1e6),
             ],
         )
     }

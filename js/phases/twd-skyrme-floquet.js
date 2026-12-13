@@ -19,10 +19,14 @@ import {
 
 export function twdConfigure() {
   const u = S.u;
+  const m = readFinite('s-twm', 0.1, 0, 2);
+  const dt = readFinite('s-twdt', 0.3, 0.01, 0.8);
   const q = readFinite('s-twq', 0, 0, 2);
-  u.set_scenario_twd(readFinite('s-twm', 0.1, 0, 2), 1, readFinite('s-twdt', 0.3, 0.01, 0.8), q, $('twd-dyn').checked && q > 0);
+  const dyn = $('twd-dyn').checked && q > 0;
+  u.set_scenario_twd(m, 1, dt, q, dyn);
   const msg = u.take_message();
   if (msg) { showToast(msg, 'w-warn'); return; }
+  S.twdCfg = { m, dt, q, dyn };
   u.inject_twd_packet(S.W / 2, S.H / 2, S.D / 2, 2.5, 0.4, 0, 0, 1);
   markDirty();
 }
@@ -30,7 +34,9 @@ export function twdConfigure() {
 export function skyInit(b) {
   const h = readFinite('sky-h', 0.2, 0.1, 1.0);
   S.u.skyrme_init(b, h, b === 2 ? 5.5 : 5);
-  if ($('sky-cen').checked) S.u.skyrme_set_centered(true);
+  const centered = Boolean($('sky-cen') && $('sky-cen').checked);
+  if (centered) S.u.skyrme_set_centered(true);
+  S.skyCentered = centered;
   S.skyB = undefined;
   S.bandPop = undefined;
   markDirty();
@@ -81,12 +87,13 @@ export function phase10HUD(lines) {
   const u = S.u;
   const sc = S.scenario;
   if (sc === 7) {
+    const cfg = S.twdCfg || { m: 0.1, dt: 0.3, q: 0, dyn: false };
     const tNorm = fmt(u.twd_norm(), 9);
     lines[1] = bi(
-      `Dirac 3D sin dobladores (Wilson–Dirac, r = 1): m = ${$('s-twm').value}, dt = ${$('s-twdt').value} (avanza dt celdas por paso), q = ${$('s-twq').value}   norma = ${tNorm}`,
-      `Doubler-free 3D Dirac (Wilson–Dirac, r = 1): m = ${$('s-twm').value}, dt = ${$('s-twdt').value} (advances dt cells per step), q = ${$('s-twq').value}   norm = ${tNorm}`,
+      `Dirac 3D sin dobladores (Wilson–Dirac, r = 1): m = ${fmt(cfg.m, 2)}, dt = ${fmt(cfg.dt, 2)} (avanza dt celdas por paso), q = ${fmt(cfg.q, 2)}   norma = ${tNorm}`,
+      `Doubler-free 3D Dirac (Wilson–Dirac, r = 1): m = ${fmt(cfg.m, 2)}, dt = ${fmt(cfg.dt, 2)} (advances dt cells per step), q = ${fmt(cfg.q, 2)}   norm = ${tNorm}`,
     );
-    if ($('twd-dyn').checked && readFinite('s-twq', 0, 0, 2) > 0) {
+    if (cfg.dyn && cfg.q > 0) {
       const tRes = e3(u.twd_gauss_residual());
       lines[2] = bi(`U(1) dinámico: residuo de Gauss ${tRes}`, `dynamic U(1): Gauss residual ${tRes}`);
     } else {
@@ -107,8 +114,8 @@ export function phase10HUD(lines) {
     );
     if (S.frame % 30 === 0 || S.skyB === undefined) S.skyB = u.skyrme_charge();
     lines[2] = bi(
-      `carga bariónica B = ${fmt(S.skyB, 4)}   ${$('sky-cen').checked ? 'derivada centrada: los dameros no cuestan energía' : 'media de las diferencias hacia delante y hacia atrás'}`,
-      `baryon charge B = ${fmt(S.skyB, 4)}   ${$('sky-cen').checked ? 'centered derivative: checkerboards cost zero energy' : 'average of forward and backward differences'}`,
+      `carga bariónica B = ${fmt(S.skyB, 4)}   ${S.skyCentered ? 'derivada centrada: los dameros no cuestan energía' : 'media de las diferencias hacia delante y hacia atrás'}`,
+      `baryon charge B = ${fmt(S.skyB, 4)}   ${S.skyCentered ? 'centered derivative: checkerboards cost zero energy' : 'average of forward and backward differences'}`,
     );
     lines[3] = bi(
       'unidades de Manton: energía F_π/(4e), longitud 2/(eF_π)',

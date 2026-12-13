@@ -134,6 +134,13 @@ impl CliCtx {
             .get_or_insert_with(|| QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0))
     }
 
+    /// Libera los búferes temporales del universo auxiliar compartido entre fases de `qsu_cli all`.
+    pub fn reset_univ(&mut self) {
+        if let Some(u) = self.univ_slot.as_mut() {
+            u.reset_lab_buffers();
+        }
+    }
+
     pub fn save_research(&mut self, rel_path: &str, content: &str) {
         if let Err(e) = write_research_file(rel_path, content) {
             eprintln!("ERROR escribiendo datos_investigacion/{rel_path}: {e}");
@@ -167,7 +174,7 @@ impl CliCtx {
             self.had_err = true;
             return None;
         }
-        let count = count_val as usize;
+        let count = count_val.round() as usize;
         let need = count.checked_mul(stride).and_then(|k| k.checked_add(header_len));
         if need.is_none_or(|n| out.len() < n) {
             eprintln!(

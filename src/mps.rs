@@ -926,6 +926,12 @@ pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize
     if l < 2 || chi_max == 0 {
         return (0.0, 0.0, 0.0);
     }
+    let l = l.min(64) & !1;
+    let chi_max = chi_max.min(64);
+    let cool_steps = cool_steps.min(200);
+    let w = clamp_finite(w, 0.05, 5.0, 1.0);
+    let m = clamp_finite(m, -5.0, 5.0, 0.2);
+    let j_coup = clamp_finite(j_coup, 0.0, 10.0, 0.5);
     let mut q_ext = vec![0i32; l];
     if dist > 0 && dist < l {
         let xp = (l - dist) / 2;
@@ -938,7 +944,12 @@ pub fn schwinger_ground_state(l: usize, w: f64, m: f64, j_coup: f64, dist: usize
     for step in 0..cool_steps {
         let dtau = if step < cool_steps / 2 { 0.12 } else { 0.04 };
         schwinger_step(&mut mps, cx(dtau, 0.0), w, m, j_coup, &q_ext, chi_max);
-        mps.canonicalize_and_normalize();
+        if m == 0.0 {
+            // Sin término de masa no unitario, el centro de ortogonalidad ya está en L - 1.
+            mps.normalize_right_and_sweep_left(step + 1 == cool_steps);
+        } else {
+            mps.canonicalize_and_normalize();
+        }
     }
     let (energy, ef) = mps.schwinger_energy(w, m, j_coup, &q_ext);
     let mid = (l / 2).saturating_sub(1);
@@ -967,6 +978,13 @@ pub fn schwinger_string_breaking_mps(cfg: SchwingerStringConfig) -> Vec<f64> {
     if l < 4 || chi_max == 0 {
         return vec![0.0; 8];
     }
+    let l = l.min(64) & !1;
+    let chi_max = chi_max.min(64);
+    let steps = steps.min(500);
+    let w = clamp_finite(w, 0.05, 5.0, 1.0);
+    let m = clamp_finite(m, -5.0, 5.0, 0.2);
+    let j_coup = clamp_finite(j_coup, 0.0, 10.0, 0.5);
+    let dt = clamp_finite(dt, 0.005, 0.5, 0.05);
     let mut q_ext = vec![0i32; l];
     let d = dist.clamp(2, l - 2);
     let xp = (l - d) / 2;
@@ -982,7 +1000,8 @@ pub fn schwinger_string_breaking_mps(cfg: SchwingerStringConfig) -> Vec<f64> {
     series.extend_from_slice(&[0.0, ef0[mid], 0.0, e0]);
     for step in 1..=steps {
         schwinger_step(&mut mps, cx(0.0, dt), w, m, j_coup, &q_ext, chi_max);
-        mps.canonicalize_and_normalize();
+        // En tiempo real `mass_gate` es unitaria y preserva la isometría izquierda con centro en L - 1.
+        mps.normalize_right_and_sweep_left(true);
         let (en, ef) = mps.schwinger_energy(w, m, j_coup, &q_ext);
         let s_vn = mps.entanglement_entropy(mid);
         e_min = e_min.min(ef[mid]);
@@ -1010,6 +1029,12 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     if l < 2 || steps < 2 || chi_max == 0 {
         return vec![0.0; 5];
     }
+    let l = l.min(64) & !1;
+    let chi_max = chi_max.min(64);
+    let steps = steps.min(200);
+    let w = clamp_finite(w, 0.05, 5.0, 1.0);
+    let delta = clamp_finite(delta, -5.0, 5.0, 0.0);
+    let dt = clamp_finite(dt, 0.005, 0.5, 0.05);
     // 1. Preparamos el estado fundamental interactuante (vacío a llenado mitad, Sz_tot = 0)
     let mut gs = Mps::neel_vacuum(l);
     for cool in 0..50 {
@@ -1111,7 +1136,7 @@ impl QuantumSpacetimeUniverse {
     /// del modelo de Schwinger con cargas ±1 a distancia `dist`.
     /// Devuelve `[E_c0, E_c_min, E_c_fin, S_vN_max, S_vN_fin, E_tot_0, E_tot_fin, n_pts, t, E_c, S_vN, E_tot, …]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mps_schwinger_string_breaking(&mut self, l: u32, w: f32, m: f32, j_coup: f32, dist: u32, chi_max: u32, dt: f32, steps: u32) -> Vec<f64> {
+    pub fn mps_schwinger_string_breaking(&self, l: u32, w: f32, m: f32, j_coup: f32, dist: u32, chi_max: u32, dt: f32, steps: u32) -> Vec<f64> {
         let n = (l as usize).clamp(8, 20) & !1;
         let chi = (chi_max as usize).clamp(4, 24);
         let st = (steps as usize).clamp(5, 200);

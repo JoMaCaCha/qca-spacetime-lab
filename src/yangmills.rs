@@ -634,31 +634,38 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// G(r) en `out` (ng componentes).
-    pub(crate) fn ym_gauss_at(&self, i: usize, out: &mut [f64]) {
+    /// Divergencia covariante Σ_a [Ẽ_a(r) − Ad(U_a(r−â))·Ẽ_a(r−â)] para cualquier campo `YmField`.
+    pub(crate) fn ym_field_covdiv_at(&self, ym: &YmField, i: usize, out: &mut [f64]) {
         let n = self.n;
-        let ng = self.ym.ng;
-        let q2 = self.em.q * self.em.q;
-        let mut rho = [0.0f64; 8];
-        self.colour_density(i, &mut rho);
+        let ng = ym.ng;
         let mut tmp = [0.0f64; 8];
-        for c in 0..ng {
-            out[c] = -q2 * rho[c];
-        }
+        out[..ng].fill(0.0);
         for a in 0..self.dim {
             let im = self.nb(i, a, -1);
-            let e_here = &self.ym.e[(a * n + i) * ng..(a * n + i + 1) * ng];
+            let e_here = &ym.e[(a * n + i) * ng..(a * n + i + 1) * ng];
             for (o, &ev) in out[..ng].iter_mut().zip(e_here) {
                 *o += ev;
             }
             // Ad(U_a(r−â))·Ẽ_a(r−â)
-            let u = self.ym.link(a * n + im);
-            let x = self.ym.alg.combine(&self.ym.e[(a * n + im) * ng..(a * n + im + 1) * ng]);
+            let u = ym.link(a * n + im);
+            let x = ym.alg.combine(&ym.e[(a * n + im) * ng..(a * n + im + 1) * ng]);
             let ad = u.mul(&x).mul_dag(&u);
-            self.ym.alg.components(&ad, &mut tmp);
-            for c in 0..ng {
-                out[c] -= tmp[c];
+            ym.alg.components(&ad, &mut tmp);
+            for (o, &tv) in out[..ng].iter_mut().zip(&tmp[..ng]) {
+                *o -= tv;
             }
+        }
+    }
+
+    /// G(r) en `out` (ng componentes).
+    pub(crate) fn ym_gauss_at(&self, i: usize, out: &mut [f64]) {
+        let ng = self.ym.ng;
+        let q2 = self.em.q * self.em.q;
+        let mut rho = [0.0f64; 8];
+        self.colour_density(i, &mut rho);
+        self.ym_field_covdiv_at(&self.ym, i, out);
+        for (o, &rv) in out[..ng].iter_mut().zip(&rho[..ng]) {
+            *o -= q2 * rv;
         }
     }
 
@@ -695,22 +702,15 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let ng = self.ym.ng;
         let mut fft = self.em_fft();
-        let mut buf = vec![Complex::new(0.0, 0.0); n];
+        if self.em.cbuf.len() != n {
+            self.em.cbuf = vec![Complex::new(0.0, 0.0); n];
+        }
+        let mut buf = std::mem::take(&mut self.em.cbuf);
         for c in 0..ng {
-            let mean = (0..n).map(|i| src[i * ng + c]).sum::<f64>() / n as f64;
             for (i, bi) in buf.iter_mut().enumerate().take(n) {
-                *bi = Complex::new(src[i * ng + c] - mean, 0.0);
+                *bi = Complex::new(src[i * ng + c], 0.0);
             }
-            fft.forward(&mut buf);
-            for (i, bi) in buf.iter_mut().enumerate().take(n) {
-                let (x, y, z) = self.coords(i);
-                let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos()) + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
-                if self.dim == 3 {
-                    lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
-                }
-                *bi = if lam > 1e-12 { *bi / lam } else { Complex::new(0.0, 0.0) };
-            }
-            fft.inverse(&mut buf);
+            self.poisson_solve_torus_inplace(&mut buf, &mut fft);
             for a in 0..self.dim {
                 for i in 0..n {
                     let ip = self.nb(i, a, 1);
@@ -718,6 +718,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.em.cbuf = buf;
         self.em.fft = Some(fft);
     }
 
@@ -970,6 +971,7 @@ impl QuantumSpacetimeUniverse {
         self.em.substeps = if n > 1 { 2 } else { 1 };
         if n > 1 {
             self.em.q = 7e-3;
+            self.em.invalidate_phases();
             self.e_cap = 0.0;
         }
         self.sync_engine();
@@ -994,6 +996,7 @@ impl QuantumSpacetimeUniverse {
         self.fl = crate::flavour::Flavour::new();
         self.em.substeps = 2;
         self.em.q = if n > 1 { 0.5 } else { 1.0 };
+        self.em.invalidate_phases();
         self.em.kappa = 1.0;
         self.sync_engine();
         self.clear();
@@ -1278,7 +1281,7 @@ impl QuantumSpacetimeUniverse {
             for (ev, &nv) in self.em.e.iter_mut().zip(&noise).take(dim * n) {
                 *ev += s * nv;
             }
-            self.em.ph_valid = false;
+            self.em.invalidate_phases();
         }
     }
 
@@ -1365,6 +1368,16 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.buffer_read.copy_from_slice(&other.buffer_read);
+        if self.sw.active && other.sw.active && self.sw.psi.len() == other.sw.psi.len() {
+            self.sw.psi.copy_from_slice(&other.sw.psi);
+            self.sw.parts = other.sw.parts.clone();
+            self.sw.part_centers = other.sw.part_centers.clone();
+            self.sw.mass_kind = other.sw.mass_kind;
+            self.sw.mass_cell = other.sw.mass_cell.clone();
+            self.sw.kz = other.sw.kz;
+            self.sw.distinct = other.sw.distinct;
+            self.sw.parts_mode = other.sw.parts_mode;
+        }
     }
 
     /// n × (N² − 1) floats: carga de color de cada solitón por unidad de norma (depende del gauge).

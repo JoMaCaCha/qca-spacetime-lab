@@ -1158,7 +1158,19 @@ impl QuantumSpacetimeUniverse {
             return false;
         };
         let ramp = ramp.min(50_000);
+        #[cfg(target_arch = "wasm32")]
+        let t = t.min(20_000);
+        #[cfg(not(target_arch = "wasm32"))]
         let t = t.min(50_000);
+        #[cfg(target_arch = "wasm32")]
+        let min_stride = {
+            let by_rows = st.w.div_ceil(1024).max(1);
+            // Presupuesto CPU en WASM: acota rows * t * w ≤ 5e9 (mantiene W=512, t=16000 a stride=1).
+            let work_per_row = (t as u64).max(1).saturating_mul(st.w as u64);
+            let max_rows_cpu = (5_000_000_000u64 / work_per_row.max(1)).clamp(1, st.w.max(1) as u64) as usize;
+            by_rows.max(st.w.div_ceil(max_rows_cpu)).max(1)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let min_stride = st.w.div_ceil(1024).max(1);
         let stride = (row_stride.max(1) as usize).max(min_stride);
         self.an.job = Some(HawkingJob::new(st, engine.min(1), ramp, t, stride));
@@ -1217,6 +1229,9 @@ impl QuantumSpacetimeUniverse {
         let xh = st.horizons(1.0).0;
         let th = st.horizon_formation(job.ramp);
         let smax = job.t as f64 - th;
+        if !xh.is_finite() || !th.is_finite() || !smax.is_finite() || smax <= 0.0 {
+            return vec![f64::NAN, f64::NAN, xh, th];
+        }
         let dmin = 6.0 * st.xi(st.g_sub);
         let map = &self.an.map;
         let at = |x: f64, y: f64| -> f64 {
@@ -1230,7 +1245,11 @@ impl QuantumSpacetimeUniverse {
             map[i0 * nm + j0] * (1.0 - fu) * (1.0 - fv) + map[i1 * nm + j0] * fu * (1.0 - fv) + map[i0 * nm + j1] * (1.0 - fu) * fv + map[i1 * nm + j1] * fu * fv
         };
         let mut out = vec![f64::NAN, f64::INFINITY, xh, th];
-        let nv = (((vd_max - vd_min) / dvd.max(1e-9)).round() as usize).min(10_000);
+        #[cfg(target_arch = "wasm32")]
+        let max_nv = 1_000usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_nv = 10_000usize;
+        let nv = (((vd_max - vd_min) / dvd.max(1e-9)).round() as usize).min(max_nv);
         let wmax = (st.w - 1) as f64;
         for k in 0..=nv {
             let vd = vd_min + k as f64 * dvd;
@@ -1252,6 +1271,9 @@ impl QuantumSpacetimeUniverse {
             out.push(vd);
             out.push(mean);
         }
+        if !out[1].is_finite() {
+            out[1] = f64::NAN;
+        }
         out
     }
 
@@ -1263,7 +1285,21 @@ impl QuantumSpacetimeUniverse {
     /// §2.28, por lotes: W×W f64 de ξ_sub·G/ρ̄ en el paso t (0 = caminata, 1 = continuo), vacío de
     /// Bogoliubov por bloques, rampa smoothstep de `ramp` pasos; propaga hacia atrás las W filas de δn.
     pub fn hawking_correlations(&mut self, engine: u32, ramp: u32, t: u32) -> *const f64 {
-        if self.hawking_begin(engine, ramp, t, 1) {
+        #[cfg(target_arch = "wasm32")]
+        let stride = self
+            .an
+            .strip
+            .as_ref()
+            .map(|st| {
+                let tc = t.clamp(1, 20_000) as u64;
+                let work_per_row = tc.saturating_mul(st.w as u64);
+                let max_rows = (500_000_000u64 / work_per_row.max(1)).clamp(1, st.w.max(1) as u64) as usize;
+                st.w.div_ceil(max_rows).max(1) as u32
+            })
+            .unwrap_or(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        let stride = 1u32;
+        if self.hawking_begin(engine, ramp, t, stride) {
             let rows = self.an.job.as_ref().map(|j| j.rows.len()).unwrap_or(0) as u32;
             self.hawking_advance(rows);
         }
@@ -1364,13 +1400,15 @@ impl QuantumSpacetimeUniverse {
     /// t0, pur0, r0, EN0, …] (guardado en `self.an.out`).
     #[allow(clippy::too_many_arguments)]
     pub fn gaussian_desqueezing_run(&mut self, omega: f32, lambda_sq: f32, gamma_damp: f32, n_th: f32, gamma_diff: f32, t_max: f32, steps: u32) -> *const f64 {
+        let ls = clamp_finite(lambda_sq as f64, -10.0, 10.0, 0.5);
+        let tm_cap = if ls.abs() > 1e-6 { (15.0 / ls.abs()).min(50.0) } else { 50.0 };
         let res = gaussian_two_mode_evolve(
             clamp_finite(omega as f64, -1e3, 1e3, 0.0),
-            clamp_finite(lambda_sq as f64, -10.0, 10.0, 0.5),
+            ls,
             clamp_finite(gamma_damp as f64, 0.0, 1e3, 0.0),
             clamp_finite(n_th as f64, 0.0, 1e6, 0.0),
             clamp_finite(gamma_diff as f64, 0.0, 1e3, 0.0),
-            clamp_finite(t_max as f64, 0.05, 50.0, 2.0),
+            clamp_finite(t_max as f64, 0.05, tm_cap, 2.0_f64.min(tm_cap)),
             (steps as usize).clamp(20, 4000),
         );
         self.an.out = res;
@@ -1387,7 +1425,8 @@ impl QuantumSpacetimeUniverse {
         let lb = clamp_finite(lambda_b as f64, 0.0, 10.0, 0.2);
         let ga = clamp_finite(gamma_a as f64, 1e-4, 1e3, 0.1);
         let nt = clamp_finite(n_th as f64, 0.0, 1e6, 0.0);
-        let tm = clamp_finite(t_max as f64, 0.2, 20.0, 2.0);
+        let tm_cap = (15.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
+        let tm = clamp_finite(t_max as f64, 0.2, tm_cap, 2.0_f64.min(tm_cap));
         let steps = 400usize;
         let sig_a = gaussian_two_mode_final(0.0, la, ga, nt, 0.0, tm, steps);
         let inv_a = gaussian_invariants(&sig_a);
@@ -1396,17 +1435,29 @@ impl QuantumSpacetimeUniverse {
             return vec![f64::NAN; 9];
         }
         // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
-        // Expande dinámicamente la cota superior para evitar saturación en γ_diff = 50 con baños fuertes
+        // Expande dinámicamente la cota superior y verifica que efectivamente se acote target_pur.
         let mut lo = 0.0f64;
         let mut hi = 50.0f64;
+        let mut bracketed = false;
         while hi < 1e9 {
             let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
             let pur = gaussian_invariants(&s).0;
-            if !pur.is_finite() || pur <= target_pur {
+            if !pur.is_finite() {
+                return vec![f64::NAN; 9];
+            }
+            if pur <= target_pur {
+                bracketed = true;
                 break;
             }
             lo = hi;
             hi *= 2.0;
+        }
+        if !bracketed {
+            let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
+            let pur = gaussian_invariants(&s).0;
+            if !pur.is_finite() || pur > target_pur + 1e-12 {
+                return vec![f64::NAN; 9];
+            }
         }
         for _ in 0..80 {
             let mid = 0.5 * (lo + hi);

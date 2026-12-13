@@ -606,7 +606,13 @@ impl QuantumSpacetimeUniverse {
     /// alrededor de z (el canal atractivo, B = 2), perfil inicial tosco f = π·e^{−r/1,2}, en una malla
     /// cúbica de ±half_box con paso h. El vacío queda fijo en las dos capas del borde.
     pub fn skyrme_init(&mut self, baryons: u32, h: f32, half_box: f32) {
-        if self.scenario != 8 || self.sm.active || self.higgs.mode != 0 || self.fl.active || self.sw.active {
+        if self.scenario != 8
+            || self.sm.active
+            || self.higgs.mode != 0
+            || self.fl.active
+            || self.sw.active
+            || self.ncol > 1
+        {
             self.set_scenario_core(8, false);
         }
         let mut h = clamp_finite(h as f64, 0.05, 5.0, 0.15);
@@ -795,7 +801,7 @@ impl QuantumSpacetimeUniverse {
     /// Perfil radial del erizo (R = 30, 6001 puntos) y la cuantización de Adkins, Nappi y Witten:
     /// [E/12π², Λ, e, F_π, masa clásica, radio isoescalar, C].
     pub fn skyrme_radial_quantization(&mut self) -> *const f64 {
-        self.sky_quant = anw_quantization(30.0, 6001);
-        self.sky_quant.as_ptr()
+        self.batch.sky_quant = anw_quantization(30.0, 6001);
+        self.batch.sky_quant.as_ptr()
     }
 }

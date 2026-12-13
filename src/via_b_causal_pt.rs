@@ -706,6 +706,7 @@ fn save_pt_checkpoint(
     };
     let mut s = String::new();
     s.push_str("{\n");
+    s.push_str(&crate::research_io::build_provenance_json_fields());
     s.push_str(&format!(
         "  \"n_elem\": {},\n  \"matter_mode\": {},\n  \"sweeps\": {},\n  \"rng_seed\": {},\n",
         n_elem, matter_mode, sweeps, rng_seed
@@ -793,25 +794,25 @@ pub(crate) fn parse_pt_checkpoint_json(
     }
 
     // Validación estructural del objeto raíz: rechaza objetos concatenados (`{...}{...}`),
-    // escapes inválidos, llaves desbalanceadas y claves duplicadas en el nivel raíz.
+    // escapes inválidos, llaves/corchetes cruzados o desbalanceados y claves duplicadas en la raíz.
     {
         let bytes = trimmed.as_bytes();
         let mut i = 0usize;
-        let mut depth = 0i32;
+        let mut stack: Vec<u8> = Vec::new();
         let mut root_keys: Vec<&[u8]> = Vec::new();
         while i < bytes.len() {
             match bytes[i] {
                 b'{' | b'[' => {
-                    depth += 1;
+                    stack.push(bytes[i]);
                     i += 1;
                 }
                 b'}' | b']' => {
-                    depth -= 1;
-                    if depth < 0 {
+                    let expected = if bytes[i] == b'}' { b'{' } else { b'[' };
+                    if stack.pop() != Some(expected) {
                         return None;
                     }
                     // Si el objeto raíz se cierra antes del último byte, hay tokens concatenados o basura.
-                    if depth == 0 && i + 1 != bytes.len() {
+                    if stack.is_empty() && i + 1 != bytes.len() {
                         return None;
                     }
                     i += 1;
@@ -838,7 +839,7 @@ pub(crate) fn parse_pt_checkpoint_json(
                     if !closed {
                         return None;
                     }
-                    if depth == 1 && trimmed[i..].trim_start().starts_with(':') {
+                    if stack.len() == 1 && stack[0] == b'{' && trimmed[i..].trim_start().starts_with(':') {
                         let key_slice = &bytes[start..i];
                         if root_keys.contains(&key_slice) {
                             return None;
@@ -851,7 +852,7 @@ pub(crate) fn parse_pt_checkpoint_json(
                 }
             }
         }
-        if depth != 0 {
+        if !stack.is_empty() {
             return None;
         }
     }
@@ -1263,16 +1264,19 @@ fn init_random_replicas(m_rep: usize, n: usize, rng: &mut SplitMix64) -> (Vec<Ve
 /// Versión extendida de `run_parallel_tempering_adaptive` con reanudación explícita (`resume: bool`)
 /// desde `datos_investigacion/checkpoints/<tag>.json`.
 pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunResult {
-    let PtAdaptiveConfig { n_elem, base_betas, zero_idx, sweeps, matter_mode, seed, ckpt_tag, resume } = cfg;
+    let PtAdaptiveConfig { n_elem, base_betas, zero_idx: _zero_idx_hint, sweeps, matter_mode, seed, ckpt_tag, resume } = cfg;
     let n = n_elem.clamp(12, 96);
+    #[cfg(target_arch = "wasm32")]
+    let sweeps = sweeps.clamp(1, 50_000);
+    #[cfg(not(target_arch = "wasm32"))]
+    let sweeps = sweeps.clamp(1, 1_000_000);
     let mut sanitized_base: Vec<f64> = if base_betas.len() >= 2 {
-        base_betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect()
+        base_betas.iter().take(64).map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect()
     } else {
         VIA_B_BETAS_20.to_vec()
     };
     sanitized_base.sort_by(f64::total_cmp);
     let m_rep = sanitized_base.len();
-    let zero_idx = zero_idx.min(m_rep - 1);
     let mut betas = sanitized_base;
     let m_scalar = 0.8f64;
     let nf = if matter_mode > 0 { matter_mode as f64 } else { 0.0 };
@@ -1329,6 +1333,12 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         };
         state_pair
     };
+    let zero_idx = betas
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
 
     let mut s_cur = vec![0.0; m_rep];
     let mut m_cur = vec![0.0; m_rep];
@@ -1738,21 +1748,42 @@ pub fn run_via_b_wang_landau_2d(
     seed: u64,
 ) -> WlResult {
     let n = n_elem.clamp(16, 72);
+    if !m_scalar.is_finite() {
+        return WlResult {
+            n_elem: n,
+            nf,
+            m_scalar,
+            beta_c_wl: f64::NAN,
+            chi_peak_wl: f64::NAN,
+            binder_min_wl: f64::NAN,
+            latent_heat: f64::NAN,
+            barrier_df: f64::NAN,
+            dmm_b0: f64::NAN,
+            visited_frac: 0.0,
+        };
+    }
+    let m_scalar = m_scalar.clamp(-100.0, 100.0);
+    #[cfg(target_arch = "wasm32")]
+    let steps_per_stage = steps_per_stage.clamp(100, 10_000);
+    #[cfg(not(target_arch = "wasm32"))]
+    let steps_per_stage = steps_per_stage.clamp(100, 200_000);
     // Ventana física adaptada a N que abarca íntegramente la fase plana (S/N ≈ 0),
     // el valle de coexistencia y el pico cristalino de Surya en β_c sin bines inalcanzables!
     let s_top_mult: i64 = if n <= 24 { 12 } else if n <= 32 { 14 } else if n <= 40 { 15 } else { 17 };
     let s_lo: i64 = -(n as i64);
     let s_hi_raw: i64 = (n as i64) * s_top_mult;
-    let n_bins: usize = 28;
+    let n_bins_target: usize = 28;
     // S_BD comparte siempre la paridad de N (salta en pasos de 2): fijar el ancho de bin a un entero
-    // par 2k garantiza exactamente k enteros permitidos por bin sin sesgo diente de sierra.
-    let span_raw = (s_hi_raw - s_lo).max(2 * n_bins as i64);
-    let k_per_bin = (span_raw + 2 * n_bins as i64 - 1) / (2 * n_bins as i64);
+    // par 2k garantiza exactamente k enteros permitidos por bin sin sesgo diente de sierra, y acotar
+    // n_bins a span_raw / bin_w_int evita bines muertos inalcanzables por encima de s_hi_raw.
+    let span_raw = (s_hi_raw - s_lo).max(2 * n_bins_target as i64);
+    let k_per_bin = (span_raw + 2 * n_bins_target as i64 - 1) / (2 * n_bins_target as i64);
     let bin_w_int: i64 = 2 * k_per_bin;
+    let n_bins: usize = ((span_raw / bin_w_int) as usize).clamp(16, n_bins_target);
     let s_hi: i64 = s_lo + bin_w_int * n_bins as i64;
     let bin_w_f = bin_w_int as f64;
     let to_bin = |s: f64| -> Option<usize> {
-        if s < s_lo as f64 || s >= s_hi as f64 {
+        if !s.is_finite() || s < s_lo as f64 || s >= s_hi as f64 {
             None
         } else {
             Some((((s - s_lo as f64) / bin_w_f).floor() as usize).min(n_bins - 1))
@@ -1794,7 +1825,8 @@ pub fn run_via_b_wang_landau_2d(
     let mut g: Vec<f64> = (0..n_bins).map(|b| -beta0 * bin_center(b)).collect();
     let mut ln_f = 0.10f64;
     let mut h_st = vec![0u64; n_bins];
-    let stage_budget = (steps_per_stage * 7).max(8000);
+    let mut wl_visited = vec![false; n_bins];
+    let stage_budget = steps_per_stage.saturating_mul(7).max(8000);
     let mut halves = 0usize;
     let mut total_st = 0usize;
     while halves < 7 && total_st < 13 {
@@ -1823,6 +1855,7 @@ pub fn run_via_b_wang_landau_2d(
             }
             g[b_cur] += ln_f;
             h_st[b_cur] += 1;
+            wl_visited[b_cur] = true;
             if step % 600 == 0 && step >= 1800 {
                 let vis_cnt = h_st.iter().filter(|&&c| c > 0).count();
                 if vis_cnt * 10 >= n_bins * 8 {
@@ -1846,13 +1879,18 @@ pub fn run_via_b_wang_landau_2d(
         }
     }
     // Ajuste multicanónico final de Berg–Neuhaus antes de congelar g(S): elimina cualquier inclinación
-    // residual para garantizar túneles simétricos durante la producción exacta con balance detallado!
-    let vis_final = h_st.iter().filter(|&&c| c > 0).count().max(1);
-    let mean_hf = h_st.iter().sum::<u64>() as f64 / vis_final as f64;
-    if mean_hf > 5.0 {
+    // residual solo cuando la etapa final cubrió ≥ 80 % de los bines, acotando la corrección por bin
+    // para que un bin de borde con 1–2 visitas no cave un pozo artificial que atrape la producción.
+    let vis_final = h_st.iter().filter(|&&c| c > 0).count();
+    let mean_hf = if vis_final > 0 {
+        h_st.iter().sum::<u64>() as f64 / vis_final as f64
+    } else {
+        0.0
+    };
+    if vis_final * 10 >= n_bins * 8 && mean_hf > 5.0 {
         for b in 0..n_bins {
             if h_st[b] > 0 {
-                g[b] += 0.65 * ((h_st[b] as f64) / mean_hf).ln();
+                g[b] += 0.65 * ((h_st[b] as f64) / mean_hf).ln().clamp(-1.5, 1.5);
             }
         }
         let g_ref = g[n_bins / 2];
@@ -1868,7 +1906,7 @@ pub fn run_via_b_wang_landau_2d(
     let mut exact_hist = vec![0u64; n_exact];
     let mut exact_d_sum = vec![0.0f64; n_exact];
     let mut bin_hist = vec![0u64; n_bins];
-    let prod_steps = (steps_per_stage * 14).max(20000);
+    let prod_steps = steps_per_stage.saturating_mul(14).max(20000);
     for _ in 0..prod_steps {
         let a = rng.next_usize_bounded(n);
         let mut b = rng.next_usize_bounded(n - 1);
@@ -1992,19 +2030,27 @@ pub fn run_via_b_wang_landau_2d(
     }
     let (latent_heat, barrier_df) = if p_lo_pk > 1e-6 && p_hi_pk > 1e-6 && b_hi_pk > b_lo_pk + 1 {
         let mut p_min = f64::INFINITY;
+        let mut calibrated_valley = false;
         for (b, &pb) in p_by_bin.iter().enumerate().take(b_hi_pk).skip(b_lo_pk + 1) {
-            // Un bin no visitado (pb == 0) en el valle entre picos acota la probabilidad por ≤ 0.5 cuentas
-            let pb_eff = if pb > 0.0 {
-                pb
-            } else {
-                (0.5 * (g[b] + beta_c * bin_center(b) - max_lw_c).exp() / z_c).max(1e-300)
-            };
-            if pb_eff < p_min {
-                p_min = pb_eff;
+            if pb > 0.0 {
+                calibrated_valley = true;
+                if pb < p_min {
+                    p_min = pb;
+                }
+            } else if wl_visited[b] {
+                // Un bin visitado en WL (g[b] calibrado) sin cuentas en producción acota P por ≤ 0.5 cuentas.
+                // Los bines nunca visitados en WL se excluyen para no fabricar una barrera a partir del prior.
+                calibrated_valley = true;
+                let pb_eff = (0.5 * (g[b] + beta_c * bin_center(b) - max_lw_c).exp() / z_c).max(1e-300);
+                if pb_eff < p_min {
+                    p_min = pb_eff;
+                }
             }
         }
         let p_ref = p_lo_pk.min(p_hi_pk);
-        let df = if p_min.is_finite() && p_min < p_ref {
+        let df = if !calibrated_valley {
+            f64::NAN
+        } else if p_min.is_finite() && p_min < p_ref {
             (p_ref / p_min).ln()
         } else {
             0.0

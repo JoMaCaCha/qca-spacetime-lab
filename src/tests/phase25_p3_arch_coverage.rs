@@ -698,12 +698,12 @@ fn t238_p2_fft_cache_sm_twd_invariants_and_json_fuzz() {
     uflq.floquet_anomalous_init(0, 10, 0.0);
     assert_eq!(uflq.scenario(), 9, "floquet_anomalous_init debe mantener scenario == 9");
 
-    // 3. `reset_lab_buffers()` libera capacidad de twd_out y sky_quant
-    utwd.twd_out = vec![1.0; 1024];
-    utwd.sky_quant = vec![2.0; 1024];
+    // 3. `reset_lab_buffers()` libera capacidad de batch.twd_out y batch.sky_quant
+    utwd.batch.twd_out = vec![1.0; 1024];
+    utwd.batch.sky_quant = vec![2.0; 1024];
     utwd.reset_lab_buffers();
-    assert_eq!(utwd.twd_out.capacity(), 0);
-    assert_eq!(utwd.sky_quant.capacity(), 0);
+    assert_eq!(utwd.batch.twd_out.capacity(), 0);
+    assert_eq!(utwd.batch.sky_quant.capacity(), 0);
 
     // 4. `dmrg`: corte inter-peldaño limpio con `n_rungs` impar (nr = 7)
     let drg = run_two_species_lorentz_rg(7, 1.0, 0.6, 0.5, 12);
@@ -783,11 +783,11 @@ fn t239_p3_scenario_state_algebra_and_cholesky_invariants() {
     assert!(matches!(u3.scenario_state, ScenarioState::Base));
 
     // Los métodos por lotes independientes del escenario (twd_homogeneous_run, skyrme_radial_quantization)
-    // siguen funcionando desde `ScenarioState::Base` escribiendo en `twd_out` y `sky_quant`.
+    // siguen funcionando desde `ScenarioState::Base` escribiendo en `batch.twd_out` y `batch.sky_quant`.
     let p_sky = u3.skyrme_radial_quantization();
-    assert!(!p_sky.is_null() && u3.sky_quant.len() == 7 && u3.sky_quant.iter().all(|v| v.is_finite()));
+    assert!(!p_sky.is_null() && u3.batch.sky_quant.len() == 7 && u3.batch.sky_quant.iter().all(|v| v.is_finite()));
     let p_twd = u3.twd_homogeneous_run(0.3, 0.3, 0.01, 1, 1.0, 0.2);
-    assert!(!p_twd.is_null() && !u3.twd_out.is_empty() && u3.twd_out[0].is_finite());
+    assert!(!p_twd.is_null() && !u3.batch.twd_out.is_empty() && u3.batch.twd_out[0].is_finite());
     assert!(matches!(u3.scenario_state, ScenarioState::Base));
     assert_eq!(u3.open_quantum_out_len(), 0);
 
@@ -1496,4 +1496,137 @@ fn t243_p3_arch_refactor() {
     // std = sqrt(20/3), sem = sqrt(20/3)/2 = sqrt(5/3)
     assert!((sem - (5.0f64 / 3.0).sqrt()).abs() < 1e-12);
     assert!((crate::util::E_PLANCK_GEV - 1.22089e19).abs() < 1.0);
+}
+
+#[test]
+fn t244_p3_consolidation_ffi_clean_code() {
+    use crate::linalg::{
+        complete_complex_isometry, complete_real_isometry, diag_sym_tridiag, eig, expm_c64,
+        hermitian_eigvals, jacobi_symmetric, orthonormalize_columns, reorth_complex_dgks,
+        reorth_real_dgks, C,
+    };
+    use crate::sun::{quat_exp_minus_i, Algebra};
+
+    // 1. linalg: QL unificado y Jacobi a escala extrema 1e-200 + propagación de NaN + expm_c64 overflow -> NaN
+    let sc = 1e-200_f64;
+    let d_tiny = [2.0 * sc, 5.0 * sc, 3.0 * sc];
+    let e_tiny = [sc, -0.5 * sc];
+    let (v_tri, vecs_tri) = diag_sym_tridiag(&d_tiny, &e_tiny);
+    assert_eq!(v_tri.len(), 3);
+    assert!(v_tri.iter().all(|v| v.is_finite() && *v > 0.0), "diag_sym_tridiag falló en escala 1e-200: {v_tri:?}");
+    let tr_sum: f64 = v_tri.iter().sum();
+    assert!((tr_sum / (10.0 * sc) - 1.0).abs() < 1e-12, "traza QL 1e-200 incorrecta: {tr_sum:e}");
+    assert_eq!(vecs_tri.len(), 3);
+
+    let h_tiny = vec![
+        C::new(2.0 * sc, 0.0),
+        C::new(sc, 0.0),
+        C::new(0.0, 0.0),
+        C::new(sc, 0.0),
+        C::new(5.0 * sc, 0.0),
+        C::new(-0.5 * sc, 0.0),
+        C::new(0.0, 0.0),
+        C::new(-0.5 * sc, 0.0),
+        C::new(3.0 * sc, 0.0),
+    ];
+    let h_vals = hermitian_eigvals(h_tiny.clone(), 3);
+    for (a, b) in v_tri.iter().zip(&h_vals) {
+        assert!(((a - b) / sc).abs() < 1e-11, "hermitian_eigvals y diag_sym_tridiag divergieron en 1e-200: {a:e} vs {b:e}");
+    }
+    let eig_tiny = eig(h_tiny, 3);
+    assert!(eig_tiny.values.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    let mut eig_re: Vec<f64> = eig_tiny.values.iter().map(|z| z.re).collect();
+    eig_re.sort_by(f64::total_cmp);
+    for (a, b) in v_tri.iter().zip(&eig_re) {
+        assert!(((a - b) / sc).abs() < 1e-10, "schur_eig falló en escala 1e-200: {a:e} vs {b:e}");
+    }
+
+    let j_mat = [
+        2.0 * sc, sc, 0.0,
+        sc, 5.0 * sc, -0.5 * sc,
+        0.0, -0.5 * sc, 3.0 * sc,
+    ];
+    let (jv, _) = jacobi_symmetric(&j_mat, 3);
+    for (a, b) in v_tri.iter().zip(&jv) {
+        assert!(((a - b) / sc).abs() < 1e-11, "jacobi_symmetric falló en 1e-200: {a:e} vs {b:e}");
+    }
+    let (jv_nan, _) = jacobi_symmetric(&[1.0, f64::NAN, f64::NAN, 2.0], 2);
+    assert!(jv_nan.iter().all(|v| v.is_nan()), "jacobi_symmetric debe propagar NaN");
+    let (tri_nan, _) = diag_sym_tridiag(&[1.0, f64::NAN], &[0.5]);
+    assert!(tri_nan.iter().all(|v| v.is_nan()), "diag_sym_tridiag debe propagar NaN");
+
+    let exp_ovf = expm_c64(&[C::new(1e308, 0.0), C::new(1e308, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)], 2);
+    assert!(exp_ovf.iter().all(|z| z.re.is_nan() && z.im.is_nan()), "expm_c64 con overflow debe devolver NaN, no I");
+
+    // 2. DGKS unificado (real y complejo: reortogonalización + completado de isometrías + orthonormalize_columns)
+    let mut wr = vec![1.0, 1.0, 1.0];
+    let n_r = reorth_real_dgks(&mut wr, &[vec![1.0, 0.0, 0.0]]);
+    assert!((n_r - 2.0f64.sqrt()).abs() < 1e-12 && wr[0].abs() < 1e-12);
+    let mut wc = vec![C::new(1.0, 1.0), C::new(0.0, 1.0)];
+    let n_c = reorth_complex_dgks(&mut wc, &[vec![C::new(1.0, 0.0), C::new(0.0, 0.0)]]);
+    assert!((n_c - 1.0).abs() < 1e-12 && wc[0].norm() < 1e-12);
+    let mut ur = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    complete_real_isometry(&mut ur, 3, 2, 1);
+    let dot_r: f64 = (0..3).map(|r| ur[r * 2] * ur[r * 2 + 1]).sum();
+    let n1_r: f64 = (0..3).map(|r| ur[r * 2 + 1].powi(2)).sum::<f64>().sqrt();
+    assert!(dot_r.abs() < 1e-12 && (n1_r - 1.0).abs() < 1e-12);
+    let mut uc = vec![C::new(0.0, 1.0), C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)];
+    complete_complex_isometry(&mut uc, 2, 2, 1);
+    let dot_c: C = (0..2).map(|r| uc[r * 2].conj() * uc[r * 2 + 1]).sum();
+    assert!(dot_c.norm() < 1e-12);
+    let orth = orthonormalize_columns(&[vec![C::new(2.0, 0.0), C::new(0.0, 0.0)], vec![C::new(1.0, 0.0), C::new(1.0, 0.0)]], 1e-12);
+    assert_eq!(orth.len(), 2);
+
+    // 3. sun.rs M-11: quat_exp_minus_i y SU(2) exp_minus_i sin overflow para |θ| = 1e160
+    let big_th = [1e160_f64, 0.0, 0.0];
+    let q_big = quat_exp_minus_i(&big_th);
+    let q_nrm = (q_big[0] * q_big[0] + q_big[1] * q_big[1] + q_big[2] * q_big[2] + q_big[3] * q_big[3]).sqrt();
+    assert!(q_big.iter().all(|v| v.is_finite()) && (q_nrm - 1.0).abs() < 1e-12, "quat_exp_minus_i(1e160) perdió unitariedad: {q_big:?}");
+    let alg2 = Algebra::new(2);
+    let u2_big = alg2.exp_minus_i(&big_th);
+    assert!(u2_big.a.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!((u2_big.det() - C::new(1.0, 0.0)).norm() < 1e-12, "SU(2) exp_minus_i(1e160) no es unitaria");
+
+    // 4. M-14 FFI & resets: set_view(2, 0) acotado en 2D, get_image_len(), render_higgs view==2 en 3D,
+    //    reset_after_field_replace() en seeders y &self en analyze_soup_complexity / study2
+    let mut u2d = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    assert_eq!(u2d.get_image_len(), 16 * 16 * 4);
+    u2d.set_view(2, 0);
+    assert_eq!(u2d.view, 0, "set_view(2, 0) en 2D debe fijarse a 0 para no congelar render_rgba()");
+    u2d.inject_energy_blob(8, 8, 0, 2.0, 20.0);
+    u2d.render_rgba();
+    assert!(u2d.image.as_chunks::<4>().0.iter().any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0), "render_rgba en 2D tras set_view(2,0) no debe quedar en negro");
+
+    // reset_after_field_replace limpia autocorr/modes y resincroniza Gauss en em.mode == 2
+    u2d.set_em(2, 0.05, 0.25);
+    u2d.start_autocorrelation(17);
+    u2d.modes.frames.push_back(vec![1.0; 4]);
+    u2d.seed_gaussian_gas(0.4, 0.5, 91);
+    assert!(!u2d.autocorr.active && u2d.modes.frames.is_empty(), "seed_gaussian_gas debe limpiar autocorr/modes");
+    assert!(u2d.gauss_residual() < 1e-6, "seed_gaussian_gas debe resincronizar Gauss: {}", u2d.gauss_residual());
+    u2d.start_autocorrelation(19);
+    u2d.seed_density_mode(0.5, 0.1, 1, 0.0);
+    assert!(!u2d.autocorr.active && u2d.gauss_residual() < 1e-6, "seed_density_mode debe limpiar autocorr y resincronizar Gauss");
+    let u2d_ref: &QuantumSpacetimeUniverse = &u2d;
+    let soup_c = u2d_ref.analyze_soup_complexity();
+    assert_eq!(soup_c.len(), 7);
+    assert!(soup_c.iter().all(|v| v.is_finite()));
+
+    // render_higgs en 3D con view == 2 rellena e_eff para el render volumétrico
+    let mut u3h = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u3h.set_em(2, 0.2, 0.25);
+    u3h.set_higgs(1, 1.0, 0.04);
+    u3h.higgs.phi[0] = 0.0;
+    u3h.higgs.phi[1] = 0.0;
+    u3h.set_view(2, 0);
+    u3h.render_rgba();
+    assert_eq!(u3h.e_eff_len(), 8 * 8 * 8);
+    assert!(u3h.e_eff[0] > 0.5, "render_higgs 3D view==2 debe poblar e_eff en el núcleo del vórtice: {}", u3h.e_eff[0]);
+
+    // 5. dmrg/mps pub fn core clamp_finite resiste entradas NaN
+    let (e_gs, ef_gs, s_gs) = crate::mps::schwinger_ground_state(4, f64::NAN, f64::NAN, f64::NAN, 2, 4, 2);
+    assert!(e_gs.is_finite() && ef_gs.is_finite() && s_gs.is_finite());
+    let lc_nan = crate::mps::mps_interacting_lightcone(6, f64::NAN, f64::NAN, 4, f64::NAN, 2);
+    assert_eq!(lc_nan.len(), 5);
+    assert!(lc_nan.iter().all(|v| v.is_finite()));
 }

@@ -42,12 +42,13 @@
   <main>
     <section id="stage">
       <div id="canvas-wrap">
-        <canvas id="view" width="256" height="256" role="img" aria-label="Simulación de campo cuántico en red"
-          data-i18n-aria="aria_view"></canvas>
+        <canvas id="view" width="256" height="256" tabindex="0" role="img"
+          aria-label="Simulación de campo cuántico en red" data-i18n-aria="aria_view"></canvas>
         <canvas id="overlay" aria-hidden="true"></canvas>
       </div>
       <div id="fatal-banner" class="fatal-banner" role="alert" hidden></div>
-      <div id="warnings" role="status" aria-live="polite"></div>
+      <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="warnings" role="region" aria-label="Avisos de simulación" data-i18n-aria="aria_warnings"></div>
       <div id="hud" role="region" aria-label="Telemetría de simulación" data-i18n-aria="aria_hud">Cargando WebAssembly…</div>
       <canvas id="diag" role="img"
         aria-label="Gráficas de diagnóstico: IPR(t), número de solitones y espectro de potencias P(k)"
@@ -86,10 +87,10 @@
             <select id="grid" class="flex-1">
               <optgroup label="2D">
                 <option value="2d-128">128²</option>
-                <option value="2d-160">160² (disco)</option>
+                <option value="2d-160" data-i18n="grid_160_disk">160² (disco)</option>
                 <option value="2d-256" selected>256²</option>
                 <option value="2d-512">512²</option>
-                <option value="2d-700x400x1">700×400 (luz)</option>
+                <option value="2d-700x400x1" data-i18n="grid_light">700×400 (luz)</option>
               </optgroup>
               <optgroup label="3D">
                 <option value="3d-16">16³</option>
@@ -97,7 +98,7 @@
                 <option value="3d-32">32³</option>
                 <option value="3d-48">48³</option>
                 <option value="3d-64">64³</option>
-                <option value="3d-96">96³ (lento)</option>
+                <option value="3d-96" data-i18n="grid_96_slow">96³ (lento)</option>
               </optgroup>
             </select>
           </div>
@@ -118,7 +119,7 @@
             <button type="button" id="btn-col-in" data-i18n="btn_col_in">Colisión en fase</button>
             <button type="button" id="btn-col-anti" data-i18n="btn_col_anti">Colisión en contrafase</button>
           </div>
-          <div class="hint" id="collision-hint">Dos paquetes enfrentados con k = ±0,15, σ = 3 celdas y norma 300 en 2D
+          <div class="hint" id="collision-hint" data-i18n="hint_collision">Dos paquetes enfrentados con k = ±0,15, σ = 3 celdas y norma 300 en 2D
             (3000 en 3D, en el mismo z): por encima del umbral de existencia, así que cada uno forma un solitón (§3.3).
           </div>
         </div>
@@ -127,19 +128,19 @@
       <details open id="p-vortex" hidden>
         <summary data-i18n="sum_vortex">Vórtices (§2.7)</summary>
         <div class="body">
-          <div class="hint">Clic: vórtice +1; Mayús + clic: antivórtice −1. La carga total en el toro es siempre 0, así
+          <div class="hint" data-i18n="hint_vortex_click">Clic: vórtice +1; Mayús + clic: antivórtice −1. La carga total en el toro es siempre 0, así
             que se añade a la vez la carga opuesta en el punto antípoda.</div>
           <div class="slider">
-            <label for="s-vd">distancia del par d</label>
+            <label for="s-vd" data-i18n="lbl_vd">distancia del par d</label>
             <input id="s-vd" type="range" min="6" max="96" step="1" value="40">
             <output id="o-vd" for="s-vd"></output>
           </div>
           <div class="row">
-            <button type="button" id="btn-vpair">Par a distancia d</button>
-            <button type="button" id="btn-vquad">Cuadrupolo</button>
-            <button type="button" id="btn-vbg">Fondo nuevo</button>
+            <button type="button" id="btn-vpair" data-i18n="btn_vpair">Par a distancia d</button>
+            <button type="button" id="btn-vquad" data-i18n="btn_vquad">Cuadrupolo</button>
+            <button type="button" id="btn-vbg" data-i18n="btn_vbg">Fondo nuevo</button>
           </div>
-          <div class="hint">Superfluido con g &lt; 0 (m = 0,5, g = −0,03, ρ̄ = 0,5). Los vórtices se comportan como
+          <div class="hint" data-i18n="hint_vortex_info">Superfluido con g &lt; 0 (m = 0,5, g = −0,03, ρ̄ = 0,5). Los vórtices se comportan como
             cargas cuantizadas con interacción logarítmica (la electrostática 2D) y el sonido de Bogoliubov como
             "fotones". Un par no cae uno sobre otro: deriva perpendicular a su separación, como una deriva E×B (dualidad
             partícula-vórtice en 2+1D). Ventana de validez: hacia el paso ~4500 el fondo "hierve" por una resonancia
@@ -151,19 +152,19 @@
         <summary data-i18n="sum_dirac">Dirac: espín ½ (§2.8)</summary>
         <div class="body">
           <div class="row">
-            <label for="dirac-band">Clic inyecta un paquete de la banda</label>
+            <label for="dirac-band" data-i18n="lbl_dirac_band">Clic inyecta un paquete de la banda</label>
             <select id="dirac-band">
-              <option value="1">+1 (energía positiva)</option>
-              <option value="-1">−1 (energía negativa)</option>
-              <option value="0">↑ puro (mezcla: Zitterbewegung)</option>
+              <option value="1" data-i18n="opt_band_pos">+1 (energía positiva)</option>
+              <option value="-1" data-i18n="opt_band_neg">−1 (energía negativa)</option>
+              <option value="0" data-i18n="opt_band_up">↑ puro (mezcla: Zitterbewegung)</option>
             </select>
           </div>
           <div class="slider">
-            <label for="s-dsig">σ del paquete</label>
+            <label for="s-dsig" data-i18n="lbl_dsig">σ del paquete</label>
             <input id="s-dsig" type="range" min="3" max="60" step="1" value="12">
             <output id="o-dsig" for="s-dsig"></output>
           </div>
-          <div class="hint">Mayús + arrastre: le da un momento k (|k| ≤ 0,6). Es el espín ½ de una sola partícula
+          <div class="hint" data-i18n="hint_dirac">Mayús + arrastre: le da un momento k (|k| ≤ 0,6). Es el espín ½ de una sola partícula
             (función de onda de Dirac, D'Ariano y Perinotti): la banda negativa solo se convierte en antipartículas al
             cuantizar el campo. Paso ψ ← M(m)·T_y·T_x·ψ con c = 1 celda/paso. Color: orientación del espín (tono =
             atan2(⟨σ_x⟩, ⟨σ_z⟩)).</div>
@@ -189,7 +190,7 @@
               <option value="hel" data-i18n="opt_hel">a lo largo de k (helicidad +1)</option>
             </select>
           </div>
-          <div class="hint">Espinor de 4 componentes, paso ψ ← M(m)·T_c·T_b·T_a·ψ con T_a = exp(−iα_a·k_a). El orden
+          <div class="hint" data-i18n="hint_dirac3d">Espinor de 4 componentes, paso ψ ← M(m)·T_c·T_b·T_a·ψ con T_a = exp(−iα_a·k_a). El orden
             alterna (x, y, z y luego z, y, x): así la degeneración de espín es exacta y nada va más rápido que c. Con el
             orden fijo, el error de la descomposición actúa como un acoplamiento espín-órbita ficticio (velocidad de
             grupo hasta 1,22 en las diagonales). El clic inyecta un paquete proyectado sobre su banda a la profundidad
@@ -218,7 +219,7 @@
             <button type="button" id="btn-spk0" data-i18n="btn_spk0">Paquete en el vórtice</button>
             <button type="button" id="btn-spk1" data-i18n="btn_spk1">Paquete en el antivórtice</button>
           </div>
-          <div class="hint">Masa compleja M = m₀·f(r)·(cos θ·β + sin θ·B₂) con un par vórtice-antivórtice a lo largo de
+          <div class="hint" data-i18n="hint_higgs_string">Masa compleja M = m₀·f(r)·(cos θ·β + sin θ·B₂) con un par vórtice-antivórtice a lo largo de
             z: cada núcleo atrapa |n| modos que viajan en un solo sentido (Jackiw y Rossi; Callan y Harvey). Hace falta
             el orden fijo: con el alternado, las ramas de los dos sentidos se hibridan con un hueco y la cuerda deja de
             ser quiral. φ es un fondo fijo sin campo gauge (la cuerda "global", axiónica); la corriente de la cuerda
@@ -246,7 +247,7 @@
             <button type="button" id="btn-wb" data-i18n="btn_wb">B uniforme (2 cuantos)</button>
             <button type="button" id="btn-wspec" data-i18n="btn_wspec">Espectro por autocorrelación</button>
           </div>
-          <div class="hint">Un fermión de Weyl de 2 componentes (h = σ·k cerca de k = 0). Con "B uniforme" y el espectro
+          <div class="hint" data-i18n="hint_weyl">Un fermión de Weyl de 2 componentes (h = σ·k cerca de k = 0). Con "B uniforme" y el espectro
             se ve la rama quiral: el pico cercano a 0 se mueve con k_z, con pendiente +1 junto a un nodo dextrógiro (+2
             con los bombeos, que en z dan medio paso) y la opuesta junto a su doblador.</div>
           <div class="hint" id="weyl-warn"></div>
@@ -257,22 +258,22 @@
         <summary data-i18n="sum_nord">Gravedad de Nordström (§2.15)</summary>
         <div class="body">
           <div class="row">
-            <label for="nord-kind">Potencial</label>
+            <label for="nord-kind" data-i18n="lbl_potential">Potencial</label>
             <select id="nord-kind">
-              <option value="0">Nada</option>
-              <option value="1">Pozo periódico Φ = A·cos(2πx/W)</option>
-              <option value="2">Pozo gaussiano en el centro (σ = W/8)</option>
+              <option value="0" data-i18n="opt_none">Nada</option>
+              <option value="1" data-i18n="opt_nord_per">Pozo periódico Φ = A·cos(2πx/W)</option>
+              <option value="2" data-i18n="opt_nord_gauss">Pozo gaussiano en el centro (σ = W/8)</option>
             </select>
           </div>
           <div class="slider">
-            <label for="s-nord">amplitud A (|Φ| ≤ 0,1)</label>
+            <label for="s-nord" data-i18n="lbl_nord_amp">amplitud A (|Φ| ≤ 0,1)</label>
             <input id="s-nord" type="range" min="-0.1" max="0.1" step="0.005" value="-0.05">
             <output id="o-nord" for="s-nord"></output>
           </div>
-          <div class="hint">La masa de la caminata pasa a ser m₀·(1 + Φ): Dirac en la métrica conformemente plana g = (1
+          <div class="hint" data-i18n="hint_nord">La masa de la caminata pasa a ser m₀·(1 + Φ): Dirac en la métrica conformemente plana g = (1
             + Φ)²·η. Una partícula en reposo cae con a = −∇Φ sin depender de su masa y sus relojes van más lentos en el
             pozo; la luz (m₀ = 0) no siente Φ.</div>
-          <div class="w-warn mt-4">Gravedad escalar de Nordström: la luz no se desvía; descartada por
+          <div class="w-warn mt-4" data-i18n="warn_nord">Gravedad escalar de Nordström: la luz no se desvía; descartada por
             la observación (eclipse de 1919).</div>
         </div>
       </details>
@@ -281,34 +282,34 @@
         <summary data-i18n="sum_light">Luz: velocidad de la luz local (§2.19)</summary>
         <div class="body">
           <div class="slider">
-            <label for="s-lgm">GM de la masa</label>
+            <label for="s-lgm" data-i18n="lbl_lgm">GM de la masa</label>
             <input id="s-lgm" type="range" min="0" max="4" step="0.1" value="2">
             <output id="o-lgm" for="s-lgm"></output>
           </div>
           <div class="row">
-            <button type="button" id="btn-lmass">Masa en (250, 130)</button>
-            <button type="button" id="btn-lunif">Medio uniforme</button>
+            <button type="button" id="btn-lmass" data-i18n="btn_lmass">Masa en (250, 130)</button>
+            <button type="button" id="btn-lunif" data-i18n="btn_lunif">Medio uniforme</button>
           </div>
           <div class="slider">
-            <label for="s-lq">q de la portadora (π/2 + q)</label>
+            <label for="s-lq" data-i18n="lbl_lq">q de la portadora (π/2 + q)</label>
             <input id="s-lq" type="range" min="0.1" max="0.5" step="0.01" value="0.4">
             <output id="o-lq" for="s-lq"></output>
           </div>
           <div class="row">
-            <button type="button" id="btn-lpx">Paquete en x</button>
-            <button type="button" id="btn-lpy">Paquete en y</button>
+            <button type="button" id="btn-lpx" data-i18n="btn_lpx">Paquete en x</button>
+            <button type="button" id="btn-lpy" data-i18n="btn_lpy">Paquete en y</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-lexp">Expansión: a de 1 a 2 en 200 rondas</button>
+            <button type="button" id="btn-lexp" data-i18n="btn_lexp">Expansión: a de 1 a 2 en 200 rondas</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-lgw">Onda gravitacional</button>
+            <button type="button" id="btn-lgw" data-i18n="btn_lgw">Onda gravitacional</button>
             <label for="lgw-h">h₀</label>
             <input id="lgw-h" type="number" value="0.05" step="0.01" class="w-58">
-            <label for="lgw-p">período</label>
+            <label for="lgw-p" data-i18n="lbl_period">período</label>
             <input id="lgw-p" type="number" value="120" step="10" class="w-58">
           </div>
-          <div class="hint">Un fermión sin masa con c(r) = cos θ(r)/2 celdas por paso: la métrica óptica ds² = dt² −
+          <div class="hint" data-i18n="hint_light">Un fermión sin masa con c(r) = cos θ(r)/2 celdas por paso: la métrica óptica ds² = dt² −
             n²·dx², que no es conformemente plana. Con n = 1 + 2GM/r (Schwarzschild débil en coordenadas isótropas) la
             luz se desvía hacia la masa, el doble que en Newton; Nordström no la desvía. El clic inyecta un paquete. Un
             paso es una ronda de 4 pasos de caminata. Es la propagación de la luz en una métrica dada: no se resuelven
@@ -325,10 +326,10 @@
             <input id="kap-l" type="number" value="64" min="16" max="256" step="4" class="w-58">
             <label for="kap-m">m₀</label>
             <input id="kap-m" type="number" value="0.3" min="0.05" max="1.2" step="0.05" class="w-58">
-            <label><input type="checkbox" id="kap-fixed" checked> orden fijo</label>
+            <label><input type="checkbox" id="kap-fixed" checked> <span data-i18n="lbl_fixed_order">orden fijo</span></label>
           </div>
           <div class="row">
-            <span class="row-label" id="lbl-kap-k">k físico</span>
+            <span class="row-label" id="lbl-kap-k" data-i18n="lbl_kap_k">k físico</span>
             <input id="kap-k1" type="number" value="0.1" step="0.02" class="w-58" aria-label="Momento físico kx"
               data-i18n-aria="aria_kap_kx">
             <input id="kap-k2" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico ky"
@@ -338,10 +339,10 @@
             <button type="button" id="btn-kap" data-i18n="btn_apply">Aplicar</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-kpa">Paquete en la pared A</button>
-            <button type="button" id="btn-kpb">Paquete en la pared B</button>
+            <button type="button" id="btn-kpa" data-i18n="btn_kpa">Paquete en la pared A</button>
+            <button type="button" id="btn-kpb" data-i18n="btn_kpb">Paquete en la pared B</button>
           </div>
-          <div class="hint">Un fermión de Dirac en 4+1D con dos paredes de masa en la quinta dirección s, a momento
+          <div class="hint" data-i18n="hint_kaplan">Un fermión de Dirac en 4+1D con dos paredes de masa en la quinta dirección s, a momento
             físico k fijo: cada pared atrapa un Weyl de 3+1D, levógiro en una y dextrógiro en la otra, con velocidad cos
             m₀. El doblador que exige Nielsen–Ninomiya está en la otra pared. Imagen: |ψ(s)|² a lo largo de la tira, en
             rojo donde ⟨γ⁵⟩ &gt; 0 y en azul donde ⟨γ⁵⟩ &lt; 0. No es una simulación 4D (un solo k físico) y la anomalía
@@ -369,11 +370,11 @@
           </div>
           <div class="row">
             <label>
-              <input type="checkbox" id="twd-dyn" checked> U(1) dinámico (Maxwell, c = 1)
+              <input type="checkbox" id="twd-dyn" checked> <span data-i18n="lbl_twd_dyn">U(1) dinámico (Maxwell, c = 1)</span>
             </label>
             <button type="button" id="btn-twd" data-i18n="btn_apply">Aplicar</button>
           </div>
-          <div class="hint">Trotter simétrico (Strang) del hamiltoniano de Wilson–Dirac en compuertas exactas de dos
+          <div class="hint" data-i18n="hint_twd">Trotter simétrico (Strang) del hamiltoniano de Wilson–Dirac en compuertas exactas de dos
             sitios: un solo Dirac, sin dobladores (las esquinas de la zona reciben la masa de Wilson) ni
             pseudo-dobladores (con dt·E_máx &lt; π las cuasi-energías no llegan a ±π). El precio es la velocidad: el
             motor avanza dt celdas por paso, no una; no es de tipo luz. El término de Wilson mezcla L y R, así que sirve
@@ -389,19 +390,19 @@
             <label for="sky-h">h</label>
             <select id="sky-h">
               <option value="0.2">0,2</option>
-              <option value="0.15">0,15 (lento)</option>
+              <option value="0.15" data-i18n="opt_sky_slow">0,15 (lento)</option>
             </select>
-            <label><input type="checkbox" id="sky-cen"> derivada centrada</label>
+            <label><input type="checkbox" id="sky-cen"> <span data-i18n="lbl_sky_cen">derivada centrada</span></label>
           </div>
           <div class="row">
-            <button type="button" id="btn-sky1">Un barión (B = 1)</button>
-            <button type="button" id="btn-sky2">Dos bariones (B = 2)</button>
+            <button type="button" id="btn-sky1" data-i18n="btn_sky1">Un barión (B = 1)</button>
+            <button type="button" id="btn-sky2" data-i18n="btn_sky2">Dos bariones (B = 2)</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-anw">Cuantización de Adkins, Nappi y Witten</button>
+            <button type="button" id="btn-anw" data-i18n="btn_anw">Cuantización de Adkins, Nappi y Witten</button>
           </div>
           <div class="hint" id="anw-out" role="status" aria-live="polite"></div>
-          <div class="hint">El campo de piones U(x) ∈ SU(2) del modelo de Skyrme (1962): los bariones son solitones
+          <div class="hint" data-i18n="hint_sky">El campo de piones U(x) ∈ SU(2) del modelo de Skyrme (1962): los bariones son solitones
             topológicos y su número es la carga B. Cada paso es una iteración de L-BFGS de la energía (media de
             diferencias hacia delante y hacia atrás); con la derivada centrada, los dameros no cuestan energía y el
             solitón se desenrolla. Dos erizos en el canal atractivo se funden en un toro con menos energía por barión:
@@ -415,21 +416,21 @@
         <summary data-i18n="sum_flq">Floquet anómalo (§2.27)</summary>
         <div class="body">
           <div class="row">
-            <label for="flq-lat">Red</label>
+            <label for="flq-lat" data-i18n="lbl_lattice">Red</label>
             <select id="flq-lat">
-              <option value="0">cuadrada 20×20</option>
-              <option value="1">alfombra de Sierpinski (nivel 3)</option>
+              <option value="0" data-i18n="opt_flq_sq">cuadrada 20×20</option>
+              <option value="1" data-i18n="opt_flq_sierp">alfombra de Sierpinski (nivel 3)</option>
             </select>
             <label>
-              <input type="checkbox" id="flq-dis"> desorden (fases en cada sitio)
+              <input type="checkbox" id="flq-dis"> <span data-i18n="lbl_flq_dis">desorden (fases en cada sitio)</span>
             </label>
             <button type="button" id="btn-flq" data-i18n="btn_apply">Aplicar</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-chidx">Índice en un flujo (3 cuantos)</button>
+            <button type="button" id="btn-chidx" data-i18n="btn_chidx">Índice en un flujo (3 cuantos)</button>
           </div>
           <div class="hint" id="chidx-out" role="status" aria-live="polite"></div>
-          <div class="hint">Cuatro pasos de transferencia completa por los enlaces +x, +y, −x y −y devuelven cada
+          <div class="hint" data-i18n="hint_flq">Cuatro pasos de transferencia completa por los enlaces +x, +y, −x y −y devuelven cada
             partícula del interior a su sitio; en un borde falta un enlace y la partícula avanza en un solo sentido
             (Rudner, Lindner, Berg y Levin, 2013). En la alfombra, cada agujero es una frontera con su propio canal
             quiral. El clic pone una partícula en el sitio. La quiralidad vive en las fronteras: con simetría quiral el
@@ -492,7 +493,7 @@
             <input id="an-ell" type="number" value="100" min="10" max="300" class="w-60">
             <label for="an-dt">dt</label>
             <select id="an-dt">
-              <option value="0">0 (hamiltoniano)</option>
+              <option value="0" data-i18n="opt_an_ham">0 (hamiltoniano)</option>
               <option value="0.1">0,1</option>
               <option value="0.25">0,25</option>
               <option value="0.5">0,5</option>
@@ -504,7 +505,7 @@
             aria-label="Gráfica de ocupaciones de Unruh frente a Fermi–Dirac"
             data-i18n-aria="aria_an_canvas"></canvas>
           <div class="hint" id="an-help"></div>
-          <div class="w-warn">Es gravedad análoga: la cinemática de campos en una métrica efectiva, como en los
+          <div class="w-warn" data-i18n="warn_analog">Es gravedad análoga: la cinemática de campos en una métrica efectiva, como en los
             experimentos con átomos fríos. La métrica la fija el flujo, no las ecuaciones de Einstein; los horizontes no
             tienen entropía de Bekenstein–Hawking, el Hawking espontáneo es el vacío gaussiano de un campo clásico
             (Wigner truncado) y que la analogía funcione no prueba que el vacío real sea un superfluido. Cada montaje
@@ -540,7 +541,7 @@
             </span>
           </div>
           <div class="slider pl-1d">
-            <label for="s-plth">θ (Gupta y Short)</label>
+            <label for="s-plth" data-i18n="lbl_plth">θ (Gupta y Short)</label>
             <input id="s-plth" type="range" min="0.05" max="1" step="0.05" value="0.3">
             <output id="o-plth" for="s-plth"></output>
           </div>
@@ -550,17 +551,17 @@
             <output id="o-plm" for="s-plm"></output>
           </div>
           <div class="slider pl-sch">
-            <label for="s-plqe">q·E (o g·E)</label>
+            <label for="s-plqe" data-i18n="lbl_plqe">q·E (o g·E)</label>
             <input id="s-plqe" type="range" min="0.002" max="0.08" step="0.001" value="0.02">
             <output id="o-plqe" for="s-plqe"></output>
           </div>
           <div class="row pl-col">
             <label for="pl-cdir" data-i18n="lbl_pl_cdir">Dirección de color</label>
             <select id="pl-cdir">
-              <option value="all" selected>todas (T³, T⁸, aleatoria)</option>
+              <option value="all" selected data-i18n="opt_cdir_all">todas (T³, T⁸, aleatoria)</option>
               <option value="3">T³</option>
               <option value="8">T⁸</option>
-              <option value="r">aleatoria</option>
+              <option value="r" data-i18n="opt_cdir_rand">aleatoria</option>
             </select>
           </div>
           <div class="slider pl-3d">
@@ -569,12 +570,12 @@
             <output id="o-plmf" for="s-plmf"></output>
           </div>
           <div class="slider pl-3d">
-            <label for="s-plmb">m_H o M</label>
+            <label for="s-plmb" data-i18n="lbl_plmb">m_H o M</label>
             <input id="s-plmb" type="range" min="0.1" max="0.4" step="0.01" value="0.2">
             <output id="o-plmb" for="s-plmb"></output>
           </div>
           <div class="slider pl-z">
-            <label for="s-pls2">s² = sen²θ_W</label>
+            <label for="s-pls2" data-i18n="lbl_pls2">s² = sen²θ_W</label>
             <input id="s-pls2" type="range" min="0" max="0.5" step="0.0004" value="0.2312">
             <output id="o-pls2" for="s-pls2"></output>
           </div>
@@ -592,7 +593,7 @@
           <canvas id="pl-canvas" class="plot" role="img"
             aria-label="Gráfica de resultados del laboratorio de pares"
             data-i18n-aria="aria_pl_canvas"></canvas>
-          <div class="w-warn">Cuantiza solo fermiones libres en campos clásicos dados (con reacción en campo medio solo
+          <div class="w-warn" data-i18n="warn_pairs">Cuantiza solo fermiones libres en campos clásicos dados (con reacción en campo medio solo
             en la rotura de la cuerda, en 1D): un estado de Slater sigue siendo de Slater bajo la caminata lineal, así
             que basta evolucionar cada modo del mar. La caminata convencional multiplica cada especie por sus
             dobladores; los nodos de cuasi-energía π son los pseudo-dobladores de las caminatas de Dirac (Gupta y Short,
@@ -605,13 +606,13 @@
         <summary data-i18n="sum_sm">Modelo estándar clásico (§2.21–§2.22)</summary>
         <div class="body">
           <div class="row">
-            <label for="sm-gen">Generaciones</label>
+            <label for="sm-gen" data-i18n="lbl_sm_gen">Generaciones</label>
             <select id="sm-gen">
               <option value="1">1</option>
-              <option value="3">3 (hasta 24³)</option>
+              <option value="3" data-i18n="opt_sm_3gen">3 (hasta 24³)</option>
             </select>
-            <label><input type="checkbox" id="sm-quarks" checked> quarks</label>
-            <label><input type="checkbox" id="sm-colour" checked> color dinámico</label>
+            <label><input type="checkbox" id="sm-quarks" checked> <span data-i18n="lbl_quarks">quarks</span></label>
+            <label><input type="checkbox" id="sm-colour" checked> <span data-i18n="lbl_dyn_colour">color dinámico</span></label>
           </div>
           <div class="slider">
             <label for="s-smg">g (SU(2))</label>
@@ -647,11 +648,11 @@
             <output id="o-syu" for="s-syu"></output>
           </div>
           <div class="row" id="sm-y3" hidden>
-            <button type="button" id="btn-sm-rand">Yukawa aleatorios</button>
-            <button type="button" id="btn-sm-real">Hacerlos reales (J = 0)</button>
+            <button type="button" id="btn-sm-rand" data-i18n="btn_sm_rand">Yukawa aleatorios</button>
+            <button type="button" id="btn-sm-real" data-i18n="btn_sm_real">Hacerlos reales (J = 0)</button>
           </div>
           <div class="row">
-            <label for="sm-species">El clic inyecta</label>
+            <label for="sm-species" data-i18n="lbl_sm_click">El clic inyecta</label>
             <select id="sm-species">
               <option value="0">ν_L</option>
               <option value="1">e_L</option>
@@ -662,16 +663,16 @@
               <option value="6">d_R</option>
             </select>
             <select id="sm-qcol" aria-label="Color del quark" data-i18n-aria="aria_sm_qcol">
-              <option value="0">rojo</option>
-              <option value="1">verde</option>
-              <option value="2">azul</option>
+              <option value="0" data-i18n="opt_red">rojo</option>
+              <option value="1" data-i18n="opt_green">verde</option>
+              <option value="2" data-i18n="opt_blue">azul</option>
             </select>
           </div>
           <div class="row">
-            <button type="button" id="btn-sm-higgs">Perturbar el Higgs</button>
-            <button type="button" id="btn-sm-noise">Fermiones aleatorios</button>
+            <button type="button" id="btn-sm-higgs" data-i18n="btn_sm_higgs">Perturbar el Higgs</button>
+            <button type="button" id="btn-sm-noise" data-i18n="btn_sm_noise">Fermiones aleatorios</button>
           </div>
-          <div class="hint">Una generación (o tres) del modelo estándar como teoría clásica de campos: el Dirac 3D en la
+          <div class="hint" data-i18n="hint_sm">Una generación (o tres) del modelo estándar como teoría clásica de campos: el Dirac 3D en la
             base de quiralidad, donde los saltos nunca mezclan L y R, así que los W solo se acoplan a los levógiros;
             SU(3)×SU(2)×U(1)_Y en los enlaces y el doblete de Higgs de §2.12. Las cargas eléctricas salen de Q = T³ + Y
             y las masas, del Yukawa con el Higgs (el paso empuja también a Π, para que la ley de Gauss siga exacta).
@@ -686,24 +687,24 @@
         <summary data-i18n="sum_flavour">Sabores y mezcla (§2.22)</summary>
         <div class="body">
           <div class="row">
-            <label for="fl-n">Sabores</label>
+            <label for="fl-n" data-i18n="lbl_flavours">Sabores</label>
             <select id="fl-n">
-              <option value="0">1 (sin mezcla)</option>
+              <option value="0" data-i18n="opt_fl_1">1 (sin mezcla)</option>
               <option value="2">2</option>
               <option value="3">3</option>
             </select>
-            <label for="fl-m">masas</label>
+            <label for="fl-m" data-i18n="lbl_masses">masas</label>
             <input id="fl-m" type="text" value="0.10, 0.16" class="w-110">
           </div>
           <div class="row">
-            <label for="fl-a">ángulos</label>
+            <label for="fl-a" data-i18n="lbl_angles">ángulos</label>
             <input id="fl-a" type="text" value="0.6" class="w-110">
             <label for="fl-d">δ</label>
             <input id="fl-d" type="number" value="1.5708" step="0.1" class="w-70">
             <button type="button" id="btn-fl" data-i18n="btn_apply">Aplicar</button>
           </div>
           <div class="row">
-            <label for="fl-f">El clic crea el sabor</label>
+            <label for="fl-f" data-i18n="lbl_fl_click">El clic crea el sabor</label>
             <select id="fl-f">
               <option value="0">e</option>
               <option value="1">μ</option>
@@ -712,7 +713,7 @@
             <label for="fl-k">k₀</label>
             <input id="fl-k" type="number" value="0.5" step="0.05" class="w-58">
           </div>
-          <div class="hint">Un índice de sabor y la matriz de masas M = U·diag(m)·U† en el paso de masa, sobre el Dirac
+          <div class="hint" data-i18n="hint_flavour">Un índice de sabor y la matriz de masas M = U·diag(m)·U† en el paso de masa, sobre el Dirac
             2D con paquetes uniformes en y (equivale a la tira 1D del experimento 84). Un paquete creado en un sabor es
             una superposición de estados de masa con frecuencias distintas: su sabor oscila. Con tres sabores y δ ≠ 0,
             P(e → μ) ≠ P(μ → e): viola T, con el tamaño que fija el invariante de Jarlskog. Es la interferencia de una
@@ -924,7 +925,7 @@
               <label for="cmbq" data-i18n="lbl_quanta">cuantos</label>
               <input id="cmbq" type="number" value="1" min="1" max="8" class="w-50">
             </div>
-            <div class="hint">Yang–Mills clásico SU(N): invariancia gauge y ley de Gauss no abeliana exactas; los
+            <div class="hint" data-i18n-rich="hint_ym">Yang–Mills clásico SU(N): invariancia gauge y ley de Gauss no abeliana exactas; los
               gluones tienen color e interactúan entre sí; la dinámica es caótica. <b>No confina</b>: el confinamiento y
               el salto de masa son efectos cuánticos. Con SU(N) el tope se desactiva (§2.5).</div>
           </div>
@@ -945,11 +946,11 @@
               <label for="cgen">T^</label>
               <input id="cgen" type="number" value="3" min="1" max="8" class="w-44">
             </div>
-            <div class="hint">Un quark de Dirac clásico (espín ½ y color). No es QCD: una sola onda clásica, sin
+            <div class="hint" data-i18n="hint_dirac_colour">Un quark de Dirac clásico (espín ½ y color). No es QCD: una sola onda clásica, sin
               estadística de Fermi ni pares del mar ni confinamiento. El tubo de color con θ = 2π en T³ es h = −1, el
               centro de SU(2): actúa como una fase π igual para todos los colores.</div>
           </div>
-          <div class="hint" id="em-hint">Electromagnetismo clásico real: invariancia gauge y ley de Gauss exactas en la
+          <div class="hint" id="em-hint" data-i18n="hint_em">Electromagnetismo clásico real: invariancia gauge y ley de Gauss exactas en la
             red, fotones y efecto Aharonov–Bohm sobre la onda de materia. No es QED: no hay creación de pares ni
             correcciones cuánticas. En el escenario materia el fotón viaja a c_γ = √κ = 0,5·c, no a c (§1.1).</div>
         </div>
@@ -978,7 +979,7 @@
             <output id="o-hl" for="s-hl"></output>
           </div>
           <div class="slider" id="row-hq">
-            <label for="s-hq">carga q</label>
+            <label for="s-hq" data-i18n="lbl_charge_q">carga q</label>
             <input id="s-hq" type="range" min="0" max="0.4" step="0.005" value="0.1">
             <output id="o-hq" for="s-hq"></output>
           </div>
@@ -997,39 +998,39 @@
           </div>
           <div class="row">
             <label>
-              <input type="checkbox" id="chk-compact"> Energía magnética compacta (necesaria para flujo neto)
+              <input type="checkbox" id="chk-compact"> <span data-i18n="lbl_compact_mag">Energía magnética compacta (necesaria para flujo neto)</span>
             </label>
           </div>
           <div class="row">
-            <button type="button" id="btn-hflux">Flujo uniforme</button>
-            <label for="hnflux">cuantos</label>
+            <button type="button" id="btn-hflux" data-i18n="btn_hflux">Flujo uniforme</button>
+            <label for="hnflux" data-i18n="lbl_quanta">cuantos</label>
             <input id="hnflux" type="number" value="1" min="-32" max="32" class="w-58">
           </div>
           <div class="row">
-            <button type="button" id="btn-mpair">Par de monopolos (3D)</button>
+            <button type="button" id="btn-mpair" data-i18n="btn_mpair">Par de monopolos (3D)</button>
             <label for="mpd">d</label>
             <input id="mpd" type="number" value="16" min="2" max="40" class="w-58">
           </div>
           <div class="row">
-            <button type="button" id="btn-hedgehog">Erizo de 't Hooft–Polyakov (3D)</button>
+            <button type="button" id="btn-hedgehog" data-i18n="btn_hedgehog">Erizo de 't Hooft–Polyakov (3D)</button>
           </div>
           <div id="ew-boson-tools" hidden>
             <div class="slider">
-              <label for="s-hd0">δ₀ (Higgs oscilante)</label>
+              <label for="s-hd0" data-i18n="lbl_hd0">δ₀ (Higgs oscilante)</label>
               <input id="s-hd0" type="range" min="0.05" max="0.5" step="0.01" value="0.2">
               <output id="o-hd0" for="s-hd0"></output>
             </div>
             <div class="row">
-              <button type="button" id="btn-hosc">Higgs oscilante</button>
+              <button type="button" id="btn-hosc" data-i18n="btn_hosc">Higgs oscilante</button>
               <label for="hbar">ħ_ef</label>
               <input id="hbar" type="text" value="1e-8" class="w-64">
             </div>
             <div class="row">
-              <button type="button" id="btn-emb">Campo magnético uniforme</button>
-              <label for="embq">cuantos</label>
+              <button type="button" id="btn-emb" data-i18n="btn_emb">Campo magnético uniforme</button>
+              <label for="embq" data-i18n="lbl_quanta">cuantos</label>
               <input id="embq" type="number" value="1" min="1" max="8" class="w-50">
             </div>
-            <div class="hint">Producción clásica de bosones (§2.24): un Higgs homogéneo que oscila produce W y Z por
+            <div class="hint" data-i18n="hint_ew_bosons">Producción clásica de bosones (§2.24): un Higgs homogéneo que oscila produce W y Z por
               resonancia paramétrica (la versión clásica y estimulada de H → WW y H → ZZ, solo si m_H &gt; 2M), con una
               semilla de ħ_ef/2 por enlace; el panel de diagnóstico dibuja la energía de W±, Z y fotón en las capas
               resonantes con las rectas de Floquet. El fotón no ve a φ: solo aparece después, por redispersión. El campo
@@ -1038,11 +1039,11 @@
           </div>
           <div class="row">
             <button type="button" id="btn-relax" data-i18n="btn_relax">Relajar</button>
-            <label for="relaxn">pasos</label>
+            <label for="relaxn" data-i18n="lbl_steps">pasos</label>
             <input id="relaxn" type="number" value="3000" min="100" step="100" class="w-70">
             <span class="hint">(η = 0,02)</span>
           </div>
-          <div class="hint">El campo de Higgs es un escalar aparte, como en el modelo estándar, con su ley de Gauss
+          <div class="hint" data-i18n-rich="hint_higgs">El campo de Higgs es un escalar aparte, como en el modelo estándar, con su ley de Gauss
             exacta: el fotón (o W y Z) adquiere masa, el flujo se cuantiza en vórtices (Meissner) y hay cota de
             Bogomolny, tipos I y II y monopolos confinados. <b>Se pone a mano</b> (v, λ y los acoplamientos son
             parámetros) y la materia queda en pausa mientras está activo. Es clásico: no hay desintegraciones ni
@@ -1063,7 +1064,7 @@
             </select>
           </div>
           <div class="slider">
-            <label for="s-wm">m de las paredes</label>
+            <label for="s-wm" data-i18n="lbl_wm">m de las paredes</label>
             <input id="s-wm" type="range" min="0.05" max="0.8" step="0.01" value="0.3">
             <output id="o-wm" for="s-wm"></output>
           </div>
@@ -1083,16 +1084,16 @@
             <output id="o-ymh" for="s-ymh"></output>
           </div>
           <div class="row">
-            <button type="button" id="btn-walls">Paredes de dominio</button>
-            <button type="button" id="btn-wpacket">Paquete en la pared</button>
+            <button type="button" id="btn-walls" data-i18n="btn_walls">Paredes de dominio</button>
+            <button type="button" id="btn-wpacket" data-i18n="btn_wpacket">Paquete en la pared</button>
           </div>
           <div class="row">
-            <button type="button" id="btn-kinks">Kinks de Higgs</button>
-            <label for="s-kv">velocidad del antikink</label>
+            <button type="button" id="btn-kinks" data-i18n="btn_kinks">Kinks de Higgs</button>
+            <label for="s-kv" data-i18n="lbl_kv">velocidad del antikink</label>
             <input id="s-kv" type="range" min="0" max="0.6" step="0.01" value="0" class="w-90">
             <output id="o-kv" for="s-kv"></output>
           </div>
-          <div class="hint">Donde la masa de Dirac cambia de signo, la pared atrapa un único modo que solo va en un
+          <div class="hint" data-i18n="hint_walls">Donde la masa de Dirac cambia de signo, la pared atrapa un único modo que solo va en un
             sentido (Jackiw–Rebbi): un obstáculo no puede reflejarlo. La quiralidad opuesta vive en la otra pared, así
             que no contradice a Nielsen–Ninomiya. Con Yukawa, m = y·φ sale de un Higgs real, y su kink es una pared que
             se mueve. La carga ½ y la anomalía son cuánticas y aquí no están. Clic derecho con «Masa −m» pinta paredes a
@@ -1128,7 +1129,7 @@
             <label for="amax" data-i18n="lbl_amax">a máx</label>
             <input id="amax" type="number" value="10" min="1.5" max="100" step="0.5" class="w-70">
           </div>
-          <div class="hint">Un análogo <b>newtoniano escalar</b> (el sistema Newton–Schrödinger), no la relatividad
+          <div class="hint" data-i18n-rich="hint_grav">Un análogo <b>newtoniano escalar</b> (el sistema Newton–Schrödinger), no la relatividad
             general: la fuente es la energía (universalidad puesta a mano) y la ley de distancias la da la ley de Gauss.
             La variante onda viaja a c_g ≤ 1/√dim: como mucho 0,71·c en 2D y 0,58·c en 3D. En 2D el potencial es
             logarítmico (fuerza ∝ 1/d). γ se elige para no salir del régimen pre-térmico, no para reproducir G.</div>
@@ -1138,20 +1139,20 @@
       <details>
         <summary data-i18n="sum_about">Qué es y qué no (resumen honesto)</summary>
         <div class="body about">
-          <p><b>Emergencia pre-térmica, no equilibrio.</b> Un paso es un mapa no lineal que solo conserva la norma: a la
+          <p data-i18n-rich="about_p1"><b>Emergencia pre-térmica, no equilibrio.</b> Un paso es un mapa no lineal que solo conserva la norma: a la
             larga todo se calienta hasta ruido de temperatura infinita (Di Molfetta et al., 2015; Moorcroft et al.,
             2025). Los solitones aparecen en un régimen pre-térmico, con g·E_max ≲ 0,2–0,4·m, y son <i>longevos</i>, no
             estables.</p>
-          <p><b>La saturación</b> acota el desfase por paso a g·E_max (eso mantiene el régimen pre-térmico), frena el
+          <p data-i18n-rich="about_p2"><b>La saturación</b> acota el desfase por paso a g·E_max (eso mantiene el régimen pre-térmico), frena el
             colapso de la NLS cúbica (Glassey, 1977) y fija el tamaño de los solitones. E sí puede superar E_max; el
             tope absoluto E_cap es otra cosa.</p>
-          <p><b>La sopa debe estar en la banda focalizante</b>: con ruido blanco independiente en cada canal no condensa
+          <p data-i18n-rich="about_p3"><b>La sopa debe estar en la banda focalizante</b>: con ruido blanco independiente en cada canal no condensa
             nunca (Rasmussen et al., 2000).</p>
-          <p><b>Unidades de Planck:</b> 1 celda = ℓ_P y 1 paso = t_P, así que 1 celda/paso es exactamente c, y E = ħω da
+          <p data-i18n-rich="about_p4"><b>Unidades de Planck:</b> 1 celda = ℓ_P y 1 paso = t_P, así que 1 celda/paso es exactamente c, y E = ħω da
             m en unidades de E_P. Los solitones serían objetos de masa de Planck; una red cúbica a esa escala rompe
             Lorentz (acotado por Fermi, Abdo et al., 2009). Sin el modo gravedad no hay gravedad: la interacción entre
             solitones depende de su fase.</p>
-          <p class="ref">Análisis completo en ANALISIS.md. Referencias en la §9 de la especificación.</p>
+          <p class="ref" data-i18n="about_ref">Análisis completo en ANALISIS.md. Referencias en la §9 de la especificación.</p>
         </div>
       </details>
     </aside>
@@ -1164,7 +1165,7 @@
         <div class="lab-grid">
           <div class="card" id="inspector">
             <h2 data-i18n="h_insp">Solitón inspeccionado</h2>
-            <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic sobre
+            <div id="insp-body" class="hint">Elige la herramienta «Inspeccionar» y haz clic sobre
               un solitón.</div>
           </div>
           <div class="card">

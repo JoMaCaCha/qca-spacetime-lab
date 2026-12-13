@@ -34,6 +34,7 @@ pub struct EmField {
     /// (cos qA, sin qA) por enlace, recalculados cuando A cambia.
     pub ph: Vec<f32>,
     pub ph_valid: bool,
+    pub phase_gen: u64,
     pub book_capacity: bool,
     pub absorb: Vec<f32>,
     pub has_absorb: bool,
@@ -75,6 +76,7 @@ impl EmField {
             uniform_e: [0.0; 3],
             ph: Vec::new(),
             ph_valid: false,
+            phase_gen: 1,
             book_capacity: true,
             absorb: Vec::new(),
             has_absorb: false,
@@ -92,6 +94,13 @@ impl EmField {
             nbp: Vec::new(),
             nbm: Vec::new(),
         }
+    }
+
+    /// Marca como obsoletas las cachés de fases de enlace (`em.ph` y `sw.ph`).
+    #[inline]
+    pub fn invalidate_phases(&mut self) {
+        self.ph_valid = false;
+        self.phase_gen = self.phase_gen.wrapping_add(1);
     }
 }
 
@@ -147,7 +156,7 @@ impl QuantumSpacetimeUniverse {
         }
         if self.em.ph.len() != 2 * links {
             self.em.ph.resize(2 * links, 0.0);
-            self.em.ph_valid = false;
+            self.em.invalidate_phases();
         }
         if self.em.absorb.len() != n {
             self.em.absorb.resize(n, 0.0);
@@ -167,7 +176,7 @@ impl QuantumSpacetimeUniverse {
         self.em.rho_ext = Vec::new();
         self.em.has_ext = false;
         self.em.ph = Vec::new();
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         self.em.absorb = Vec::new();
         self.em.has_absorb = false;
         self.em.energy_density = Vec::new();
@@ -389,7 +398,7 @@ impl QuantumSpacetimeUniverse {
                             }
                         }
                     }
-                    self.em.ph_valid = false;
+                    self.em.invalidate_phases();
                 }
             }
             2 => {
@@ -406,7 +415,7 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
                 self.maxwell_substeps();
-                self.em.ph_valid = false;
+                self.em.invalidate_phases();
             }
             _ => {}
         }
@@ -596,6 +605,29 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Resuelve in-place −∇²_red φ = Re(buf) − ⟨Re(buf)⟩ en el toro (salida en `buf[i].re`).
+    pub(crate) fn poisson_solve_torus_inplace(&self, buf: &mut [Complex<f64>], fft: &mut FftN<f64>) {
+        let n = self.n;
+        if n == 0 || buf.len() < n {
+            return;
+        }
+        let mean = buf[..n].iter().map(|z| z.re).sum::<f64>() / n as f64;
+        for bi in &mut buf[..n] {
+            *bi = Complex::new(bi.re - mean, 0.0);
+        }
+        fft.forward(&mut buf[..n]);
+        for (i, bi) in buf.iter_mut().enumerate().take(n) {
+            let (x, y, z) = self.coords(i);
+            let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos())
+                + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
+            if self.dim == 3 {
+                lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
+            }
+            *bi = if lam > 1e-12 { *bi / lam } else { Complex::new(0.0, 0.0) };
+        }
+        fft.inverse(&mut buf[..n]);
+    }
+
     /// Resuelve −∇²_red φ = src (media nula) y suma −∇φ a E (diferencias hacia delante en los enlaces).
     pub(crate) fn em_add_gradient_field(&mut self, src: &[f64]) {
         self.ensure_em_buffers();
@@ -604,21 +636,11 @@ impl QuantumSpacetimeUniverse {
         if self.em.cbuf.len() != n {
             self.em.cbuf = vec![Complex::new(0.0, 0.0); n];
         }
-        let mean = src.iter().sum::<f64>() / n as f64;
         let mut buf = std::mem::take(&mut self.em.cbuf);
         for (dst, &s) in buf.iter_mut().zip(src).take(n) {
-            *dst = Complex::new(s - mean, 0.0);
+            *dst = Complex::new(s, 0.0);
         }
-        fft.forward(&mut buf);
-        for (i, bi) in buf.iter_mut().enumerate().take(n) {
-            let (x, y, z) = self.coords(i);
-            let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos()) + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
-            if self.dim == 3 {
-                lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
-            }
-            *bi = if lam > 1e-12 { *bi / lam } else { Complex::new(0.0, 0.0) };
-        }
-        fft.inverse(&mut buf);
+        self.poisson_solve_torus_inplace(&mut buf, &mut fft);
         for a in 0..self.dim {
             for i in 0..n {
                 let ip = self.nb(i, a, 1);
@@ -661,7 +683,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.em_add_gradient_field(&src);
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     pub(crate) fn em_gauss_residual(&self) -> f64 {
@@ -787,7 +809,7 @@ impl QuantumSpacetimeUniverse {
                 self.ym.e[l * 3..l * 3 + 3].copy_from_slice(&tmp[..3]);
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 }
 
@@ -828,7 +850,7 @@ impl QuantumSpacetimeUniverse {
                 let dq = self.em.q - q_old;
                 let src: Vec<f64> = (0..self.n).map(|i| dq * self.matter_density_f64(i)).collect();
                 self.em_add_gradient_field(&src);
-                self.em.ph_valid = false;
+                self.em.invalidate_phases();
             }
         }
         if kappa.is_finite() {
@@ -838,6 +860,7 @@ impl QuantumSpacetimeUniverse {
         let was = self.em.mode;
         self.em.mode = mode;
         if self.higgs.mode > 0 {
+            self.higgs_enforce_cfl();
             self.higgs_store_gauss_ref();
         } else if mode == 2 && was != 2 {
             if self.ncol > 1 {
@@ -855,7 +878,7 @@ impl QuantumSpacetimeUniverse {
         if self.em.dp_active {
             self.enforce_dark_photon_cfl();
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     pub fn em_mode(&self) -> u32 {
@@ -876,6 +899,9 @@ impl QuantumSpacetimeUniverse {
         self.em.substeps = s.clamp(1, 4);
         let sf = self.em.substeps as f64;
         self.em.kappa = self.em.kappa.min(sf * sf / self.dim as f64);
+        if self.higgs.mode > 0 {
+            self.higgs_enforce_cfl();
+        }
         if self.em.dp_active {
             self.enforce_dark_photon_cfl();
         }
@@ -919,7 +945,7 @@ impl QuantumSpacetimeUniverse {
             self.em.markers.push(((y0 + self.h / 2) % self.h) as f32 + 0.5);
             self.em.markers.push(-1.0);
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// B uniforme con n cuantos de flujo: q·B = 2πn/(W·H) por plaqueta, gauge de Landau
@@ -941,7 +967,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// B por plaqueta del campo uniforme de n cuantos (q·B = 2πn/(W·H)).
@@ -1030,7 +1056,7 @@ impl QuantumSpacetimeUniverse {
         self.em.has_j_ext = false;
         self.em.uniform_e = [0.0; 3];
         self.em.markers.clear();
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         let links = self.dim * self.n;
         if self.ncol > 1 || self.sm.active || self.higgs.mode >= 2 {
             self.ym.reset_fields(links);
@@ -1229,7 +1255,7 @@ impl QuantumSpacetimeUniverse {
                 self.em.a[a * n + i] += chi[ip] - chi[i];
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// Corriente externa fija en un enlace (axis 0/1/2): se resta de E en cada paso, como q·J.
@@ -1325,7 +1351,7 @@ impl QuantumSpacetimeUniverse {
         let a = (axis as usize).min(self.dim - 1);
         let i = self.wrap_cell(x, y, z);
         self.em.a[a * self.n + i] = value.clamp(-1e6, 1e6);
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// Pulso gaussiano de A_axis(x) (σ = sigma, amplitud amp) centrado en x0, uniforme en y, z.
@@ -1342,7 +1368,7 @@ impl QuantumSpacetimeUniverse {
             let dx = crate::util::min_image(x - x0 as f64, w);
             self.em.a[a * self.n + i] += amp * (-(dx * dx) / (2.0 * (sigma as f64).powi(2))).exp();
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// Copia el estado del campo U(1) de otro universo con la misma malla (modo, q, κ, s, A, E,
@@ -1386,7 +1412,7 @@ impl QuantumSpacetimeUniverse {
             self.em.j_ext.iter_mut().for_each(|v| *v = 0.0);
             self.em.absorb.iter_mut().for_each(|v| *v = 0.0);
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// Marcadores de tubos de flujo y cargas externas: n × 3 floats [x, y, tipo].

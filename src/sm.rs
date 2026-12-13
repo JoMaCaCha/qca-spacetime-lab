@@ -376,116 +376,172 @@ impl QuantumSpacetimeUniverse {
             v
         };
         let (w, h, d) = (self.w, self.h, self.d);
-        let (outer_a, outer_b, axis_len) = match a {
-            0 => (d, h, w),
-            1 => (d, w, h),
-            _ => (h, w, d),
-        };
-        if axis_len == 0 {
+        if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let cell_of = |oa: usize, ob: usize, step: usize| -> usize {
-            match a {
-                0 => (oa * h + ob) * w + step,
-                1 => (oa * h + step) * w + ob,
-                _ => (step * h + oa) * w + ob,
+        let mut hop_cell = |i: usize, im: usize, ip: usize, l: usize, fwd: &HopLink, cur: &HopLink| {
+            let bwd = cur.with_conj_ph();
+            let mut jy_l = 0.0f64;
+            let mut j2_l = [0.0f64; 3];
+            if cur3 {
+                rho3.a = [cx(0.0, 0.0); 9];
+            }
+            for g in 0..self.sm.ng {
+                for (fi, f) in FIELDS.iter().enumerate().take(nfields) {
+                    let blk = f.ni * f.nc;
+                    for s in 0..2 {
+                        let dir = Self::sm_dir(f, s);
+                        let base = g * NGF + f.off + s * blk;
+                        let (mut v, k, dag) = if dir > 0 {
+                            (load(im, base, blk), fwd, false)
+                        } else {
+                            (load(ip, base, blk), &bwd, true)
+                        };
+                        if f.ni == 2 {
+                            for c in 0..f.nc {
+                                let wv = [v[c], v[f.nc + c], cx(0.0, 0.0)];
+                                let r = if dag { k.u2.apply_dag(&wv) } else { k.u2.apply(&wv) };
+                                v[c] = r[0];
+                                v[f.nc + c] = r[1];
+                            }
+                        }
+                        if let (3, Some(u3)) = (f.nc, &k.u3) {
+                            for iso in 0..f.ni {
+                                let wv = [v[iso * 3], v[iso * 3 + 1], v[iso * 3 + 2]];
+                                let r = if dag { u3.apply_dag(&wv) } else { u3.apply(&wv) };
+                                v[iso * 3..iso * 3 + 3].copy_from_slice(&r);
+                            }
+                        }
+                        let ph = k.ph[fi];
+                        let o = 2 * (i * nt + base);
+                        for (j, &vj) in v.iter().enumerate().take(blk) {
+                            let z = vj * ph;
+                            dst[o + 2 * j] = z.re;
+                            dst[o + 2 * j + 1] = z.im;
+                        }
+                        if has_cur {
+                            // lo que sale de r hacia +a, sin transportar; lo que llega de r + â, ya en el marco de r
+                            let (c, sg) = if dir > 0 { (load(i, base, blk), 1.0) } else { (v, -1.0) };
+                            let nrm: f64 = c[..blk].iter().map(|z| z.norm_sqr()).sum();
+                            jy_l += sg * gp * f.y * nrm;
+                            if f.ni == 2 {
+                                for cc in 0..f.nc {
+                                    alg2.charge(&[c[cc], c[f.nc + cc], cx(0.0, 0.0)], &mut t);
+                                    for (j2q, &tq) in j2_l.iter_mut().zip(&t) {
+                                        *j2q += sg * tq;
+                                    }
+                                }
+                            }
+                            if cur3 && f.nc == 3 {
+                                for iso in 0..f.ni {
+                                    let wv = &c[iso * 3..iso * 3 + 3];
+                                    for (r, &w_r) in wv.iter().enumerate() {
+                                        let wr = w_r * sg;
+                                        for (dst_r, &wq) in rho3.a[r * 3..r * 3 + 3].iter_mut().zip(wv.iter()) {
+                                            *dst_r += wr * wq.conj();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(cur_e) = currents.as_deref_mut() {
+                cur_e.em_e[l] -= jy_l;
+                for (q, &j2q) in j2_l.iter().enumerate() {
+                    cur_e.ym_e[l * 3 + q] -= g2 * j2q;
+                }
+                if cur3 {
+                    for q in 0..8 {
+                        cur_e.ym3_e[l * 8 + q] -= gs2 * alg3.tr_t(q, &rho3).re;
+                    }
+                }
             }
         };
-        for oa in 0..outer_a {
-            for ob in 0..outer_b {
-                let last_cell = cell_of(oa, ob, axis_len - 1);
-                let last_l = a * n + last_cell;
-                let last_link = self.sm_hop_link(last_l, gp * self.em.a[last_l], 1.0, colour);
-                let mut fwd = last_link;
-                for step in 0..axis_len {
-                    let i = cell_of(oa, ob, step);
-                    let im = cell_of(oa, ob, if step == 0 { axis_len - 1 } else { step - 1 });
-                    let ip = cell_of(oa, ob, if step + 1 == axis_len { 0 } else { step + 1 });
-                    let l = a * n + i;
-                    let cur = if step + 1 == axis_len {
-                        last_link
-                    } else {
-                        self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour)
-                    };
-                    let bwd = cur.with_conj_ph();
-                    let mut jy_l = 0.0f64;
-                    let mut j2_l = [0.0f64; 3];
-                    if cur3 {
-                        rho3.a = [cx(0.0, 0.0); 9];
-                    }
-                    for g in 0..self.sm.ng {
-                        for (fi, f) in FIELDS.iter().enumerate().take(nfields) {
-                            let blk = f.ni * f.nc;
-                            for s in 0..2 {
-                                let dir = Self::sm_dir(f, s);
-                                let base = g * NGF + f.off + s * blk;
-                                let (mut v, k, dag) = if dir > 0 {
-                                    (load(im, base, blk), &fwd, false)
-                                } else {
-                                    (load(ip, base, blk), &bwd, true)
-                                };
-                                if f.ni == 2 {
-                                    for c in 0..f.nc {
-                                        let wv = [v[c], v[f.nc + c], cx(0.0, 0.0)];
-                                        let r = if dag { k.u2.apply_dag(&wv) } else { k.u2.apply(&wv) };
-                                        v[c] = r[0];
-                                        v[f.nc + c] = r[1];
-                                    }
-                                }
-                                if let (3, Some(u3)) = (f.nc, &k.u3) {
-                                    for iso in 0..f.ni {
-                                        let wv = [v[iso * 3], v[iso * 3 + 1], v[iso * 3 + 2]];
-                                        let r = if dag { u3.apply_dag(&wv) } else { u3.apply(&wv) };
-                                        v[iso * 3..iso * 3 + 3].copy_from_slice(&r);
-                                    }
-                                }
-                                let ph = k.ph[fi];
-                                let o = 2 * (i * nt + base);
-                                for (j, &vj) in v.iter().enumerate().take(blk) {
-                                    let z = vj * ph;
-                                    dst[o + 2 * j] = z.re;
-                                    dst[o + 2 * j + 1] = z.im;
-                                }
-                                if has_cur {
-                                    // lo que sale de r hacia +a, sin transportar; lo que llega de r + â, ya en el marco de r
-                                    let (c, sg) = if dir > 0 { (load(i, base, blk), 1.0) } else { (v, -1.0) };
-                                    let nrm: f64 = c[..blk].iter().map(|z| z.norm_sqr()).sum();
-                                    jy_l += sg * gp * f.y * nrm;
-                                    if f.ni == 2 {
-                                        for cc in 0..f.nc {
-                                            alg2.charge(&[c[cc], c[f.nc + cc], cx(0.0, 0.0)], &mut t);
-                                            for (j2q, &tq) in j2_l.iter_mut().zip(&t) {
-                                                *j2q += sg * tq;
-                                            }
-                                        }
-                                    }
-                                    if cur3 && f.nc == 3 {
-                                        for iso in 0..f.ni {
-                                            let wv = &c[iso * 3..iso * 3 + 3];
-                                            for (r, &w_r) in wv.iter().enumerate() {
-                                                let wr = w_r * sg;
-                                                for (dst_r, &wq) in rho3.a[r * 3..r * 3 + 3].iter_mut().zip(wv.iter()) {
-                                                    *dst_r += wr * wq.conj();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+        // Recorrido siempre en orden contiguo (z, y, x) para mantener localidad de caché en `src`/`dst`.
+        match a {
+            0 => {
+                for z in 0..d {
+                    for y in 0..h {
+                        let row = (z * h + y) * w;
+                        let last_l = row + (w - 1);
+                        let last_link = self.sm_hop_link(last_l, gp * self.em.a[last_l], 1.0, colour);
+                        let mut fwd = last_link;
+                        for x in 0..w {
+                            let i = row + x;
+                            let im = row + if x == 0 { w - 1 } else { x - 1 };
+                            let ip = row + if x + 1 == w { 0 } else { x + 1 };
+                            let cur = if x + 1 == w {
+                                last_link
+                            } else {
+                                self.sm_hop_link(i, gp * self.em.a[i], 1.0, colour)
+                            };
+                            hop_cell(i, im, ip, i, &fwd, &cur);
+                            fwd = cur;
                         }
                     }
-                    if let Some(cur_e) = currents.as_deref_mut() {
-                        cur_e.em_e[l] -= jy_l;
-                        for (q, &j2q) in j2_l.iter().enumerate() {
-                            cur_e.ym_e[l * 3 + q] -= g2 * j2q;
-                        }
-                        if cur3 {
-                            for q in 0..8 {
-                                cur_e.ym3_e[l * 8 + q] -= gs2 * alg3.tr_t(q, &rho3).re;
-                            }
+                }
+            }
+            1 => {
+                let mut prev_row = Vec::with_capacity(w);
+                let mut last_row = Vec::with_capacity(w);
+                for z in 0..d {
+                    prev_row.clear();
+                    let last_y_row = (z * h + (h - 1)) * w;
+                    for x in 0..w {
+                        let l = n + last_y_row + x;
+                        prev_row.push(self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour));
+                    }
+                    last_row.clear();
+                    last_row.extend_from_slice(&prev_row);
+                    for y in 0..h {
+                        let ym = if y == 0 { h - 1 } else { y - 1 };
+                        let yp = if y + 1 == h { 0 } else { y + 1 };
+                        let row = (z * h + y) * w;
+                        let row_m = (z * h + ym) * w;
+                        let row_p = (z * h + yp) * w;
+                        for x in 0..w {
+                            let i = row + x;
+                            let l = n + i;
+                            let fwd = prev_row[x];
+                            let cur = if y + 1 == h {
+                                last_row[x]
+                            } else {
+                                self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour)
+                            };
+                            hop_cell(i, row_m + x, row_p + x, l, &fwd, &cur);
+                            prev_row[x] = cur;
                         }
                     }
-                    fwd = cur;
+                }
+            }
+            _ => {
+                let wh = w * h;
+                let mut prev_plane = Vec::with_capacity(wh);
+                let last_z_plane = (d - 1) * wh;
+                for px in 0..wh {
+                    let l = 2 * n + last_z_plane + px;
+                    prev_plane.push(self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour));
+                }
+                for z in 0..d {
+                    let zm = if z == 0 { d - 1 } else { z - 1 };
+                    let zp = if z + 1 == d { 0 } else { z + 1 };
+                    let plane = z * wh;
+                    let plane_m = zm * wh;
+                    let plane_p = zp * wh;
+                    for (px, prev_slot) in prev_plane.iter_mut().enumerate().take(wh) {
+                        let i = plane + px;
+                        let l = 2 * n + i;
+                        let fwd = *prev_slot;
+                        let cur = if d == 1 {
+                            fwd
+                        } else {
+                            self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour)
+                        };
+                        hop_cell(i, plane_m + px, plane_p + px, l, &fwd, &cur);
+                        *prev_slot = cur;
+                    }
                 }
             }
         }
@@ -531,8 +587,8 @@ impl QuantumSpacetimeUniverse {
         }
         let mo = self.sm.mat_out[parity];
         self.sm_apply_spin(&mut psi, &mo);
-        // Yukawa con Φ(t) fijo y el empuje exacto sobre Π
-        let push = self.sm.reaction;
+        // Yukawa con Φ(t) fijo y el empuje exacto sobre Π (omitir integrales de retroacción si los bosones son estáticos)
+        let push = self.sm.reaction && dynamic;
         for i in 0..n {
             for (k, zk) in z.iter_mut().enumerate().take(nt) {
                 *zk = cx(psi[2 * (i * nt + k)], psi[2 * (i * nt + k) + 1]);
@@ -567,7 +623,7 @@ impl QuantumSpacetimeUniverse {
                 std::mem::swap(&mut self.ym, &mut self.sm.ym3);
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         self.t = self.t.wrapping_add(1);
     }
 
@@ -616,27 +672,10 @@ impl QuantumSpacetimeUniverse {
 
     /// G de SU(3) en la celda: cov-div Ẽ₃ − g_s²·ρ₃.
     fn sm_gauss3_at(&self, i: usize, out: &mut [f64]) {
-        let n = self.n;
-        let mut tmp = [0.0f64; 8];
-        let ym3 = &self.sm.ym3;
-        out[..8].fill(0.0);
-        for a in 0..self.dim {
-            let im = self.nb(i, a, -1);
-            let e_here = &ym3.e[(a * n + i) * 8..(a * n + i + 1) * 8];
-            for (dst, &ev) in out.iter_mut().zip(e_here) {
-                *dst += ev;
-            }
-            let u = ym3.link(a * n + im);
-            let x = ym3.alg.combine(&ym3.e[(a * n + im) * 8..(a * n + im + 1) * 8]);
-            let ad = u.mul(&x).mul_dag(&u);
-            ym3.alg.components(&ad, &mut tmp);
-            for (dst, &tv) in out.iter_mut().zip(&tmp) {
-                *dst -= tv;
-            }
-        }
+        self.ym_field_covdiv_at(&self.sm.ym3, i, out);
         let (_, _, r3) = self.sm_charges_at(i);
         let gs2 = self.sm.gs * self.sm.gs;
-        for (dst, &rv) in out.iter_mut().zip(&r3) {
+        for (dst, &rv) in out.iter_mut().take(8).zip(&r3) {
             *dst -= gs2 * rv;
         }
     }
@@ -950,6 +989,7 @@ impl QuantumSpacetimeUniverse {
         self.higgs.g = g;
         self.higgs.gp = g_prime;
         self.em.q = 0.5 * g_prime;
+        self.em.invalidate_phases();
         self.higgs.v = 1.0;
         self.higgs.lambda = 0.02;
         self.higgs.mode = 2;
@@ -1317,7 +1357,7 @@ impl QuantumSpacetimeUniverse {
             self.ym.set_link(a * self.n + i, &u);
             self.em.a[a * self.n + i] = ay;
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         if self.sm.bosons_dynamic {
             self.sm_store_gauss_ref();
         }
@@ -1461,7 +1501,7 @@ impl QuantumSpacetimeUniverse {
                 self.sm.g3_ref[8 * i..8 * i + 8].copy_from_slice(&tmp[..8]);
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     /// Distancia máxima entre las densidades invariantes gauge (la de cada multiplete: L, e_R, Q_L, u_R

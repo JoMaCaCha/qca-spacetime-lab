@@ -22,17 +22,53 @@ export function registerDirac3dWeylLight(api, helpers) {
     runInWorker,
     yieldFrame: nextFrame,
   } = api;
-  const { auxScenario } = helpers;
+  const { auxScenario, autoSpectrum, specPeaks, stepChunked } = helpers;
 
 // ---------------------------------------------------------------- experimentos de la fase 7
-/** Picos de un espectro [ω, S] por encima de `frac` del máximo dentro de |ω| < wmax. */
-function specPeaks(sp, frac, wmax = Math.PI) {
-  let mx = 0; for (let i = 0; i < sp.length; i += 2) if (Math.abs(sp[i]) < wmax) mx = Math.max(mx, sp[i + 1]);
-  const pk = []; for (let i = 2; i < sp.length - 2; i += 2) { const s = sp[i + 1]; if (Math.abs(sp[i]) < wmax && s > frac * mx && s >= sp[i - 1] && s > sp[i + 3]) pk.push(sp[i]); }
-  return pk;
-}
-function autoSpectrum(u) { const nb = u.autocorrelation_spectrum(); return Array.from(f32view(u.autocorrelation_spectrum_ptr(), 2 * nb)); }
 const nearest = (pk, t) => pk.reduce((b, p) => Math.abs(p - t) < Math.abs(b - t) ? p : b, Infinity);
+/** Espectro de potencia con ventana de Hann y rotación de fase reanclada (evita trig por muestra). */
+async function windowedPowerPeaks(ys, ws, demean, onYield) {
+  const n = ys.length;
+  let mu = 0;
+  if (demean && n > 0) {
+    for (let t = 0; t < n; t++) mu += ys[t];
+    mu /= n;
+  }
+  const wy = new Float64Array(n);
+  const inv = n > 1 ? (2 * Math.PI) / (n - 1) : 0;
+  for (let t = 0; t < n; t++) {
+    wy[t] = (0.5 - 0.5 * Math.cos(inv * t)) * (ys[t] - mu);
+  }
+  const ps = new Float64Array(ws.length);
+  let mx = 0;
+  for (let i = 0; i < ws.length; i++) {
+    const w = ws[i];
+    const cw = Math.cos(w), sw = Math.sin(w);
+    let cr = 1, ci = 0, re = 0, im = 0;
+    for (let t = 0; t < n; t++) {
+      if ((t & 63) === 0) {
+        cr = Math.cos(w * t);
+        ci = Math.sin(w * t);
+      } else {
+        const nr = cr * cw - ci * sw;
+        ci = cr * sw + ci * cw;
+        cr = nr;
+      }
+      const v = wy[t];
+      re += v * cr;
+      im -= v * ci;
+    }
+    const p = re * re + im * im;
+    ps[i] = p;
+    if (p > mx) mx = p;
+    if (onYield && i > 0 && i % 300 === 0) await onYield();
+  }
+  const peaks = [];
+  for (let i = 1; i < ws.length - 1; i++) {
+    if (ps[i] > 0.05 * mx && ps[i] >= ps[i - 1] && ps[i] > ps[i + 1]) peaks.push(ws[i]);
+  }
+  return peaks;
+}
 /** Desplazamiento integrado con el flujo exacto (todo el estado o una parte) y su aceleración. */
 async function fluxAccel(ctx, u, steps, part, norm, prog) {
   const xs = [0]; let x = 0;
@@ -340,36 +376,34 @@ addExperiment({
 addExperiment({
   id: 58, title: 'Fermiones en una cuerda de Higgs', desc: 'Dirac 3D con masa compleja m₀·f(r)·(cos θ·β + sin θ·B₂), un par vórtice-antivórtice con devanado 1 o 2 a lo largo de z (m₀ = 0,6, ξ = 1,5). Calculado aparte en un corte de 24×24 con k_z fijo: el espectro por autocorrelación de un estado aleatorio en cada núcleo (4096 pasos), con el orden fijo y con el alternado. En 3D (24×24×96, orden fijo): un paquete sencillo en cada núcleo.',
   async run(ctx) {
-    const rows = [], slice = async (n, kz, core, fixed, f0) => {
-      const pk = withAux(auxScenario(24, 24, 1, 2, 0.6), (u) => {
-        u.set_dirac_slice(true); u.set_dirac_order(fixed); u.set_weyl_kz(kz); u.set_higgs_string(n, 0.6, 1.5);
-        const p = u.higgs_string_core(core);
-        u.start_spinor_autocorrelation(58 + core, p[0], p[1], 0, 4, false); u.step_n(4095);
-        return specPeaks(autoSpectrum(u), 0.1, 0.4);
-      });
-      ctx.progress(f0); await nextFrame(); return pk;
-    };
-    const a = await slice(1, 0.1, 0, true, 0.08), b = await slice(1, 0.1, 1, true, 0.16), c = await slice(1, -0.1, 0, true, 0.24), d = await slice(1, -0.1, 1, true, 0.32);
+    const rows = [], slice = async (n, kz, core, fixed, f0, f1) => withAuxAsync(auxScenario(24, 24, 1, 2, 0.6), async (u) => {
+      u.set_dirac_slice(true); u.set_dirac_order(fixed); u.set_weyl_kz(kz); u.set_higgs_string(n, 0.6, 1.5);
+      const p = u.higgs_string_core(core);
+      u.start_spinor_autocorrelation(58 + core, p[0], p[1], 0, 4, false);
+      await stepChunked(u, 4095, 256, frac => ctx.progress(f0 + (f1 - f0) * frac));
+      return specPeaks(autoSpectrum(u), 0.1, 0.4);
+    });
+    const a = await slice(1, 0.1, 0, true, 0.00, 0.08), b = await slice(1, 0.1, 1, true, 0.08, 0.16), c = await slice(1, -0.1, 0, true, 0.16, 0.24), d = await slice(1, -0.1, 1, true, 0.24, 0.32);
     rows.push({ label: 'devanado 1, orden fijo, k_z = +0,1', pred: 'un pico: +0,085 ± 0,003 en el vórtice y −0,085 en el antivórtice (ref. ±0,0851)', meas: `[${a.map(x => fmt(x, 4)).join(', ')}] y [${b.map(x => fmt(x, 4)).join(', ')}]`, ok: a.length === 1 && b.length === 1 && Math.abs(a[0] - 0.085) < 0.003 && Math.abs(b[0] + 0.085) < 0.003 });
     rows.push({ label: 'k_z = −0,1', pred: 'los signos se invierten', meas: `[${c.map(x => fmt(x, 4)).join(', ')}] y [${d.map(x => fmt(x, 4)).join(', ')}]`, ok: c.length === 1 && d.length === 1 && c[0] < 0 && d[0] > 0 });
     // devanado 2: las dos ramas del vórtice salen casi degeneradas (un solo pico); se cuentan por
     // su peso espectral frente al de devanado 1 (fracción de la norma con 0,06 < ε < 0,11)
-    const weight = async (n) => {
+    const weight = async (n, f0, f1) => {
       let w = 0;
       for (let sd = 0; sd < 4; sd++) {
-        w += withAux(auxScenario(24, 24, 1, 2, 0.6), (u) => {
+        w += await withAuxAsync(auxScenario(24, 24, 1, 2, 0.6), async (u) => {
           u.set_dirac_slice(true); u.set_dirac_order(true); u.set_weyl_kz(0.1); u.set_higgs_string(n, 0.6, 1.5);
           const p = u.higgs_string_core(0);
-          u.start_spinor_autocorrelation(60 + sd, p[0], p[1], 0, 5, false); u.step_n(4095);
+          u.start_spinor_autocorrelation(60 + sd, p[0], p[1], 0, 5, false);
+          await stepChunked(u, 4095, 256, frac => ctx.progress(f0 + (f1 - f0) * (sd + frac) / 4));
           return u.autocorrelation_weight(0.06, 0.11) / 4;
         });
-        await nextFrame();
       }
       return w;
     };
-    const w1 = await weight(1), w2 = await weight(2), e = await slice(2, 0.1, 0, true, 0.44);
+    const w1 = await weight(1, 0.32, 0.36), w2 = await weight(2, 0.36, 0.40), e = await slice(2, 0.1, 0, true, 0.40, 0.44);
     rows.push({ label: 'devanado 2 (índice de Jackiw–Rossi)', pred: 'dos ramas por núcleo: más peso que con devanado 1 (ref. dos picos, +0,0804 y +0,0871)', meas: `pico${e.length > 1 ? 's' : ''} ${e.map(x => fmt(x, 4)).join(', ')}; peso ${fmt(w2 / w1, 2)} veces el de devanado 1`, ok: w2 / w1 > 1.5 && e.some(x => x > 0.06 && x < 0.11) });
-    const f = await slice(1, 0, 0, false, 0.48);
+    const f = await slice(1, 0, 0, false, 0.44, 0.48);
     rows.push({ label: 'orden alternado, k_z = 0', pred: 'estados de los dos signos dentro del hueco: la quiralidad desaparece (ref. ±0,021 y ±0,032)', meas: `[${f.map(x => fmt(x, 4)).join(', ')}]`, ok: f.some(x => x > 0) && f.some(x => x < 0) });
     const vs = [];
     for (const core of [0, 1]) {
@@ -399,7 +433,12 @@ addExperiment({
     await ctx.run(3000, 64, d => { emx = Math.max(emx, u2.em_energy()); ctx.progress(0.1 + 0.4 * d / 3000, 'κ = 0,1'); });
     rows.push({ label: 'κ = 1 (12³): el campo explota', pred: '×10⁴ antes del paso 200 (ref. 107 en 12³ con ω_p = 0,1; 59 en 16³)', meas: tx ? `paso ${tx}` : 'no', ok: tx > 0 && tx < 200 });
     rows.push({ label: 'κ = 0,1 (12³): estable', pred: 'la energía del campo no crece más de 10 veces en 3000 pasos (ref. 3,4·10⁻¹³ → 2,7·10⁻¹³)', meas: `${e2.toExponential(2)} → máx. ${emx.toExponential(2)}`, ok: emx < 10 * e2 });
-    const peaksOf = async (q, f0) => { const u = mk('3d-64x4x4', 0.1, q, 0); u.add_transverse_wave(1, 1, 1e-4); const ys = []; await ctx.run(2048, 64, d => { ys.push(u.field_mode_x(1, 1)); ctx.progress(f0 + 0.25 * d / 2048, q ? 'onda sobre el condensado' : 'onda sin carga'); }); const ws = Array.from({ length: 1500 }, (_, i) => 0.005 + 0.5 * i / 1500), ps = ws.map(w => { let re = 0, im = 0; const n = ys.length; ys.forEach((y, t) => { const h = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / (n - 1)); re += h * y * Math.cos(w * t); im -= h * y * Math.sin(w * t); }); return re * re + im * im; }); const mx = Math.max(...ps); return ws.filter((w, i) => i > 0 && i < ws.length - 1 && ps[i] > 0.05 * mx && ps[i] >= ps[i - 1] && ps[i] > ps[i + 1]); };
+    const peaksOf = async (q, f0) => {
+      const u = mk('3d-64x4x4', 0.1, q, 0); u.add_transverse_wave(1, 1, 1e-4);
+      const ys = []; await ctx.run(2048, 64, d => { ys.push(u.field_mode_x(1, 1)); ctx.progress(f0 + 0.25 * d / 2048, q ? 'onda sobre el condensado' : 'onda sin carga'); });
+      const ws = Array.from({ length: 1500 }, (_, i) => 0.005 + 0.5 * i / 1500);
+      return windowedPowerPeaks(ys, ws, false, async () => { ctx.progress(f0 + 0.25); await nextFrame(); });
+    };
     const pc = await peaksOf(1, 0.5), p0 = await peaksOf(0, 0.75);
     const uref = mk('3d-8x4x4', 0.1, 1, 0), wph = uref.lattice_photon_omega(2 * Math.PI / 64, 0, 0);
     rows.push({ label: 'onda transversal sin carga (k = 0,098)', pred: `el fotón de red: ${fmt(wph, 4)} (ref. 0,031)`, meas: p0.map(w => fmt(w, 4)).join(', '), ok: p0.length >= 1 && Math.abs(p0[0] / wph - 1) < 0.05 });
@@ -483,8 +522,8 @@ addExperiment({
     for (const [j, sp] of [[0, 0, 1], [0, 1, 0]].entries()) {
       const u = scenarioUniverse('3d-16x4x4', 2); sliderSet('s-m', 0.8); u.set_packet_spin(sp[0], sp[1], sp[2]); const ms = 1 / u.dirac_band_curvature(0); u.seed_dirac_condensate(0.04 * ms, 0, 0, 0, 0); u.set_field_substeps(2); u.set_em(2, 1, 0.1); u.set_uniform_electric_field(0, 1e-4, 0);
       const ys = []; await ctx.run(2048, 64, d => { ys.push(u.field_mean(1)); ctx.progress((2 + j + d / 2048) / 4, 'efecto Hall'); });
-      const ws = Array.from({ length: 1200 }, (_, i) => 0.1 + 0.25 * i / 1200), ps = ws.map(w => { let re = 0, im = 0; const n = ys.length, mu = ys.reduce((a, b) => a + b, 0) / n; ys.forEach((y, t) => { const h = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / (n - 1)); re += h * (y - mu) * Math.cos(w * t); im -= h * (y - mu) * Math.sin(w * t); }); return re * re + im * im; });
-      const mx = Math.max(...ps); hall.push(ws.filter((w, i) => i > 0 && i < ws.length - 1 && ps[i] > 0.05 * mx && ps[i] >= ps[i - 1] && ps[i] > ps[i + 1]));
+      const ws = Array.from({ length: 1200 }, (_, i) => 0.1 + 0.25 * i / 1200);
+      hall.push(await windowedPowerPeaks(ys, ws, true, async () => { ctx.progress((3 + j) / 4, 'efecto Hall'); await nextFrame(); }));
     }
     rows.push({ label: 'espín a lo largo de z (perpendicular a E)', pred: 'dos picos separados σ_H ≈ 0,042 ± 0,005 (ref. 0,1837 y 0,2255)', meas: hall[0].map(w => fmt(w, 4)).join(', '), ok: hall[0].length === 2 && Math.abs(hall[0][1] - hall[0][0] - 0.042) < 0.005 });
     rows.push({ label: 'espín a lo largo de y (paralelo a E)', pred: 'un solo pico en 0,2025 ± 0,003', meas: hall[1].map(w => fmt(w, 4)).join(', '), ok: hall[1].length === 1 && Math.abs(hall[1][0] - 0.2025) < 0.003 });
@@ -530,7 +569,9 @@ addExperiment({
     const rows = [], u = scenarioUniverse('2d-128', 5), pk = [];
     for (const [j, k] of [[0.1, 0, 0], [0, 0.1, 0], [0, 0, 0.1], [0.06, 0.06, 0.06]].entries()) {
       u.set_scenario_kaplan(64, 0.3, k[0], k[1], k[2], true); const kn = Math.hypot(...k), want = Math.cos(0.3) * kn;
-      u.kaplan_start_autocorrelation(75 + j); u.step_n(2047); const sp = Array.from(u.kaplan_autocorrelation_spectrum()); const pks = specPeaks(sp, 0.01, 0.3);
+      u.kaplan_start_autocorrelation(75 + j);
+      await stepChunked(u, 2047, 256, frac => ctx.progress((j + frac) / 6));
+      const sp = Array.from(u.kaplan_autocorrelation_spectrum()); const pks = specPeaks(sp, 0.01, 0.3);
       const modes = u.kaplan_spectrum(0.2), m = []; for (let i = 0; i < modes.length; i += 5) m.push(modes.slice(i, i + 5));
       const A = m.filter(x => x[1] === 0), B = m.filter(x => x[1] === 1), pa = A.find(x => x[0] > 0), pb = B.find(x => x[0] > 0);
       const lab = j === 3 ? 'diagonal' : ['x', 'y', 'z'][j];

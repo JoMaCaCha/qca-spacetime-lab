@@ -37,7 +37,7 @@ pub struct Kaplan {
 impl Kaplan {
     pub fn new() -> Self {
         let (sm, cm) = 0.3_f64.sin_cos();
-        Kaplan {
+        let mut kap = Kaplan {
             ls: 64,
             m0: 0.3,
             k: [0.1, 0.0, 0.0],
@@ -51,7 +51,9 @@ impl Kaplan {
             mass_phase: (cx(cm, -sm), cx(cm, sm)),
             autocorr: Vec::new(),
             psi0: Vec::new(),
-        }
+        };
+        kap.rebuild();
+        kap
     }
 
     fn rebuild(&mut self) {
@@ -110,6 +112,9 @@ impl Kaplan {
     /// Desplazamiento en s en la base propia de α₄ (las dos componentes +1 avanzan, las −1 retroceden).
     fn shift4(&mut self) {
         let ls = self.ls;
+        if ls == 0 || self.psi.len() != 4 * ls || self.tmp.len() != 4 * ls {
+            return;
+        }
         let vd = self.v4_dag;
         for s in 0..ls {
             let v = [self.psi[4 * s], self.psi[4 * s + 1], self.psi[4 * s + 2], self.psi[4 * s + 3]];
@@ -126,6 +131,9 @@ impl Kaplan {
     }
 
     fn apply_local(&mut self, m: &M4) {
+        if self.ls == 0 || self.psi.len() != 4 * self.ls {
+            return;
+        }
         for s in 0..self.ls {
             let v = [self.psi[4 * s], self.psi[4 * s + 1], self.psi[4 * s + 2], self.psi[4 * s + 3]];
             let r = m4_apply(m, &v);
@@ -134,6 +142,9 @@ impl Kaplan {
     }
 
     fn apply_mass(&mut self) {
+        if self.ls == 0 || self.psi.len() != 4 * self.ls {
+            return;
+        }
         let (e_neg, e_pos) = self.mass_phase;
         let (lo, hi) = (self.ls / 4, 3 * self.ls / 4);
         for s in 0..self.ls {
@@ -146,6 +157,9 @@ impl Kaplan {
     }
 
     pub fn step(&mut self) {
+        if self.ls == 0 || self.psi.len() != 4 * self.ls || self.tmp.len() != 4 * self.ls {
+            return;
+        }
         let odd = !self.fixed && (self.t & 1) == 1;
         if odd {
             // M·T₁·T₂·T₃·T₄
@@ -168,6 +182,9 @@ impl Kaplan {
     /// Matriz 4L_s × 4L_s del paso (orden fijo) o del operador de dos pasos (alternado).
     pub fn step_matrix(&mut self) -> Vec<C> {
         let n = 4 * self.ls;
+        if n == 0 || self.psi.len() != n || self.tmp.len() != n {
+            return Vec::new();
+        }
         let saved = (self.psi.clone(), self.t, std::mem::take(&mut self.psi0));
         let mut u = vec![cx(0.0, 0.0); n * n];
         let steps = if self.fixed { 1 } else { 2 };
@@ -247,7 +264,14 @@ impl QuantumSpacetimeUniverse {
         let n = 4 * ls;
         let k = kap.k;
         let per = if kap.fixed { 1.0 } else { 2.0 };
-        let e = eig(kap.step_matrix(), n);
+        let mat = kap.step_matrix();
+        if n == 0 || mat.len() != n * n {
+            return Vec::new();
+        }
+        let e = eig(mat, n);
+        if e.values.len() < n || e.vectors.len() < n {
+            return Vec::new();
+        }
         let mut idx: Vec<usize> = (0..n).filter(|&i| (-e.values[i].arg() / per).abs() < emax).collect();
         idx.sort_by(|&a, &b| (-e.values[a].arg()).total_cmp(&(-e.values[b].arg())));
         let mut out = Vec::new();
@@ -307,7 +331,7 @@ impl QuantumSpacetimeUniverse {
     /// §2.20 (escenario 5): tira de 4+1D a momento físico fijo k, con paredes en L_s/4 y 3L_s/4.
     pub fn set_scenario_kaplan(&mut self, length: u32, m0: f32, k1: f32, k2: f32, k3: f32, fixed_order: bool) {
         if self.scenario != 5 {
-            self.set_scenario(5);
+            self.set_scenario_core(5, false);
         }
         if self.scenario_state.kaplan_mut().is_none() {
             self.scenario_state = crate::ScenarioState::Kaplan(Box::new(Kaplan::new()));

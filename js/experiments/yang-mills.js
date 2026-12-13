@@ -57,7 +57,7 @@ const COLOUR_W = {
  * de T²) y le aplica la fuerza de Lorentz de color dk = g·(v_y, −v_x), g = sign·Σ_c F^c·n_c/2, con
  * F^c el campo de color. Devuelve el centroide en y (como center_of_mass) en cada paso.
  */
-function wongEnsemble(o) {
+async function wongEnsemble(o, yieldCb, onStep) {
   const N = o.N || 20000, rnd = gaussRng(o.seed || 12345);
   const cm = Math.cos(o.m), sm = Math.sin(o.m), sx = o.sigma / Math.SQRT2, sk = 1 / (o.sigma * Math.SQRT2);
   const X = new Float64Array(N), Y = new Float64Array(N), KX = new Float64Array(N), KY = new Float64Array(N);
@@ -79,6 +79,10 @@ function wongEnsemble(o) {
       X[p] += vx; Y[p] += vy;
     }
     out.push(circularCentroid(Y, o.H));
+    if (yieldCb && (t % 12 === 0 || t === o.steps)) {
+      if (onStep) onStep(t / o.steps);
+      await yieldCb();
+    }
   }
   return out;
 }
@@ -336,7 +340,9 @@ addExperiment({
     const landau = (u) => { for (let y = 0; y < H; y++) for (let x = 0; x < 256; x++) u.set_colour_link(x, y, 0, 0, 2, B * (y - 256)); fluxCal = [0, 0, u.colour_plaquette_flux(10, 256, 0, 2)]; };
     const tc = 25, cu = await sim(landau, 0, tc, 0, 0.06, 'calibración ↑'), cd = await sim(landau, 1, tc, 0.06, 0.12, 'calibración ↓');
     const calSim = half(cu, cd)[tc];
-    const calModel = 0.5 * minImage(wongEnsemble({ ...base, steps: tc, colour: 1, a: 0, b: 0, flux: fluxCal, sign: 1 })[tc] - wongEnsemble({ ...base, steps: tc, colour: -1, a: 0, b: 0, flux: fluxCal, sign: 1 })[tc], H);
+    const calUp = await wongEnsemble({ ...base, steps: tc, colour: 1, a: 0, b: 0, flux: fluxCal, sign: 1 }, nextFrame, () => ctx.progress(0.12, 'calibración: Wong'));
+    const calDn = await wongEnsemble({ ...base, steps: tc, colour: -1, a: 0, b: 0, flux: fluxCal, sign: 1 }, nextFrame, () => ctx.progress(0.12, 'calibración: Wong'));
+    const calModel = 0.5 * minImage(calUp[tc] - calDn[tc], H);
     const sign = Math.sign(calSim / calModel) || 1;
     // 2) los enlaces de Wong
     const rows = [{ label: 'calibración con T³ abeliano (25 pasos)', pred: 'el signo de la fuerza de Lorentz de color', meas: `(y↑ − y↓)/2 = ${fmt(calSim, 3)}; modelo con signo +: ${fmt(calModel, 3)} → signo ${sign > 0 ? '+' : '−'}`, ok: null }];
@@ -347,8 +353,9 @@ addExperiment({
       // T¹ y T² de la plaqueta (O(a²b)) son un artefacto de medirla en el sistema de una esquina
       let flux = null, f12 = null; const links = (u) => { u.set_uniform_colour_links(0.05, 0, b, 1); const f = [0, 1, 2].map(c => u.colour_plaquette_flux(10, 256, 0, c)); flux = [0, 0, f[2]]; f12 = f; };
       const f0 = 0.12 + 0.44 * j, up = await sim(links, 0, 300, f0, f0 + 0.2, `b = ${b}, ↑`), dn = await sim(links, 1, 300, f0 + 0.2, f0 + 0.4, `b = ${b}, ↓`);
-      ctx.progress(f0 + 0.42, `b = ${b}: conjunto de Wong`); await nextFrame();
-      const mu = wongEnsemble({ ...base, steps: 300, colour: 1, a: 0.05, b, flux, sign }), md = wongEnsemble({ ...base, steps: 300, colour: -1, a: 0.05, b, flux, sign });
+      ctx.progress(f0 + 0.40, `b = ${b}: conjunto de Wong`); await nextFrame();
+      const mu = await wongEnsemble({ ...base, steps: 300, colour: 1, a: 0.05, b, flux, sign }, nextFrame, f => ctx.progress(f0 + 0.40 + 0.02 * f, `b = ${b}: Wong ↑`));
+      const md = await wongEnsemble({ ...base, steps: 300, colour: -1, a: 0.05, b, flux, sign }, nextFrame, f => ctx.progress(f0 + 0.42 + 0.02 * f, `b = ${b}: Wong ↓`));
       const hs = half(up, dn), hm = half(mu, md);
       let num = 0, den = 0; for (let t = 1; t <= 300; t++) { num += (hs[t] - hm[t]) ** 2; den += hm[t] ** 2; }
       const resid = Math.sqrt(num / den);

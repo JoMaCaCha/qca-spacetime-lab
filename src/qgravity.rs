@@ -340,8 +340,9 @@ pub fn run_su2_4d_mc(l_size: usize, therm: usize, meas: usize, seed: u64) -> Vec
         let chi22 = if w22 > 1e-6 && w11 > 1e-6 && w21 > 1e-6 {
             -((w22 * w11) / (w21 * w21)).ln()
         } else {
-            // En acoplamiento muy fuerte W(2,2) ≈ (β/4)⁴ es pequeño respecto al ruido estadístico
-            -(beta / 4.0).ln()
+            // Sin señal estadística suficiente en W(2,2), devolver NaN en lugar de sustituir
+            // silenciosamente la medida MC por la predicción analítica −ln(β/4).
+            f64::NAN
         };
         // Predicción exacta de acoplamiento fuerte de un solo enlace: I₂(β)/I₁(β) ≈ β/4 − β³/96
         let p_strong = (beta / 4.0 - beta.powi(3) / 96.0).clamp(0.0, 1.0);

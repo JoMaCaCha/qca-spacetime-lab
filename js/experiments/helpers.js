@@ -37,13 +37,19 @@ export function createExperimentHelpers(api) {
   function setEMUI(mode, q, kappa, s) {
     $('em-mode').value = String(mode);
     const subsEl = $('s-subs');
+    if (Number.isFinite(s) && s > Number(subsEl.max || 4)) subsEl.max = String(s);
     subsEl.value = String(s);
     $('o-subs').textContent = subsEl.value;
     const qEl = $('s-q');
+    if (Number.isFinite(q) && q > Number(qEl.max || 0.01)) qEl.max = String(q);
     qEl.value = String(q);
     $('o-q').textContent = Number(qEl.value).toFixed(4);
     const cgamEl = $('s-cgam');
-    cgamEl.value = String(Math.sqrt(kappa));
+    const cgam = Math.sqrt(Math.max(0, kappa));
+    const dim = (api.S && api.S.dim) || 2;
+    const maxCgam = Math.max(cgam, (Number(s) || 1) / Math.sqrt(dim));
+    cgamEl.max = maxCgam.toFixed(3);
+    cgamEl.value = String(cgam);
     $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
   }
 
@@ -67,5 +73,59 @@ export function createExperimentHelpers(api) {
     }
   }
 
-  return { tracker, auxUniverse, MS2, MS3, setEMUI, emOn, auxScenario };
+  /** Espectro [ω, S] de autocorrelación del universo `u`. */
+  function autoSpectrum(u) {
+    const nb = u.autocorrelation_spectrum();
+    return Array.from(api.f32view(u.autocorrelation_spectrum_ptr(), 2 * nb));
+  }
+
+  /** Picos locales de un espectro [ω, S] por encima de `frac` del máximo dentro de |ω| < wmax. */
+  function specPeaks(sp, frac, wmax = Math.PI, refMaxW = wmax) {
+    let mx = 0;
+    for (let i = 0; i < sp.length; i += 2) {
+      if (Math.abs(sp[i]) < refMaxW) mx = Math.max(mx, sp[i + 1]);
+    }
+    const pk = [];
+    for (let i = 2; i < sp.length - 2; i += 2) {
+      const s = sp[i + 1];
+      if (Math.abs(sp[i]) < wmax && s > frac * mx && s >= sp[i - 1] && s > sp[i + 3]) pk.push(sp[i]);
+    }
+    return pk;
+  }
+
+  /** Desenvuelve una secuencia periódica `vals` módulo `period` usando `minImage`. */
+  function unwrapPeriodic(vals, period) {
+    if (!vals.length) return [];
+    const out = [vals[0]];
+    for (let i = 1; i < vals.length; i++) {
+      out.push(out[i - 1] + minImage(vals[i] - vals[i - 1], period));
+    }
+    return out;
+  }
+
+  /** Ejecuta `total` pasos de `u.step_n` por bloques cediendo al bucle UI en cada bloque. */
+  async function stepChunked(u, total, chunk, onFrac) {
+    let done = 0;
+    while (done < total) {
+      const n = Math.min(chunk, total - done);
+      u.step_n(n);
+      done += n;
+      if (onFrac) onFrac(done / total);
+      await api.yieldFrame();
+    }
+  }
+
+  return {
+    tracker,
+    auxUniverse,
+    MS2,
+    MS3,
+    setEMUI,
+    emOn,
+    auxScenario,
+    autoSpectrum,
+    specPeaks,
+    unwrapPeriodic,
+    stepChunked,
+  };
 }

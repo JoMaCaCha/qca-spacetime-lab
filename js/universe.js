@@ -30,12 +30,29 @@ const SAFE_WHEN_BUSY_IDS = new Set([
   'btn-exp-cancel',
   'btn-aside-cancel',
   'btn-pl-stop',
-  'btn-pause',
   'color-mode',
   'units',
   's-gamma',
-  's-slice',
 ]);
+
+export const PLACE_BTNS = [
+  ['btn-tube', 'tube'],
+  ['btn-charge', 'charge'],
+  ['btn-quark', 'quark'],
+  ['btn-ctube', 'ctube'],
+];
+
+export function setPlacement(mode) {
+  S.place = mode || null;
+  for (const [id, tag] of PLACE_BTNS) {
+    const btn = $(id);
+    if (btn) btn.setAttribute('aria-pressed', S.place === tag ? 'true' : 'false');
+  }
+}
+
+export function clearPlacement() {
+  setPlacement(null);
+}
 
 export function setBusy(on, source = null) {
   S.busy = on;
@@ -132,7 +149,7 @@ export function sliderSet(id, v) {
 
 export function createUniverse(grid, opts = {}) {
   clearAnalogTimer();
-  S.place = null;
+  clearPlacement();
   S.bandPop = undefined;
   S.skyB = undefined;
   const [kind, size] = grid.split('-');
@@ -362,6 +379,19 @@ export function applyEM() {
   }
   const mode = readInt('em-mode', 0, 0, 2);
   S.u.set_em(mode, readFinite('s-q', 0.004, 0, 2), emKappa());
+  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+  if (msg) showToast(msg, 'w-warn');
+  if (typeof S.u.em_mode === 'function' && $('em-mode')) {
+    $('em-mode').value = String(S.u.em_mode());
+  }
+  if (cgamEl && typeof S.u.em_kappa === 'function') {
+    const actualC = Math.sqrt(Math.max(0, S.u.em_kappa()));
+    if (Number.isFinite(actualC)) {
+      if (actualC > Number(cgamEl.max || 1)) cgamEl.max = actualC.toFixed(3);
+      cgamEl.value = String(actualC);
+      if ($('o-cgam')) $('o-cgam').textContent = actualC.toFixed(2);
+    }
+  }
   S.emRmsHist = [];
   S.lastEmRmsStep = -1;
   markDirty();
@@ -384,10 +414,12 @@ export function updateEmHint() {
 
 export function emDefaults() {
   const dirac = S.scenario === 2 || S.scenario === 3;
+  const subs = dirac ? 2 : 1;
   $('s-q').max = dirac ? '2' : '0.01';
   $('s-q').step = dirac ? '0.05' : '0.0005';
   $('em-mode').value = '0';
-  sliderSet('s-subs', dirac ? 2 : 1);
+  if ($('s-cgam')) $('s-cgam').max = (subs / Math.sqrt(S.dim || 2)).toFixed(3);
+  sliderSet('s-subs', subs);
   sliderSet('s-q', dirac ? 1 : 0.004);
   sliderSet('s-cgam', dirac ? 1 : 0.5);
   if ($('o-q')) $('o-q').textContent = Number($('s-q').value).toFixed(4);
@@ -419,12 +451,17 @@ export function syncGroupUI() {
   }
   colourOptions(n);
   if (!isBusy() && $('s-cap')) $('s-cap').disabled = n > 1 && S.scenario === 0;
-  if (n > 1 && S.scenario === 0 && $('s-q')) {
-    $('s-q').max = '0.05';
+  if ($('s-q')) {
+    if (n > 1 && S.scenario === 0) {
+      $('s-q').max = '0.05';
+    } else if (n === 1 && S.scenario === 0) {
+      $('s-q').max = '0.01';
+    }
   }
   if (typeof S.u.em_q === 'function' && $('s-q')) {
     const q = S.u.em_q();
     if (Number.isFinite(q)) {
+      if (q > Number($('s-q').max || 0.01)) $('s-q').max = String(q);
       $('s-q').value = String(q);
       if ($('o-q')) $('o-q').textContent = q.toFixed(4);
     }
@@ -476,7 +513,17 @@ export function applyHiggs(mode) {
   S.diagSeries = null;
   if (mode === 0) {
     S.u.set_higgs(0, v, lam);
+    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+    if (msg) showToast(msg, 'w-warn');
+    const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0;
+    if ($('higgs-mode')) $('higgs-mode').value = String(actual);
+    if (actual !== 0) {
+      higgsUI(actual);
+      markDirty();
+      return;
+    }
     S.u.set_em(0, S.u.em_q(), 0.25);
+    if ($('em-mode')) $('em-mode').value = String(S.u.em_mode());
     seedSoup();
     $('color-mode').value = '0';
     S.u.set_render_mode(0);
@@ -486,7 +533,7 @@ export function applyHiggs(mode) {
   }
   if (mode === 3 && S.dim !== 3) {
     showToast("El monopolo de 't Hooft–Polyakov es 3D: elige una malla 3D.", 'w-warn');
-    $('higgs-mode').value = '0';
+    $('higgs-mode').value = String(typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0);
     return;
   }
   S.u.set_field_substeps(S.dim === 3 ? 2 : 1);
@@ -502,10 +549,21 @@ export function applyHiggs(mode) {
     S.u.set_em(2, 0, 0.25);
     S.u.set_adjoint_higgs(readFinite('s-hg', 0.5, 0.05, 1), v, lam);
   }
+  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+  if (msg) showToast(msg, 'w-warn');
+  const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : mode;
+  if ($('higgs-mode')) $('higgs-mode').value = String(actual);
+  if (typeof S.u.em_mode === 'function' && $('em-mode')) {
+    $('em-mode').value = String(S.u.em_mode());
+  }
+  higgsUI(actual);
+  if (actual !== mode) {
+    markDirty();
+    return;
+  }
   S.u.add_higgs_noise(0.01, (Math.random() * 2 ** 31) >>> 0);
   $('color-mode').value = '6';
   S.u.set_render_mode(6);
-  higgsUI(mode);
   resetHistory();
 }
 
@@ -525,7 +583,9 @@ export function applyYukawa() {
 
 // ---------------------------------------------------------------- gravity (§2.6)
 export function gravGamma() {
-  return readFinite('s-gamma-g', 1e-6, 0, 5e-6);
+  const maxAttr = $('s-gamma-g') ? Number($('s-gamma-g').max) : 5e-6;
+  const hi = Number.isFinite(maxAttr) && maxAttr > 5e-6 ? maxAttr : 5e-6;
+  return readFinite('s-gamma-g', 1e-6, 0, hi);
 }
 
 export function applyGravity() {
@@ -540,6 +600,7 @@ export function gravityDefaults() {
   $('s-cg').max = (1 / Math.sqrt(S.dim)).toFixed(3);
   $('grav-mode').value = '0';
   $('chk-exp').checked = false;
+  $('s-gamma-g').max = '5e-6';
   $('s-gamma-g').value = '1e-6';
   $('o-gamma-g').textContent = '1.0e-6';
   sliderSet('s-cg', 0.5);
@@ -547,8 +608,13 @@ export function gravityDefaults() {
 
 export function setGravUI(mode, gamma) {
   $('grav-mode').value = String(mode);
-  $('s-gamma-g').value = String(gamma);
-  $('o-gamma-g').textContent = Number(gamma).toExponential(1);
+  const gNum = Number(gamma);
+  const sl = $('s-gamma-g');
+  if (sl && Number.isFinite(gNum)) {
+    if (gNum > Number(sl.max || 5e-6)) sl.max = String(gNum);
+    sl.value = String(gNum);
+  }
+  $('o-gamma-g').textContent = gNum.toExponential(1);
 }
 
 

@@ -201,8 +201,9 @@ fn t169_vacuum_polarization_kramers_kronig_and_dark_photon() {
     //    a) en el límite continuo (m = 0,05, θ = 0,3), la integral dispersiva de χ″(ω)/ω
     //       reproduce q²·c_ef/(6πm²) a < 3%
     let kk_cont = u.kramers_kronig_vp_check(0.05, 0.3, 0.2);
-    //    b) en m = 0,25, θ = 0,4, la integral dispersiva de red (que incluye el aporte UV de red)
-    //       coincide con la respuesta directa en tiempo real χ′(ω = 0,22) (~5% de mejora dinámica)
+    //    b) en m = 0,25, θ = 0,4, la integral dispersiva exacta de red en ω = 0
+    //       coincide con la respuesta en tiempo real χ′(ω = 0,22) con mejora dinámica QED 1+1D
+    //       1 + (4/5)(ω/2m)² + (24/35)(ω/2m)⁴ ≈ 1,181 (~19 % en ω = 0,44·2m)
     let kk_lat = u.kramers_kronig_vp_check(m, theta, q);
     //    c) contraste directo con el apantallamiento estático de `homogeneous_sea_run` (m = 0,10)
     let mut u_sea = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
@@ -219,7 +220,7 @@ fn t169_vacuum_polarization_kramers_kronig_and_dark_photon() {
     );
     assert!((kk_cont[0] / kk_cont[1] - 1.0).abs() < 0.03, "Kramers–Kronig m=0,05: {} vs continuo {}", kk_cont[0], kk_cont[1]);
     assert!((e_mean / e_pred_kk - 1.0).abs() < 0.005, "estático ⟨E⟩/E₀={} frente a 1/(1+χ_KK)={}", e_mean, e_pred_kk);
-    assert!((below[0] / kk_lat[0] - 1.05).abs() < 0.08, "RT χ′(ω=0,22)={} frente a KK de red {}", below[0], kk_lat[0]);
+    assert!((below[0] / kk_lat[0] - 1.19).abs() < 0.05, "RT χ′(ω=0,22)={} frente a KK de red {}", below[0], kk_lat[0]);
     assert!(kk_cont[2] > 0.75, "la ventana de umbral [2m, 4m] domina la integral dispersiva: frac = {}", kk_cont[2]);
     assert!(kk_cont[3] > 0.03, "un sesgo de +4% en el umbral desplaza χ′(0) en > 3%: {}", kk_cont[3]);
 

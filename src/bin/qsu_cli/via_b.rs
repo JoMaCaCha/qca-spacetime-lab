@@ -2,7 +2,9 @@
 
 use crate::common::CliCtx;
 use qca_spacetime_lab::par_map_indexed;
-use qca_spacetime_lab::research_io::{escape_json_str, format_json_f64, mean_and_sem};
+use qca_spacetime_lab::research_io::{
+    build_provenance_json_fields, escape_json_str, format_json_f64, mean_and_sem,
+};
 use qca_spacetime_lab::via_b_causal_pt::{
     run_parallel_tempering_2d, run_via_b_fss_suite_ex, run_via_b_large_nf_point,
     run_via_b_matter_mass_nf_sweep, run_via_b_wang_landau_2d, VIA_B_BETAS,
@@ -126,8 +128,9 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
             ));
         }
     }
+    let prov = build_provenance_json_fields();
     let mut json = format!(
-        "{{\n  \"via\": {},\n  \"replicas\": 20,\n  \"resume\": {},\n  \"sizes\": [20, 28, 36, 48, 64],\n  \"fits\": [\n",
+        "{{\n{prov}  \"via\": {},\n  \"replicas\": 20,\n  \"resume\": {},\n  \"sizes\": [20, 28, 36, 48, 64],\n  \"fits\": [\n",
         escape_json_str("B-FSS"),
         resume
     );
@@ -176,6 +179,14 @@ pub fn run_via_b_wl(ctx: &mut CliCtx) {
     let wl_runs = par_map_indexed(&wl_tasks, |i, &(n, nf, st)| {
         run_via_b_wang_landau_2d(n, nf, 0.80, st, 0x20B0_7777 ^ (i as u64 * 104729))
     });
+    if wl_runs.len() != wl_tasks.len() {
+        eprintln!(
+            "Error [via-b-wl]: se esperaban {} corridas WL, se obtuvieron {}.",
+            wl_tasks.len(),
+            wl_runs.len()
+        );
+        ctx.had_err = true;
+    }
     let mut csv_wl = String::from("N,Nf,m_scalar,beta_c_wl,chi_peak_wl,binder_min_wl,latent_heat,barrier_df,dmm_b0,visited_frac\n");
     for w in &wl_runs {
         println!(
@@ -232,9 +243,27 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
     let wl_all = par_map_indexed(&wl_jobs, |_, &(gi, n, nf, st, sd)| {
         (gi, run_via_b_wang_landau_2d(n, nf, 0.80, st, sd))
     });
+    if wl_all.len() != wl_jobs.len() {
+        eprintln!(
+            "Error [via-b-multiseed]: se esperaban {} corridas WL, se obtuvieron {}.",
+            wl_jobs.len(),
+            wl_all.len()
+        );
+        ctx.had_err = true;
+    }
     let mut csv_ms = String::from("N,Nf,n_seeds,beta_c_mean,beta_c_sem,chi_mean,chi_sem,ds_mean,ds_sem,df_mean,df_sem,dmm0_mean,dmm0_sem,vis_mean\n");
     for (gi, &(n, nf, _)) in wl_specs.iter().enumerate() {
         let sub: Vec<_> = wl_all.iter().filter(|(i, _)| *i == gi).map(|(_, w)| w).collect();
+        if sub.len() != n_seeds {
+            eprintln!(
+                "Error [via-b-multiseed]: N={n}, Nf={nf} devolvió {} semillas (esperadas {n_seeds}).",
+                sub.len()
+            );
+            ctx.had_err = true;
+        }
+        if sub.is_empty() {
+            continue;
+        }
         let (bc_m, bc_e) = mean_and_sem(&sub.iter().map(|w| w.beta_c_wl).collect::<Vec<_>>());
         let (ch_m, ch_e) = mean_and_sem(&sub.iter().map(|w| w.chi_peak_wl).collect::<Vec<_>>());
         let (ds_m, ds_e) = mean_and_sem(&sub.iter().map(|w| w.latent_heat).collect::<Vec<_>>());
@@ -242,12 +271,12 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
         let (d0_m, d0_e) = mean_and_sem(&sub.iter().map(|w| w.dmm_b0).collect::<Vec<_>>());
         let (vs_m, _) = mean_and_sem(&sub.iter().map(|w| w.visited_frac).collect::<Vec<_>>());
         println!(
-            "  WL 5-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%",
-            n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m
+            "  WL {}-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%",
+            sub.len(), n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m
         );
         csv_ms.push_str(&format!(
             "{},{},{},{:.5},{:.5},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
-            n, nf, n_seeds, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m
+            n, nf, sub.len(), bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m
         ));
     }
 
@@ -261,6 +290,14 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
     let nf_rows = par_map_indexed(&nf_jobs, |i, &(n, nf, sw)| {
         run_via_b_large_nf_point(n, nf, 0.80, sw, 0x20B6_1111 ^ (i as u64 * 7919))
     });
+    if nf_rows.len() != nf_jobs.len() {
+        eprintln!(
+            "Error [via-b-multiseed]: se esperaban {} puntos gran-Nf, se obtuvieron {}.",
+            nf_jobs.len(),
+            nf_rows.len()
+        );
+        ctx.had_err = true;
+    }
     let mut csv_nf = String::from("N,Nf,m_scalar,dmm_mean,dmm_err,tau_int\n");
     println!("  --- Escalado finito de la transición a gran N_f (β = 0, m = 0,80) ---");
     for r in &nf_rows {

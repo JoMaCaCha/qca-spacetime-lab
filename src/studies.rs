@@ -341,7 +341,7 @@ fn exact_flavor_transfer(sec0: &LadderSector, gs0: &[f64], sec1: &LadderSector, 
 ///   1: Canal 1A densidad-densidad (g_xy = 0, g_z = 0,60; conserva U(1)_A × U(1)_B)
 ///   2: Canal 1B intercambio isótropo de Heisenberg (g_xy = 1,40, g_z = 1,40; abre hueco de masa!)
 ///   3: Canal 1C mezcla de sabor sin hueco (g_xy = 0,75, g_z = 0,0; iguala velocidades a la media armónica!)
-pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) -> Vec<f64> {
+pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize) -> Vec<f64> {
     #[cfg(target_arch = "wasm32")]
     let chi_dmrg = chi_dmrg.clamp(14, 24);
     #[cfg(not(target_arch = "wasm32"))]
@@ -356,32 +356,37 @@ pub fn run_study1_two_species_lorentz_phases(chi_dmrg: usize, _chi_rt: usize) ->
         (0.75f64, 0.0f64),  // 1C: Mezcla de sabor sin hueco (media armónica!)
     ];
 
+    // Los sectores exactos (N_r ∈ {4, 6, 8}) dependen solo de N_r: construirlos una vez y compartirlos entre los 4 regímenes.
+    let nrs_ex = [4usize, 6, 8];
+    let sectors: Vec<(usize, LadderSector, LadderSector)> = nrs_ex
+        .iter()
+        .map(|&nr| (nr, LadderSector::new(nr, nr), LadderSector::new(nr, nr + 1)))
+        .collect();
+
     let eval_regime = |(idx, (g_xy, g_z)): (usize, (f64, f64))| -> [f64; 8] {
         // 1. Hueco de masa exacto ΔE(N_r) = E_0(Sz=+1) − E_0(Sz=0) en N_r pares {4, 6, 8} (periódico)
-        let nrs_ex = [4usize, 6, 8];
-        let mut inv_n = Vec::new();
-        let mut gaps = Vec::new();
+        let mut inv_n = Vec::with_capacity(sectors.len());
+        let mut gaps = Vec::with_capacity(sectors.len());
         let mut v_a_ir = 0.0;
         let mut v_b_ir = 0.0;
         let mut tr_ab = 0.0;
         let c = LadderCouplings { v_a, v_b, delta, g_xy, g_z };
-        for &nr in &nrs_ex {
-            let sec0 = LadderSector::new(nr, nr);
-            let sec1 = LadderSector::new(nr, nr + 1);
-            let (e0, gs0) = exact_sector_ground(&sec0, c);
-            let (e1, _) = exact_sector_ground(&sec1, c);
-            inv_n.push(1.0 / nr as f64);
-            gaps.push((e1 - e0).max(0.0));
-            if nr == 6 {
-                tr_ab = exact_flavor_transfer(&sec0, &gs0, &sec1, c);
+        for (nr, sec0, sec1) in &sectors {
+            let (e0, gs0) = exact_sector_ground(sec0, c);
+            let (e1, _) = exact_sector_ground(sec1, c);
+            inv_n.push(1.0 / *nr as f64);
+            let dg = e1 - e0;
+            gaps.push(if dg.is_finite() { dg.max(0.0) } else { f64::NAN });
+            if *nr == 6 {
+                tr_ab = exact_flavor_transfer(sec0, &gs0, sec1, c);
             }
-            if nr == 8 {
-                v_a_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 0, c);
-                v_b_ir = exact_ir_structure_velocity(&sec0, e0, &gs0, 1, c);
+            if *nr == 8 {
+                v_a_ir = exact_ir_structure_velocity(sec0, e0, &gs0, 0, c);
+                v_b_ir = exact_ir_structure_velocity(sec0, e0, &gs0, 1, c);
             }
         }
         let (gap_inf_raw, _) = crate::util::fit_linear(&inv_n, &gaps);
-        let gap_inf = gap_inf_raw.max(0.0);
+        let gap_inf = if gap_inf_raw.is_finite() { gap_inf_raw.max(0.0) } else { f64::NAN };
 
         // 2. DMRG variacional en N_r = 8 y N_r = 16 para verificar crecimiento logarítmico vs ley de área
         let mpo8 = SparseMpo::two_species_ladder_general(8, v_a, v_b, delta, delta, g_xy, g_z);
@@ -881,25 +886,22 @@ impl QuantumSpacetimeUniverse {
     /// de Lorentz en dos especies cuánticas acopladas (Lanczos exacto periódico N_r = 4,6,8 +
     /// factor de estructura dinámico infrarrojo S_{αα}(q, ω) + transferencia RK4 + DMRG N_r = 8,16).
     /// Devuelve `[4, v_harm_pred, ...4 × [gap_inf, S8, S16, vA_IR, vB_IR, mismatch, max_dNB, dS]]`.
-    pub fn study1_two_species_lorentz_phases(&mut self, chi_dmrg: u32, chi_rt: u32) -> Vec<f64> {
-        run_study1_two_species_lorentz_phases(
-            (chi_dmrg as usize).clamp(14, 36),
-            (chi_rt as usize).clamp(10, 24),
-        )
+    pub fn study1_two_species_lorentz_phases(&self, chi_dmrg: u32, _chi_rt: u32) -> Vec<f64> {
+        run_study1_two_species_lorentz_phases((chi_dmrg as usize).clamp(14, 36))
     }
 
     /// Fase 17 (Estudio 2 — Pregunta abierta #2): clasificación exhaustiva de 8 familias de QCA 3+1D
     /// bajo la triple restricción (CPT-par + sin dobladores + isotropía O(k²)), incluyendo el nuevo
     /// QCA palindrómico isotrópico SC+FCC Wilson–Dirac (r = 2/√3) con orden n = 4 exacto.
     /// Devuelve `[8, ...8 × [cpt_asym, doubler_gap, a2_spread, a2_mean, a4_max, pass_all3]]`.
-    pub fn study2_3d_qca_triple_classification(&mut self, grid_n: u32) -> Vec<f64> {
+    pub fn study2_3d_qca_triple_classification(&self, grid_n: u32) -> Vec<f64> {
         run_study2_3d_qca_triple_classification(grid_n as usize)
     }
 
     /// Fase 17 (Estudio 3 — Pregunta abierta #3): propagador retardado exacto de Johnston (PRL 2009)
     /// y Monte Carlo dinámico de conjuntos causales 2D acoplados a N_f = 0, 1, 2 campos escalares
     /// cuánticos (acción espectral de Sorkin–Johnston con barras de error de semillas independientes).
-    pub fn study3_causal_set_matter_backreaction(&mut self, n_mc: u32, sweeps: u32, n_seeds: u32) -> Vec<f64> {
+    pub fn study3_causal_set_matter_backreaction(&self, n_mc: u32, sweeps: u32, n_seeds: u32) -> Vec<f64> {
         run_study3_causal_set_matter_backreaction(n_mc as usize, sweeps as usize, n_seeds as usize)
     }
 }

@@ -28,9 +28,9 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 try:
-    from scripts._common import check
+    from scripts._common import check, max_propagating_nan
 except ImportError:
-    from _common import check
+    from _common import check, max_propagating_nan
 
 
 def exact_peschel_free_entropy(n_rungs: int) -> float:
@@ -133,7 +133,11 @@ def lanczos_ir_speed(H: sp.csr_matrix, e0: float, gs: np.ndarray, occ: np.ndarra
         T += np.diag(betas, 1) + np.diag(betas, -1)
     evals, evecs = np.linalg.eigh(T)
     weights = evecs[0, :] ** 2
-    poles = [(float(ev - e0), float(wt)) for ev, wt in zip(evals, weights) if ev - e0 > 1e-5 and wt > 1e-4]
+    poles = [
+        (float(ev - e0), float(wt))
+        for ev, wt in zip(evals, weights, strict=True)
+        if ev - e0 > 1e-5 and wt > 1e-4
+    ]
     poles.sort(key=lambda t: t[0])
     clusters: list[list[float]] = []
     for wx, wt in poles:
@@ -232,9 +236,14 @@ def main() -> int:
         if nr not in rust_cont:
             raise KeyError(f"Expected N_r={nr} row in {csv_cont}")
         rc = rust_cont[nr]
+        check(
+            math.isfinite(va_ir) and math.isfinite(vb_ir)
+            and math.isfinite(rc["vA_IR"]) and math.isfinite(rc["vB_IR"]),
+            f"Non-finite IR velocity at N_r={nr}: py=({va_ir}, {vb_ir}), rust=({rc['vA_IR']}, {rc['vB_IR']})",
+        )
         err_a = abs(va_ir - rc["vA_IR"])
         err_b = abs(vb_ir - rc["vB_IR"])
-        max_abs_err = max(max_abs_err, err_a, err_b)
+        max_abs_err = max_propagating_nan(max_abs_err, max_propagating_nan(err_a, err_b))
         checked_count += 1
         cmp_msg = f"  | Rust diff: d_vA={err_a:.2e}, d_vB={err_b:.2e}"
         print(f"  N_r={nr:2d} (dim={H.shape[0]:5d}), J={jg:.6f}: E0={e0:+.6f}, vA_IR={va_ir:.6f}, vB_IR={vb_ir:.6f}, mis={mis:.2e}{cmp_msg}")
@@ -252,12 +261,16 @@ def main() -> int:
             s_rust = float(row["S_J0_exact"])
             check(math.isfinite(s_rust), f"Non-finite S_J0_exact at N_r={nr_cft}: {s_rust!r}")
             s_py = exact_peschel_free_entropy(nr_cft)
+            check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
             err_s = abs(s_py - s_rust)
-            max_peschel_err = max(max_peschel_err, err_s)
+            max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
             peschel_rows += 1
             print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
     check(peschel_rows >= 4, f"Expected at least 4 rows in {csv_cft}, got {peschel_rows}")
-    check(max_peschel_err < 1e-5, f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}")
+    check(
+        math.isfinite(max_peschel_err) and max_peschel_err < 1e-5,
+        f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}",
+    )
 
     # 2. Full J sweep at N_r = 8 (dim = 4,900) verifying J = 0 -> J = 1.0 synchronization and E_0
     print("\n[2] Exact J-sweep at N_r = 8 (dim = 4,900, U(1)_A x U(1)_B exact):")
@@ -304,7 +317,7 @@ def main() -> int:
         f"3+1D vs 1+1D IR contrast failed in {json_sc}",
     )
 
-    check(max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
+    check(math.isfinite(max_abs_err) and max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
     print(f"\nALL PATHWAY C INDEPENDENT VERIFICATIONS PASSED (max Rust/Python abs diff = {max_abs_err:.2e})!")
     return 0
 

@@ -38,6 +38,7 @@ fn main() {
     let run_p20 = run_all || task == "phase20";
 
     phases::run_phase15_to_17(&mut ctx, &task, run_p15, run_p16, run_p17);
+    ctx.reset_univ();
 
     if run_p18 || task == "via-a" {
         via_a::run_via_a(&mut ctx);
@@ -48,6 +49,7 @@ fn main() {
     if run_p18 || task == "via-c" {
         via_c::run_via_c(&mut ctx);
     }
+    ctx.reset_univ();
     if run_p19 || task == "via-a-chiral" {
         via_a::run_via_a_chiral(&mut ctx);
     }
@@ -57,6 +59,7 @@ fn main() {
     if run_p19 || task == "via-c-scaling" {
         via_c::run_via_c_scaling(&mut ctx);
     }
+    ctx.reset_univ();
     if run_p20 || task == "via-a-yee4" {
         via_a::run_via_a_yee4(&mut ctx);
     }
@@ -66,6 +69,7 @@ fn main() {
     if run_p20 || task == "via-c-tdvp" {
         via_c::run_via_c_tdvp(&mut ctx);
     }
+    ctx.reset_univ();
     if task == "pub-checks" || task == "via-c-chi-conv" {
         via_c::run_via_c_chi_conv(&mut ctx);
     }
@@ -75,6 +79,7 @@ fn main() {
     if task == "reverse-physics" {
         extra::run_reverse_physics(&mut ctx);
     }
+    ctx.reset_univ();
 
     if qca_spacetime_lab::via_b_causal_pt::pt_checkpoint_io_error_count() > 0 {
         ctx.had_err = true;

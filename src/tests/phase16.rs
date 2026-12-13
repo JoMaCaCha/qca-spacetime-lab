@@ -10,7 +10,7 @@ use crate::QuantumSpacetimeUniverse;
 
 #[test]
 fn t177_dmrg_cft_scaling_and_lorentz_rg() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. DMRG variacional en cadena crítica interactuante XXZ (Δ = 1/2, K = 3/4): L = 16, 24, 32, 48
     let r = u.dmrg_xxz_cft_scaling(32, 5);
     println!(

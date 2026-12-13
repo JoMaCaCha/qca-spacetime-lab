@@ -304,15 +304,16 @@ impl QuantumSpacetimeUniverse {
         self.autocorr.count as u32
     }
 
-    /// S(ω) = |Σ_t c(t)·Hann(t)·e^{iωt}|² con relleno de ceros ×4; devuelve el número de bins.
-    /// Los pares [ω, S(ω)] quedan en `autocorrelation_spectrum_ptr`, con ω ∈ [−π, π) creciente.
-    /// El resultado se cachea por `spec_count` para evitar recomputar la FFT en consultas repetidas.
+    /// S(ω) = |Σ_t c(t)·Hann(t)·e^{iωt}|² con relleno de ceros a la siguiente potencia de 2 ≥ 4·nt;
+    /// devuelve el número de bins. Los pares [ω, S(ω)] quedan en `autocorrelation_spectrum_ptr`,
+    /// con ω ∈ [−π, π) creciente. El resultado se cachea por `spec_count` y el relleno potencia de 2
+    /// garantiza FFT Cooley–Tukey O(N log N) y acota la caché interna de planes de `FftPlanner`.
     pub fn autocorrelation_spectrum(&mut self) -> u32 {
         let nt = self.autocorr.count;
         if nt < 4 {
             return 0;
         }
-        let l = 4 * nt;
+        let l = (4 * nt).next_power_of_two();
         if self.autocorr.spec_count == nt && self.autocorr.bins == l && self.autocorr.spec_f64.len() == l {
             return l as u32;
         }

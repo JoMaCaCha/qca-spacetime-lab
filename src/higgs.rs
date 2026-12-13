@@ -92,6 +92,38 @@ fn cx(re: f64, im: f64) -> C {
 }
 
 impl QuantumSpacetimeUniverse {
+    /// Enforza la condición CFL de leapfrog para todos los modos activos del sector de Higgs
+    /// (bosones gauge masivos y modo escalar radial) tras cambiar subpasos, κ, q, g, g′, v o λ.
+    pub(crate) fn higgs_enforce_cfl(&mut self) {
+        if self.higgs.mode == 0 {
+            return;
+        }
+        let s2 = (self.em.substeps.max(1) as f64).powi(2);
+        let dim_f = self.dim as f64;
+        let v2 = self.higgs.v * self.higgs.v;
+        // Modos gauge masivos: 4·κ·(dim + mass_coeff) ≤ 4·0.95·s²  ⇒  κ ≤ 0.95·s² / (dim + mass_coeff)
+        let mass_coeff = match self.higgs.mode {
+            1 => 0.5 * self.em.q * self.em.q * v2,
+            2 => 0.125 * (self.higgs.g * self.higgs.g + self.higgs.gp * self.higgs.gp) * v2,
+            3 => 0.25 * self.higgs.g * self.higgs.g * v2,
+            _ => 0.0,
+        };
+        let kappa_max = (0.95 * s2) / (dim_f + mass_coeff).max(1e-12);
+        if self.em.kappa > kappa_max {
+            self.em.kappa = kappa_max;
+        }
+        // Modo escalar radial: 4·dim·c² + 4·λ·v² ≤ 4·s²  ⇒  λ·v² ≤ 0.85·(s² − dim·c²)
+        let max_lam_v2 = (0.85 * (s2 - dim_f * self.higgs_c2())).max(0.0);
+        let lam_max = if v2 > 0.0 {
+            (max_lam_v2 / v2).min(10.0)
+        } else {
+            10.0
+        };
+        if self.higgs.lambda > lam_max {
+            self.higgs.lambda = lam_max;
+        }
+    }
+
     /// c² = κ: el escalar y el fotón comparten la velocidad c = √κ (§2.12).
     #[inline(always)]
     fn higgs_c2(&self) -> f64 {
@@ -225,7 +257,7 @@ impl QuantumSpacetimeUniverse {
         if self.higgs.mode >= 2 {
             self.ym.reunitarize_periodic(self.dim * self.n);
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         self.t = self.t.wrapping_add(1);
     }
 
@@ -333,6 +365,7 @@ impl QuantumSpacetimeUniverse {
         for l in 0..dim * n {
             self.em.a[l] -= dt * self.em.e[l];
         }
+        self.em.invalidate_phases();
         self.higgs.phi = phi;
         self.higgs.pi = pi;
         self.higgs.ph = ph;
@@ -449,6 +482,7 @@ impl QuantumSpacetimeUniverse {
         for l in 0..dim * n {
             self.em.a[l] -= dt * self.em.e[l];
         }
+        self.em.invalidate_phases();
         self.higgs_su2_link_update(dt);
         self.higgs.phi = phi;
         self.higgs.pi = pi;
@@ -648,23 +682,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Σ_a [Ẽ_a(r) − Ad(U_a(r−â))·Ẽ_a(r−â)] (sin materia).
     pub(crate) fn ym_covdiv_at(&self, i: usize, out: &mut [f64]) {
-        let n = self.n;
-        let ng = self.ym.ng;
-        let mut tmp = [0.0f64; 8];
-        out[..ng].fill(0.0);
-        for a in 0..self.dim {
-            let im = self.nb(i, a, -1);
-            for (c, o) in out.iter_mut().enumerate().take(ng) {
-                *o += self.ym.e[(a * n + i) * ng + c];
-            }
-            let u = self.ym.link(a * n + im);
-            let x = self.ym.alg.combine(&self.ym.e[(a * n + im) * ng..(a * n + im + 1) * ng]);
-            let ad = u.mul(&x).mul_dag(&u);
-            self.ym.alg.components(&ad, &mut tmp);
-            for c in 0..ng {
-                out[c] -= tmp[c];
-            }
-        }
+        self.ym_field_covdiv_at(&self.ym, i, out);
     }
 
     fn higgs_gauss_width(&self) -> usize {
@@ -857,14 +875,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         self.higgs.v = crate::util::clamp_finite(v as f64, 0.0, 10.0, 1.0);
-        let s = self.em.substeps.max(1) as f64;
-        let max_lam_v2 = (0.85 * (s * s - self.dim as f64 * self.higgs_c2())).max(0.25);
-        let lam_max = if self.higgs.v > 0.0 {
-            (max_lam_v2 / (self.higgs.v * self.higgs.v)).min(10.0)
-        } else {
-            10.0
-        };
-        self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, lam_max, 0.0);
+        self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, 10.0, 0.0);
         match mode {
             0 => {
                 let was_su2 = self.higgs.mode >= 2 || self.ncol > 1;
@@ -917,6 +928,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.higgs_enforce_cfl();
         self.sync_engine();
         self.clear();
         self.ensure_em_buffers();
@@ -934,7 +946,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.em.markers.clear();
         self.higgs_store_gauss_ref();
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
     }
 
     pub fn higgs_mode(&self) -> u32 {
@@ -961,8 +973,12 @@ impl QuantumSpacetimeUniverse {
         }
         self.higgs.g = g.clamp(-10.0, 10.0) as f64;
         self.higgs.gp = g_prime.clamp(-10.0, 10.0) as f64;
-        if self.higgs.mode == 2 {
-            self.em.q = 0.5 * self.higgs.gp;
+        if self.higgs.mode >= 2 {
+            if self.higgs.mode == 2 {
+                self.em.q = 0.5 * self.higgs.gp;
+                self.em.invalidate_phases();
+            }
+            self.higgs_enforce_cfl();
             self.higgs_store_gauss_ref();
         }
     }
@@ -1219,7 +1235,7 @@ impl QuantumSpacetimeUniverse {
                 _ => {}
             }
         }
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         self.higgs_store_gauss_ref();
     }
 
@@ -1442,19 +1458,13 @@ impl QuantumSpacetimeUniverse {
         self.e_cap = 0.0;
         self.higgs.g = crate::util::clamp_finite(g as f64, -10.0, 10.0, 0.5);
         self.higgs.v = crate::util::clamp_finite(v as f64, 0.0, 10.0, 1.0);
-        let s = self.em.substeps.max(1) as f64;
-        let max_lam_v2 = (0.85 * (s * s - self.dim as f64 * self.higgs_c2())).max(0.25);
-        let lam_max = if self.higgs.v > 0.0 {
-            (max_lam_v2 / (self.higgs.v * self.higgs.v)).min(10.0)
-        } else {
-            10.0
-        };
-        self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, lam_max, 0.0);
+        self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, 10.0, 0.0);
         self.higgs.mode = 3;
         self.higgs_alloc(3);
         for i in 0..self.n {
             self.higgs.phi[3 * i + 2] = self.higgs.v;
         }
+        self.higgs_enforce_cfl();
         self.sync_engine();
         self.clear();
         self.ensure_em_buffers();
@@ -1833,8 +1843,9 @@ impl QuantumSpacetimeUniverse {
             }
             x
         };
-        let phi_t = newton(v);
-        let phi_f = newton(-v);
+        let sign = if eps >= 0.0 { 1.0 } else { -1.0 };
+        let phi_t = newton(sign * v);
+        let phi_f = newton(-sign * v);
         let mid = 0.5 * (phi_t + phi_f);
         let half = 0.5 * (phi_t - phi_f);
         let rr = (radius as f64).max(0.5);
@@ -1854,12 +1865,16 @@ impl QuantumSpacetimeUniverse {
         self.higgs_store_gauss_ref();
     }
 
-    /// Fracción de celdas en el vacío verdadero (Re φ > 0) en el Higgs abeliano.
+    /// Fracción de celdas en el vacío verdadero (Re φ > 0 si ε ≥ 0, o Re φ < 0 si ε < 0) en el Higgs abeliano.
     pub fn higgs_true_vacuum_fraction(&self) -> f64 {
         if self.higgs.mode != 1 || self.n == 0 {
             return 0.0;
         }
-        let cnt = (0..self.n).filter(|&i| self.higgs.phi[2 * i] > 0.0).count();
+        let cnt = if self.higgs.bias < 0.0 {
+            (0..self.n).filter(|&i| self.higgs.phi[2 * i] < 0.0).count()
+        } else {
+            (0..self.n).filter(|&i| self.higgs.phi[2 * i] > 0.0).count()
+        };
         cnt as f64 / self.n as f64
     }
 }

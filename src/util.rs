@@ -651,12 +651,23 @@ pub fn par_map_indexed<T: Sync, R: Send, F: Fn(usize, &T) -> R + Sync>(items: &[
                 local
             }));
         }
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
         for handle in handles {
-            if let Ok(local) = handle.join() {
-                for (idx, val) in local {
-                    slots[idx] = Some(val);
+            match handle.join() {
+                Ok(local) => {
+                    for (idx, val) in local {
+                        slots[idx] = Some(val);
+                    }
+                }
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
                 }
             }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     });
     slots.into_iter().flatten().collect()

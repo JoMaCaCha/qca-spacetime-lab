@@ -32,8 +32,18 @@ export function smConfigure() {
   const msg = u.take_message();
   if (msg) {
     showToast(msg, 'w-warn');
-    cfg.ng = 1;
-    $('sm-gen').value = '1';
+    if (cfg.ng === 3) {
+      cfg.ng = 1;
+      $('sm-gen').value = '1';
+      u.set_scenario_sm(1, cfg.quarks, cfg.colour, cfg.g, cfg.gp, cfg.gs);
+      const retryMsg = u.take_message();
+      if (retryMsg) {
+        showToast(retryMsg, 'w-warn');
+        return;
+      }
+    } else {
+      return;
+    }
   }
   S.smCfg = cfg;
   $('sm-y3').hidden = cfg.ng !== 3;

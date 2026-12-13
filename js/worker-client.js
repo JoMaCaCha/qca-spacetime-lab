@@ -21,7 +21,14 @@ export function createWorkerClient({
   let idleTimer = null;
   let workerBooted = false;
   let workerDisabled = false;
+  let mainQueue = Promise.resolve();
   const workerPending = new Map();
+
+  function enqueueMainThread(fn) {
+    const p = mainQueue.then(fn, fn);
+    mainQueue = p.then(() => {}, () => {});
+    return p;
+  }
 
   function clearIdleTimer() {
     if (idleTimer !== null) {
@@ -46,6 +53,7 @@ export function createWorkerClient({
       if (labWorker && workerPending.size === 0) {
         const w = labWorker;
         labWorker = null;
+        workerBooted = false;
         detachAndTerminate(w);
       }
     }, IDLE_TERMINATE_MS);
@@ -63,34 +71,35 @@ export function createWorkerClient({
     if (labWorker !== w) return;
     clearIdleTimer();
     labWorker = null;
+    workerBooted = false;
     if (err) rejectAllPending(err);
   }
 
   function fallbackPendingToMainThread(pendingEntries) {
     const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
-    (async () => {
-      for (const entry of pendingEntries) {
+    for (const entry of pendingEntries) {
+      enqueueMainThread(async () => {
         try {
           if (isCancelled()) {
             entry.reject(new CancelledError(cancelMsg));
-            continue;
+            return;
           }
           await nextFrame();
           if (isCancelled()) {
             entry.reject(new CancelledError(cancelMsg));
-            continue;
+            return;
           }
           const out = runOnMainThread(entry.method, entry.args, entry.opts);
           if (isCancelled()) {
             entry.reject(new CancelledError(cancelMsg));
-            continue;
+            return;
           }
           entry.resolve(out);
         } catch (err) {
           entry.reject(err);
         }
-      }
-    })();
+      });
+    }
   }
 
   function ensureWorker() {
@@ -101,7 +110,7 @@ export function createWorkerClient({
       const w = new Ctor(new URL('./worker.js', import.meta.url), { type: 'module' });
       w.onmessage = (ev) => {
         if (labWorker !== w) return;
-        const { id, ok, fatal, result, error } = ev.data || {};
+        const { id, ok, fatal, bootError, result, error } = ev.data || {};
         const entry = workerPending.get(id);
         if (fatal) {
           workerPending.delete(id);
@@ -118,7 +127,7 @@ export function createWorkerClient({
           scheduleIdleTermination();
           return;
         }
-        if (!workerBooted) {
+        if (!workerBooted && bootError !== false) {
           // Pre-boot WASM init failure inside the worker: fall back transparently to main thread.
           workerDisabled = true;
           const pending = Array.from(workerPending.values());
@@ -127,6 +136,7 @@ export function createWorkerClient({
           fallbackPendingToMainThread(pending);
           return;
         }
+        if (bootError === false) workerBooted = true;
         if (!entry) return;
         workerPending.delete(id);
         entry.reject(new Error(error || 'Worker error'));
@@ -163,6 +173,7 @@ export function createWorkerClient({
     if (labWorker) {
       const w = labWorker;
       labWorker = null;
+      workerBooted = false;
       detachAndTerminate(w);
     }
     const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
@@ -193,9 +204,14 @@ export function createWorkerClient({
     if (isCancelled()) throw new CancelledError(cancelMsg);
     const w = ensureWorker();
     if (!w) {
-      await nextFrame();
-      if (isCancelled()) throw new CancelledError(cancelMsg);
-      return runOnMainThread(method, args, opts);
+      return enqueueMainThread(async () => {
+        if (isCancelled()) throw new CancelledError(cancelMsg);
+        await nextFrame();
+        if (isCancelled()) throw new CancelledError(cancelMsg);
+        const out = runOnMainThread(method, args, opts);
+        if (isCancelled()) throw new CancelledError(cancelMsg);
+        return out;
+      });
     }
     clearIdleTimer();
     const id = ++workerSeq;

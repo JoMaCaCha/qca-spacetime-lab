@@ -13,6 +13,57 @@ pub const DETECT_FACTOR: f32 = 8.0;
 /// Tamaño mínimo de una componente para contar como solitón.
 pub const MIN_CELLS: usize = 5;
 
+/// Búferes temporales preasignados para `compute_power_spectrum` (evita 4 asignaciones/frame).
+pub struct SpectrumScratch {
+    kx: Vec<f64>,
+    ky: Vec<f64>,
+    kz: Vec<f64>,
+    acc: Vec<f64>,
+}
+
+impl SpectrumScratch {
+    pub fn new() -> Self {
+        Self {
+            kx: Vec::new(),
+            ky: Vec::new(),
+            kz: Vec::new(),
+            acc: Vec::new(),
+        }
+    }
+
+    pub fn ensure(&mut self, w: usize, h: usize, d: usize, dim: usize, spectrum_len: usize) {
+        if self.kx.len() != w {
+            self.kx = (0..w).map(|x| wavenumber(x, w)).collect();
+        }
+        if self.ky.len() != h {
+            self.ky = (0..h).map(|y| wavenumber(y, h)).collect();
+        }
+        if self.kz.len() != d {
+            self.kz = if dim == 3 {
+                (0..d).map(|z| wavenumber(z, d)).collect()
+            } else {
+                vec![0.0; d]
+            };
+        }
+        if self.acc.len() != spectrum_len {
+            self.acc.resize(spectrum_len, 0.0);
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.kx = Vec::new();
+        self.ky = Vec::new();
+        self.kz = Vec::new();
+        self.acc = Vec::new();
+    }
+}
+
+impl Default for SpectrumScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Búferes del análisis de solitones, todos reservados en `new`.
 pub struct SolitonAnalyzer {
     pub labels: Vec<i32>,
@@ -42,8 +93,14 @@ pub struct SolitonAnalyzer {
     next_id: u32,
 }
 
+impl Default for SolitonAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SolitonAnalyzer {
-    pub fn new(_n: usize) -> Self {
+    pub fn new() -> Self {
         SolitonAnalyzer {
             labels: Vec::new(),
             stack: Vec::new(),
@@ -109,6 +166,18 @@ impl SolitonAnalyzer {
         if self.stack.capacity() > 4096 {
             self.stack.shrink_to_fit();
         }
+    }
+
+    /// Libera los búferes grandes de etiquetado y búsqueda para reducir retención de memoria en WASM.
+    pub fn release_buffers(&mut self) {
+        self.count = 0;
+        self.prev_count = 0;
+        self.prev_valid = false;
+        self.next_id = 1;
+        self.labels = Vec::new();
+        self.stack = Vec::new();
+        self.pairs = Vec::new();
+        self.bucket_head = Vec::new();
     }
 }
 
@@ -241,7 +310,7 @@ impl QuantumSpacetimeUniverse {
             if sw <= 0.0 {
                 return 0.0;
             }
-            return (center[axis] + s1 / sw).rem_euclid(l);
+            return (center[axis].rem_euclid(l) + s1 / sw).rem_euclid(l);
         }
         let mut emax = 0.0f64;
         let (mut sc, mut ss, mut sw) = (0.0f64, 0.0f64, 0.0f64);
@@ -791,21 +860,16 @@ impl QuantumSpacetimeUniverse {
         let l_min = self.spectrum_l_min();
         let dk = 2.0 * PI / l_min as f64;
         let (w, h, d) = (self.w, self.h, self.d);
-        let kx_tab: Vec<f64> = (0..w).map(|x| wavenumber(x, w)).collect();
-        let ky_tab: Vec<f64> = (0..h).map(|y| wavenumber(y, h)).collect();
-        let kz_tab: Vec<f64> = if self.dim == 3 {
-            (0..d).map(|z| wavenumber(z, d)).collect()
-        } else {
-            vec![0.0; d]
-        };
+        self.spectrum_scratch.ensure(w, h, d, self.dim, self.spectrum_len);
         let norm = 1.0 / self.n as f64;
-        let mut spec_acc = vec![0.0f64; self.spectrum_len];
-        for (z, &kz) in kz_tab.iter().enumerate() {
+        let spec_acc = &mut self.spectrum_scratch.acc;
+        spec_acc.fill(0.0);
+        for (z, &kz) in self.spectrum_scratch.kz.iter().enumerate() {
             let kz2 = kz * kz;
-            for (y, &ky) in ky_tab.iter().enumerate() {
+            for (y, &ky) in self.spectrum_scratch.ky.iter().enumerate() {
                 let kyz2 = kz2 + ky * ky;
                 let row = (z * h + y) * w;
-                for (x, &kx) in kx_tab.iter().enumerate() {
+                for (x, &kx) in self.spectrum_scratch.kx.iter().enumerate() {
                     let kk = (kyz2 + kx * kx).sqrt();
                     let bin = (kk / dk).round() as usize;
                     if bin < self.spectrum_len {
@@ -818,7 +882,7 @@ impl QuantumSpacetimeUniverse {
         for ((sp, &acc), &cnt) in self
             .spectrum
             .iter_mut()
-            .zip(&spec_acc)
+            .zip(spec_acc.iter())
             .zip(&self.spectrum_count)
             .take(self.spectrum_len)
         {
@@ -892,7 +956,12 @@ impl QuantumSpacetimeUniverse {
         }
         let mut m = 0.0f32;
         self.for_sphere_cells([cx as f64, cy as f64, cz as f64], radius as f64, |i, _, _| {
-            m = m.max(self.density(i));
+            let e = self.density(i);
+            if e.is_nan() {
+                m = f32::NAN;
+            } else if !m.is_nan() && e > m {
+                m = e;
+            }
         });
         m
     }
@@ -939,7 +1008,7 @@ impl QuantumSpacetimeUniverse {
     /// Distingue picos de 1–3 celdas (respiradores/artefactos con alto IPR pero a_i = 0) de
     /// solitones estructurados multicelda con copias repetidas n_c > 1.
     /// Devuelve [A_proxy, a_medio_multicelda, n_multicelda, n_picos_simples, clases_unicas, max_copias, ipr].
-    pub fn analyze_soup_complexity(&mut self) -> Vec<f64> {
+    pub fn analyze_soup_complexity(&self) -> Vec<f64> {
         let n = self.n;
         let mut sum_e = 0.0f64;
         let mut sum_e2 = 0.0f64;

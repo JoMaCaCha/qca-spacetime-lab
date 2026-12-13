@@ -98,6 +98,9 @@ pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: b
             );
         }
     }
+    if run_p15 {
+        ctx.reset_univ();
+    }
 
     if run_p16 || task == "dmrg" {
         let t0 = Instant::now();
@@ -200,6 +203,7 @@ pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: b
             }
         }
         println!("  Tiempo Estudio 1: {:.2} s", t0.elapsed().as_secs_f64());
+        ctx.reset_univ();
     }
 
     if run_p17 || task == "study2" {
@@ -226,6 +230,7 @@ pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: b
             }
         }
         println!("  Tiempo Estudio 2: {:.2} s", t0.elapsed().as_secs_f64());
+        ctx.reset_univ();
     }
 
     if run_p17 || task == "study3" {

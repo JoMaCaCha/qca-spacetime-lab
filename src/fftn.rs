@@ -44,19 +44,20 @@ impl<T: FftNum> FftN<T> {
         let w_plan = w.max(1);
         let h_plan = h.max(1);
         let d_plan = d.max(1);
-        let fx = p.plan_fft_forward(w_plan);
-        let ix = p.plan_fft_inverse(w_plan);
-        let fy = p.plan_fft_forward(h_plan);
-        let iy = p.plan_fft_inverse(h_plan);
-        let fz = p.plan_fft_forward(d_plan);
-        let iz = p.plan_fft_inverse(d_plan);
+        let max_line = h_plan.max(d_plan);
+        let tile_len = max_line.checked_mul(TILE).unwrap_or(0);
+        let (wp, hp, dp) = if tile_len == 0 { (1, 1, 1) } else { (w_plan, h_plan, d_plan) };
+        let fx = p.plan_fft_forward(wp);
+        let ix = p.plan_fft_inverse(wp);
+        let fy = p.plan_fft_forward(hp);
+        let iy = p.plan_fft_inverse(hp);
+        let fz = p.plan_fft_forward(dp);
+        let iz = p.plan_fft_inverse(dp);
         let mut s = 0;
         for f in [&fx, &ix, &fy, &iy, &fz, &iz] {
             s = s.max(f.get_inplace_scratch_len());
         }
         let zero = Complex::new(T::zero(), T::zero());
-        let max_line = h_plan.max(d_plan);
-        let tile_len = max_line.checked_mul(TILE).unwrap_or(0);
         FftN {
             w: if tile_len == 0 { 0 } else { w },
             h: if tile_len == 0 { 0 } else { h },

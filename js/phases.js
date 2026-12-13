@@ -18,6 +18,7 @@ import {
   emDefaults,
   applyGroupUI,
   higgsUI,
+  clearPlacement,
   scenarioPanels,
   createUniverse,
   seedSoup,
@@ -132,6 +133,7 @@ export function applyScenario(sc, keepGrid = false) {
     clearAnalogTimer();
     S.an = null;
   }
+  clearPlacement();
   S.scenario = sc;
   $('scenario').value = String(sc);
   S.nc = S.u.channels();

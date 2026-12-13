@@ -212,7 +212,10 @@ export function drawPlot(c, plot) {
       ctx.beginPath();
       let st = false;
       for (let i = 0; i < len; i++) {
-        if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) continue;
+        if (!Number.isFinite(s.x[i]) || !Number.isFinite(s.y[i])) {
+          st = false;
+          continue;
+        }
         if (st) ctx.lineTo(X(s.x[i]), Y(s.y[i]));
         else {
           ctx.moveTo(X(s.x[i]), Y(s.y[i]));
@@ -253,8 +256,9 @@ export function drawHistogram(c, sol) {
   if (!ctx) return;
   ctx.clearRect(0, 0, c.width, c.height);
   ctx.font = `${10 * dpr}px system-ui`;
+  const padX = 6 * dpr;
   ctx.fillStyle = '#8b95a7';
-  ctx.fillText(tr('hist_title'), 6, 12 * dpr);
+  ctx.fillText(tr('hist_title'), padX, 12 * dpr);
   if (!sol || !sol.length) return;
   const Ns = sol.map((s) => s.N).filter((n) => Number.isFinite(n) && n >= 0);
   if (!Ns.length) return;
@@ -268,16 +272,16 @@ export function drawHistogram(c, sol) {
   }
   const bmax = Math.max(...bins);
   if (!(bmax > 0)) return;
-  const bw = (c.width - 12) / B;
+  const bw = Math.max(1, (c.width - 2 * padX) / B);
   const hh = Math.max(1, c.height - 30 * dpr);
   ctx.fillStyle = '#6cb6ff';
   bins.forEach((b, i) => {
     const h = b / bmax * hh;
-    ctx.fillRect(6 + i * bw, c.height - 14 * dpr - h, Math.max(1, bw - 2), h);
+    ctx.fillRect(padX + i * bw, c.height - 14 * dpr - h, Math.max(1, bw - 2 * dpr), h);
   });
   ctx.fillStyle = '#8b95a7';
-  ctx.fillText('0', 6, c.height - 2);
-  ctx.fillText(nmax.toFixed(0), c.width - 40 * dpr, c.height - 2);
+  ctx.fillText('0', padX, c.height - 2 * dpr);
+  ctx.fillText(nmax.toFixed(0), c.width - 40 * dpr, c.height - 2 * dpr);
 }
 
 /** Right diagnostic panel: autocorrelation spectrum S(ω) for Dirac/Weyl. */
@@ -291,21 +295,30 @@ export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
   for (let i = 0; i + 1 < sp.length; i += 2) {
     const om = sp[i];
     const s = sp[i + 1];
-    if (!Number.isFinite(om) || Math.abs(om) > 1 || !(s > 0)) continue;
-    const l = Math.log10(s);
-    if (!Number.isFinite(l)) continue;
+    if (!Number.isFinite(om) || Math.abs(om) > 1) continue;
+    const l = s > 0 ? Math.log10(s) : Number.NaN;
     pts.push([om, l]);
-    if (l < lmin) lmin = l;
-    if (l > lmax) lmax = l;
+    if (Number.isFinite(l)) {
+      if (l < lmin) lmin = l;
+      if (l > lmax) lmax = l;
+    }
   }
   if (!pts.length || !Number.isFinite(lmin) || !Number.isFinite(lmax)) return;
   lmin = Math.max(lmin, lmax - 8);
   const span = lmax > lmin ? (lmax - lmin) : 1;
+  dctx.save();
+  dctx.beginPath();
+  dctx.rect(x1, y0, w, h);
+  dctx.clip();
   dctx.strokeStyle = '#d2a8ff';
   dctx.lineWidth = 1 * dpr;
   dctx.beginPath();
   let st = false;
   for (const [om, l] of pts) {
+    if (!Number.isFinite(l)) {
+      st = false;
+      continue;
+    }
     const x = x1 + (om + 1) / 2 * w;
     const y = y0 + h - (Math.max(l, lmin) - lmin) / span * Math.max(1, h - 20 * dpr);
     if (st) dctx.lineTo(x, y);
@@ -320,8 +333,9 @@ export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
   dctx.moveTo(x1 + w / 2, y0 + 18 * dpr);
   dctx.lineTo(x1 + w / 2, y0 + h);
   dctx.stroke();
+  dctx.restore();
   dctx.fillStyle = '#8b95a7';
-  dctx.fillText(tr('diag_autospec_foot'), x1 + 6, y0 + h - 4 * dpr);
+  dctx.fillText(tr('diag_autospec_foot'), x1 + 6 * dpr, y0 + h - 4 * dpr);
 }
 
 /** n vs ω/T with Fermi–Dirac curve at T = 1/(2π). */

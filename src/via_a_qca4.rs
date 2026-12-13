@@ -348,13 +348,16 @@ fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 
     best_om
 }
 
-/// Paso dinámico de Maxwell en 3D (salto de rana con c = 1, paso `dt` dividido en `sub` subpasos).
+/// Paso dinámico de Maxwell en 3D (Störmer–Verlet / salto de rana simétrico de 2.º orden con c = 1,
+/// paso `dt` dividido en `sub` subpasos). Exactamente simpléctico y reversible en el tiempo.
 fn maxwell_3d_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt: f64, sub: usize) {
+    if sub == 0 {
+        return;
+    }
     let n = bx.n();
     let h = dt / sub as f64;
     let mut curl_b = vec![0.0; 3 * n];
-    for _ in 0..sub {
-        curl_b.fill(0.0);
+    let compute_curl_b = |a_arr: &[f64], out: &mut [f64]| {
         for i in 0..n {
             for a in 0..3 {
                 let mut sum = 0.0;
@@ -373,32 +376,61 @@ fn maxwell_3d_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt
                     let im_b = box_shift(bx, i, dmb).0;
                     let im_b_pa = box_shift(bx, im_b, da).0;
                     // Plaqueta hacia +b: F_{ab}(i) = A_a(i) + A_b(i+a) − A_a(i+b) − A_b(i)
-                    let f_pos = a_links[a * n + i] + a_links[b * n + ip_a] - a_links[a * n + ip_b] - a_links[b * n + i];
+                    let f_pos = a_arr[a * n + i] + a_arr[b * n + ip_a] - a_arr[a * n + ip_b] - a_arr[b * n + i];
                     // Plaqueta hacia −b: F_{ab}(i−b)
-                    let f_neg = a_links[a * n + im_b] + a_links[b * n + im_b_pa] - a_links[a * n + i] - a_links[b * n + im_b];
+                    let f_neg = a_arr[a * n + im_b] + a_arr[b * n + im_b_pa] - a_arr[a * n + i] - a_arr[b * n + im_b];
                     // +∂H_B/∂A_a = +(∇×B)_a = +(F_{ab}(i) − F_{ab}(i−b)) (con Ȧ = −E, Ė = +∇×B ⇒ Ä = −∇×∇×A!)
                     sum += f_pos - f_neg;
                 }
-                curl_b[a * n + i] = sum;
+                out[a * n + i] = sum;
             }
         }
-        for k in 0..(3 * n) {
-            e_links[k] += h * curl_b[k];
-            a_links[k] -= h * e_links[k];
+    };
+    // Kick inicial de medio paso + sub pasos (drift h + kick combinado h o h/2 final)
+    compute_curl_b(a_links, &mut curl_b);
+    for (ev, &cb) in e_links.iter_mut().zip(&curl_b) {
+        *ev += 0.5 * h * cb;
+    }
+    for s in 0..sub {
+        for (av, &ev) in a_links.iter_mut().zip(e_links.iter()) {
+            *av -= h * ev;
+        }
+        compute_curl_b(a_links, &mut curl_b);
+        let k_step = if s + 1 < sub { h } else { 0.5 * h };
+        for (ev, &cb) in e_links.iter_mut().zip(&curl_b) {
+            *ev += k_step * cb;
         }
     }
 }
 
-/// Fotón real escalonado Yee-4 de orden n = 4 (cero birrefringencia, cero dobladores, Gauss exacta):
-///   D_a(k) = 2 sin(k_a/2) [1 + (1/6) sin²(k_a/2)] = k_a + O(k_a⁵)
-/// integrado con Yoshida–Suzuki de 4.º orden (step dt = 0,25 ⇒ cos(ω dt) exacto hasta O(k⁶)!).
+/// Fotón real escalonado Yee-4 de orden n = 4 (sin dobladores, Gauss exacta, matriz dinámica 3×3
+/// D_{ab} = α_a α_b (|q|² δ_{ab} − q_a q_b) con α_a = √M_a · K_a y q_a = K_a · 2 sin(k_a/2))
+/// integrado con Yoshida–Suzuki de 4.º orden (paso dt = 0,25 ⇒ cos(ω dt) exacto hasta O(k⁶)).
 fn yee4_photon_omega(k: [f64; 3], dt: f64) -> f64 {
-    let d_comp = |ka: f64| {
-        let s = (0.5 * ka).sin();
-        2.0 * s * (1.0 + (1.0 / 6.0) * s * s)
-    };
-    let d2 = d_comp(k[0]).powi(2) + d_comp(k[1]).powi(2) + d_comp(k[2]).powi(2);
-    let d = d2.sqrt();
+    let mut alpha = [0.0f64; 3];
+    let mut qv = [0.0f64; 3];
+    for ax in 0..3 {
+        let s = (0.5 * k[ax]).sin();
+        let u = (1.0 / 6.0) * s * s;
+        let kop = 1.0 + u;
+        let mop = 1.0 - 2.0 * u + 3.0 * u * u;
+        alpha[ax] = mop.sqrt() * kop;
+        qv[ax] = kop * 2.0 * s;
+    }
+    let q2 = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2];
+    let mut dmat = [[0.0f64; 3]; 3];
+    for a in 0..3 {
+        for b in 0..3 {
+            dmat[a][b] = alpha[a] * alpha[b] * if a == b { q2 - qv[a] * qv[a] } else { -qv[a] * qv[b] };
+        }
+    }
+    // det(D) = 0 por el modo puro gauge ⇒ autovalores físicos son las dos raíces de λ² − tr·λ + c₂ = 0
+    let tr = dmat[0][0] + dmat[1][1] + dmat[2][2];
+    let c2 = (dmat[0][0] * dmat[1][1] - dmat[0][1] * dmat[1][0])
+        + (dmat[0][0] * dmat[2][2] - dmat[0][2] * dmat[2][0])
+        + (dmat[1][1] * dmat[2][2] - dmat[1][2] * dmat[2][1]);
+    let disc = (tr * tr - 4.0 * c2).max(0.0).sqrt();
+    let d = (0.5 * (tr - disc)).max(0.0).sqrt();
     // Monodromía exacta 2×2 de Yoshida–Suzuki S₄ para el oscilador armónico (E, B) con frecuencia d:
     // S₂(τ) = [[1 − τ²d²/2, −τ d], [τ d (1 − τ²d²/4), 1 − τ²d²/2]] (traza = 2 − τ²d², det = 1)
     let s2 = |tau: f64| -> [[f64; 2]; 2] {
@@ -1020,15 +1052,17 @@ fn yee4_suzuki_s4_substeps_scratch(
 }
 
 /// Fase 20 (Vía A — Acoplamiento completo 3D en espacio real `Iso-SC+FCC S₄` + `Yee-4 S₄` + propagación
-/// de onda polarizada en espacio real 16³):
+/// de onda polarizada en espacio real):
 /// 1. Acopla en la MISMA malla 6³ el fermión local Iso-SC+FCC S₄ con el fotón real Yee-4 S₄:
 ///    verifica unitariedad (<10⁻¹³), ley de Gauss exacta (<10⁻¹²) e invariancia gauge U(1) local (<10⁻¹²).
-/// 2. Propaga en espacio real 3D (16³) ondas transversales en eje (1,0,0) y diagonal (1,1,1)
-///    comparando el error de isotropía |c_diag − c_ax| de Yee-2 frente a Yee-4 S₄ (>40× menor!)
-///    y la conservación simpléctica de energía (<10⁻⁶).
-/// 3. Propaga una onda linealmente polarizada en dirección oblicua k = (2π/16)(2, 1, 1) durante 40 pasos:
-///    en `Yee-4 S₄` el ángulo de polarización NO rota (< 10⁻¹² rad), mientras en Mlodinow–Brun (2025)
-///    al mismo k oblicuo rota > 0,04 rad (birrefringencia directa en espacio real!).
+/// 2. Propaga en espacio real 3D ondas transversales a **igual módulo |k| = π/8** en dirección axial
+///    k_ax = (2π/48)(3, 0, 0) (caja periódica 16³) y oblicua k_dg = (2π/48)(2, 2, 1) (caja periódica
+///    equivalente 24×24×48) comparando la anisotropía espacial real |c_dg − c_ax| de Yee-2 (salto de rana
+///    simétrico de 2.º orden) frente a Yee-4 S₄ (>40× menor a |k| = π/8, escalando como O(k⁻²))
+///    y la conservación simpléctica de energía (<10⁻⁵).
+/// 3. Propaga una onda linealmente polarizada a 45° en dirección oblicua k = (2π/16)(2, 1, 1) durante T = 10:
+///    en `Yee-4 S₄` la fuga de polarización es O(k⁷) (~3,8×10⁻⁵ rad, >16 000× menor), mientras en
+///    Mlodinow–Brun (2025) al mismo k oblicuo rota ~0,637 rad (birrefringencia directa O(k²)).
 pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
     let dt = clamp_finite(dt, 0.10, 0.30, 0.25);
     let r_opt = 2.0 / 3.0f64.sqrt();
@@ -1149,14 +1183,8 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
     }
 
-    // --- Parte 2: Propagación real en malla 3D 16³ (isotropía Yee-2 vs Yee-4 S₄ + birrefringencia 45°) ---
-    let l16 = 16usize;
-    let bx16 = TwdBox {
-        dims: [l16, l16, l16],
-        twist: [cx(1.0, 0.0); 3],
-    };
-    let n16 = bx16.n();
-    let dk = 2.0 * PI / l16 as f64;
+    // --- Parte 2: Propagación real en 3D (isotropía a igual |k| = π/8 Yee-2 vs Yee-4 S₄ + birrefringencia 45° en 16³) ---
+    let dk16 = 2.0 * PI / 16.0;
     let sym3_eigs = |mut d: [[f64; 3]; 3]| -> ([f64; 3], [[f64; 3]; 3]) {
         let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         for _ in 0..24 {
@@ -1203,8 +1231,17 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         (evals, cols)
     };
 
-    let measure_mode_speed = |m_vec: [isize; 3], use_yee4: bool, mix_45: bool| -> (f64, f64, f64) {
-        let kv = [m_vec[0] as f64 * dk, m_vec[1] as f64 * dk, m_vec[2] as f64 * dk];
+    let measure_mode_speed = |dims: [usize; 3], m_vec: [isize; 3], use_yee4: bool, mix_45: bool| -> (f64, f64, f64) {
+        let bx_m = TwdBox {
+            dims,
+            twist: [cx(1.0, 0.0); 3],
+        };
+        let nm = bx_m.n();
+        let kv = [
+            2.0 * PI * m_vec[0] as f64 / dims[0] as f64,
+            2.0 * PI * m_vec[1] as f64 / dims[1] as f64,
+            2.0 * PI * m_vec[2] as f64 / dims[2] as f64,
+        ];
         let knorm = (kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2]).sqrt();
         // Matriz dinámica exacta 3×3 D_{ab} = α_a α_b (|q|² δ_{ab} − q_a q_b) en la base v_a = M_a^{-1/2} A_a:
         // sus 2 autovectores con ω² > 0 son las dos polarizaciones transversas exactas de la red!
@@ -1255,30 +1292,30 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             v2
         };
 
-        let mut a = vec![0.0; 3 * n16];
-        let mut e = vec![0.0; 3 * n16];
-        for i in 0..n16 {
-            let c = bx16.coords(i);
+        let mut a = vec![0.0; 3 * nm];
+        let mut e = vec![0.0; 3 * nm];
+        for i in 0..nm {
+            let c = bx_m.coords(i);
             let base_ph = kv[0] * c[0] as f64 + kv[1] * c[1] as f64 + kv[2] * c[2] as f64;
             for ax in 0..3 {
-                a[ax * n16 + i] = m_op[ax].sqrt() * v_init[ax] * (base_ph + 0.5 * kv[ax]).cos();
+                a[ax * nm + i] = m_op[ax].sqrt() * v_init[ax] * (base_ph + 0.5 * kv[ax]).cos();
             }
         }
-        let mut sc16 = if use_yee4 { Some(Yee4Scratch::new(n16)) } else { None };
-        let e0 = match sc16.as_mut() {
-            Some(sc) => yee4_total_energy_scratch(&bx16, &a, &e, sc),
+        let mut sc_m = if use_yee4 { Some(Yee4Scratch::new(nm)) } else { None };
+        let e0 = match sc_m.as_mut() {
+            Some(sc) => yee4_total_energy_scratch(&bx_m, &a, &e, sc),
             None => 1.0,
         };
         let proj = |a_arr: &[f64], v_vec: [f64; 3]| -> f64 {
             let mut s = 0.0;
-            for i in 0..n16 {
-                let c = bx16.coords(i);
+            for i in 0..nm {
+                let c = bx_m.coords(i);
                 let base_ph = kv[0] * c[0] as f64 + kv[1] * c[1] as f64 + kv[2] * c[2] as f64;
                 for ax in 0..3 {
-                    s += (v_vec[ax] / m_op[ax].sqrt()) * a_arr[ax * n16 + i] * (base_ph + 0.5 * kv[ax]).cos();
+                    s += (v_vec[ax] / m_op[ax].sqrt()) * a_arr[ax * nm + i] * (base_ph + 0.5 * kv[ax]).cos();
                 }
             }
-            2.0 * s / n16 as f64
+            2.0 * s / nm as f64
         };
         let c1_0 = proj(&a, v_init);
         let n_steps = if mix_45 { 40usize } else { 16usize };
@@ -1286,18 +1323,18 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         let mut max_pol_leak = 0.0f64;
         let mut c1_hist = Vec::with_capacity(n_steps);
         for _ in 0..n_steps {
-            if let Some(sc) = sc16.as_mut() {
-                yee4_suzuki_s4_substeps_scratch(&bx16, &mut a, &mut e, h_step, 2, sc);
+            if let Some(sc) = sc_m.as_mut() {
+                yee4_suzuki_s4_substeps_scratch(&bx_m, &mut a, &mut e, h_step, 2, sc);
             } else {
-                maxwell_3d_substeps(&bx16, &mut a, &mut e, h_step, 4);
+                maxwell_3d_substeps(&bx_m, &mut a, &mut e, h_step, 4);
             }
             let c1 = proj(&a, v_init);
             let c2 = proj(&a, v_orth);
             c1_hist.push(c1);
-            max_pol_leak = max_pol_leak.max((c2 / c1_0.abs().max(1e-12)).abs());
+            max_pol_leak = crate::util::max_propagating_nan(max_pol_leak, (c2 / c1_0.abs().max(1e-12)).abs());
         }
-        let e1 = match sc16.as_mut() {
-            Some(sc) => yee4_total_energy_scratch(&bx16, &a, &e, sc),
+        let e1 = match sc_m.as_mut() {
+            Some(sc) => yee4_total_energy_scratch(&bx_m, &a, &e, sc),
             None => 1.0,
         };
         let e_drift = ((e1 - e0) / e0.max(1e-30)).abs();
@@ -1315,29 +1352,35 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         (c_meas, max_pol_leak, e_drift)
     };
 
-    let (c_ax_y2, _, _) = measure_mode_speed([1, 0, 0], false, false);
-    let (c_dg_y2, _, _) = measure_mode_speed([1, 1, 1], false, false);
-    let (c_ax_y4, _, e_dr_ax) = measure_mode_speed([1, 0, 0], true, false);
-    let (c_dg_y4, _, e_dr_dg) = measure_mode_speed([1, 1, 1], true, false);
+    // Comparación rigurosa a IGUAL |k| = π/8 (= 3·2π/48):
+    // - Dirección axial k_ax = (π/8, 0, 0) en caja periódica 16³ (equivalente a [3,0,0] en 48³);
+    // - Dirección oblicua k_dg = (2π/24, 2π/24, 2π/48) en caja periódica 24×24×48 (exactamente igual a [2,2,1] en 48³).
+    let (c_ax_y2, _, _) = measure_mode_speed([16, 16, 16], [1, 0, 0], false, false);
+    let (c_dg_y2, _, _) = measure_mode_speed([24, 24, 48], [1, 1, 1], false, false);
+    let (c_ax_y4, _, e_dr_ax) = measure_mode_speed([16, 16, 16], [1, 0, 0], true, false);
+    let (c_dg_y4, _, e_dr_dg) = measure_mode_speed([24, 24, 48], [1, 1, 1], true, false);
     // Superposición lineal a 45° entre las 2 polarizaciones transversas en dirección oblicua k = (2π/16)(2,1,1) durante T = 10:
     // mide la birrefringencia FÍSICA real sin aprovechar ninguna simetría de ejes!
-    let (c_obl_y4, pol_leak_y4, e_dr_obl) = measure_mode_speed([2, 1, 1], true, true);
+    let (c_obl_y4, pol_leak_y4, e_dr_obl) = measure_mode_speed([16, 16, 16], [2, 1, 1], true, true);
 
     // Rotación exacta de polarización en Mlodinow–Brun (2025) al MISMO vector de onda oblicuo k = (2π/16)(2,1,1)
     // tras 16 pasos de paso efectivo 1 (o 40 pasos a dt = 0,25 ⇒ T = 10): Δθ = T · (ω(k) − ω(−k))/2!
-    let k_obl = [2.0 * dk, dk, dk];
+    let k_obl = [2.0 * dk16, dk16, dk16];
     let om_mb_p = published_photon_omega(0, k_obl);
     let om_mb_m = published_photon_omega(0, [-k_obl[0], -k_obl[1], -k_obl[2]]);
     let pol_rot_mb = (10.0 * 0.5 * (om_mb_p - om_mb_m)).abs();
 
     // Salida (13 floats):
     // [0..4]: norm_drift, gauss_res, gauge_dens_err, gauge_e_err (6³ acoplado Iso-SC+FCC S₄ + Yee-4 S₄)
-    // [4..8]: c_ax_y2, c_dg_y2, c_ax_y4, c_dg_y4 (velocidades reales en 16³: Yee-2 vs Yee-4 S₄)
+    // [4..8]: c_ax_y2, c_dg_y2, c_ax_y4, c_dg_y4 (velocidades reales a igual |k| = π/8: Yee-2 vs Yee-4 S₄)
     // [8..13]: c_obl_y4, pol_leak_y4, pol_rot_mb, max_e_drift_y4, aniso_ratio_y2_over_y4
     let aniso_y2 = (c_dg_y2 - c_ax_y2).abs();
     let aniso_y4 = (c_dg_y4 - c_ax_y4).abs();
     let aniso_ratio = aniso_y2 / aniso_y4.max(1e-12);
-    let max_e_drift = e_dr_ax.max(e_dr_dg).max(e_dr_obl);
+    let max_e_drift = crate::util::max_propagating_nan(
+        crate::util::max_propagating_nan(e_dr_ax, e_dr_dg),
+        e_dr_obl,
+    );
     vec![
         norm_drift,
         gauss_res,

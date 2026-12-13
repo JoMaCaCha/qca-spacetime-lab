@@ -207,6 +207,7 @@ impl QuantumSpacetimeUniverse {
                     aux.em.a[a * plane + p] = self.em.a[a * self.n + p];
                 }
             }
+            aux.em.invalidate_phases();
             aux.sw_refresh_phases();
         }
         let ht: Vec<f64> = (0..=t_max)
@@ -492,8 +493,8 @@ impl QuantumSpacetimeUniverse {
                     best_v = cand_v;
                 }
             }
-            if best_ov < 0.98 && h > dk / 32.0 {
-                h *= 0.5;
+            if best_ov < 0.98 && step > dk / 32.0 {
+                h = 0.5 * step;
                 continue;
             }
             kz += dir * step;
@@ -550,6 +551,8 @@ impl QuantumSpacetimeUniverse {
             self.sw.track_flux = saved_track;
             return Vec::new();
         };
+        self.sw.parts.clear();
+        self.sw.part_centers.clear();
         for (k, c) in e.vectors[i0].iter().enumerate() {
             self.sw.psi[2 * k] = c.re;
             self.sw.psi[2 * k + 1] = c.im;
@@ -569,12 +572,32 @@ impl QuantumSpacetimeUniverse {
             if t < steps {
                 self.step();
             } else if sample_eps.is_some() {
-                // Medir el flujo z instantáneo en kz(steps) sin alterar el estado final ni self.t
+                // Medir el flujo z instantáneo en kz(steps) sin invocar self.step() ni mutar
+                // subsistemas externos (em, autocorr, grav, steps_total, parts).
                 let saved_psi = self.sw.psi.clone();
+                let saved_defer = self.sw.defer_mirror;
                 let saved_t = self.t;
-                self.step();
+                let saved_em_j = if self.em.mode == 2 && self.ncol == 1 {
+                    Some(self.em.j.clone())
+                } else {
+                    None
+                };
+                let saved_ym_j = if self.em.mode == 2 && self.ncol > 1 {
+                    Some(self.ym.j.clone())
+                } else {
+                    None
+                };
+                self.sw.defer_mirror = true;
+                self.spinor_step();
                 self.sw.psi = saved_psi;
+                self.sw.defer_mirror = saved_defer;
                 self.t = saved_t;
+                if let Some(j) = saved_em_j {
+                    self.em.j = j;
+                }
+                if let Some(j) = saved_ym_j {
+                    self.ym.j = j;
+                }
             }
             if let Some(eps) = sample_eps {
                 out.extend([kz, eps, self.sw.flux[2]]);

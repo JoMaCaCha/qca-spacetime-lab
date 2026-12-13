@@ -242,3 +242,109 @@ fn t212_weyl_adiabatic_branch_bounds_and_colour_b_cleanup() {
     assert_eq!(u3.e_cap, 0.0);
     assert!(u3.charged_gluon_energy().is_finite());
 }
+
+#[test]
+fn t230_p0_kaplan_bare_and_twd_unitary_eigen_alignment() {
+    use rustfft::num_complex::Complex;
+
+    // 1. set_scenario_bare(5) debe dejar Kaplan inicializado sin panic en step() ni kaplan_spectrum()
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u.set_scenario_bare(5);
+    u.step();
+    let spec = u.kaplan_spectrum(1.0);
+    assert!(!spec.is_empty() && spec.iter().all(|v| v.is_finite()), "kaplan_spectrum tras set_scenario_bare(5) inválido");
+
+    // 2. twd::unitary_eigen mantiene emparejamiento exacto autovalor-autovector en espectros degenerados
+    //    y devuelve vectores vacíos limpios ante entradas malformadas o no finitas.
+    let d = 4usize;
+    let e_m = Complex::from_polar(1.0, 0.5); // -arg = -0.5
+    let e_p = Complex::from_polar(1.0, -0.5); // -arg = +0.5
+    let mut u_mat = vec![Complex::new(0.0, 0.0); d * d];
+    u_mat[0] = e_m;
+    u_mat[5] = e_m;
+    u_mat[10] = e_p;
+    u_mat[15] = e_p;
+    let (eps, vecs) = crate::twd::unitary_eigen(u_mat.clone(), d);
+    assert_eq!(eps.len(), d);
+    assert_eq!(vecs.len(), d);
+    for k in 0..d {
+        let lam = Complex::from_polar(1.0, -eps[k]);
+        let mut err = 0.0f64;
+        for r in 0..d {
+            let mut uv = Complex::new(0.0, 0.0);
+            for c in 0..d {
+                uv += u_mat[r * d + c] * vecs[k][c];
+            }
+            err += (uv - lam * vecs[k][r]).norm_sqr();
+        }
+        assert!(err.sqrt() < 1e-12, "autovector desalineado en k={k}: err={}", err.sqrt());
+        for j in 0..d {
+            let dot: Complex<f64> = vecs[k].iter().zip(&vecs[j]).map(|(a, b)| a.conj() * b).sum();
+            let want = if k == j { 1.0 } else { 0.0 };
+            assert!((dot - Complex::new(want, 0.0)).norm() < 1e-12, "base no ortonormal ({k},{j}): {dot}");
+        }
+    }
+    let (bad_e, bad_v) = crate::twd::unitary_eigen(vec![Complex::new(f64::NAN, 0.0); 4], 2);
+    assert!(bad_e.is_empty() && bad_v.is_empty());
+}
+
+#[test]
+fn t231_p0_dmrg_u1mpo_validation_par_map_and_parallel_io() {
+    use rustfft::num_complex::Complex;
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps, U1Mpo, U1MpoSite, U1MpoTerm,
+    };
+
+    // 1. schwinger_2f_exact_mpo protege contra overflow de 2*n_rungs y parámetros no finitos
+    assert!(schwinger_2f_exact_mpo(usize::MAX, 1.0, 0.5, 0.2).sites.is_empty());
+    assert!(schwinger_2f_exact_mpo(4, f64::NAN, 0.5, 0.2).sites.is_empty());
+
+    // 2. run_u1_dmrg y tdvp_2site_step rechazan U1Mpo malformado sin panic
+    let bad_mpo = U1Mpo {
+        sites: vec![
+            U1MpoSite {
+                dl: 1,
+                dr: 2,
+                terms: vec![U1MpoTerm { l: 0, r: 99, op: [[1.0, 0.0], [0.0, 1.0]], c: 1.0 }],
+            },
+            U1MpoSite { dl: 2, dr: 1, terms: vec![] },
+        ],
+    };
+    let (e_bad, _) = run_u1_dmrg(&bad_mpo, 8, 2);
+    assert!(e_bad.is_nan(), "run_u1_dmrg debe devolver NaN ante U1Mpo malformado, obtuvo {e_bad}");
+
+    let mut cmps = U1Cmps {
+        l: 2,
+        q_bonds: vec![vec![0], vec![1], vec![0]],
+        tensors: vec![vec![Complex::new(1.0, 0.0); 2]; 2],
+        center_s: vec![1.0],
+        bond_s: vec![vec![1.0]; 3],
+    };
+    let mut le = vec![vec![Complex::new(1.0, 0.0)]; 3];
+    let mut re = vec![vec![Complex::new(1.0, 0.0)]; 3];
+    tdvp_2site_step(&mut cmps, &bad_mpo, &mut le, &mut re, 0.1, 8);
+
+    // 3. par_map_indexed propaga panics de hilos trabajadores en vez de descartar resultados
+    let caught = std::panic::catch_unwind(|| {
+        let items = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        crate::util::par_map_indexed(&items, |i, _| {
+            if i == 3 {
+                panic!("synthetic worker panic for P0 test");
+            }
+            i * 2
+        })
+    });
+    assert!(caught.is_err(), "par_map_indexed debe propagar panics en vez de truncar la salida");
+
+    // 4. write_research_file soporta creación paralela de subdirectorios sin carrera AlreadyExists
+    let sub = format!("_p0_par_io_test_{}", std::process::id());
+    let dir_path = std::path::Path::new("datos_investigacion").join(&sub);
+    let _ = std::fs::remove_dir_all(&dir_path);
+    let jobs: Vec<usize> = (0..8).collect();
+    let errs: Vec<bool> = crate::util::par_map_indexed(&jobs, |i, _| {
+        let rel = format!("{sub}/f_{i}.txt");
+        crate::research_io::write_research_file(&rel, "ok\n").is_err()
+    });
+    let _ = std::fs::remove_dir_all(&dir_path);
+    assert!(errs.iter().all(|&e| !e), "write_research_file falló en carrera paralela: {errs:?}");
+}

@@ -66,13 +66,22 @@ pub fn quat_exp_minus_i(theta: &[f64]) -> Quat {
         return [1.0, 0.0, 0.0, 0.0];
     }
     let (x, y, z) = (theta[0], theta[1], theta[2]);
-    let nrm = (x * x + y * y + z * z).sqrt();
-    if !nrm.is_finite() || nrm < 1e-300 {
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let sc = x.abs().max(y.abs()).max(z.abs());
+    if sc < 1e-300 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let (sx, sy, sz) = (x / sc, y / sc, z / sc);
+    let snrm = (sx * sx + sy * sy + sz * sz).sqrt();
+    let nrm = snrm * sc;
+    if !nrm.is_finite() {
         return [1.0, 0.0, 0.0, 0.0];
     }
     let (sn, cs) = (0.5 * nrm).sin_cos();
-    let k = -sn / nrm;
-    [cs, k * x, k * y, k * z]
+    let k = -sn / snrm;
+    [cs, k * sx, k * sy, k * sz]
 }
 
 /// Producto de cuaterniones SU(2) en base de Pauli `q = a₀I + i(a·σ)`:
@@ -855,24 +864,15 @@ impl Algebra {
         }
     }
 
-    /// exp(−i·Σθ^c·T^c), exacta.
+    /// exp(−i·Σθ^c·T^c), exacta (delegando SU(2) al cuaternión escalado `quat_exp_minus_i`).
     pub fn exp_minus_i(&self, theta: &[f64]) -> Mat {
         if self.n == 2 {
-            if theta.len() < 3 {
-                return Mat::identity(2);
-            }
-            let (x, y, z) = (theta[0], theta[1], theta[2]);
-            let nrm = (x * x + y * y + z * z).sqrt();
-            if !nrm.is_finite() || nrm < 1e-300 {
-                return Mat::identity(2);
-            }
-            let (sn, cs) = (0.5 * nrm).sin_cos();
-            let (nx, ny, nz) = (x / nrm, y / nrm, z / nrm);
+            let [cs, ax, ay, az] = quat_exp_minus_i(theta);
             let mut m = Mat::zero(2);
-            m.set(0, 0, c(cs, -sn * nz));
-            m.set(1, 1, c(cs, sn * nz));
-            m.set(0, 1, c(-sn * ny, -sn * nx));
-            m.set(1, 0, c(sn * ny, -sn * nx));
+            m.set(0, 0, c(cs, az));
+            m.set(1, 1, c(cs, -az));
+            m.set(0, 1, c(ay, ax));
+            m.set(1, 0, c(-ay, ax));
             return m;
         }
         if self.n != 3 {

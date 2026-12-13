@@ -38,8 +38,10 @@ fn t192_via_a_coupled_yee4_3d() {
     assert!(out[1] < 1e-11, "ley de Gauss exacta: {}", out[1]);
     assert!(out[2] < 1e-12 && out[3] < 1e-12, "invariancia gauge exacta: {}, {}", out[2], out[3]);
 
-    // 2. Isotropía en espacio real 16³: Yee-4 S₄ mejora drásticamente frente a Yee-2 y conserva energía
-    assert!(out[12] > 20.0, "Yee-4 S₄ debe reducir |c_dg - c_ax| > 20× frente a Yee-2: {:.1}×", out[12]);
+    // 2. Isotropía en espacio real a igual |k| = π/8 ([3,0,0] vs [2,2,1] en 48³):
+    //    Yee-2 y Yee-4 S₄ deben ser sublumínicos (sin sesgo de Euler) y Yee-4 reduce |c_dg - c_ax| > 40×
+    assert!(out[4] < 1.0 && out[5] < 1.0, "Yee-2 simétrico debe ser sublumínico a |k|=π/8: c_ax={}, c_dg={}", out[4], out[5]);
+    assert!(out[12] > 40.0, "Yee-4 S₄ debe reducir |c_dg - c_ax| > 40× frente a Yee-2 a igual |k|: {:.1}×", out[12]);
     assert!((out[6] - 1.0).abs() < 2e-3 && (out[7] - 1.0).abs() < 2e-3, "c_ax y c_dg de Yee-4 cerca de 1: {}, {}", out[6], out[7]);
     assert!(out[11] < 1e-5, "conservación simpléctica de energía en Yee-4 S₄: {}", out[11]);
 
@@ -51,7 +53,7 @@ fn t192_via_a_coupled_yee4_3d() {
 #[test]
 fn t193_via_b_wang_landau_and_matter_sweep() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
-    let out = u.via_b_wl_and_matter_sweep(2800);
+    let out = u.via_b_wl_and_matter_sweep(4200);
     let n_wl = out[0] as usize;
     let n_sw = out[1] as usize;
     println!("t193 Vía B — Wang–Landau multicanónico (reponderación continua β ∈ [0; 0,35]):");

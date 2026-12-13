@@ -97,7 +97,11 @@ impl QuantumSpacetimeUniverse {
         if on {
             self.nc = 4;
             self.sw_activate(4, false);
-            self.sw.kz = kz;
+            if self.sw.active {
+                self.sw.kz = kz;
+            } else {
+                self.nc = 2;
+            }
         } else {
             self.sw = crate::spinor::SpinorWalk::new();
             self.nc = 2;

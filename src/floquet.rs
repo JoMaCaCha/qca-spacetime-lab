@@ -203,6 +203,15 @@ impl QuantumSpacetimeUniverse {
     /// §2.27 (escenario 9): 0 = red cuadrada (lado size_or_level), 1 = alfombra de Sierpinski de ese
     /// nivel; `disorder` ∈ [0, 1] da un quinto paso con fases aleatorias en [−π·disorder, π·disorder].
     pub fn floquet_anomalous_init(&mut self, lattice: u32, size_or_level: u32, disorder: f32) {
+        if self.scenario != 9
+            || self.sm.active
+            || self.higgs.mode != 0
+            || self.fl.active
+            || self.sw.active
+            || self.ncol > 1
+        {
+            self.set_scenario_core(9, false);
+        }
         let (l, mask) = lattice_mask(lattice, size_or_level);
         let mut f = Floquet::new();
         f.l = l;

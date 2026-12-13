@@ -32,28 +32,50 @@ impl RenderScratch {
         }
     }
 
-    pub fn ensure(&mut self, wh: usize) {
-        if self.bright.len() < wh {
-            self.bright.resize(wh, 0.0);
-        }
-        if self.b.len() < wh {
-            self.b.resize(wh, 0.0);
-        }
+    pub fn ensure_mip_pair(&mut self, wh: usize) {
         if self.best_e.len() < wh {
             self.best_e.resize(wh, -1.0);
         }
         if self.best_cell.len() < wh {
             self.best_cell.resize(wh, 0);
         }
+    }
+
+    pub fn ensure_matter_mip(&mut self, wh: usize) {
+        self.ensure_mip_pair(wh);
         if self.best_v.len() < wh {
             self.best_v.resize(wh, 0.0);
         }
         if self.any_wall.len() < wh {
             self.any_wall.resize(wh, false);
         }
+    }
+
+    pub fn ensure_higgs(&mut self, wh: usize) {
+        if self.bright.len() < wh {
+            self.bright.resize(wh, 0.0);
+        }
+        if self.b.len() < wh {
+            self.b.resize(wh, 0.0);
+        }
+    }
+
+    pub fn ensure_gauge_b(&mut self, wh: usize) {
         if self.gauge_b.len() < wh {
             self.gauge_b.resize(wh, 0.0);
         }
+    }
+
+    /// Libera todos los búferes temporales de renderizado para devolver memoria al heap WASM.
+    pub fn release(&mut self) {
+        self.bright = Vec::new();
+        self.b = Vec::new();
+        self.best_e = Vec::new();
+        self.best_cell = Vec::new();
+        self.best_v = Vec::new();
+        self.any_wall = Vec::new();
+        self.gauge_b = Vec::new();
+        self.kap_dens = Vec::new();
     }
 }
 
@@ -310,7 +332,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if use_mip {
-            self.render_scratch.ensure(wh);
+            self.render_scratch.ensure_mip_pair(wh);
             self.render_scratch.best_e[..wh].fill(-1.0);
             self.render_scratch.best_cell[..wh].fill(0);
             for z in 0..d {
@@ -421,7 +443,7 @@ impl QuantumSpacetimeUniverse {
         let higgs = self.render_mode == 6 && self.higgs.phi.len() == 4 * self.n;
         let use_mip = self.view != 1;
         let z_slice = self.slice.min(d - 1);
-        self.render_scratch.ensure(wh);
+        self.render_scratch.ensure_mip_pair(wh);
         if use_mip {
             self.render_scratch.best_e[..wh].fill(-1.0);
             self.render_scratch.best_cell[..wh].fill(0);
@@ -512,7 +534,7 @@ impl QuantumSpacetimeUniverse {
         }
         let use_mip = self.view != 1;
         let z_slice = self.slice.min(d - 1);
-        self.render_scratch.ensure(wh);
+        self.render_scratch.ensure_mip_pair(wh);
         if use_mip {
             self.render_scratch.best_e[..wh].fill(-1.0);
             self.render_scratch.best_cell[..wh].fill(0);
@@ -824,9 +846,19 @@ impl QuantumSpacetimeUniverse {
     /// En 3D, la MIP toma el máximo de cada columna.
     fn render_higgs(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
+        if self.dim == 3 && self.view == 2 {
+            if self.e_eff.len() != self.n {
+                self.e_eff.resize(self.n, 0.0);
+            }
+            let scale = self.e_max;
+            for i in 0..self.n {
+                self.e_eff[i] = (1.0 - self.higgs_rel_abs(i)).clamp(0.0, 1.0) * scale;
+            }
+            return;
+        }
         let wh = w * h;
         // Una única pasada sobre los vóxeles reutilizando `render_scratch` sin asignaciones por frame.
-        self.render_scratch.ensure(wh);
+        self.render_scratch.ensure_higgs(wh);
         let mut bright_buf = std::mem::take(&mut self.render_scratch.bright);
         let mut b_buf = std::mem::take(&mut self.render_scratch.b);
         let mut bmax = 0.0f32;
@@ -879,7 +911,7 @@ impl QuantumSpacetimeUniverse {
     fn fill_gauge_b(&mut self) -> f32 {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
-        self.render_scratch.ensure(wh);
+        self.render_scratch.ensure_gauge_b(wh);
         let mut gauge_b = std::mem::take(&mut self.render_scratch.gauge_b);
         let mut bmax = 0.0f32;
         if self.dim == 2 || self.view == 1 {
@@ -984,7 +1016,7 @@ impl QuantumSpacetimeUniverse {
         }
         // MIP 3D con recorrido secuencial z -> y -> x (localidad de caché óptima) reutilizando `render_scratch`
         let wh = w * h;
-        self.render_scratch.ensure(wh);
+        self.render_scratch.ensure_matter_mip(wh);
         let mut best_e = std::mem::take(&mut self.render_scratch.best_e);
         let mut best_cell = std::mem::take(&mut self.render_scratch.best_cell);
         let mut best_v = std::mem::take(&mut self.render_scratch.best_v);
@@ -1071,8 +1103,8 @@ impl QuantumSpacetimeUniverse {
             crate::ActiveEngine::Spinor => self.render_spinor(),
             crate::ActiveEngine::Dirac2d | crate::ActiveEngine::Flavour => self.render_dirac2d(),
             crate::ActiveEngine::Grover => {
-                // e_eff al día solo para la vista volumétrica (view == 2): no recalcular la MIP 2D redundante
-                if self.view == 2 {
+                // e_eff al día solo para la vista volumétrica 3D (`dim == 3 && view == 2`): no recalcular MIP 2D redundante
+                if self.dim == 3 && self.view == 2 {
                     if self.e_eff.len() != self.n {
                         self.e_eff.resize(self.n, 0.0);
                     }

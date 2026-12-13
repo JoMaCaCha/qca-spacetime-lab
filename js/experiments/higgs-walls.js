@@ -26,7 +26,7 @@ export function registerHiggsWalls(api, helpers) {
     runInWorker,
     yieldFrame: nextFrame,
   } = api;
-  const { auxUniverse, MS2, emOn } = helpers;
+  const { auxUniverse, MS2, emOn, autoSpectrum, specPeaks, unwrapPeriodic } = helpers;
 
 /** Universo del laboratorio con el U(1) dinámico (q, κ = 0,25, s), listo para set_higgs. */
 function gaugeUniverse(ctx, grid, q, s = 1) { const u = ctx.universe(grid); u.set_field_substeps(s); u.set_em(2, q, 0.25); return u; }
@@ -121,11 +121,47 @@ addExperiment({
   async run(ctx) {
     const u = await relaxedFlux(ctx, '2d-128', 0.1, 0.00125, 1, 6000, 0, 0.5, '1 cuanto');
     const vs = higgsVortices(u); const [vx, vy] = vs.length ? vs[0] : [64, 64];
-    let fl = 0; for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) { if (Math.hypot(minImage(x + 0.5 - vx, 128), minImage(y + 0.5 - vy, 128)) < 63) fl += u.higgs_plaquette_b(x, y, 0, 0, 1); }
+    let fl = 0;
+    const sumR = new Float64Array(41), cntR = new Uint32Array(41);
+    for (let y = 0; y < 128; y++) {
+      const dy = minImage(y + 0.5 - vy, 128);
+      for (let x = 0; x < 128; x++) {
+        const dx = minImage(x + 0.5 - vx, 128);
+        const rr = Math.hypot(dx, dy);
+        if (rr < 63) {
+          const b = u.higgs_plaquette_b(x, y, 0, 0, 1);
+          fl += b;
+          const bin = Math.round(rr);
+          if (bin >= 1 && bin <= 40 && Math.abs(rr - bin) < 0.5) {
+            sumR[bin] += b;
+            cntR[bin]++;
+          }
+        }
+      }
+    }
     fl *= 0.1 / (2 * Math.PI);
-    // perfil de B frente a r y ajuste de K₀(r/λ) en 8 < r < 30
-    const prof = []; for (let r = 1; r <= 40; r += 1) { let s = 0, c = 0; for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) { const rr = Math.hypot(minImage(x + 0.5 - vx, 128), minImage(y + 0.5 - vy, 128)); if (Math.abs(rr - r) < 0.5) { s += u.higgs_plaquette_b(x, y, 0, 0, 1); c++; } } prof.push([r, s / c]); }
-    let best = [Infinity, 7]; for (let lam = 3; lam <= 15; lam += 0.01) { const fit = prof.filter(p => p[0] >= 15 && p[0] <= 40); const A = fit.reduce((a, p) => a + p[1] * besselK0(p[0] / lam), 0) / fit.reduce((a, p) => a + besselK0(p[0] / lam) ** 2, 0); const res = fit.reduce((a, p) => a + (p[1] - A * besselK0(p[0] / lam)) ** 2, 0); if (res < best[0]) best = [res, lam, A]; }
+    // perfil de B frente a r y ajuste de K₀(r/λ) en 15 <= r <= 40
+    const prof = [];
+    for (let r = 1; r <= 40; r++) prof.push([r, cntR[r] > 0 ? sumR[r] / cntR[r] : NaN]);
+    const fit = prof.filter(p => p[0] >= 15 && p[0] <= 40 && Number.isFinite(p[1]));
+    let best = [Infinity, 7, 0];
+    for (let lam = 3; lam <= 15; lam += 0.01) {
+      let num = 0, den = 0;
+      const ks = new Float64Array(fit.length);
+      for (let i = 0; i < fit.length; i++) {
+        const k0 = besselK0(fit[i][0] / lam);
+        ks[i] = k0;
+        num += fit[i][1] * k0;
+        den += k0 * k0;
+      }
+      const A = den > 0 ? num / den : 0;
+      let res = 0;
+      for (let i = 0; i < fit.length; i++) {
+        const diff = fit[i][1] - A * ks[i];
+        res += diff * diff;
+      }
+      if (res < best[0]) best = [res, lam, A];
+    }
     const lamL = u.higgs_masses()[2];
     const u4 = await relaxedFlux(ctx, '2d-128', 0.1, 0.005, 4, 12000, 0.5, 1, '4 cuantos (tipo II)');
     const v4 = higgsVortices(u4);
@@ -301,7 +337,8 @@ addExperiment({
     await ctx.run(3000, 100, d => ctx.progress(0.5 * d / 3000, 'relajando los kinks'));
     u.set_relaxation(0);
     const w1 = u.yukawa_kink_width(32), w2 = u.yukawa_kink_width(96);
-    const gap = u.dirac_strip_spectrum(96, 0.3, 0.3, 0, 0).reduce((a, w) => Math.min(a, Math.abs(w)), Infinity);
+    const stripSpec = await runInWorker('dirac_strip_spectrum', [96, 0.3, 0.3, 0, 0]);
+    const gap = stripSpec.reduce((a, w) => Math.min(a, Math.abs(w)), Infinity);
     const branch = (x) => { const at = (ky) => { const st = u.dirac_row_modes(64, ky, 0.25, 8); let b = [Infinity, NaN]; for (let s = 0; s < st.length; s += 4) if (Math.abs(minImage(st[s + 1] - x, 128)) < 10 && Math.abs(st[s]) < b[0]) b = [Math.abs(st[s]), st[s]]; return b[1]; }; return (at(0.05) - at(-0.05)) / 0.1; };
     const v1 = branch(32), v2 = branch(96);
     // antikink en movimiento
@@ -309,8 +346,7 @@ addExperiment({
     $('color-mode').value = '3'; m.set_render_mode(3);
     let xk = 96; const ts = [], xs = [], fx = [], fy = [];
     await ctx.run(150, 3, d => { if (d % 5 === 0) { xk = m.yukawa_kink_position(xk); ts.push(d); xs.push(xk); fx.push(m.centroid_window(0, xk, 64, 0, 10, 1)); fy.push(m.centroid_window(1, xk, 64, 0, 200, 1)); } ctx.progress(0.5 + 0.5 * d / 150, 'kink en movimiento'); });
-    const unwrap = (v) => { const o = [v[0]]; for (let i = 1; i < v.length; i++) o.push(o[i - 1] + minImage(v[i] - v[i - 1], 128)); return o; };
-    const uk = linFit(ts, unwrap(xs)).b, ux = linFit(ts, unwrap(fx)).b, uy = linFit(ts, unwrap(fy)).b, gam = 1 / Math.sqrt(1 - 0.04);
+    const uk = linFit(ts, unwrapPeriodic(xs, 128)).b, ux = linFit(ts, unwrapPeriodic(fx, 128)).b, uy = linFit(ts, unwrapPeriodic(fy, 128)).b, gam = 1 / Math.sqrt(1 - 0.04);
     return {
       id: 45, rows: [
         { label: 'masa del fermión en el vacío φ = v', pred: 'y·v = 0,3 ± 1 %', meas: fmt(gap, 5), ok: Math.abs(gap / 0.3 - 1) < 0.01 },
@@ -368,8 +404,9 @@ addExperiment({
     for (const [j, xb] of [[0, 32], [1, 96]]) {
       u = setup(); u.start_autocorrelation(71); u.mask_outside(xb, 64, 0, 24); u.start_autocorrelation_from_current();
       await ctx.run(4095, 64, d => ctx.progress(0.6 + 0.2 * (j + d / 4095), 'espectro'));
-      const nb = u.autocorrelation_spectrum(), sp = f32view(u.autocorrelation_spectrum_ptr(), 2 * nb); let mx = 0; for (let i = 0; i < nb; i++) mx = Math.max(mx, sp[2 * i + 1]);
-      let best = [Infinity, NaN]; for (let i = 1; i < nb - 1; i++) { const s = sp[2 * i + 1]; if (s > 0.05 * mx && s >= sp[2 * i - 1] && s > sp[2 * i + 3] && Math.abs(Math.abs(sp[2 * i]) - 0.3) < best[0]) best = [Math.abs(Math.abs(sp[2 * i]) - 0.3), sp[2 * i]]; }
+      const sp = autoSpectrum(u);
+      const pks = specPeaks(sp, 0.05);
+      const best = pks.reduce((b, om) => (Math.abs(Math.abs(om) - 0.3) < b[0] ? [Math.abs(Math.abs(om) - 0.3), om] : b), [Infinity, NaN]);
       lv.push(best[1]);
     }
     rows.push({ label: 'nivel n = 0 a cada lado', pred: '+m en un lado y −m en el otro, ± 1 % (ref. ±0,2991)', meas: lv.map(v => fmt(v, 4)).join(' y '), ok: lv[0] * lv[1] < 0 && lv.every(v => Math.abs(Math.abs(v) / 0.3 - 1) < 0.01) });
@@ -500,8 +537,7 @@ addExperiment({
     for (const [kind, size, w, lab] of shapes) {
       const u = mk(kind, size, w); u.start_autocorrelation(73 + kind); u.mask_near_dirac_wall(3); u.start_autocorrelation_from_current();
       await ctx.run(4095, 128, d => ctx.progress((j + 0.7 * d / 4095) / 3, `${lab}: espectro`));
-      const nb = u.autocorrelation_spectrum(), sp = f32view(u.autocorrelation_spectrum_ptr(), 2 * nb); let mx = 0; for (let i = 0; i < nb; i++) if (Math.abs(sp[2 * i]) < 0.2) mx = Math.max(mx, sp[2 * i + 1]);
-      const pk = []; for (let i = 1; i < nb - 1; i++) { const s = sp[2 * i + 1], om = sp[2 * i]; if (Math.abs(om) < 0.14 && s > 0.005 * mx && s >= sp[2 * i - 1] && s > sp[2 * i + 3]) pk.push(om); }
+      const pk = specPeaks(autoSpectrum(u), 0.005, 0.14, 0.2);
       pk.sort((a, b) => a - b);
       const diffs = pk.slice(1).map((v, i) => v - pk[i]).filter(d => d > 0.01).sort((a, b) => a - b), delta = diffs.length ? diffs[Math.floor(diffs.length / 2)] : NaN;
       const frac = pk.map(o => { const f = o / delta - Math.floor(o / delta); return Math.min(Math.abs(f - 0.5), 1 - Math.abs(f - 0.5)); });

@@ -9,12 +9,14 @@ import {
 } from './utils.js';
 import {
   I18N_EN,
+  I18N_RICH_EN,
   I18N_ARIA_EN,
   HEADER_SUB_TEXT,
   EXP_EN,
   getLang,
   setLangState,
   tr,
+  bi,
 } from './i18n.js';
 import {
   drawPlot,
@@ -104,8 +106,8 @@ export function applyExperimentFilter() {
   for (const e of EXP) {
     const card = $('exp-' + e.id);
     if (!card) continue;
-    const inGroup = expFilter === 'all' || (EXP_GROUPS[expFilter] && EXP_GROUPS[expFilter].has(e.id));
-    const en = EXP_EN[e.id];
+    const inGroup = expFilter === 'all' || (Object.hasOwn(EXP_GROUPS, expFilter) && EXP_GROUPS[expFilter].has(e.id));
+    const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
     const hay = `${e.id} ${e.title} ${e.desc} ${en ? en.title + ' ' + en.desc : ''}`.toLowerCase();
     const inSearch = !q || hay.includes(q);
     const vis = inGroup && inSearch;
@@ -333,15 +335,42 @@ export function applyLang(lang) {
   document.querySelectorAll('[data-i18n]').forEach((el) => {
     if (!el.dataset.es) el.dataset.es = el.textContent;
     const k = el.dataset.i18n;
-    el.textContent = (cur === 'en' && I18N_EN[k]) ? I18N_EN[k] : el.dataset.es;
+    el.textContent = (cur === 'en' && Object.hasOwn(I18N_EN, k)) ? I18N_EN[k] : el.dataset.es;
+  });
+  document.querySelectorAll('[data-i18n-rich]').forEach((el) => {
+    if (!el.dataset.richEs) {
+      let raw = '';
+      for (const node of el.childNodes) {
+        if (node.nodeType === 3) raw += node.textContent || '';
+        else if (node.nodeType === 1 && (node.tagName === 'B' || node.tagName === 'I')) {
+          const t = node.tagName.toLowerCase();
+          raw += `<${t}>${node.textContent || ''}</${t}>`;
+        } else {
+          raw += node.textContent || '';
+        }
+      }
+      el.dataset.richEs = raw;
+    }
+    const k = el.dataset.i18nRich;
+    const htmlStr = (cur === 'en' && Object.hasOwn(I18N_RICH_EN, k)) ? I18N_RICH_EN[k] : el.dataset.richEs;
+    setSafeRichText(el, htmlStr);
   });
   document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
     if (!el.dataset.ariaEs) el.dataset.ariaEs = el.getAttribute('aria-label') || '';
     const k = el.dataset.i18nAria;
-    const val = (cur === 'en' && I18N_ARIA_EN[k]) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
+    const val = (cur === 'en' && Object.hasOwn(I18N_ARIA_EN, k)) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
     if (val) el.setAttribute('aria-label', val);
   });
-  setSafeRichText($('header-subtitle'), HEADER_SUB_TEXT[cur]);
+  const plNode = $('pl-node');
+  if (plNode && plNode.options && plNode.options.length > 0) {
+    for (const o of plNode.options) {
+      const n = parseInt(o.value, 10);
+      if (Number.isFinite(n)) {
+        o.textContent = `${nodeLabel(n)} · ${bi('cuasi-energía', 'quasi-energy')} ${nodeOdd(n) ? 'π' : '0'}`;
+      }
+    }
+  }
+  setSafeRichText($('header-subtitle'), Object.hasOwn(HEADER_SUB_TEXT, cur) ? HEADER_SUB_TEXT[cur] : HEADER_SUB_TEXT.es);
   updateSeedPlaceholder();
   if ($('exp-search')) $('exp-search').placeholder = tr('exp_search');
   updatePauseLabel();
@@ -354,7 +383,7 @@ export function applyLang(lang) {
   for (const e of EXP) {
     const card = $('exp-' + e.id);
     if (!card) continue;
-    const en = EXP_EN[e.id];
+    const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
     const h3 = card.querySelector('h3');
     const desc = card.querySelector('.desc');
     const btn = card.querySelector('button[data-exp]');
@@ -375,10 +404,14 @@ export function applyLang(lang) {
   if (S.u && !isBusy() && !S.crashed) {
     S.lastHudText = '';
     S.lastWarnKey = '';
+    S.lastInspKey = '';
     updateHUD();
     updateInspector();
     updatePopulation(true);
     drawDiag();
+  } else if (S.inspectId === null) {
+    S.lastInspKey = '';
+    updateInspector();
   }
 }
 

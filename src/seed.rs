@@ -311,10 +311,7 @@ impl QuantumSpacetimeUniverse {
             field.iter_mut().for_each(|v| *v = 0.0);
             self.buffer_write = field;
         }
-        self.t = 0;
-        self.theta_ref = 0.0;
-        self.sol.reset();
-        self.reset_capacity_stats();
+        self.reset_after_field_replace();
     }
 
     /// Gota de energía: envolvente gaussiana (σ = radius/2, truncada a 3σ), espinor simétrico y
@@ -583,12 +580,30 @@ impl QuantumSpacetimeUniverse {
         }
         self.sol.reset();
     }
-}
-
-/// Celda envuelta (para usos internos sin `self`).
-#[allow(dead_code)]
-pub(crate) fn wrap3(x: i32, y: i32, z: i32, w: usize, h: usize, d: usize) -> usize {
-    (wrap_i(z, d) * h + wrap_i(y, h)) * w + wrap_i(x, w)
+    /// Reinicia contadores temporales, registros de autocorrelación/modos y resincroniza Gauss
+    /// cuando un sembrador reemplaza el campo de materia completo (`seed_random_soup`,
+    /// `seed_gaussian_gas`, `seed_density_mode`).
+    pub(crate) fn reset_after_field_replace(&mut self) {
+        self.t = 0;
+        self.theta_ref = 0.0;
+        self.sol.reset();
+        self.reset_capacity_stats();
+        self.autocorr.active = false;
+        self.autocorr.count = 0;
+        self.autocorr.spec_count = 0;
+        self.autocorr.bins = 0;
+        self.autocorr.psi0.clear();
+        self.modes.frames.clear();
+        if self.em.mode == 2 {
+            if self.ncol > 1 {
+                if self.ym.e.len() >= self.dim * self.n * self.ym.ng {
+                    self.ym_init_gauss();
+                }
+            } else if self.em.e.len() >= self.dim * self.n {
+                self.em_init_gauss();
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -648,10 +663,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.cbuf = buf;
-        self.t = 0;
-        self.theta_ref = 0.0;
-        self.sol.reset();
-        self.reset_capacity_stats();
+        self.reset_after_field_replace();
     }
 
     /// Fondo uniforme modulado: ρ(x) = ρ̄(1 + δ₀·cos(kx)) con k = 2π·mode/W y fase
@@ -695,10 +707,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.t = 0;
-        self.theta_ref = 0.0;
-        self.sol.reset();
-        self.reset_capacity_stats();
+        self.reset_after_field_replace();
     }
 
     /// Componente coseno (con signo) del modo de densidad: 2·Σ E·cos(kx)/(N·⟨E⟩), k = 2π·mode/W.

@@ -12,6 +12,8 @@ export const ALLOWED_TASKS = Object.freeze({
   unruh_entanglement_spectrum: Object.freeze({ mode: 'typedArray' }),
   bdg_power_rate: Object.freeze({ mode: 'scalar', allowedSetup: Object.freeze(['acoustic_strip_init']) }),
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
+  pair_rate_schwinger: Object.freeze({ mode: 'pairSchwinger' }),
+  pair_rate_colour_schwinger: Object.freeze({ mode: 'scalar' }),
   dirac_strip_modes: Object.freeze({ mode: 'typedArray' }),
   dirac_strip_spectrum: Object.freeze({ mode: 'typedArray' }),
   parametric_resonance: Object.freeze({ mode: 'typedArray' }),
@@ -30,8 +32,8 @@ export const ALLOWED_TASKS = Object.freeze({
   // Phase 11–13
   thomas_fermi_radial: Object.freeze({ mode: 'fixedPtr', len: 5 }),
   thomas_fermi_profiles: Object.freeze({ mode: 'typedArray' }),
-  discover_envelope_equation: Object.freeze({ mode: 'typedArrayOrPtr', len: 14 }),
-  envelope_eft_complexity: Object.freeze({ mode: 'typedArrayOrPtr', len: 7 }),
+  discover_envelope_equation: Object.freeze({ mode: 'typedArray' }),
+  envelope_eft_complexity: Object.freeze({ mode: 'typedArray' }),
 
   // Phase 14–15 (Open quantum systems, MPS, causal sets, Lorentz, Floquet)
   false_vacuum_lockdown: Object.freeze({ mode: 'typedArray' }),
@@ -87,13 +89,25 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
   if (!Array.isArray(args) || args.length > 16) {
     throw new TypeError('Worker task arguments must be an array of at most 16 items');
   }
+  const safeArgs = new Array(args.length);
   for (let i = 0; i < args.length; i++) {
     if (!Object.prototype.hasOwnProperty.call(args, i)) {
       throw new TypeError(`Worker task arguments for ${method} cannot be sparse`);
     }
     const v = args[i];
-    if (!(typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)))) {
-      throw new TypeError(`Worker task arguments for ${method} must be finite numbers or booleans`);
+    if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+      safeArgs[i] = v;
+    } else if (v instanceof Float32Array && v.length > 0 && v.length <= 64) {
+      const copy = new Float32Array(v.length);
+      for (let j = 0; j < v.length; j++) {
+        if (!Number.isFinite(v[j])) {
+          throw new TypeError(`Worker task Float32Array argument for ${method} must contain finite numbers`);
+        }
+        copy[j] = v[j];
+      }
+      safeArgs[i] = copy;
+    } else {
+      throw new TypeError(`Worker task arguments for ${method} must be finite numbers, booleans, or small finite Float32Arrays`);
     }
   }
   const task = ALLOWED_TASKS[method];
@@ -126,7 +140,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     throw new Error(`Missing WASM method: ${method}`);
   }
 
-  const res = u[method](...args);
+  const res = u[method](...safeArgs);
   const ownTypedArray = (view) => (
     view.buffer !== mem.buffer && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
       ? view
@@ -137,18 +151,16 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     case 'scalar':
       return { out: res, transfer: [] };
 
+    case 'pairSchwinger': {
+      const maxOcc = typeof u.pair_max_occupation === 'function' ? u.pair_max_occupation() : NaN;
+      return { out: { rate: res, maxOcc }, transfer: [] };
+    }
+
     case 'typedArray': {
       if (!ArrayBuffer.isView(res) || res instanceof DataView) {
         throw new TypeError(`Expected TypedArray result from ${method}`);
       }
       const owned = ownTypedArray(res);
-      return { out: owned, transfer: [owned.buffer] };
-    }
-
-    case 'typedArrayOrPtr': {
-      const owned = (ArrayBuffer.isView(res) && !(res instanceof DataView))
-        ? ownTypedArray(res)
-        : readF64Slice(mem.buffer, res, task.len);
       return { out: owned, transfer: [owned.buffer] };
     }
 

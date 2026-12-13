@@ -29,23 +29,62 @@ function ensureWasm() {
   return wasmReady;
 }
 
+function safePostMessage(msg, transfer = []) {
+  try {
+    self.postMessage(msg, transfer);
+  } catch (postErr) {
+    try {
+      self.postMessage({
+        id: msg && msg.id !== undefined ? msg.id : null,
+        ok: false,
+        fatal: Boolean(msg && msg.fatal),
+        error: String(postErr && postErr.message ? postErr.message : postErr),
+      });
+    } catch (_) { /* worker closing or disconnected */ }
+  }
+}
+
 self.addEventListener('message', (ev) => {
   const payload = ev.data || {};
   const { id, method, args = [], opts = {} } = payload;
   taskQueue = taskQueue.then(async () => {
-    if (dead) return;
+    if (dead) {
+      safePostMessage({
+        id,
+        ok: false,
+        fatal: true,
+        error: 'Worker WASM instance already terminated',
+      });
+      return;
+    }
     let fatal = false;
+    let bootError = false;
     try {
-      await ensureWasm();
-      if (dead || !labU || !wasmMod) return;
+      try {
+        await ensureWasm();
+      } catch (initErr) {
+        bootError = true;
+        throw initErr;
+      }
+      if (dead || !labU || !wasmMod) {
+        safePostMessage({
+          id,
+          ok: false,
+          fatal: true,
+          bootError: false,
+          error: 'Worker WASM instance already terminated',
+        });
+        return;
+      }
       const { out, transfer } = executeAllowedTask(labU, wasmMod.memory, method, args, opts);
-      self.postMessage({ id, ok: true, result: out }, transfer);
+      safePostMessage({ id, ok: true, result: out }, transfer);
     } catch (err) {
       fatal = err instanceof WebAssembly.RuntimeError;
-      self.postMessage({
+      safePostMessage({
         id,
         ok: false,
         fatal,
+        bootError,
         error: String(err && err.message ? err.message : err),
       });
       if (fatal) {
@@ -65,6 +104,14 @@ self.addEventListener('message', (ev) => {
             labU = null;
             wasmMod = null;
             wasmReady = null;
+            // Notify main thread BEFORE self.close() (self.close() does NOT fire worker.onerror!)
+            // so worker-client tears down the dead worker and rejects queued tasks cleanly.
+            safePostMessage({
+              id: null,
+              ok: false,
+              fatal: true,
+              error: String(resetErr && resetErr.message ? resetErr.message : resetErr),
+            });
             self.close();
           }
         }

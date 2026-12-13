@@ -7,6 +7,30 @@
 
 use crate::rng::SplitMix64;
 
+/// Versión del esquema de exportación JSON/CSV en `datos_investigacion/`.
+pub const RESEARCH_SCHEMA_VERSION: &str = "1.1";
+
+/// Commit Git corto capturado en tiempo de compilación (`build.rs`), o `"unknown"`.
+pub fn build_git_sha() -> &'static str {
+    option_env!("QCA_GIT_SHA").unwrap_or("unknown")
+}
+
+/// Versión del compilador `rustc` capturada en tiempo de compilación (`build.rs`), o `"unknown"`.
+pub fn build_rustc_version() -> &'static str {
+    option_env!("QCA_RUSTC_VERSION").unwrap_or("unknown")
+}
+
+/// Campos JSON de proveniencia (con sangría de 2 espacios y coma final) para insertar al inicio de cada resumen/checkpoint.
+pub fn build_provenance_json_fields() -> String {
+    format!(
+        "  \"schema_version\": {},\n  \"crate_version\": {},\n  \"git_sha\": {},\n  \"rustc_version\": {},\n",
+        escape_json_str(RESEARCH_SCHEMA_VERSION),
+        escape_json_str(env!("CARGO_PKG_VERSION")),
+        escape_json_str(build_git_sha()),
+        escape_json_str(build_rustc_version()),
+    )
+}
+
 /// Media y desviación estándar muestral (con denominador `n - 1`).
 pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     if xs.is_empty() {
@@ -55,11 +79,15 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
         for (i, &x) in xs.iter().enumerate() {
             buf[i].re = x - mu;
         }
-        crate::fftn::plan_fft_forward_f64(n_fft).process(&mut buf);
+        let fwd = crate::fftn::plan_fft_forward_f64(n_fft);
+        let inv = crate::fftn::plan_fft_inverse_f64(n_fft);
+        let sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+        let mut scratch = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); sc_len];
+        fwd.process_with_scratch(&mut buf, &mut scratch);
         for v in &mut buf {
             *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
         }
-        crate::fftn::plan_fft_inverse_f64(n_fft).process(&mut buf);
+        inv.process_with_scratch(&mut buf, &mut scratch);
         let inv_nfft = 1.0 / n_fft as f64;
         for (lag, bin) in buf.iter().enumerate().take(max_lag + 1).skip(1) {
             let cnt = n - lag;
@@ -94,13 +122,23 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
 }
 
 /// *Moving-block bootstrap* para media e incertidumbre robusta ante autocorrelación temporal.
+/// Rechaza series no finitas devolviendo `(NaN, NaN)` y usa sumas prefijas centradas en O(n + n_boot·n/b).
 pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, seed: u64) -> (f64, f64) {
     let n = xs.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if !xs.iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN);
+    }
     if n < 4 {
         let (m, s) = mean_and_std(xs);
         return (m, s / (n.max(1) as f64).sqrt());
     }
     let mu = xs.iter().sum::<f64>() / n as f64;
+    if !mu.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     if n_boot < 2 {
         let (_, s) = mean_and_std(xs);
         return (mu, s / (n as f64).sqrt());
@@ -108,26 +146,36 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     let b = block_len.clamp(1, (n / 2).max(1));
     let n_blocks = n.div_ceil(b);
     let max_start = n - b + 1;
+    // Sumas prefijas centradas en μ: eliminan cancelación catastrófica y reducen cada bloque a O(1).
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0.0f64);
+    let mut run = 0.0f64;
+    for &x in xs {
+        run += x - mu;
+        prefix.push(run);
+    }
     let mut rng = SplitMix64::new(seed ^ 0xB007_574A);
-    // Varianza en línea de Welford en memoria O(1) (equivalente a mean_and_std sobre n_boot muestras)
+    // Varianza en línea de Welford en memoria O(1) sobre desplazamientos centrados respecto a μ.
     let mut w_mean = 0.0f64;
     let mut w_m2 = 0.0f64;
+    let inv_n = 1.0 / n as f64;
     for b_idx in 0..n_boot {
-        let mut acc = 0.0;
+        let mut acc = 0.0f64;
         let mut taken = 0usize;
         for _ in 0..n_blocks {
             let st = rng.next_usize_bounded(max_start);
             let len = b.min(n - taken);
-            for k in 0..len {
-                acc += xs[st + k];
-            }
+            acc += prefix[st + len] - prefix[st];
             taken += len;
         }
-        let sample = acc / taken as f64;
+        let sample = acc * inv_n;
         let delta = sample - w_mean;
         w_mean += delta / (b_idx + 1) as f64;
         let delta2 = sample - w_mean;
         w_m2 += delta * delta2;
+    }
+    if !w_m2.is_finite() {
+        return (mu, f64::NAN);
     }
     let err = (w_m2 / (n_boot - 1) as f64).max(0.0).sqrt();
     (mu, err)
@@ -340,6 +388,25 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
+    reject_if_symlink(path)?;
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    reject_if_symlink(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("research path component '{}' is not a directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Exportación reproducible, duradera (`sync_all`) y atómica en `datos_investigacion/` (solo nativo).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()> {
@@ -352,20 +419,15 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "research path missing parent directory")
     })?;
     let base_dir = std::path::Path::new("datos_investigacion");
-    reject_if_symlink(base_dir)?;
-    if !base_dir.exists() {
-        std::fs::create_dir(base_dir)?;
-    }
+    ensure_safe_dir(base_dir)?;
     let canon_base = std::fs::canonicalize(base_dir)?;
-    // Crear subdirectorios paso a paso verificando en cada nivel ausencia de symlinks y contención.
+    // Crear subdirectorios paso a paso tolerando AlreadyExists (carrera paralela benigna)
+    // y verificando en cada nivel ausencia de symlinks y contención estricta.
     let mut cur = base_dir.to_path_buf();
     if let Ok(sub_parent) = parent.strip_prefix(base_dir) {
         for comp in sub_parent.components() {
             cur.push(comp);
-            reject_if_symlink(&cur)?;
-            if !cur.exists() {
-                std::fs::create_dir(&cur)?;
-            }
+            ensure_safe_dir(&cur)?;
             let canon_cur = std::fs::canonicalize(&cur)?;
             if !canon_cur.starts_with(&canon_base) {
                 return Err(std::io::Error::new(

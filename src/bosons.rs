@@ -87,7 +87,7 @@ impl QuantumSpacetimeUniverse {
         self.em.e.iter_mut().for_each(|v| *v = 0.0);
         self.em.a.iter_mut().for_each(|v| *v = 0.0);
         self.em.compact = false;
-        self.em.ph_valid = false;
+        self.em.invalidate_phases();
         self.bos.record = false;
         self.t = 0;
     }
@@ -397,31 +397,62 @@ impl QuantumSpacetimeUniverse {
         }
         let max_nsteps = (500_000 / s).max(1);
         let nsteps = ((best.1 as f64 * period).round() as usize).clamp(1, max_nsteps);
-        // monodromía de (W, E): E ← E − dt·(κk̂² + M²(φ))·W, W ← W + dt·E, con φ en el mismo salto de rana
-        let mut m = [[1.0f64, 0.0], [0.0, 1.0]];
-        for (col, (mut w, mut e)) in [(1.0, 0.0), (0.0, 1.0)].into_iter().enumerate() {
-            let (mut phi, mut pi) = (phi0, 0.0f64);
-            for _ in 0..nsteps * s {
-                let om2 = kap * khat2 as f64 + m2(phi);
-                pi += dt * (-2.0 * lam * (phi * phi - v * v) * phi);
-                e -= dt * om2 * w;
-                phi += dt * pi;
-                w += dt * e;
-                if !(phi.is_finite() && pi.is_finite() && w.is_finite() && e.is_finite()) {
-                    return 0.0;
-                }
+        // monodromía de (W, E): E ← E − dt·(κk̂² + M²(φ))·W, W ← W + dt·E, con φ en el mismo salto de rana.
+        // Evolucionamos ambas columnas simultáneamente y reescalamos cuando la norma supere 1e100 para evitar
+        // desbordamiento de f64 en resonancias fuertes (donde antes devolvía falsamente 0.0).
+        let (mut phi, mut pi) = (phi0, 0.0f64);
+        let (mut w0, mut e0) = (1.0f64, 0.0f64);
+        let (mut w1, mut e1) = (0.0f64, 1.0f64);
+        let mut log_scale = 0.0f64;
+        for _ in 0..nsteps * s {
+            let om2 = kap * khat2 as f64 + m2(phi);
+            pi += dt * (-2.0 * lam * (phi * phi - v * v) * phi);
+            e0 -= dt * om2 * w0;
+            e1 -= dt * om2 * w1;
+            phi += dt * pi;
+            w0 += dt * e0;
+            w1 += dt * e1;
+            if !(phi.is_finite()
+                && pi.is_finite()
+                && w0.is_finite()
+                && e0.is_finite()
+                && w1.is_finite()
+                && e1.is_finite())
+            {
+                return f64::NAN;
             }
-            m[0][col] = w;
-            m[1][col] = e;
+            let mx = w0.abs().max(e0.abs()).max(w1.abs()).max(e1.abs());
+            if mx > 1.0e100 {
+                let inv = 1.0 / mx;
+                w0 *= inv;
+                e0 *= inv;
+                w1 *= inv;
+                e1 *= inv;
+                log_scale += mx.ln();
+            }
         }
-        let tr = m[0][0] + m[1][1];
-        let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-        if !tr.is_finite() || !det.is_finite() {
-            return 0.0;
+        let half_tr = 0.5 * (w0 + e1).abs();
+        let det = w0 * e1 - w1 * e0;
+        if !half_tr.is_finite() || !det.is_finite() {
+            return f64::NAN;
         }
-        let disc = tr * tr / 4.0 - det;
-        let rho = if disc > 0.0 { (tr.abs() / 2.0 + disc.sqrt()).max(1.0) } else { det.abs().sqrt().max(1.0) };
-        rho.ln() / nsteps as f64
+        let disc = half_tr * half_tr - det;
+        let ln_rho = if disc > 0.0 {
+            let rho_scaled = half_tr + disc.sqrt();
+            if rho_scaled > 0.0 && rho_scaled.is_finite() {
+                (log_scale + rho_scaled.ln()).max(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            let det_abs = det.abs();
+            if det_abs > 0.0 {
+                (log_scale + 0.5 * det_abs.ln()).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        ln_rho / nsteps as f64
     }
 
     /// Siembra un solo modo de gauge transverso en los enlaces y, con k = k_index·2π/N_x a lo largo
@@ -660,6 +691,7 @@ impl QuantumSpacetimeUniverse {
             self.em.a[i] = -ax[i] / gp;
             self.em.a[n + i] = -ay[i] / gp;
         }
+        self.em.invalidate_phases();
         self.bos_seed_links(amp, 0xA0B);
         self.higgs_store_gauss_ref();
     }

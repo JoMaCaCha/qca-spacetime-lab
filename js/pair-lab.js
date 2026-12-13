@@ -101,24 +101,29 @@ export async function plCompute() {
     const mult = th > 0 ? 1 : 2;
     const qs = [0.005, 0.01, 0.02, 0.04, qe].sort((a, b) => a - b);
     const meas = [];
+    const maxOccs = [];
     const pred = [];
     for (const x of qs) {
       checkStop();
-      meas.push(u.pair_rate_schwinger(m, x, 4096, th));
+      const res = await runInWorker('pair_rate_schwinger', [m, x, 4096, th]);
+      meas.push(res.rate);
+      maxOccs.push(res.maxOcc);
       pred.push(mult * schPred(m, x, c));
-      await nextFrame();
       checkStop();
     }
     const i = qs.indexOf(qe);
     const ratioSch = pred[i] > 0 ? meas[i] / pred[i] : NaN;
     const safeLog10 = (v) => (Number.isFinite(v) && v > 0 ? Math.log10(Math.max(v, 1e-30)) : NaN);
-    st.textContent = `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(ratioSch, 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(u.pair_max_occupation(), 3)} ≤ 1)`;
+    st.textContent = bi(
+      `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(ratioSch, 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(maxOccs[i], 3)} ≤ 1)`,
+      `q·E = ${qe}: ${e3(meas[i])} pairs per cell·step vs ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (ratio ${fmt(ratioSch, 4)}; c_eff = ${fmt(c, 4)}; max occupation ${fmt(maxOccs[i], 3)} ≤ 1)`,
+    );
     drawPlot(cv, {
       xlabel: 'q·E',
-      ylabel: 'log₁₀ tasa',
+      ylabel: bi('log₁₀ tasa', 'log₁₀ rate'),
       series: [
-        { x: qs, y: pred.map(safeLog10), label: mult === 2 ? '2 × continuo' : 'continuo (c_ef)', color: '#8b95a7', dash: true },
-        { x: qs, y: meas.map(safeLog10), label: 'mar lleno', points: true },
+        { x: qs, y: pred.map(safeLog10), label: mult === 2 ? bi('2 × continuo', '2 × continuum') : bi('continuo (c_ef)', 'continuum (c_eff)'), color: '#8b95a7', dash: true },
+        { x: qs, y: meas.map(safeLog10), label: bi('mar lleno', 'filled sea'), points: true },
       ],
     });
   } else if (p === 'col') {
@@ -132,19 +137,22 @@ export async function plCompute() {
       const n = colourDir(d === 'r' ? 'r' : d);
       const lam = Array.from(u.colour_channel_charges(n));
       const pr = lam.reduce((s, l) => s + (Math.abs(l) > 1e-9 ? schPred(m, Math.abs(l) * qe, c) : 0), 0);
-      out.push({ d, lam, r: u.pair_rate_colour_schwinger(n, qe, m, thCol, 2048), pr });
-      await nextFrame();
+      const r = await runInWorker('pair_rate_colour_schwinger', [n, qe, m, thCol, 2048]);
+      out.push({ d, lam, r, pr });
       checkStop();
     }
-    const dirLabel = (d) => (d === 'r' ? 'aleatoria' : 'T' + (d === '3' ? '³' : '⁸'));
-    st.textContent = out.map((o) => `${dirLabel(o.d)}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, tasa ${e3(o.r)} frente a ${e3(o.pr)}`).join('; ');
+    const dirLabel = (d) => (d === 'r' ? bi('aleatoria', 'random') : 'T' + (d === '3' ? '³' : '⁸'));
+    st.textContent = out.map((o) => bi(
+      `${dirLabel(o.d)}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, tasa ${e3(o.r)} frente a ${e3(o.pr)}`,
+      `${dirLabel(o.d)}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, rate ${e3(o.r)} vs ${e3(o.pr)}`,
+    )).join('; ');
     const xs = out.map((_, idx) => idx);
     drawPlot(cv, {
-      xlabel: dirs.length === 1 ? `dirección (${dirLabel(dirs[0])})` : 'dirección (T³, T⁸, aleatoria)',
-      ylabel: 'tasa',
+      xlabel: dirs.length === 1 ? bi(`dirección (${dirLabel(dirs[0])})`, `direction (${dirLabel(dirs[0])})`) : bi('dirección (T³, T⁸, aleatoria)', 'direction (T³, T⁸, random)'),
+      ylabel: bi('tasa', 'rate'),
       series: [
-        { x: xs, y: out.map((o) => o.pr), label: 'Σ por autovalores', color: '#8b95a7', points: true },
-        { x: xs, y: out.map((o) => o.r), label: 'SU(3) completo', points: true },
+        { x: xs, y: out.map((o) => o.pr), label: bi('Σ por autovalores', 'Σ by eigenvalues'), color: '#8b95a7', points: true },
+        { x: xs, y: out.map((o) => o.r), label: bi('SU(3) completo', 'full SU(3)'), points: true },
       ],
     });
   } else if (p === 'hig' || p === 'w' || p === 'z') {
@@ -159,19 +167,25 @@ export async function plCompute() {
     checkStop();
     const pr = decayPred(kind, mf, mb, amp);
     const ratioDec = pr > 0 ? r / pr : NaN;
-    let txt = `nodo ${nodeLabel(node)} (cuasi-energía ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pares por celda y paso = ${fmt(ratioDec, 4)} × Γ·n (${e3(pr)}), en |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 pasos.`;
+    let txt = bi(
+      `nodo ${nodeLabel(node)} (cuasi-energía ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pares por celda y paso = ${fmt(ratioDec, 4)} × Γ·n (${e3(pr)}), en |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 pasos.`,
+      `node ${nodeLabel(node)} (quasi-energy ${nodeOdd(node) ? 'π' : '0'}): ${e3(r)} pairs per cell·step = ${fmt(ratioDec, 4)} × Γ·n (${e3(pr)}), over |q| ∈ [${resWindow(kind, mf, mb).map((x) => fmt(x, 3)).join('; ')}], 2000 steps.`,
+    );
     if (p === 'z') {
       const s2 = readFinite('s-pls2', 0.2312, 0, 0.5);
       const b = Array.from(f64view(u.z_branching_ptr(s2), 4));
-      txt += ` Fracciones del Z con s² = ${s2}: invisible ${fmt(100 * b[0], 1)} %, hadrones ${fmt(100 * b[1], 1)} %, leptones cargados ${fmt(100 * b[2], 1)} % (PDG: 20,0, 69,9 y 10,1 %).`;
+      txt += bi(
+        ` Fracciones del Z con s² = ${s2}: invisible ${fmt(100 * b[0], 1)} %, hadrones ${fmt(100 * b[1], 1)} %, leptones cargados ${fmt(100 * b[2], 1)} % (PDG: 20,0, 69,9 y 10,1 %).`,
+        ` Z branching at s² = ${s2}: invisible ${fmt(100 * b[0], 1)}%, hadrons ${fmt(100 * b[1], 1)}%, charged leptons ${fmt(100 * b[2], 1)}% (PDG: 20.0, 69.9, and 10.1%).`,
+      );
     }
     st.textContent = txt;
     drawPlot(cv, {
-      xlabel: 'Γ·n del continuo (gris) y el nodo (azul)',
-      ylabel: 'pares por celda y paso',
+      xlabel: bi('Γ·n del continuo (gris) y el nodo (azul)', 'continuum Γ·n (gray) and node (blue)'),
+      ylabel: bi('pares por celda y paso', 'pairs per cell·step'),
       series: [
         { x: [0, 1], y: [pr, pr], color: '#8b95a7', dash: true, label: 'Γ·n' },
-        { x: [0.5], y: [r], points: true, label: 'nodo' },
+        { x: [0.5], y: [r], points: true, label: bi('nodo', 'node') },
       ],
     });
   } else if (p === 'str') {
@@ -187,20 +201,26 @@ export async function plCompute() {
         const pr = Array.from(f64view(u.string_breaking_profiles_ptr(), 2 * N));
         const xs = pr.slice(0, N).map((_, i) => i);
         drawPlot(cv, {
-          xlabel: 'x (anillo de 128 celdas)',
-          ylabel: 'E(x) y 5·(n − 1)',
+          xlabel: bi('x (anillo de 128 celdas)', 'x (128-cell ring)'),
+          ylabel: bi('E(x) y 5·(n − 1)', 'E(x) and 5·(n − 1)'),
           series: [
             { x: xs, y: pr.slice(0, N), label: 'E(x)' },
             { x: xs, y: pr.slice(N).map((v) => 5 * v), label: '5·(n(x) − 1)', color: '#f0883e' },
           ],
         });
-        st.textContent = `paso ${4 * (k + 1)}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`;
+        st.textContent = bi(
+          `paso ${4 * (k + 1)}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
+          `step ${4 * (k + 1)}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
+        );
         await nextFrame();
         checkStop();
       }
     }
     const pe = u.string_breaking_pairs();
-    st.textContent += `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`;
+    st.textContent += bi(
+      `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`,
+      `; pairs (diagonalizing 256×256 operator) = ${fmt(pe[0], 3)}`,
+    );
   } else if (p === 'unr') {
     const sets = [];
     for (const dt of [0, 0.25]) {
@@ -212,9 +232,12 @@ export async function plCompute() {
         const occ = lv[2 * k + 1];
         pts.push({ x: lv[2 * k], n: occ, T: unruhModeTemperature(lv[2 * k], occ) });
       }
-      sets.push({ pts, label: dt ? 'mar de Floquet, dt = 0,25' : 'mar del hamiltoniano' });
+      sets.push({ pts, label: dt ? bi('mar de Floquet, dt = 0,25', 'Floquet sea, dt = 0.25') : bi('mar del hamiltoniano', 'Hamiltonian sea') });
     }
-    st.textContent = `Wilson–Dirac 1D (r = 1, m = 0), intervalo de 100 sitios: temperatura de los 10 niveles más bajos del generador = ${sets[0].pts.map((q) => fmt(q.T, 4)).join(', ')} × 1/2π; con el mar de Floquet (dt = 0,25): ${sets[1].pts.map((q) => fmt(q.T, 3)).join(', ')} (error O(dt²)).`;
+    st.textContent = bi(
+      `Wilson–Dirac 1D (r = 1, m = 0), intervalo de 100 sitios: temperatura de los 10 niveles más bajos del generador = ${sets[0].pts.map((q) => fmt(q.T, 4)).join(', ')} × 1/2π; con el mar de Floquet (dt = 0,25): ${sets[1].pts.map((q) => fmt(q.T, 3)).join(', ')} (error O(dt²)).`,
+      `1D Wilson–Dirac (r = 1, m = 0), 100-site interval: temperature of lowest 10 generator levels = ${sets[0].pts.map((q) => fmt(q.T, 4)).join(', ')} × 1/2π; with Floquet sea (dt = 0.25): ${sets[1].pts.map((q) => fmt(q.T, 3)).join(', ')} (O(dt²) error).`,
+    );
     unruhPlot(cv, sets);
   }
 }
@@ -288,13 +311,20 @@ export function phase9Diag(x1, y0, w, h) {
   const t1 = d.t[d.t.length - 1];
   const X = (t) => x1 + (t - t0) / Math.max(1, t1 - t0) * w;
   const Y = (l) => y0 + h - (l - lmin) / (lmax - lmin) * Math.max(1, h - 20 * dpr);
+  dctx.save();
+  dctx.beginPath();
+  dctx.rect(x1, y0, w, h);
+  dctx.clip();
   ser.forEach(([col, ys, lab], j) => {
     dctx.strokeStyle = col;
     dctx.lineWidth = 1.5 * dpr;
     dctx.beginPath();
     let st = false;
     ys.forEach((v, i) => {
-      if (!(v > 0)) return;
+      if (!(v > 0)) {
+        st = false;
+        return;
+      }
       const x = X(d.t[i]);
       const y = Y(Math.log10(v));
       if (st) dctx.lineTo(x, y);
@@ -302,12 +332,12 @@ export function phase9Diag(x1, y0, w, h) {
     });
     dctx.stroke();
     dctx.fillStyle = col;
-    dctx.fillText(lab, x1 + 6, y0 + 30 * dpr + 13 * dpr * j);
+    dctx.fillText(lab, x1 + 6 * dpr, y0 + 30 * dpr + 13 * dpr * j);
   });
   if (d.kind === 'hosc') {
     for (const [col, ys, mu] of [['#6cb6ff', d.w, d.res.w.mu], ['#f0883e', d.z, d.res.z.mu]]) {
       const i0 = Math.min(3, ys.length - 1);
-      if (!(ys[i0] > 0)) continue;
+      if (!(ys[i0] > 0) || !Number.isFinite(mu) || mu <= 0) continue;
       const l0 = Math.log10(ys[i0]);
       const ta = d.t[i0];
       dctx.strokeStyle = col;
@@ -319,6 +349,7 @@ export function phase9Diag(x1, y0, w, h) {
       dctx.setLineDash([]);
     }
   }
+  dctx.restore();
   dctx.fillStyle = '#8b95a7';
   dctx.fillText(`t = ${t0} … ${t1} (discontinuas: Floquet)`, x1 + w - 200 * dpr, y0 + h - 4 * dpr);
   return true;

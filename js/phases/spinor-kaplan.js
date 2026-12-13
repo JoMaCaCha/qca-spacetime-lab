@@ -20,13 +20,13 @@ import {
   depthAt,
 } from '../state.js';
 
-export const SPIN_DIR = { z: [0, 0, 1], '-z': [0, 0, -1], x: [1, 0, 0] };
+export const SPIN_DIR = Object.freeze({ z: [0, 0, 1], '-z': [0, 0, -1], x: [1, 0, 0] });
 
 export function applyPacketSpin(kx, ky, kz) {
   const v = $('pk-spin').value;
   if (v === 'hel' && Math.hypot(kx, ky, kz) > 1e-9) S.u.set_packet_spin(kx, ky, kz);
   else {
-    const d = SPIN_DIR[v] || [0, 0, 1];
+    const d = Object.hasOwn(SPIN_DIR, v) ? SPIN_DIR[v] : [0, 0, 1];
     S.u.set_packet_spin(d[0], d[1], d[2]);
   }
 }
@@ -40,14 +40,14 @@ export function spinorInject(x, y, z, kx = 0, ky = 0, kz = 0) {
 
 export function applyKaplan() {
   if (!S.u) return;
-  S.u.set_scenario_kaplan(
-    readInt('kap-l', 64, 16, 256),
-    readFinite('kap-m', 0.3, 0, 1.5),
-    readFinite('kap-k1', 0.1, -Math.PI, Math.PI),
-    readFinite('kap-k2', 0, -Math.PI, Math.PI),
-    readFinite('kap-k3', 0, -Math.PI, Math.PI),
-    $('kap-fixed').checked,
-  );
+  const l = readInt('kap-l', 64, 16, 256);
+  const m0 = readFinite('kap-m', 0.3, 0, 1.5);
+  const k1 = readFinite('kap-k1', 0.1, -Math.PI, Math.PI);
+  const k2 = readFinite('kap-k2', 0, -Math.PI, Math.PI);
+  const k3 = readFinite('kap-k3', 0, -Math.PI, Math.PI);
+  const fixed = Boolean($('kap-fixed') && $('kap-fixed').checked);
+  S.u.set_scenario_kaplan(l, m0, k1, k2, k3, fixed);
+  S.kapCfg = { l: S.u.kaplan_length(), m0, k1, k2, k3, fixed };
 }
 
 export function applyNordstrom() {
@@ -186,13 +186,14 @@ export function phase7HUD(lines) {
   }
   if (sc === 5) {
     const kLen = u.kaplan_length();
+    const kcfg = S.kapCfg || { m0: 0.3, k1: 0.1, k2: 0, k3: 0 };
     const kc0 = fmt(u.kaplan_chirality(0), 3);
     const kw0 = fmt(u.kaplan_wall_fraction(0), 3);
     const kc1 = fmt(u.kaplan_chirality(1), 3);
     const kw1 = fmt(u.kaplan_wall_fraction(1), 3);
     lines[1] = bi(
-      `Kaplan 4+1D: tira de L_s = ${kLen} en la quinta dirección, k físico = (${$('kap-k1').value}, ${$('kap-k2').value}, ${$('kap-k3').value}), m₀ = ±${$('kap-m').value}`,
-      `Kaplan 4+1D: 5th-dim strip L_s = ${kLen}, physical k = (${$('kap-k1').value}, ${$('kap-k2').value}, ${$('kap-k3').value}), m₀ = ±${$('kap-m').value}`,
+      `Kaplan 4+1D: tira de L_s = ${kLen} en la quinta dirección, k físico = (${fmt(kcfg.k1, 2)}, ${fmt(kcfg.k2, 2)}, ${fmt(kcfg.k3, 2)}), m₀ = ±${fmt(kcfg.m0, 2)}`,
+      `Kaplan 4+1D: 5th-dim strip L_s = ${kLen}, physical k = (${fmt(kcfg.k1, 2)}, ${fmt(kcfg.k2, 2)}, ${fmt(kcfg.k3, 2)}), m₀ = ±${fmt(kcfg.m0, 2)}`,
     );
     lines[2] = bi(
       `⟨γ⁵⟩ en la pared A = ${kc0} (norma ${kw0})   en la pared B = ${kc1} (norma ${kw1})`,

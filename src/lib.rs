@@ -197,6 +197,36 @@ impl ScenarioState {
 }
 
 /// El universo: la malla, sus búferes planos y todos los modos.
+/// Laboratorios *batch* fuera de malla desacoplados del estado de red interactivo.
+pub(crate) struct BatchLabs {
+    /// Laboratorio de pares (§2.23): no usa la malla.
+    pub(crate) pairs: pairs::PairLab,
+    /// Fase 14: sistemas cuánticos abiertos de pocos modos (falso vacío y Wigner).
+    pub(crate) oq: open_quantum::OpenQuantum,
+    /// Búferes de salida por lotes independientes del escenario activo (TWD homogéneo y Skyrme ANW).
+    pub(crate) twd_out: Vec<f64>,
+    pub(crate) sky_quant: Vec<f64>,
+}
+
+impl BatchLabs {
+    pub(crate) fn new() -> Self {
+        BatchLabs {
+            pairs: pairs::PairLab::new(),
+            oq: open_quantum::OpenQuantum::new(),
+            twd_out: Vec::new(),
+            sky_quant: Vec::new(),
+        }
+    }
+
+    /// Libera todos los búferes de resultados y estados *batch* fuera de malla.
+    pub(crate) fn release(&mut self) {
+        self.pairs = pairs::PairLab::new();
+        self.oq = open_quantum::OpenQuantum::new();
+        self.twd_out = Vec::new();
+        self.sky_quant = Vec::new();
+    }
+}
+
 #[wasm_bindgen]
 pub struct QuantumSpacetimeUniverse {
     // --- motor activo ---
@@ -256,6 +286,7 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) spectrum: Vec<f32>,
     pub(crate) spectrum_count: Vec<u32>,
     pub(crate) spectrum_len: usize,
+    pub(crate) spectrum_scratch: analysis::SpectrumScratch,
     pub(crate) sol: analysis::SolitonAnalyzer,
     pub(crate) radial: Vec<f64>,
     // --- modo gravedad (§2.6) ---
@@ -292,17 +323,12 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) fl: flavour::Flavour,
     // --- escenario 6: el modelo estándar clásico (§2.21 y §2.22) ---
     pub(crate) sm: sm::Sm,
-    // --- laboratorio de pares (§2.23): no usa la malla ---
-    pub(crate) pairs: pairs::PairLab,
     // --- producción clásica de bosones (§2.24) ---
     pub(crate) bos: bosons::Bosons,
-    // --- búferes de salida por lotes independientes del escenario activo (TWD homogéneo y Skyrme ANW) ---
-    pub(crate) twd_out: Vec<f64>,
-    pub(crate) sky_quant: Vec<f64>,
     // --- escenario 10: gravedad análoga (§2.28) ---
     pub(crate) an: analog::Analog,
-    // --- fase 14: sistemas cuánticos abiertos de pocos modos (falso vacío y Wigner) ---
-    pub(crate) oq: open_quantum::OpenQuantum,
+    // --- laboratorios batch fuera de malla (pares, sistemas abiertos, TWD homogéneo, Skyrme ANW) ---
+    pub(crate) batch: BatchLabs,
 }
 
 impl QuantumSpacetimeUniverse {
@@ -570,23 +596,37 @@ impl QuantumSpacetimeUniverse {
             self.scenario_state = ScenarioState::Base;
         }
         self.an = analog::Analog::new();
-        self.pairs = pairs::PairLab::new();
         self.bos = bosons::Bosons::new();
-        self.oq = open_quantum::OpenQuantum::new();
+        self.batch.release();
         self.autocorr = spectral::AutoCorr::new();
         self.modes = condensate::ModeCapture::new();
         self.dmass = walls::DiracMass::new();
-        self.grav.has_ext = false;
-        self.grav.phi_ext = Vec::new();
-        self.em.compact = false;
+        self.clear_external_gravity();
+        self.vort = vortex::VortexState::new();
+        self.release_scratch_caches(matches!(scenario, 0 | 1));
         self.conf_kind = 0;
-        if was_sm || was_higgs {
+        if was_sm || was_higgs || self.ncol > 1 {
             self.em = em::EmField::new(self.w, self.h, self.d);
             self.ym = yangmills::YmField::new(1, self.dim, 0);
             self.ncol = 1;
-        } else if self.ncol > 1 {
-            self.ym = yangmills::YmField::new(1, self.dim, 0);
-            self.ncol = 1;
+        } else {
+            self.em.compact = false;
+            self.em.has_ext = false;
+            self.em.rho_ext.clear();
+            self.em.has_j_ext = false;
+            self.em.j_ext.clear();
+            self.em.j_ext_omega = 0.0;
+            self.em.j_ext_ramp = 0;
+            self.em.uniform_e = [0.0; 3];
+            self.em.has_absorb = false;
+            self.em.absorb.clear();
+            self.em.markers.clear();
+            self.em.dp_active = false;
+            self.em.dp_eps = 0.0;
+            self.em.dp_mass = 0.0;
+            self.em.dp_a.clear();
+            self.em.dp_e.clear();
+            self.em.dp_force.clear();
         }
         match scenario {
             0 => {
@@ -741,6 +781,19 @@ impl QuantumSpacetimeUniverse {
         }
         self.sync_engine();
     }
+
+    /// Libera los cachés pesados de renderizado, solitones y FFT compartidos entre transiciones.
+    pub(crate) fn release_scratch_caches(&mut self, keep_fft: bool) {
+        self.render_scratch.release();
+        self.sol.release_buffers();
+        self.spectrum_scratch.release();
+        self.cbuf = Vec::new();
+        self.em.fft = None;
+        self.em.cbuf = Vec::new();
+        if !keep_fft {
+            self.fft = None;
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -820,7 +873,8 @@ impl QuantumSpacetimeUniverse {
             spectrum: vec![0.0; spectrum_len],
             spectrum_count: vec![0; spectrum_len],
             spectrum_len,
-            sol: analysis::SolitonAnalyzer::new(n),
+            spectrum_scratch: analysis::SpectrumScratch::new(),
+            sol: analysis::SolitonAnalyzer::new(),
             radial: vec![0.0; 256],
             grav: gravity::Gravity::new(w, h, d),
             vort: vortex::VortexState::new(),
@@ -842,12 +896,9 @@ impl QuantumSpacetimeUniverse {
             conf_m0: 0.0,
             fl: flavour::Flavour::new(),
             sm: sm::Sm::new(),
-            pairs: pairs::PairLab::new(),
             bos: bosons::Bosons::new(),
-            twd_out: Vec::new(),
-            sky_quant: Vec::new(),
             an: analog::Analog::new(),
-            oq: open_quantum::OpenQuantum::new(),
+            batch: BatchLabs::new(),
         };
         let (pixels, _) = u.image.as_chunks_mut::<4>();
         for p in pixels {
@@ -947,7 +998,18 @@ impl QuantumSpacetimeUniverse {
         if n == 0 {
             return;
         }
-        let n = n.min(100_000);
+        let n = if self.engine == ActiveEngine::Floquet {
+            #[cfg(target_arch = "wasm32")]
+            let cap = {
+                let l = self.scenario_state.floquet().map(|f| f.l).unwrap_or(1).max(1);
+                (50_000_000usize / l.saturating_mul(l).max(1)).clamp(1, 50_000) as u32
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cap = 50_000u32;
+            n.min(cap)
+        } else {
+            n.min(100_000)
+        };
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
         let defer = self.sw.active && !self.autocorr.active;
         self.sw.defer_mirror = defer;
@@ -972,8 +1034,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Libera los búferes temporales de los laboratorios por lotes (útil para instancias persistentes como `S.plU`).
     pub fn reset_lab_buffers(&mut self) {
-        self.oq = open_quantum::OpenQuantum::new();
-        self.pairs = pairs::PairLab::new();
+        self.batch.release();
         self.bos = bosons::Bosons::new();
         if self.scenario != 10 {
             self.an = analog::Analog::new();
@@ -982,8 +1043,11 @@ impl QuantumSpacetimeUniverse {
         }
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
-        self.twd_out = Vec::new();
-        self.sky_quant = Vec::new();
+        self.release_scratch_caches(false);
+        self.grav.gbuf = Vec::new();
+        if self.grav.mode == 0 && !self.grav.has_ext {
+            self.grav.poisson_kernel = Vec::new();
+        }
         self.sync_engine();
     }
 
@@ -1126,6 +1190,9 @@ impl QuantumSpacetimeUniverse {
         self.t = 0;
         self.theta_ref = 0.0;
         self.sol.reset();
+        self.vort.count = 0;
+        self.vort.charge = 0;
+        self.vort.imprinted = 0;
         self.reset_capacity_stats();
         self.autocorr.active = false;
         self.autocorr.count = 0;
@@ -1296,13 +1363,19 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Solo 3D: 0 = MIP a lo largo de z, 1 = corte z = slice, 2 = volumétrica (la dibuja JS).
+    /// En 2D (`dim == 2`) se fija siempre a `0` para impedir que `view == 2` congele `self.image`.
     pub fn set_view(&mut self, view: u32, slice: u32) {
-        self.view = view.min(2);
+        self.view = if self.dim == 2 { 0 } else { view.min(2) };
         self.slice = (slice as usize).min(self.d - 1);
     }
 
     pub fn get_image_ptr(&self) -> *const u8 {
         self.image.as_ptr()
+    }
+
+    /// Longitud en bytes del búfer RGBA (`4 * width * height`).
+    pub fn get_image_len(&self) -> u32 {
+        self.image.len() as u32
     }
 
     pub fn e_eff_ptr(&self) -> *const f32 {

@@ -43,6 +43,7 @@ import {
   depthAt,
   resetPointerState,
   paintBarrier,
+  applyPointer,
 } from './state.js';
 import {
   sliderSet,
@@ -52,6 +53,7 @@ import {
   emDefaults,
   colourOptions,
   applyGroupUI,
+  higgsUI,
   applyHiggs,
   higgsDefaults,
   applyYukawa,
@@ -59,6 +61,7 @@ import {
   applyGravity,
   weylWarning,
   setBusy,
+  setPlacement,
   createUniverse,
   seedSoup,
   imprintNeutral,
@@ -208,7 +211,7 @@ export function bindPreBootUI() {
     for (let n = 0; n < 64; n++) {
       const o = document.createElement('option');
       o.value = String(n);
-      o.textContent = `${nodeLabel(n)} · cuasi-energía ${nodeOdd(n) ? 'π' : '0'}`;
+      o.textContent = `${nodeLabel(n)} · ${bi('cuasi-energía', 'quasi-energy')} ${nodeOdd(n) ? 'π' : '0'}`;
       frag.append(o);
     }
     plNode.append(frag);
@@ -364,19 +367,27 @@ function bindEmAndGaugeControls(setPlacement) {
     S.u.clear_em();
     markDirty();
   });
-  $('gauge-group').addEventListener('change', (e) => {
+  $('gauge-group').addEventListener('change', () => {
     if (!S.u || S.crashed || isBusy()) return;
     const n = readInt('gauge-group', 1, 1, 3);
     if (S.dim === 3 && n > 1 && S.W > 48) {
       createUniverse('3d-32');
       $('grid').value = '3d-32';
       $('gauge-group').value = String(n);
-      showToast('Con SU(N) en 3D la malla baja a 32³ (memoria, §4.2).');
+      showToast(bi('Con SU(N) en 3D la malla baja a 32³ (memoria, §4.2).', 'With SU(N) in 3D the grid drops to 32³ (memory, §4.2).'));
     }
     S.u.set_gauge_group(n);
-    if (n === 1) { emDefaults(); applyCap(); }
+    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+    if (msg) showToast(msg, 'w-warn');
+    const actual = S.u.gauge_group();
+    $('gauge-group').value = String(actual);
+    const hm = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0;
+    if ($('higgs-mode')) $('higgs-mode').value = String(hm);
+    higgsUI(hm);
+    if (actual === 1) { emDefaults(); applyCap(); }
     applyGroupUI();
-    seedSoup();
+    if (actual === n) seedSoup();
+    markDirty();
   });
   $('dirac-colour').addEventListener('change', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -386,15 +397,20 @@ function bindEmAndGaugeControls(setPlacement) {
       $('grid').value = '3d-32';
       applyScenario(2);
       $('dirac-colour').value = String(n);
-      showToast('Con SU(N) los quarks en 3D usan 32³ como máximo (§2.16).');
+      showToast(bi('Con SU(N) los quarks en 3D usan 32³ como máximo (§2.16).', 'With SU(N), 3D quarks use at most 32³ (§2.16).'));
     }
     S.u.set_dirac_colour(n);
-    if (n === 1) emDefaults();
+    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+    if (msg) showToast(msg, 'w-warn');
+    const actual = S.u.gauge_group();
+    $('dirac-colour').value = String(actual);
+    S.flavourOn = false;
+    if (actual === 1) emDefaults();
     applyGroupUI();
     if (S.dim === 3) {
-      colourOptions(n);
+      colourOptions(actual);
       spinorInject(S.W / 2, S.H / 2, S.D / 2, 0.3, 0, 0);
-    } else if (n > 1) {
+    } else if (actual > 1) {
       S.u.inject_dirac_colour_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 0);
     } else {
       S.u.inject_dirac_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 1);
@@ -437,6 +453,11 @@ function bindHiggsAndWallsControls() {
   $('higgs-mode').addEventListener('change', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
     const m = parseInt(e.target.value, 10);
+    if (m === 3 && S.dim !== 3) {
+      showToast(bi("El monopolo de 't Hooft–Polyakov es 3D: elige una malla 3D.", "The 't Hooft–Polyakov monopole is 3D: select a 3D grid."), 'w-warn');
+      $('higgs-mode').value = String(typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0);
+      return;
+    }
     higgsDefaults(m);
     applyHiggs(m);
   });
@@ -466,7 +487,7 @@ function bindHiggsAndWallsControls() {
     if (!$('chk-compact').checked) {
       $('chk-compact').checked = true;
       S.u.set_compact_magnetic_energy(true);
-      showToast('Activada la energía compacta: el flujo neto en el toro la necesita.');
+      showToast(bi('Activada la energía compacta: el flujo neto en el toro la necesita.', 'Compact magnetic energy enabled: net flux on the torus requires it.'));
     }
     S.u.set_uniform_flux(readInt('hnflux', 1, -32, 32));
     markDirty();
@@ -481,14 +502,20 @@ function bindHiggsAndWallsControls() {
     const d = readInt('mpd', 16, 2, maxD);
     S.u.add_monopole_pair(Math.floor(S.W / 2), Math.floor(S.H / 2), Math.floor(S.D / 2 - d / 2), d);
     markDirty();
-    showToast('Dos monopolos externos ±2π/q unidos por una cuerda de Dirac (invisible para el Higgs). Relaja para ver el tubo.');
+    showToast(bi(
+      'Dos monopolos externos ±2π/q unidos por una cuerda de Dirac (invisible para el Higgs). Relaja para ver el tubo.',
+      'Two external ±2π/q monopoles joined by a Dirac string (invisible to the Higgs). Relax to reveal the flux tube.',
+    ));
   });
   $('btn-hedgehog').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     const c = S.W / 2 - 0.5;
     S.u.seed_thooft_polyakov(c, c, c);
     markDirty();
-    showToast('Erizo con una capa de borde congelada en los campos asintóticos. Relaja ~300 pasos.');
+    showToast(bi(
+      'Erizo con una capa de borde congelada en los campos asintóticos. Relaja ~300 pasos.',
+      'Hedgehog with boundary layer frozen to asymptotic fields. Relax ~300 steps.',
+    ));
   });
   $('btn-relax').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -540,7 +567,7 @@ function bindGravityAndSimControls() {
     if (e.target.checked) {
       if (readInt('grav-mode', 0, 0, 2) !== 1) {
         e.target.checked = false;
-        showToast('La expansión necesita la gravedad estática.', 'w-warn');
+        showToast(bi('La expansión necesita la gravedad estática.', 'Expansion requires static gravity.'), 'w-warn');
         return;
       }
       S.u.set_expansion(true, readFinite('amax', 10, 1.5, 100));
@@ -681,7 +708,10 @@ function bindPhase7Controls() {
     S.u.clear();
     S.stringOn = true;
     markDirty();
-    showToast('Cuerda creada con el orden fijo (hace falta para que sea quiral). Inyecta un paquete en cada núcleo.');
+    showToast(bi(
+      'Cuerda creada con el orden fijo (hace falta para que sea quiral). Inyecta un paquete en cada núcleo.',
+      'String created with fixed order (required for chirality). Inject a packet into each core.',
+    ));
   });
   $('btn-nostring').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -704,7 +734,10 @@ function bindPhase7Controls() {
     applyEM();
     S.u.set_uniform_magnetic_field(2);
     markDirty();
-    showToast('B uniforme de 2 cuantos de flujo (U(1) estático, q = 1).');
+    showToast(bi(
+      'B uniforme de 2 cuantos de flujo (U(1) estático, q = 1).',
+      'Uniform B of 2 flux quanta (static U(1), q = 1).',
+    ));
   });
   $('btn-wspec').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -712,7 +745,10 @@ function bindPhase7Controls() {
     S.autoCollect = 4096;
     S.autoSpec = null;
     sliderSet('s-spf', 16);
-    showToast('Acumulando c(t) = ⟨ψ₀|ψ(t)⟩ durante 4096 pasos con un estado aleatorio; el espectro aparece en el panel de diagnóstico.');
+    showToast(bi(
+      'Acumulando c(t) = ⟨ψ₀|ψ(t)⟩ durante 4096 pasos con un estado aleatorio; el espectro aparece en el panel de diagnóstico.',
+      'Accumulating c(t) = ⟨ψ₀|ψ(t)⟩ over 4096 steps from a random state; the spectrum appears in the diagnostics panel.',
+    ));
   });
   $('nord-kind').addEventListener('change', () => { if (!S.u || S.crashed || isBusy()) return; applyNordstrom(); });
   $('btn-lmass').addEventListener('click', () => {
@@ -769,12 +805,18 @@ function bindPhase8Controls() {
   $('btn-sm-rand').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6 || !S.smCfg || S.smCfg.ng !== 3) return;
     smRandomYukawa(false);
-    showToast('Matrices de Yukawa aleatorias W·diag(y)·V† con los valores singulares de §3.20.');
+    showToast(bi(
+      'Matrices de Yukawa aleatorias W·diag(y)·V† con los valores singulares de §3.20.',
+      'Random Yukawa matrices W·diag(y)·V† with the singular values of §3.20.',
+    ));
   });
   $('btn-sm-real').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6 || !S.smCfg || S.smCfg.ng !== 3) return;
     smRandomYukawa(true);
-    showToast('Las mismas W y V, reales: sin fase compleja, J = 0.');
+    showToast(bi(
+      'Las mismas W y V, reales: sin fase compleja, J = 0.',
+      'Same W and V made real: no complex phase, J = 0.',
+    ));
   });
   $('btn-sm-higgs').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6) return;
@@ -790,7 +832,7 @@ function bindPhase8Controls() {
   });
   $('btn-fl').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.scenario !== 2 || S.dim !== 2) { showToast('La mezcla de sabores necesita el escenario Dirac en 2D.', 'w-warn'); return; }
+    if (S.scenario !== 2 || S.dim !== 2) { showToast(bi('La mezcla de sabores necesita el escenario Dirac en 2D.', 'Flavor mixing requires the 2D Dirac scenario.'), 'w-warn'); return; }
     const nf = readInt('fl-n', 0, 0, 3);
     if (nf === 0) {
       S.u.set_flavour_mixing(new Float32Array(0), new Float32Array(0), 0);
@@ -803,7 +845,10 @@ function bindPhase8Controls() {
     const a = parseList($('fl-a').value);
     const reqA = nf === 2 ? 1 : 3;
     if (m.length !== nf || a.length < reqA || !m.every(Number.isFinite) || !a.slice(0, reqA).every(Number.isFinite)) {
-      showToast(`Hacen falta ${nf} masas numéricas y ${reqA} ángulos válidos.`, 'w-warn');
+      showToast(bi(
+        `Hacen falta ${nf} masas numéricas y ${reqA} ángulos válidos.`,
+        `${nf} numeric masses and ${reqA} valid angles are required.`,
+      ), 'w-warn');
       return;
     }
     S.u.set_flavour_mixing(new Float32Array(m), new Float32Array(a.slice(0, reqA)), readFinite('fl-d', 0, -2 * Math.PI, 2 * Math.PI));
@@ -838,33 +883,36 @@ function bindPhase9To11Controls() {
   });
   $('btn-hosc').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.u.higgs_mode() !== 2) { showToast('Activa primero el Higgs electrodébil.', 'w-warn'); return; }
+    if (S.u.higgs_mode() !== 2) { showToast(bi('Activa primero el Higgs electrodébil.', 'Enable electroweak Higgs first.'), 'w-warn'); return; }
     const hb = readFinite('hbar', 1e-8, 0, 1);
     S.u.set_higgs_oscillation(readFinite('s-hd0', 0.2, 0.05, 0.5), hb, BigInt((Math.random() * 2 ** 31) >>> 0));
     const sh = shellPower(S.u);
     const res = resonantShells(S.u, sh);
-    S.diagSeries = { kind: 'hosc', title: 'Higgs oscilante: energía eléctrica en las capas resonantes (log)', res, t: [], w: [], z: [], g: [] };
+    S.diagSeries = { kind: 'hosc', title: bi('Higgs oscilante: energía eléctrica en las capas resonantes (log)', 'Oscillating Higgs: electric energy in resonant shells (log)'), res, t: [], w: [], z: [], g: [] };
     const ms = S.u.higgs_masses();
-    showToast(`Higgs oscilante: m_H = ${fmt(ms[3], 3)}, 2M_W = ${fmt(2 * ms[0], 3)}, 2M_Z = ${fmt(2 * ms[1], 3)}. Capas resonantes: W en k̂² = ${fmt(res.w.k2, 4)} (Floquet ${fmt(res.w.mu, 4)}), Z en ${fmt(res.z.k2, 4)} (${fmt(res.z.mu, 4)}).`);
+    showToast(bi(
+      `Higgs oscilante: m_H = ${fmt(ms[3], 3)}, 2M_W = ${fmt(2 * ms[0], 3)}, 2M_Z = ${fmt(2 * ms[1], 3)}. Capas resonantes: W en k̂² = ${fmt(res.w.k2, 4)} (Floquet ${fmt(res.w.mu, 4)}), Z en ${fmt(res.z.k2, 4)} (${fmt(res.z.mu, 4)}).`,
+      `Oscillating Higgs: m_H = ${fmt(ms[3], 3)}, 2M_W = ${fmt(2 * ms[0], 3)}, 2M_Z = ${fmt(2 * ms[1], 3)}. Resonant shells: W at k̂² = ${fmt(res.w.k2, 4)} (Floquet ${fmt(res.w.mu, 4)}), Z at ${fmt(res.z.k2, 4)} (${fmt(res.z.mu, 4)}).`,
+    ));
     markDirty();
   });
   $('btn-emb').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.u.higgs_mode() !== 2) { showToast('Activa primero el Higgs electrodébil.', 'w-warn'); return; }
+    if (S.u.higgs_mode() !== 2) { showToast(bi('Activa primero el Higgs electrodébil.', 'Enable electroweak Higgs first.'), 'w-warn'); return; }
     const gp = typeof S.u.higgs_gp === 'function' ? S.u.higgs_gp() : readFinite('s-hgp', 0.2, 0, 2);
-    if (gp <= 1e-6) { showToast('Se requiere g′ > 0 para crear un campo magnético electromagnético uniforme.', 'w-warn'); return; }
+    if (gp <= 1e-6) { showToast(bi('Se requiere g′ > 0 para crear un campo magnético electromagnético uniforme.', 'g′ > 0 is required to create a uniform electromagnetic magnetic field.'), 'w-warn'); return; }
     $('chk-compact').checked = true;
     S.u.set_uniform_em_b(readInt('embq', 1, 1, 64), 1e-6);
-    S.diagSeries = { kind: 'emb', title: 'W de Ambjørn–Olesen: energía de los W cargados (log)', t: [], y: [] };
+    S.diagSeries = { kind: 'emb', title: bi('W de Ambjørn–Olesen: energía de los W cargados (log)', 'Ambjørn–Olesen W instability: charged W energy (log)'), t: [], y: [] };
     markDirty();
   });
   $('btn-cmb').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    if (S.dim !== 3) { showToast('El campo cromomagnético uniforme es 3D.', 'w-warn'); return; }
+    if (S.dim !== 3) { showToast(bi('El campo cromomagnético uniforme es 3D.', 'The uniform chromomagnetic field requires 3D.'), 'w-warn'); return; }
     S.u.set_uniform_colour_b(readInt('cmbq', 1, 1, 64), 1e-6);
     const msg = S.u.take_message();
     if (msg) { showToast(msg, 'w-warn'); return; }
-    S.diagSeries = { kind: 'cmb', title: 'Nielsen–Olesen: energía de los gluones cargados (log)', t: [], y: [] };
+    S.diagSeries = { kind: 'cmb', title: bi('Nielsen–Olesen: energía de los gluones cargados (log)', 'Nielsen–Olesen instability: charged gluon energy (log)'), t: [], y: [] };
     markDirty();
   });
 
@@ -875,18 +923,22 @@ function bindPhase9To11Controls() {
   $('sky-cen').addEventListener('change', (e) => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 8) return;
     S.u.skyrme_set_centered(e.target.checked);
+    S.skyCentered = e.target.checked;
     markDirty();
   });
   bindBusyButton({
     id: 'btn-anw',
     tag: 'anw',
     statusId: 'anw-out',
-    busyText: 'calculando perfil radial…',
+    busyText: () => bi('calculando perfil radial…', 'computing radial profile…'),
     fn: async (statusEl) => {
       const q = Array.from(await runInWorker('skyrme_radial_quantization', []));
       setSafeRichText(
         statusEl,
-        `Perfil radial (R = 30): E = ${fmt(q[0], 5)} × 12π² (referencia 1,232), cola C/r² con C = ${fmt(q[6], 4)}. Rotor rígido: M_N = M + 3/(8λ) y M_Δ = M + 15/(8λ), con M = ${fmt(q[0] * 12 * Math.PI ** 2 / 4, 2)}·F_π/e y λ = (2π/3)·Λ/(e³F_π), Λ = ${fmt(q[1], 2)}. Ajustando a 938,9 y 1232 MeV: e = ${fmt(q[2], 3)}, F_π = ${fmt(q[3], 1)} MeV (el físico es 186), masa clásica ${fmt(q[4], 1)} MeV y radio isoescalar ${fmt(q[5], 3)} fm (Adkins, Nappi y Witten: 5,45, 129, 865 y 0,59). <b>Con la masa física del pión y sin la aproximación de rotor rígido, ningún par (e, F_π) reproduce el nucleón y la Δ (Battye, Krusch y Sutcliffe, 2005)</b>: el acuerdo es en parte un artefacto de la aproximación.`,
+        bi(
+          `Perfil radial (R = 30): E = ${fmt(q[0], 5)} × 12π² (referencia 1,232), cola C/r² con C = ${fmt(q[6], 4)}. Rotor rígido: M_N = M + 3/(8λ) y M_Δ = M + 15/(8λ), con M = ${fmt(q[0] * 12 * Math.PI ** 2 / 4, 2)}·F_π/e y λ = (2π/3)·Λ/(e³F_π), Λ = ${fmt(q[1], 2)}. Ajustando a 938,9 y 1232 MeV: e = ${fmt(q[2], 3)}, F_π = ${fmt(q[3], 1)} MeV (el físico es 186), masa clásica ${fmt(q[4], 1)} MeV y radio isoescalar ${fmt(q[5], 3)} fm (Adkins, Nappi y Witten: 5,45, 129, 865 y 0,59). <b>Con la masa física del pión y sin la aproximación de rotor rígido, ningún par (e, F_π) reproduce el nucleón y la Δ (Battye, Krusch y Sutcliffe, 2005)</b>: el acuerdo es en parte un artefacto de la aproximación.`,
+          `Radial profile (R = 30): E = ${fmt(q[0], 5)} × 12π² (ref 1.232), C/r² tail with C = ${fmt(q[6], 4)}. Rigid rotor: M_N = M + 3/(8λ) and M_Δ = M + 15/(8λ), with M = ${fmt(q[0] * 12 * Math.PI ** 2 / 4, 2)}·F_π/e and λ = (2π/3)·Λ/(e³F_π), Λ = ${fmt(q[1], 2)}. Fit to 938.9 and 1232 MeV: e = ${fmt(q[2], 3)}, F_π = ${fmt(q[3], 1)} MeV (physical: 186), classical mass ${fmt(q[4], 1)} MeV, and isoscalar radius ${fmt(q[5], 3)} fm (Adkins, Nappi & Witten: 5.45, 129, 865, and 0.59). <b>With the physical pion mass and without the rigid-rotor approximation, no (e, F_π) pair fits both nucleon and Δ (Battye, Krusch & Sutcliffe, 2005)</b>: the agreement is partly an artifact of the approximation.`,
+        ),
       );
     },
   });
@@ -898,13 +950,16 @@ function bindPhase9To11Controls() {
     busyText: () => tr('computing'),
     fn: async (statusEl) => {
       const out = [];
-      for (const [lat, name] of [[0, 'red cuadrada 27×27'], [1, 'alfombra 27×27']]) {
+      for (const [lat, nameEs, nameEn] of [[0, 'red cuadrada 27×27', '27×27 square lattice'], [1, 'alfombra 27×27', '27×27 carpet']]) {
         for (const j of [0, 0.5]) {
           const c = await runInWorker('chiral_mode_counts', [lat, 3, j]);
-          out.push(`${name}${j ? ', saltos aleatorios' : ''}: ${c[3]} modos casi nulos (${c[0]} de quiralidad +, ${c[1]} de −), suma ${fmt(c[2], 3)}`);
+          out.push(bi(
+            `${nameEs}${j ? ', saltos aleatorios' : ''}: ${c[3]} modos casi nulos (${c[0]} de quiralidad +, ${c[1]} de −), suma ${fmt(c[2], 3)}`,
+            `${nameEn}${j ? ', random hoppings' : ''}: ${c[3]} near-zero modes (${c[0]} chirality +, ${c[1]} −), sum ${fmt(c[2], 3)}`,
+          ));
         }
       }
-      statusEl.textContent = out.join('; ') + '. Una sola especie daría 3.';
+      statusEl.textContent = out.join('; ') + bi('. Una sola especie daría 3.', '. A single species would give 3.');
     },
   });
 
@@ -928,7 +983,7 @@ function bindPhase9To11Controls() {
     id: 'btn-an-bdg',
     tag: 'an-bdg',
     statusId: 'an-out',
-    busyText: 'iteración de potencia del BdG del continuo (60 000 pasos)…',
+    busyText: () => bi('iteración de potencia del BdG del continuo (60 000 pasos)…', 'continuum BdG power iteration (60,000 steps)…'),
     guard: () => S.scenario === 10 && Boolean(S.an) && S.an.setup === 0,
     fn: async (statusEl) => {
       const r = await runInWorker('bdg_power_rate', [60000], {
@@ -938,7 +993,10 @@ function bindPhase9To11Controls() {
       const i = a.a.map((v, k) => [a.t[k], v]).filter(([, v]) => v >= 1e-4 && v <= 1e-2);
       let slope = NaN;
       if (i.length > 5) slope = linFit(i.map((p) => p[0]), i.map((p) => Math.log(p[1]))).b;
-      statusEl.textContent = `BdG del continuo con la banda de la caminata: ${e3(r)} por paso (referencia 2,851·10⁻⁴; jacobiana de la caminata 2,844·10⁻⁴). Pendiente de ln(desviación) entre 10⁻⁴ y 10⁻²: ${Number.isFinite(slope) ? e3(slope) : 'aún sin datos'}.`;
+      statusEl.textContent = bi(
+        `BdG del continuo con la banda de la caminata: ${e3(r)} por paso (referencia 2,851·10⁻⁴; jacobiana de la caminata 2,844·10⁻⁴). Pendiente de ln(desviación) entre 10⁻⁴ y 10⁻²: ${Number.isFinite(slope) ? e3(slope) : 'aún sin datos'}.`,
+        `Continuum BdG with walk band: ${e3(r)} per step (ref 2.851e-4; walk Jacobian 2.844e-4). Slope of ln(deviation) in [10⁻⁴, 10⁻²]: ${Number.isFinite(slope) ? e3(slope) : 'no data yet'}.`,
+      );
     },
   });
   bindBusyButton({
@@ -958,7 +1016,7 @@ function bindPhase9To11Controls() {
     },
     fn: async (statusEl, { u, eng, t, ramp, stride }) => {
       if (!u.hawking_begin(eng, ramp, t, stride)) {
-        const msg = u.take_message() || 'Error al iniciar el mapa de Hawking.';
+        const msg = u.take_message() || bi('Error al iniciar el mapa de Hawking.', 'Failed to start Hawking map computation.');
         showToast(msg, 'w-warn');
         statusEl.textContent = msg;
         return;
@@ -967,11 +1025,14 @@ function bindPhase9To11Controls() {
       let f = 0;
       while (f < 1) {
         if (S.u !== u || S.cancelRequested) {
-          statusEl.textContent = 'Cálculo del mapa Hawking cancelado.';
+          statusEl.textContent = bi('Cálculo del mapa Hawking cancelado.', 'Hawking map computation cancelled.');
           return;
         }
         f = u.hawking_advance(stride === 1 ? 1 : 2);
-        statusEl.textContent = `propagando hacia atrás las filas de δn: ${(100 * f).toFixed(0)} % (${((performance.now() - t0) / 1000).toFixed(0)} s)`;
+        statusEl.textContent = bi(
+          `propagando hacia atrás las filas de δn: ${(100 * f).toFixed(0)} % (${((performance.now() - t0) / 1000).toFixed(0)} s)`,
+          `back-propagating δn rows: ${(100 * f).toFixed(0)}% (${((performance.now() - t0) / 1000).toFixed(0)} s)`,
+        );
         markDirty();
         await nextFrame();
       }
@@ -981,7 +1042,10 @@ function bindPhase9To11Controls() {
       S.an.mapRamp = ramp;
       const v = Array.from(u.hawking_vacuum_info());
       const lb = S.an.lobe;
-      statusEl.textContent = `${eng ? 'Continuo' : 'Caminata'}, paso ${t}, ${ramp ? 'rampa de 6000 pasos' : 'salto brusco'}: vacío con Tr Σ₀/2N = ${fmt(v[0], 4)} (≥ ½; ${v[1]} modos de norma positiva fuera de la banda plana). Promedio por rayos desde el horizonte (aguas arriba 0,0061): mínimo en v_d = ${fmt(lb[0], 4)} con ξG/ρ̄ = ${e3(lb[1])} (referencia en el paso 16 000: 0,0030 y −2,05·10⁻²). ${((performance.now() - t0) / 1000).toFixed(0)} s.`;
+      statusEl.textContent = bi(
+        `${eng ? 'Continuo' : 'Caminata'}, paso ${t}, ${ramp ? 'rampa de 6000 pasos' : 'salto brusco'}: vacío con Tr Σ₀/2N = ${fmt(v[0], 4)} (≥ ½; ${v[1]} modos de norma positiva fuera de la banda plana). Promedio por rayos desde el horizonte (aguas arriba 0,0061): mínimo en v_d = ${fmt(lb[0], 4)} con ξG/ρ̄ = ${e3(lb[1])} (referencia en el paso 16 000: 0,0030 y −2,05·10⁻²). ${((performance.now() - t0) / 1000).toFixed(0)} s.`,
+        `${eng ? 'Continuum' : 'Walk'}, step ${t}, ${ramp ? '6000-step ramp' : 'sharp quench'}: vacuum Tr Σ₀/2N = ${fmt(v[0], 4)} (≥ ½; ${v[1]} positive-norm modes outside flat band). Ray average from horizon (upstream 0.0061): minimum at v_d = ${fmt(lb[0], 4)} with ξG/ρ̄ = ${e3(lb[1])} (ref at step 16,000: 0.0030 and −2.05e-2). ${((performance.now() - t0) / 1000).toFixed(0)} s.`,
+      );
       markDirty();
     },
     onFinally: ({ u }) => {
@@ -995,7 +1059,7 @@ function bindPhase9To11Controls() {
     id: 'btn-an-bdgr',
     tag: 'an-bdgr',
     statusId: 'an-out',
-    busyText: 'BdG radial…',
+    busyText: () => bi('BdG radial…', 'Radial BdG…'),
     fn: async (statusEl) => {
       const rows = [];
       for (const r of [7.2, 8.8, 9.5, 10.3, 12.1, 19.3]) {
@@ -1007,7 +1071,10 @@ function bindPhase9To11Controls() {
         const a = Array.from(await runInWorker('vortex_radial_bdg', [k, 24, 1]));
         e.push(fmt(a[0], 3));
       }
-      statusEl.textContent = `Ergorregión r_e/ξ = ${e.join(', ')} para κ = 1, 2 y 3 (referencia 1,60, 3,17 y 4,68). Tasa Im ω/(ρ̄f′) del modo ℓ = 2 de κ = 2: ${rows.join('; ')} (referencia 0, 0,028, 0,041, 0,027, 0 y 0,017).`;
+      statusEl.textContent = bi(
+        `Ergorregión r_e/ξ = ${e.join(', ')} para κ = 1, 2 y 3 (referencia 1,60, 3,17 y 4,68). Tasa Im ω/(ρ̄f′) del modo ℓ = 2 de κ = 2: ${rows.join('; ')} (referencia 0, 0,028, 0,041, 0,027, 0 y 0,017).`,
+        `Ergoregion r_e/ξ = ${e.join(', ')} for κ = 1, 2, 3 (ref 1.60, 3.17, 4.68). Growth rate Im ω/(ρ̄f′) of ℓ = 2 mode for κ = 2: ${rows.join('; ')} (ref 0, 0.028, 0.041, 0.027, 0, 0.017).`,
+      );
     },
   });
   bindBusyButton({
@@ -1026,8 +1093,11 @@ function bindPhase9To11Controls() {
       }
       S.an = S.an || { setup: 4 };
       S.an.unruh = pts;
-      statusEl.textContent = `ℓ = ${ell}, ${dt ? `mar de Floquet con dt = ${dt}` : 'mar del hamiltoniano'}: temperatura de cada nivel ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (referencia 1,000; con dt = 0,1, 0,25 y 0,5: 0,999, 0,996 y 0,984).`;
-      unruhPlot($('an-canvas'), [{ pts, label: dt ? `Floquet dt = ${dt}` : 'hamiltoniano' }]);
+      statusEl.textContent = bi(
+        `ℓ = ${ell}, ${dt ? `mar de Floquet con dt = ${dt}` : 'mar del hamiltoniano'}: temperatura de cada nivel ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (referencia 1,000; con dt = 0,1, 0,25 y 0,5: 0,999, 0,996 y 0,984).`,
+        `ℓ = ${ell}, ${dt ? `Floquet sea with dt = ${dt}` : 'Hamiltonian sea'}: per-level temperature ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (ref 1.000; at dt = 0.1, 0.25, 0.5: 0.999, 0.996, 0.984).`,
+      );
+      unruhPlot($('an-canvas'), [{ pts, label: dt ? `Floquet dt = ${dt}` : bi('hamiltoniano', 'Hamiltonian') }]);
       markDirty();
     },
   });
@@ -1044,14 +1114,7 @@ function bindPointerAndResizeControls(setPlacement) {
     if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
     resetPointerState();
   });
-  viewCanvas.addEventListener('pointerdown', (e) => {
-    if (!S.u || S.crashed || isBusy()) return;
-    if (S.pointerId !== null && S.pointerId !== e.pointerId) return;
-    S.pointerId = e.pointerId;
-    try { viewCanvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
-    const c = cellOf(e);
-    if (e.button === 2) { S.rightDown = true; paintBarrier(c); markDirty(); return; }
-    if (e.button !== 0) { S.pointerId = null; return; }
+  const triggerPrimaryCanvasAction = (c, shiftKey, fromKeyboard = false) => {
     if (S.place) {
       const z = depthAt(c.x, c.y);
       const maxGen = S.ncol === 2 ? 3 : 8;
@@ -1065,7 +1128,7 @@ function bindPointerAndResizeControls(setPlacement) {
       return;
     }
     if (S.scenario === 1) {
-      imprintNeutral(c.fx, c.fy, e.shiftKey ? -1 : 1);
+      imprintNeutral(c.fx, c.fy, shiftKey ? -1 : 1);
       showToast(bi(
         'Se ha añadido la carga opuesta en el punto antípoda: la carga total en el toro debe ser 0.',
         'Added the opposite charge at the antipodal point: total topological charge on the torus must be 0.',
@@ -1073,7 +1136,11 @@ function bindPointerAndResizeControls(setPlacement) {
       S.pointerId = null;
       return;
     }
-    if (e.shiftKey && S.scenario <= 6) { S.shiftDrag = { x0: c.fx, y0: c.fy, x1: c.fx, y1: c.fy }; markOverlayDirty(); return; }
+    if (!fromKeyboard && shiftKey && S.scenario <= 6) {
+      S.shiftDrag = { x0: c.fx, y0: c.fy, x1: c.fx, y1: c.fy };
+      markOverlayDirty();
+      return;
+    }
     if (phase11Click(c)) { S.pointerId = null; markDirty(); return; }
     if (phase10Click(c)) { S.pointerId = null; markDirty(); return; }
     if (phase8Click(c)) { S.pointerId = null; markDirty(); return; }
@@ -1097,8 +1164,50 @@ function bindPointerAndResizeControls(setPlacement) {
       S.pointerId = null;
       return;
     }
+    if (fromKeyboard) {
+      S.pointer = c;
+      applyPointer();
+      S.pointer = null;
+      markDirty();
+      return;
+    }
     S.pointer = c;
     markDirty();
+  };
+
+  viewCanvas.addEventListener('pointerdown', (e) => {
+    if (!S.u || S.crashed || isBusy()) return;
+    if (S.pointerId !== null && S.pointerId !== e.pointerId) return;
+    S.pointerId = e.pointerId;
+    try { viewCanvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    const c = cellOf(e);
+    if (e.button === 2) { S.rightDown = true; paintBarrier(c); markDirty(); return; }
+    if (e.button !== 0) { S.pointerId = null; return; }
+    triggerPrimaryCanvasAction(c, e.shiftKey, false);
+  });
+
+  // Keyboard accessibility on #view (Enter/Space act at center, ArrowUp/ArrowDown change 3D slice, P toggles pause)
+  viewCanvas.addEventListener('keydown', (e) => {
+    if (!S.u || S.crashed || isBusy()) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const cx = Math.floor(S.W / 2);
+      const cy = Math.floor(S.H / 2);
+      triggerPrimaryCanvasAction({ x: cx, y: cy, fx: S.W / 2, fy: S.H / 2 }, e.shiftKey, true);
+    } else if (S.dim === 3 && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      const delta = e.key === 'ArrowUp' ? 1 : -1;
+      S.slice = Math.max(0, Math.min(S.D - 1, S.slice + delta));
+      if ($('s-slice')) $('s-slice').value = String(S.slice);
+      if ($('o-slice')) $('o-slice').textContent = String(S.slice);
+      S.u.set_view(S.view, S.slice);
+      markRenderDirty();
+    } else if (e.key === 'p' || e.key === 'P') {
+      e.preventDefault();
+      S.paused = !S.paused;
+      updatePauseLabel();
+      markDirty();
+    }
   });
   viewCanvas.addEventListener('pointermove', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -1182,7 +1291,7 @@ function bindPointerAndResizeControls(setPlacement) {
       resizeDiag();
       redrawVisibleExperimentPlots();
       resizeOverlay();
-      if (S.u) drawDiag();
+      if (S.u && !S.crashed && !isBusy()) drawDiag();
       markOverlayDirty();
     });
   }
@@ -1202,19 +1311,6 @@ export function bindSimulationControls() {
     applyGravity();
   });
 
-  const PLACE_BTNS = [
-    ['btn-tube', 'tube'],
-    ['btn-charge', 'charge'],
-    ['btn-quark', 'quark'],
-    ['btn-ctube', 'ctube'],
-  ];
-  const setPlacement = (mode) => {
-    S.place = mode || null;
-    for (const [id, tag] of PLACE_BTNS) {
-      const btn = $(id);
-      if (btn) btn.setAttribute('aria-pressed', S.place === tag ? 'true' : 'false');
-    }
-  };
   setPlacement(S.place);
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && S.place) {

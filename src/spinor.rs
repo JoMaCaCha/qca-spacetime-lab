@@ -196,6 +196,8 @@ pub struct SpinorWalk {
     pub distinct: bool,
     /// (cos qA, sin qA) por enlace en f64.
     pub ph: Vec<f64>,
+    pub ph_valid: bool,
+    pub ph_gen: u64,
     pub seq: [Vec<Sub>; 2],
     pub mat_in: [Vec<M4>; 2],
     pub mat_out: [M4; 2],
@@ -241,6 +243,8 @@ impl SpinorWalk {
             parts_mode: false,
             distinct: false,
             ph: Vec::new(),
+            ph_valid: false,
+            ph_gen: 0,
             seq: [Vec::new(), Vec::new()],
             mat_in: [Vec::new(), Vec::new()],
             mat_out: [m4_identity(), m4_identity()],
@@ -556,6 +560,8 @@ impl QuantumSpacetimeUniverse {
             self.sw.ph[2 * l] = c;
             self.sw.ph[2 * l + 1] = s;
         }
+        self.sw.ph_valid = true;
+        self.sw.ph_gen = self.em.phase_gen;
     }
 
     /// Un paso del escenario Dirac 3D o Weyl.
@@ -566,7 +572,7 @@ impl QuantumSpacetimeUniverse {
         let parity = if self.sw.alternating() { (self.t & 1) as usize } else { 0 };
         let gauge = self.em.mode != 0;
         let dynamic = self.em.mode == 2;
-        if gauge && nc == 1 {
+        if gauge && nc == 1 && (!self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n) {
             self.sw_refresh_phases();
         }
         let mut psi = std::mem::take(&mut self.sw.psi);
@@ -1247,19 +1253,8 @@ impl QuantumSpacetimeUniverse {
 
     /// Potencial φ de −∇²_red φ = src (media nula) en el toro, por FFT (reutilizando `fft`).
     pub(crate) fn poisson_potential(&self, src: &[f64], fft: &mut FftN<f64>) -> Vec<f64> {
-        let n = self.n;
-        let mean = src.iter().sum::<f64>() / n as f64;
-        let mut buf: Vec<C> = src.iter().map(|v| cx(v - mean, 0.0)).collect();
-        fft.forward(&mut buf);
-        for (i, bi) in buf.iter_mut().enumerate().take(n) {
-            let (x, y, z) = self.coords(i);
-            let mut lam = 2.0 * (1.0 - (2.0 * PI * x as f64 / self.w as f64).cos()) + 2.0 * (1.0 - (2.0 * PI * y as f64 / self.h as f64).cos());
-            if self.dim == 3 {
-                lam += 2.0 * (1.0 - (2.0 * PI * z as f64 / self.d as f64).cos());
-            }
-            *bi = if lam > 1e-12 { *bi / lam } else { cx(0.0, 0.0) };
-        }
-        fft.inverse(&mut buf);
+        let mut buf: Vec<C> = src.iter().take(self.n).map(|&v| cx(v, 0.0)).collect();
+        self.poisson_solve_torus_inplace(&mut buf, fft);
         buf.iter().map(|c| c.re).collect()
     }
 
@@ -1561,7 +1556,7 @@ impl QuantumSpacetimeUniverse {
             let q = self.em.q;
             let src: Vec<f64> = (0..self.n).map(|i| q * (self.sw_density(i) - old_rho[i])).collect();
             self.em_add_gradient_field(&src);
-            self.em.ph_valid = false;
+            self.em.invalidate_phases();
             return;
         }
         self.sw.distinct = on;

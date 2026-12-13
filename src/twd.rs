@@ -193,10 +193,16 @@ pub fn box_step_matrix(bx: &TwdBox, gates: &TwdGates, m: f64, ph: &[C], simple: 
 }
 
 /// Autovalores y una base ortonormal de autovectores de un operador unitario (Gram–Schmidt dentro de
-/// los grupos degenerados), ordenados por cuasi-energía ε = −arg λ.
+/// los grupos degenerados sin desplazar índices respecto a `vals`), ordenados por cuasi-energía ε = −arg λ.
 pub fn unitary_eigen(mat: Vec<C>, d: usize) -> (Vec<f64>, Vec<Vec<C>>) {
+    if d == 0 || mat.len() != d * d {
+        return (Vec::new(), Vec::new());
+    }
     let e = eig(mat, d);
-    if e.values.len() < d || e.vectors.len() < d {
+    if e.values.len() < d
+        || e.vectors.len() < d
+        || e.values.iter().any(|l| !l.re.is_finite() || !l.im.is_finite())
+    {
         return (Vec::new(), Vec::new());
     }
     let eps: Vec<f64> = e.values.iter().map(|l| -l.arg()).collect();
@@ -204,12 +210,72 @@ pub fn unitary_eigen(mat: Vec<C>, d: usize) -> (Vec<f64>, Vec<Vec<C>>) {
     order.sort_by(|&i, &j| eps[i].total_cmp(&eps[j]));
     let vals: Vec<f64> = order.iter().map(|&i| eps[i]).collect();
     let raw: Vec<Vec<C>> = order.iter().map(|&i| e.vectors[i].clone()).collect();
-    let mut vecs = crate::linalg::orthonormalize_columns(&raw, 1e-12);
-    // Rellenar solo si algún bloque degenerado colapsó numéricamente
-    while vecs.len() < d {
-        vecs.push(raw[vecs.len()].clone());
+
+    // Ortonormalizar EXCLUSIVAMENTE dentro de cada bloque degenerado i..j para que ningún bloque
+    // colapsado desplace los autovectores de los autovalores posteriores.
+    let mut vecs: Vec<Option<Vec<C>>> = vec![None; d];
+    let mut missing: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < d {
+        let mut j = i + 1;
+        while j < d && (vals[j] - vals[i]).abs() < 1e-8 {
+            j += 1;
+        }
+        let ortho = crate::linalg::orthonormalize_columns(&raw[i..j], 1e-12);
+        let kept = ortho.len().min(j - i);
+        for (k, v) in ortho.into_iter().take(kept).enumerate() {
+            vecs[i + k] = Some(v);
+        }
+        for slot in (i + kept)..j {
+            missing.push(slot);
+        }
+        i = j;
     }
-    (vals, vecs)
+
+    // Completar únicamente las ranuras colapsadas en el complemento ortogonal de los demás bloques
+    if !missing.is_empty() {
+        let mut basis: Vec<Vec<C>> = vecs.iter().filter_map(|v| v.clone()).collect();
+        for slot in missing {
+            let mut chosen: Option<Vec<C>> = None;
+            for cand in 0..d {
+                let mut v = vec![cx(0.0, 0.0); d];
+                v[cand] = cx(1.0, 0.0);
+                let mut nrm = 1.0f64;
+                for pass in 0..2 {
+                    for prev in &basis {
+                        let dot: C = prev.iter().zip(&v).map(|(p, c)| p.conj() * c).sum();
+                        for (c, &p) in v.iter_mut().zip(prev) {
+                            *c -= dot * p;
+                        }
+                    }
+                    let new_nrm = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                    if pass == 0 && new_nrm >= 0.7 * nrm {
+                        nrm = new_nrm;
+                        break;
+                    }
+                    nrm = new_nrm;
+                }
+                if nrm.is_finite() && nrm > 1e-10 {
+                    let inv = 1.0 / nrm;
+                    for z in &mut v {
+                        *z *= inv;
+                    }
+                    chosen = Some(v);
+                    break;
+                }
+            }
+            let filled = chosen.unwrap_or_else(|| raw[slot].clone());
+            basis.push(filled.clone());
+            vecs[slot] = Some(filled);
+        }
+    }
+
+    let final_vecs: Vec<Vec<C>> = vecs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| v.unwrap_or_else(|| raw[idx].clone()))
+        .collect();
+    (vals, final_vecs)
 }
 
 fn fib_dirs(n: usize) -> Vec<[f64; 3]> {
@@ -636,14 +702,16 @@ impl QuantumSpacetimeUniverse {
         if !m_f.is_finite() || !m_h.is_finite() || !amplitude.is_finite() || !dt.is_finite() || dt <= 0.0 || !t_phys.is_finite() || t_phys <= 0.0 {
             return f64::NAN;
         }
-        let (mf, mh, dm) = (m_f as f64, m_h as f64, amplitude as f64);
+        let mf = clamp_finite(m_f as f64, -10.0, 10.0, 0.1);
+        let mh = clamp_finite(m_h as f64, 0.0, 10.0, 0.4);
+        let dm = clamp_finite(amplitude as f64, -10.0, 10.0, 1e-3);
         if 0.5 * mh <= mf.abs() {
             return 0.0;
         }
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.1);
         let gates = TwdGates::new(mf, 1.0, dt);
         #[cfg(target_arch = "wasm32")]
-        let max_steps = 6_000usize;
+        let max_steps = 5_000usize;
         #[cfg(not(target_arch = "wasm32"))]
         let max_steps = 50_000usize;
         let steps = ((t_phys as f64 / dt).round() as usize).clamp(1, max_steps);
@@ -667,6 +735,9 @@ impl QuantumSpacetimeUniverse {
                 let loc0 = gates.local(mf);
                 let u0 = compose(&qm, &loc0, &pm);
                 let (eps, vecs) = unitary_eigen(u0, 32);
+                if eps.len() < 32 || vecs.len() < 32 || eps.iter().any(|v| !v.is_finite()) {
+                    return f64::NAN;
+                }
                 // mar físico: los dos estados de la rama negativa más cercanos a 0
                 let mut neg: Vec<usize> = (0..32).filter(|&i| eps[i] < 0.0).collect();
                 neg.sort_by(|&a, &b| eps[b].total_cmp(&eps[a]));
@@ -703,9 +774,14 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.05);
-        let qe = q_e as f64;
-        let gates = TwdGates::new(m as f64, 1.0, dt);
-        let k0 = [k_perp as f64, 0.0, -1.2 * qe.signum()];
+        let mf = clamp_finite(m as f64, -10.0, 10.0, 0.15);
+        let qe = clamp_finite(q_e as f64, -10.0, 10.0, 0.1);
+        if qe.abs() < 1e-12 {
+            return f64::NAN;
+        }
+        let kp = clamp_finite(k_perp as f64, -10.0, 10.0, 0.0);
+        let gates = TwdGates::new(mf, 1.0, dt);
+        let k0 = [kp, 0.0, -1.2 * qe.signum()];
         let bx = cell_box([2.0 * k0[0], 2.0 * k0[1], 2.0 * k0[2]]);
         #[cfg(target_arch = "wasm32")]
         let max_steps = 15_000usize;
@@ -715,6 +791,9 @@ impl QuantumSpacetimeUniverse {
         let mut ph = [cx(1.0, 0.0); 24];
         let u0 = box_step_matrix(&bx, &gates, gates.m, &ph, false);
         let (eps, vecs) = unitary_eigen(u0, 32);
+        if eps.len() < 32 || vecs.len() < 32 || eps.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
         let mut neg: Vec<usize> = (0..32).filter(|&i| eps[i] < 0.0).collect();
         neg.sort_by(|&a, &b| eps[b].total_cmp(&eps[a]));
         let mut occ: Vec<Vec<C>> = neg.iter().take(2).map(|&i| vecs[i].clone()).collect();
@@ -732,6 +811,9 @@ impl QuantumSpacetimeUniverse {
         ph[16..24].fill(pz_end);
         let u1 = box_step_matrix(&bx, &gates, gates.m, &ph, false);
         let (eps1, vecs1) = unitary_eigen(u1, 32);
+        if eps1.len() < 32 || vecs1.len() < 32 || eps1.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
         // rama física positiva: los dos estados positivos más cercanos a 0
         let mut pos: Vec<usize> = (0..32).filter(|&i| eps1[i] > 0.0).collect();
         pos.sort_by(|&a, &b| eps1[a].total_cmp(&eps1[b]));
@@ -757,11 +839,11 @@ impl QuantumSpacetimeUniverse {
         let t_phys = clamp_finite(t_phys as f64, 0.0, 50_000.0, 200.0);
         let gates = TwdGates::new(m, 1.0, dt);
         #[cfg(target_arch = "wasm32")]
-        let nc = (cells as usize).clamp(1, 8);
+        let nc = (cells as usize).clamp(1, 6);
         #[cfg(not(target_arch = "wasm32"))]
         let nc = (cells as usize).clamp(1, 32);
         #[cfg(target_arch = "wasm32")]
-        let max_steps = (300_000usize / (nc * nc * nc).max(1)).clamp(1, 10_000);
+        let max_steps = (250_000usize / (nc * nc * nc).max(1)).clamp(1, 5_000);
         #[cfg(not(target_arch = "wasm32"))]
         let max_steps = 50_000usize;
         let steps = ((t_phys / dt).round() as usize).clamp(0, max_steps);
@@ -778,6 +860,10 @@ impl QuantumSpacetimeUniverse {
                     let kk = [2.0 * PI * (ix as f64 + sh) / nc as f64, 2.0 * PI * (iy as f64 + sh) / nc as f64, 2.0 * PI * (iz as f64 + sh) / nc as f64];
                     let bx = cell_box(kk);
                     let (eps, vecs) = unitary_eigen(box_step_matrix(&bx, &gates, m, &[], false), 32);
+                    if eps.len() < 32 || vecs.len() < 32 || eps.iter().any(|v| !v.is_finite()) {
+                        self.batch.twd_out = vec![0.0];
+                        return self.batch.twd_out.as_ptr();
+                    }
                     let occ: Vec<Vec<C>> = (0..32).filter(|&i| eps[i] < 0.0).map(|i| vecs[i].clone()).collect();
                     sectors.push((bx, occ));
                 }
@@ -790,6 +876,9 @@ impl QuantumSpacetimeUniverse {
             let mut ef = 0.0;
             for (bx, occ) in sectors {
                 let (eps, vecs) = unitary_eigen(box_step_matrix(bx, &gates, m, ph_buf, false), 32);
+                if eps.len() < 32 || vecs.len() < 32 || eps.iter().any(|v| !v.is_finite()) {
+                    return f64::NAN;
+                }
                 for v in occ {
                     for (j, b) in vecs.iter().enumerate() {
                         let ov: C = b.iter().zip(v).map(|(x, y)| x.conj() * y).sum();
@@ -828,8 +917,8 @@ impl QuantumSpacetimeUniverse {
         let mut out = vec![es.len() as f64];
         out.extend_from_slice(&es);
         out.extend_from_slice(&en);
-        self.twd_out = out;
-        self.twd_out.as_ptr()
+        self.batch.twd_out = out;
+        self.batch.twd_out.as_ptr()
     }
 
     /// §3.23, anomalía en 3+1D (E ∥ B): plano transversal de L×L sitios en espacio real con `flux`
@@ -846,18 +935,22 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let l = ((l as usize).clamp(2, 16) & !1).max(2);
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.2);
-        let qe = q_e as f64;
-        let gates = TwdGates::new(m as f64, 1.0, dt);
+        let qe = clamp_finite(q_e as f64, -10.0, 10.0, 0.02);
+        if qe.abs() < 1e-12 {
+            return f64::NAN;
+        }
+        let mf = clamp_finite(m as f64, -10.0, 10.0, 0.0);
+        let gates = TwdGates::new(mf, 1.0, dt);
         let qb = 2.0 * PI * flux as f64 / (l * l) as f64;
-        #[cfg(target_arch = "wasm32")]
-        let max_steps = 600usize;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_steps = 20_000usize;
-        let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, max_steps);
         #[cfg(target_arch = "wasm32")]
         let nzz = (nz as usize).clamp(1, (576 / (l * l)).clamp(1, 24));
         #[cfg(not(target_arch = "wasm32"))]
         let nzz = (nz as usize).clamp(1, 64);
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = (200_000usize / (l * l * nzz).max(1)).clamp(4, 600);
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_steps = 20_000usize;
+        let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, max_steps);
         let mut sectors: Vec<(TwdBox, Vec<Vec<C>>)> = Vec::new();
         let n_box = l * l * 2;
         let mut ph = vec![cx(1.0, 0.0); 3 * n_box];
@@ -874,6 +967,9 @@ impl QuantumSpacetimeUniverse {
             let bx = TwdBox { dims: [l, l, 2], twist: [cx(1.0, 0.0), cx(1.0, 0.0), C::from_polar(1.0, kz)] };
             let d = 4 * n_box;
             let (eps, vecs) = unitary_eigen(box_step_matrix(&bx, &gates, gates.m, &ph, false), d);
+            if eps.len() < d || vecs.len() < d || eps.iter().any(|v| !v.is_finite()) {
+                return f64::NAN;
+            }
             let occ: Vec<Vec<C>> = (0..d).filter(|&i| eps[i] < 0.0).map(|i| vecs[i].clone()).collect();
             sectors.push((bx, occ));
         }

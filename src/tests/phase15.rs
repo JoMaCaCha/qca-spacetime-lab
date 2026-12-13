@@ -9,7 +9,7 @@ use crate::QuantumSpacetimeUniverse;
 
 #[test]
 fn t171_mps_schwinger_confinement_and_string_breaking() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. Confinamiento lineal en el régimen de masa moderada (m = 0,6, J = 0,5, w = 0,5):
     //    V(d) = E0(d) − E0(0) crece linealmente con d mientras la energía de la cuerda < 2m_eff
     let conf = u.mps_schwinger_confinement(12, 0.5, 0.6, 0.5, 16);

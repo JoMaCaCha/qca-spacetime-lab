@@ -112,6 +112,7 @@ export const S = {
   lastSpectrumStep: -1,
   lastHudText: '',
   lastWarnKey: '',
+  lastInspKey: '',
   popSig: '',
   popHeadSig: '',
   toast: null,
@@ -129,6 +130,9 @@ export const S = {
   flavourOn: false,
   smCfg: null,
   smYseed: undefined,
+  twdCfg: null,
+  kapCfg: null,
+  skyCentered: false,
   diagSeries: null,
   emRmsHist: [],
   an: null,
@@ -248,6 +252,15 @@ export function showFatalBanner(err) {
 export function haltWithFatalError(err) {
   S.crashed = true;
   S.paused = true;
+  const isWasmTrap = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
+  if (!isWasmTrap) {
+    if (S.u && typeof S.u.free === 'function') {
+      try { S.u.free(); } catch (_) { /* ignore */ }
+    }
+    if (S.plU && typeof S.plU.free === 'function') {
+      try { S.plU.free(); } catch (_) { /* ignore */ }
+    }
+  }
   S.u = null;
   S.plU = null;
   S.memBuf = null;
@@ -258,6 +271,8 @@ export function haltWithFatalError(err) {
     clearTimeout(toastTimer);
     toastTimer = null;
   }
+  S.toast = null;
+  renderToast();
   cancelActiveWork();
   if (S.rafId !== null && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(S.rafId);
@@ -273,17 +288,36 @@ export function registerHudUpdater(fn) {
   hudUpdater = fn;
 }
 
+export function renderToast() {
+  if (typeof document === 'undefined') return;
+  const el = $('toast');
+  if (!el || typeof el.replaceChildren !== 'function') return;
+  if (!S.toast) {
+    el.replaceChildren();
+    return;
+  }
+  const d = document.createElement('div');
+  d.className = S.toastLevel === 'w-warn' ? 'w-warn' : 'w-info';
+  d.textContent = S.toast;
+  el.replaceChildren(d);
+}
+
 let toastTimer = null;
 export function showToast(t, level = 'w-info') {
   S.toast = t;
   S.toastLevel = level === 'w-warn' ? 'w-warn' : 'w-info';
   clearTimeout(toastTimer);
-  if (S.u && hudUpdater) hudUpdater();
+  renderToast();
+  const hasToastEl = typeof document !== 'undefined' && Boolean($('toast'));
+  if (!hasToastEl && S.u && hudUpdater) hudUpdater();
   toastTimer = setTimeout(() => {
     toastTimer = null;
     S.toast = null;
-    if (S.u && hudUpdater) hudUpdater();
+    renderToast();
+    const stillHasToast = typeof document !== 'undefined' && Boolean($('toast'));
+    if (!stillHasToast && S.u && hudUpdater) hudUpdater();
   }, 3500);
+  if (toastTimer && typeof toastTimer.unref === 'function') toastTimer.unref();
 }
 
 export const workerClient = createWorkerClient({
@@ -397,6 +431,7 @@ export function resetHistory() {
   S.solCount = 0;
   S.solVersion++;
   S.popSig = '';
+  S.lastInspKey = '';
   S.lastAnalysedStep = -1;
   S.lastEmRmsStep = -1;
   S.lastDiagStep = -1;

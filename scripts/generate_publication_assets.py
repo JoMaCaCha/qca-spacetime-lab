@@ -12,7 +12,6 @@ Outputs in `figuras_publicacion/`:
 """
 
 from __future__ import annotations
-import math
 import sys
 import numpy as np
 import matplotlib

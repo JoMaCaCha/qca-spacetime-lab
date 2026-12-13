@@ -1,7 +1,9 @@
 //! Subcomandos de la Vía C (`via-c`, `via-c-scaling`, `via-c-tdvp`, `via-c-chi-conv`).
 
 use crate::common::CliCtx;
-use qca_spacetime_lab::research_io::{escape_json_str, format_json_exp, format_json_f64};
+use qca_spacetime_lab::research_io::{
+    build_provenance_json_fields, escape_json_str, format_json_exp, format_json_f64,
+};
 use qca_spacetime_lab::via_c_schwinger2f::{
     run_via_c_chi_convergence, run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz,
     run_via_c_tdvp_and_bkt_diagram,
@@ -42,8 +44,9 @@ pub fn run_via_c(ctx: &mut CliCtx) {
         );
         csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
     }
+    let prov = build_provenance_json_fields();
     let json = format!(
-        "{{\n  \"via\": {},\n  \"n_rungs_exact\": {},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {},\n  \"u1_dmrg_xxz_e\": {},\n  \"mpo6_exact_err\": {},\n  \"c_eff_j0\": {},\n  \"c_eff_j10\": {}\n}}\n",
+        "{{\n{prov}  \"via\": {},\n  \"n_rungs_exact\": {},\n  \"v_a\": 1.0,\n  \"v_b\": 0.45,\n  \"v_geom_pred\": {},\n  \"u1_dmrg_xxz_e\": {},\n  \"mpo6_exact_err\": {},\n  \"c_eff_j0\": {},\n  \"c_eff_j10\": {}\n}}\n",
         escape_json_str("C"),
         format_json_f64(out[1], 0),
         format_json_f64(out[0], 6),
@@ -84,7 +87,12 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
     for k in 0..SCALING_CONT_ROWS {
         let base = SCALING_HEADER_LEN + SCALING_ROW_STRIDE * k;
         let r = &out[base..(base + SCALING_ROW_STRIDE)];
-        println!("    N_r={:2}, J={:.4}: vA={:.4}, vB={:.4}, mis={:.5}", r[0] as usize, r[1], r[2], r[3], r[4]);
+        let nr_u = if r[0].is_finite() && r[0] >= 0.0 && r[0] <= 1.0e6 {
+            r[0].round() as usize
+        } else {
+            0
+        };
+        println!("    N_r={:2}, J={:.4}: vA={:.4}, vB={:.4}, mis={:.5}", nr_u, r[1], r[2], r[3], r[4]);
         csv_cont.push_str(&format!("{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4]));
     }
     println!(
@@ -112,8 +120,9 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
         "  Contraste 3+1D Coulomb vs 1+1D Schwinger: mis_UV={:.4} → 3+1D QED RG (M_P→m_e)={:.4} (phot_fac={:.4}) vs 1+1D Schwinger={:.5}",
         out[10], out[11], out[12], mis_1d
     );
+    let prov = build_provenance_json_fields();
     let json = format!(
-        "{{\n  \"via\": {},\n  \"v_geom\": {},\n  \"v_inf_lin\": {},\n  \"v_inf_quad\": {},\n  \"r2_cont\": {},\n  \"c_fit_j0\": {},\n  \"r2_j0\": {},\n  \"c_hi_j0\": {},\n  \"c_fit_j25_sym\": {},\n  \"r2_j25_sym\": {},\n  \"c_hi_j25_sym\": {},\n  \"mis_uv\": {},\n  \"mis_3d_coulomb_ir\": {},\n  \"rg_factor_3d_phot\": {},\n  \"mis_1d_schwinger_ir\": {}\n}}\n",
+        "{{\n{prov}  \"via\": {},\n  \"v_geom\": {},\n  \"v_inf_lin\": {},\n  \"v_inf_quad\": {},\n  \"r2_cont\": {},\n  \"c_fit_j0\": {},\n  \"r2_j0\": {},\n  \"c_hi_j0\": {},\n  \"c_fit_j25_sym\": {},\n  \"r2_j25_sym\": {},\n  \"c_hi_j25_sym\": {},\n  \"mis_uv\": {},\n  \"mis_3d_coulomb_ir\": {},\n  \"rg_factor_3d_phot\": {},\n  \"mis_1d_schwinger_ir\": {}\n}}\n",
         escape_json_str("C-scaling"),
         format_json_f64(out[0], 6),
         format_json_f64(out[1], 6),
@@ -163,8 +172,9 @@ pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
         );
         csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
     }
+    let prov = build_provenance_json_fields();
     let json = format!(
-        "{{\n  \"via\": {},\n  \"nr_tdvp\": {},\n  \"l_sites\": {},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {},\n  \"vB_LC_J0\": {},\n  \"mismatch_LC_J0\": {},\n  \"vA_LC_J050\": {},\n  \"vB_LC_J050\": {},\n  \"mismatch_LC_J050\": {},\n  \"max_energy_drift\": {}\n}}\n",
+        "{{\n{prov}  \"via\": {},\n  \"nr_tdvp\": {},\n  \"l_sites\": {},\n  \"chi_tdvp\": 36,\n  \"vA_LC_J0\": {},\n  \"vB_LC_J0\": {},\n  \"mismatch_LC_J0\": {},\n  \"vA_LC_J050\": {},\n  \"vB_LC_J050\": {},\n  \"mismatch_LC_J050\": {},\n  \"max_energy_drift\": {}\n}}\n",
         escape_json_str("C-TDVP-BKT"),
         format_json_f64(out[0], 0),
         format_json_f64(2.0 * out[0], 0),
