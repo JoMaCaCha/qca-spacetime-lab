@@ -84,6 +84,14 @@ export const ALLOWED_TASKS = Object.freeze({
   via_a_coupled_yee4_3d: Object.freeze({ mode: 'typedArray' }),
   via_b_wl_and_matter_sweep: Object.freeze({ mode: 'typedArray' }),
   via_c_tdvp_and_bkt_diagram: Object.freeze({ mode: 'typedArray' }),
+
+  // Papers 2026 (arXiv:2606.20036 & arXiv:2611.12971)
+  cosmo_qcd_de_and_liv_systematics: Object.freeze({ mode: 'typedArray' }),
+  via_b_multichain_rhat: Object.freeze({ mode: 'typedArray' }),
+  proper_time_superoscillation: Object.freeze({ mode: 'typedArray' }),
+  clock_interferometry_witness: Object.freeze({ mode: 'typedArray' }),
+  schwinger_theta_vacuum_study: Object.freeze({ mode: 'typedArray' }),
+  su2_4d_topological_mc: Object.freeze({ mode: 'typedArray' }),
 });
 
 /** Validates and executes an allowlisted task on Universe `u` using WASM memory `mem`. */

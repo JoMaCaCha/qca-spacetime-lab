@@ -407,6 +407,361 @@ pub fn schwinger_2f_exact_mpo(n_rungs: usize, v_a: f64, v_b: f64, j_gauge: f64) 
     U1Mpo { sites }
 }
 
+/// MPO exacto de dimensión D = 5 (sin corte del campo eléctrico) para el modelo de Schwinger cuántico
+/// de 1 sabor con ángulo topológico θ (`E_n → E_n + θ/(2π)`):
+///   H(θ) = w Σ (σ⁺_j σ⁻_{j+1} + h.c.) + (m/2) Σ (−1)^j σ^z_j + J Σ_{n=0}^{L−2} (E_n + θ/(2π))²,
+/// con carga escalonada q_j = ½(σ^z_j + (−1)^j) y sector neutro total N_↑ = L/2 (Σ q_j = 0).
+pub fn schwinger_1f_theta_exact_mpo(l: usize, w_hop: f64, mass: f64, j_gauge: f64, theta: f64) -> U1Mpo {
+    if !(2..=512).contains(&l)
+        || !l.is_multiple_of(2)
+        || ![w_hop, mass, j_gauge, theta].iter().all(|v| v.is_finite())
+    {
+        return U1Mpo { sites: Vec::new() };
+    }
+    let id = [[1.0, 0.0], [0.0, 1.0]];
+    let sp = [[0.0, 1.0], [0.0, 0.0]];
+    let sm = [[0.0, 0.0], [1.0, 0.0]];
+    let alpha = theta / (2.0 * PI);
+
+    // Canales MPO (D = 5): 0=I_left, 1=σ⁺, 2=σ⁻, 3=Q_acc, 4=F_right
+    let mut sites = Vec::with_capacity(l);
+    for j in 0..l {
+        let dl = if j == 0 { 1 } else { 5 };
+        let dr = if j + 1 == l { 1 } else { 5 };
+        let f_out = if j + 1 == l { 0 } else { 4 };
+        let even = j.is_multiple_of(2);
+        let stag = if even { 1.0 } else { -1.0 };
+        let (q0, q1) = if even { (1.0, 0.0) } else { (0.0, -1.0) };
+        let q_op = [[q0, 0.0], [0.0, q1]];
+
+        let mut d00 = 0.5 * mass * stag;
+        let mut d11 = -0.5 * mass * stag;
+        let coeff = if j + 1 < l {
+            j_gauge * (l - 1 - j) as f64
+        } else {
+            0.0
+        };
+        if j + 1 < l && j_gauge != 0.0 {
+            let const_a2 = j_gauge * alpha * alpha;
+            d00 += coeff * (q0 * q0 + 2.0 * alpha * q0) + const_a2;
+            d11 += coeff * (q1 * q1 + 2.0 * alpha * q1) + const_a2;
+        }
+
+        let mut terms = Vec::new();
+        if j + 1 < l {
+            terms.push(U1MpoTerm { l: 0, r: 0, op: id, c: 1.0 });
+        }
+        if j > 0 {
+            terms.push(U1MpoTerm { l: 4, r: f_out, op: id, c: 1.0 });
+        }
+        if d00 != 0.0 || d11 != 0.0 {
+            terms.push(U1MpoTerm { l: 0, r: f_out, op: [[d00, 0.0], [0.0, d11]], c: 1.0 });
+        }
+        if j_gauge != 0.0 {
+            if j + 1 < l {
+                terms.push(U1MpoTerm { l: 0, r: 3, op: q_op, c: 1.0 });
+            }
+            if j > 0 && j + 1 < l {
+                terms.push(U1MpoTerm { l: 3, r: 3, op: id, c: 1.0 });
+                terms.push(U1MpoTerm { l: 3, r: f_out, op: q_op, c: 2.0 * coeff });
+            }
+        }
+        if j + 1 < l {
+            terms.push(U1MpoTerm { l: 0, r: 1, op: sp, c: w_hop });
+            terms.push(U1MpoTerm { l: 0, r: 2, op: sm, c: w_hop });
+        }
+        if j > 0 {
+            terms.push(U1MpoTerm { l: 1, r: f_out, op: sm, c: 1.0 });
+            terms.push(U1MpoTerm { l: 2, r: f_out, op: sp, c: 1.0 });
+        }
+        sites.push(U1MpoSite { dl, dr, terms });
+    }
+    U1Mpo { sites }
+}
+
+/// Diagonalización exacta por Lanczos en el sector neutro N_↑ = L/2 (L ≤ 12) del modelo de
+/// Schwinger de 1 sabor con ángulo topológico θ para verificación cruzada exacta del MPO D = 5.
+pub fn schwinger_1f_theta_exact_ed(l: usize, w_hop: f64, mass: f64, j_gauge: f64, theta: f64) -> f64 {
+    if !(2..=12).contains(&l) || !l.is_multiple_of(2) {
+        return f64::NAN;
+    }
+    let n_up = l / 2;
+    let full = 1usize << l;
+    let mut states = Vec::new();
+    let mut idx_map = vec![-1i32; full];
+    for (s, slot) in idx_map.iter_mut().enumerate() {
+        if (s as u32).count_ones() as usize == n_up {
+            *slot = states.len() as i32;
+            states.push(s as u32);
+        }
+    }
+    let dim = states.len();
+    let alpha = theta / (2.0 * PI);
+    let mut diag = vec![0.0f64; dim];
+    for (idx, &st) in states.iter().enumerate() {
+        let mut e_acc = 0.0f64;
+        let mut val = 0.0f64;
+        for j in 0..l {
+            // Bit `j` == 1 corresponde a s = 0 (↑, σ^z = +1)
+            let up = ((st >> j) & 1) != 0;
+            let sz = if up { 1.0 } else { -1.0 };
+            let stag = if j.is_multiple_of(2) { 1.0 } else { -1.0 };
+            val += 0.5 * mass * stag * sz;
+            e_acc += 0.5 * (sz + stag);
+            if j + 1 < l {
+                let ef = e_acc + alpha;
+                val += j_gauge * ef * ef;
+            }
+        }
+        diag[idx] = val;
+    }
+    let matvec = |v: &[f64], out: &mut [f64]| {
+        for i in 0..dim {
+            out[i] = diag[i] * v[i];
+        }
+        for (i, &st) in states.iter().enumerate() {
+            let vi = v[i];
+            if vi == 0.0 {
+                continue;
+            }
+            for j in 0..(l - 1) {
+                let b0 = (st >> j) & 1;
+                let b1 = (st >> (j + 1)) & 1;
+                if b0 != b1 {
+                    let fl = (st ^ (1u32 << j) ^ (1u32 << (j + 1))) as usize;
+                    out[idx_map[fl] as usize] += w_hop * vi;
+                }
+            }
+        }
+    };
+    let mut v0 = vec![0.0f64; dim];
+    let mut rng = SplitMix64::new(0x5C41_7E7Au64 ^ (l as u64 * 131));
+    for x in &mut v0 {
+        *x = rng.next_f64() - 0.5;
+    }
+    lanczos_real_ground(dim, &v0, 80.min(dim), matvec).0
+}
+
+/// Campo eléctrico efectivo promedio en los enlaces centrales ⟨E_mid + θ/(2π)⟩ de un estado `U1Mps`.
+fn schwinger_1f_mid_efield(mps: &U1Mps, theta: f64) -> f64 {
+    let l = mps.l;
+    if l < 4 {
+        return 0.0;
+    }
+    let occ = mps.local_occupations();
+    let alpha = theta / (2.0 * PI);
+    let mut e_acc = 0.0;
+    let mut e_mid_lo = 0.0;
+    let mut e_mid_hi = 0.0;
+    let mid = l / 2;
+    for (j, &nj) in occ.iter().enumerate().take(l) {
+        let qj = if j.is_multiple_of(2) { nj } else { nj - 1.0 };
+        e_acc += qj;
+        if j + 1 == mid {
+            e_mid_lo = e_acc + alpha;
+        }
+        if j == mid {
+            e_mid_hi = e_acc + alpha;
+        }
+    }
+    0.5 * (e_mid_lo + e_mid_hi)
+}
+
+/// Evalúa la energía esperada ⟨ψ|H_mpo|ψ⟩ de un `U1Cmps` usando un barrido derecho exacto.
+fn u1cmps_expect_mpo(mps: &U1Cmps, mpo: &U1Mpo) -> f64 {
+    let l = mps.l;
+    let mut r_cur = vec![cx(1.0, 0.0)];
+    let mut r_next = Vec::new();
+    let mut scratch = U1HeffScratch::<C>::new();
+    for i in (0..l).rev() {
+        let dli = mps.q_bonds[i].len();
+        let dri = mps.q_bonds[i + 1].len();
+        u1_update_right_into(&r_cur, &mps.tensors[i], dli, dri, &mpo.sites[i], &mut scratch, &mut r_next);
+        std::mem::swap(&mut r_cur, &mut r_next);
+    }
+    r_cur.first().map_or(f64::NAN, |z| z.re)
+}
+
+/// Evoluciona el vacío |GS(θ = 0)⟩ bajo una rampa lineal θ(t) = θ_f · (t / T) con 2-site U(1)-TDVP
+/// y devuelve el exceso de energía excitada ΔE_exc = ⟨H(θ_f)⟩ − E₀(θ_f) (prueba microscópica de la
+/// condición adiabática Ec. 13 de arXiv:2606.20036).
+#[allow(clippy::too_many_arguments)]
+fn schwinger_1f_tdvp_theta_ramp(
+    l: usize,
+    w_hop: f64,
+    mass: f64,
+    j_gauge: f64,
+    theta_f: f64,
+    n_steps: usize,
+    dt: f64,
+    chi: usize,
+) -> (f64, f64) {
+    let mpo0 = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, 0.0);
+    let mpof = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, theta_f);
+    let (_, gs0) = run_u1_dmrg(&mpo0, chi, 5);
+    let (e_gs_f, _) = run_u1_dmrg(&mpof, chi, 5);
+    let mut psi = U1Cmps::from_real(&gs0);
+    let mut l_env = vec![Vec::new(); l + 1];
+    let mut r_env = vec![Vec::new(); l + 1];
+    let mut scratch = U1HeffScratch::<C>::new();
+    for st in 0..n_steps {
+        let frac = (st as f64 + 0.5) / n_steps.max(1) as f64;
+        let mpo_t = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, theta_f * frac);
+        l_env[0] = vec![cx(1.0, 0.0)];
+        r_env[l] = vec![cx(1.0, 0.0)];
+        for i in (0..l).rev() {
+            let dli = psi.q_bonds[i].len();
+            let dri = psi.q_bonds[i + 1].len();
+            let (left_part, right_part) = r_env.split_at_mut(i + 1);
+            u1_update_right_into(&right_part[0], &psi.tensors[i], dli, dri, &mpo_t.sites[i], &mut scratch, &mut left_part[i]);
+        }
+        tdvp_2site_step(&mut psi, &mpo_t, &mut l_env, &mut r_env, dt, chi);
+    }
+    let e_fin = u1cmps_expect_mpo(&psi, &mpof);
+    let excess = (e_fin - e_gs_f).max(0.0);
+    (excess, e_gs_f)
+}
+
+/// Prioridad 3 (contraste microscópico de arXiv:2606.20036 pág. 4 y pág. 21):
+/// Modelo de Schwinger cuántico 1+1D con ángulo topológico θ en U(1)-DMRG (MPO exacto D = 5)
+/// y 2-site U(1)-TDVP:
+/// 1) Verificación cruzada exacta ED Lanczos vs U(1)-DMRG en L = 10 (θ = 0 y θ = π/2).
+/// 2) Susceptibilidad topológica χ_top = ∂²ε₀/∂θ²|_{θ=0} (masivo m = 0,60 vs casi sin masa m = 0,0)
+///    y salto de orden de Coleman del campo eléctrico central a través de θ = π.
+/// 3) Escalado de energía de vacío en volumen finito Δε_vac(L) = ε₀(L) − ε_∞ ~ c₁/L sobre
+///    L ∈ {10, 14, 18, 22} (θ = π/2, comparando término de borde/topológico 1/L vs bulk).
+/// 4) Respuesta no adiabática en tiempo real (2-site U(1)-TDVP, L = 12): rampa lenta (adiabática)
+///    frente a rampa rápida (quench) de θ = 0 → π/2.
+pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
+    let chi = chi_u1.clamp(16, 48);
+    let w_hop = 1.0f64;
+    let j_gauge = 1.0f64; // a = 1/(2w) = 0,5, g = √(4 w J) = 2,0
+    // Punto sin masa exacto en red escalonada (Dempsey, Klebanov, Pufu y Zan, PRR 4, 043133, 2022):
+    // m_lat = m_phys − g²a/8 = m_phys − J/4 ⇒ m_phys = 0 en m_lat = −J/4 = −0,25!
+    let m_massless = -0.25 * j_gauge;
+    // Masa pesada en la fase de ruptura espontánea de CP de Coleman (m_phys/g ≈ 0,475 > 0,3335):
+    let m_heavy = 0.70f64;
+
+    // 1. Validación exacta ED vs DMRG en L = 10
+    let e_ed_0 = schwinger_1f_theta_exact_ed(10, w_hop, m_heavy, j_gauge, 0.0);
+    let e_ed_pi2 = schwinger_1f_theta_exact_ed(10, w_hop, m_heavy, j_gauge, 0.5 * PI);
+    let mpo10_0 = schwinger_1f_theta_exact_mpo(10, w_hop, m_heavy, j_gauge, 0.0);
+    let mpo10_pi2 = schwinger_1f_theta_exact_mpo(10, w_hop, m_heavy, j_gauge, 0.5 * PI);
+    let (e_dmrg_0, _) = run_u1_dmrg(&mpo10_0, chi, 6);
+    let (e_dmrg_pi2, _) = run_u1_dmrg(&mpo10_pi2, chi, 6);
+    let ed_dmrg_err = (e_dmrg_0 - e_ed_0).abs().max((e_dmrg_pi2 - e_ed_pi2).abs());
+
+    // 2. Barrido en θ/π ∈ {0, 0,25, 0,50, 0,80, 1,20, 1,50} en L = 16 (y L = 12 en θ = 0, π/4
+    //    para extraer la susceptibilidad topológica de VOLUMEN χ_top^bulk libre de bordes abiertos!)
+    let l_scan = 16usize;
+    let l_ref = 12usize;
+    let thetas_frac = [0.0f64, 0.25, 0.50, 0.80, 1.20, 1.50];
+    let mut scan_jobs = Vec::new();
+    for (ti, &tf) in thetas_frac.iter().enumerate() {
+        scan_jobs.push((0usize, ti, l_scan, m_massless, tf * PI));
+        scan_jobs.push((1usize, ti, l_scan, m_heavy, tf * PI));
+    }
+    for (ti, &tf) in thetas_frac.iter().enumerate().take(2) {
+        scan_jobs.push((2usize, ti, l_ref, m_massless, tf * PI));
+        scan_jobs.push((3usize, ti, l_ref, m_heavy, tf * PI));
+    }
+    let scan_res: Vec<(usize, usize, f64, f64)> = par_map(&scan_jobs, |&(mi, ti, l_sz, mass, th)| {
+        let mpo = schwinger_1f_theta_exact_mpo(l_sz, w_hop, mass, j_gauge, th);
+        let (e0, gs) = run_u1_dmrg(&mpo, chi, 6);
+        let emid = schwinger_1f_mid_efield(&gs, th);
+        (mi, ti, e0, emid)
+    });
+    let mut e16_m0 = [0.0f64; 6];
+    let mut e16_mh = [0.0f64; 6];
+    let mut e12_m0 = [0.0f64; 2];
+    let mut e12_mh = [0.0f64; 2];
+    let mut ef_m0 = [0.0f64; 6];
+    let mut ef_mh = [0.0f64; 6];
+    for &(mi, ti, e_tot, ef) in &scan_res {
+        match mi {
+            0 => {
+                e16_m0[ti] = e_tot;
+                ef_m0[ti] = ef;
+            }
+            1 => {
+                e16_mh[ti] = e_tot;
+                ef_mh[ti] = ef;
+            }
+            2 => e12_m0[ti] = e_tot,
+            _ => e12_mh[ti] = e_tot,
+        }
+    }
+    // Densidad de energía de volumen ε_bulk(θ) = (E₀(16, θ) − E₀(12, θ)) / 4 ⇒ elimina efectos de borde!
+    let dl_bulk = (l_scan - l_ref) as f64;
+    let dth = 0.25 * PI;
+    let chi_top_m0 = 2.0 * ((e16_m0[1] - e12_m0[1]) - (e16_m0[0] - e12_m0[0])) / (dl_bulk * dth * dth);
+    let chi_top_mh = 2.0 * ((e16_mh[1] - e12_mh[1]) - (e16_mh[0] - e12_mh[0])) / (dl_bulk * dth * dth);
+    // Salto de inversión del campo eléctrico central a través de θ = π (θ = 0,80π → 1,20π): firma de Coleman!
+    let coleman_jump_m0 = (ef_m0[3] - ef_m0[4]).abs();
+    let coleman_jump_mh = (ef_mh[3] - ef_mh[4]).abs();
+
+    // 3. Escalado en volumen finito Δε_vac(L) = ε₀(L) − ε_∞ ~ c₁ / L sobre L ∈ {10, 14, 18, 22}
+    let sizes = [10usize, 14, 18, 22];
+    let fss_jobs: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
+    let fss_res: Vec<(f64, f64)> = par_map(&fss_jobs, |&(_, l_sz)| {
+        let mpo0 = schwinger_1f_theta_exact_mpo(l_sz, w_hop, m_heavy, j_gauge, 0.0);
+        let mpo_th = schwinger_1f_theta_exact_mpo(l_sz, w_hop, m_heavy, j_gauge, 0.5 * PI);
+        let (e0, _) = run_u1_dmrg(&mpo0, chi, 5);
+        let (eth, _) = run_u1_dmrg(&mpo_th, chi, 5);
+        (e0 / l_sz as f64, eth / l_sz as f64)
+    });
+    let inv_l: Vec<f64> = sizes.iter().map(|&l_sz| 1.0 / l_sz as f64).collect();
+    let eps_l_0: Vec<f64> = fss_res.iter().map(|&(e0, _)| e0).collect();
+    let eps_l_th: Vec<f64> = fss_res.iter().map(|&(_, eth)| eth).collect();
+    let (eps_inf_0, c1_inv_l_0, r2_inv_l_0) = lin_fit_r2(&inv_l, &eps_l_0);
+    let (eps_inf_th, c1_inv_l_th, r2_inv_l_th) = lin_fit_r2(&inv_l, &eps_l_th);
+    let delta_eps_bulk = eps_inf_th - eps_inf_0;
+    let delta_c1_inv_l = c1_inv_l_th - c1_inv_l_0;
+
+    // 4. Respuesta adiabática vs. quench en tiempo real (2-site U(1)-TDVP, L = 12, θ: 0 → π/2)
+    let tdvp_chi = chi.min(24);
+    let ramp_jobs = [(24usize, 0.25f64), (4usize, 0.10f64)]; // T_slow = 6,0 (adiabático) vs T_fast = 0,4 (quench)
+    let ramp_res: Vec<(f64, f64)> = par_map(&ramp_jobs, |&(nst, dt)| {
+        schwinger_1f_tdvp_theta_ramp(12, w_hop, m_heavy, j_gauge, 0.5 * PI, nst, dt, tdvp_chi)
+    });
+    let exc_adiab = ramp_res[0].0;
+    let exc_quench = ramp_res[1].0;
+
+    // Cabecera (16): [ed_dmrg_err, chi_top_m0, chi_top_mh, coleman_jump_m0, coleman_jump_mh,
+    //   eps_inf_0, c1_inv_l_0, r2_inv_l_0, eps_inf_th, c1_inv_l_th, r2_inv_l_th,
+    //   delta_eps_bulk, exc_adiab, exc_quench, delta_c1_inv_l, n_theta(6)]
+    // + 6 bloques de 5: [theta/pi, (E16_m0 - E16_m0[0])/16, (E16_mh - E16_mh[0])/16, ef_m0, ef_mh]
+    let mut out = Vec::with_capacity(16 + 30);
+    out.extend_from_slice(&[
+        ed_dmrg_err,
+        chi_top_m0,
+        chi_top_mh,
+        coleman_jump_m0,
+        coleman_jump_mh,
+        eps_inf_0,
+        c1_inv_l_0,
+        r2_inv_l_0,
+        eps_inf_th,
+        c1_inv_l_th,
+        r2_inv_l_th,
+        delta_eps_bulk,
+        exc_adiab,
+        exc_quench,
+        delta_c1_inv_l,
+        thetas_frac.len() as f64,
+    ]);
+    for i in 0..thetas_frac.len() {
+        out.extend_from_slice(&[
+            thetas_frac[i],
+            (e16_m0[i] - e16_m0[0]) / l_scan as f64,
+            (e16_mh[i] - e16_mh[0]) / l_scan as f64,
+            ef_m0[i],
+            ef_mh[i],
+        ]);
+    }
+    out
+}
+
 type SectorIndexGroup = (Vec<usize>, Vec<(usize, usize)>);
 type SparseSvdCol<T> = Vec<(usize, T)>;
 type SparseSvdRow<T> = Vec<(usize, usize, T)>;
@@ -2929,5 +3284,16 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let (nr, chi) = (nr_tdvp as usize, chi_tdvp as usize);
         run_via_c_tdvp_and_bkt_diagram(nr, chi)
+    }
+
+    /// Prioridad 3 (contraste microscópico de arXiv:2606.20036): vacío topológico θ del modelo de
+    /// Schwinger cuántico 1+1D (U(1)-DMRG exacto D = 5, susceptibilidad χ_top, salto de Coleman,
+    /// escalado 1/L en volumen finito y rampa adiabática vs. quench con 2-site U(1)-TDVP).
+    pub fn schwinger_theta_vacuum_study(&self, chi_u1: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let chi = (chi_u1 as usize).clamp(16, 28);
+        #[cfg(not(target_arch = "wasm32"))]
+        let chi = (chi_u1 as usize).clamp(16, 48);
+        run_schwinger_theta_vacuum_study(chi)
     }
 }

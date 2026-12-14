@@ -29,3 +29,4 @@ mod phase22_p0_hardening;
 mod phase23_p1_physics_ux;
 mod phase24_p2_perf_ci;
 mod phase25_p3_arch_coverage;
+mod phase26_papers_2026;

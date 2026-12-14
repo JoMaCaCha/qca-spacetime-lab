@@ -545,7 +545,7 @@ test('ES module graph across js/, js/phases/, and js/experiments/ is strictly ac
   assert.equal(typeof ctrl.bindSimulationControls, 'function');
 });
 
-test('registerExperiments registers all 140 experiments in canonical order across 9 submodules', async () => {
+test('registerExperiments registers all 143 experiments in canonical order across 9 submodules', async () => {
   const { registerExperiments } = await import('../js/experiments.js');
   const exps = [];
   const noop = () => {};
@@ -576,11 +576,11 @@ test('registerExperiments registers all 140 experiments in canonical order acros
     resonantShells: noop,
     yieldFrame: noop,
   });
-  assert.equal(exps.length, 140, `Expected 140 experiments, got ${exps.length}`);
+  assert.equal(exps.length, 143, `Expected 143 experiments, got ${exps.length}`);
   const ids = exps.map((e) => e.id);
-  assert.equal(new Set(ids).size, 140, 'Experiment IDs must be unique');
+  assert.equal(new Set(ids).size, 143, 'Experiment IDs must be unique');
   assert.equal(ids[0], 1);
-  assert.equal(ids[ids.length - 1], 140);
+  assert.equal(ids[ids.length - 1], 143);
   for (const e of exps) {
     assert.equal(typeof e.title, 'string');
     assert.equal(typeof e.desc, 'string');
@@ -1076,12 +1076,12 @@ test('P3: i18n coverage (HTML keys, ARIA keys, HUD ES/EN, Exp 46/135/136) and ac
   }
 });
 
-test('P1 audit regressions: Exp 140 research group, pure syncControlsFromUniverse, HUD single-eval, setBusy RuntimeError, and pre-boot worker fallback', async () => {
-  // 1. EXP_GROUPS.research includes Exp 140 and UI labels match 128-140
+test('P1 audit regressions: Exp 140-143 research group, pure syncControlsFromUniverse, HUD single-eval, setBusy RuntimeError, and pre-boot worker fallback', async () => {
+  // 1. EXP_GROUPS.research includes Exp 140-143 and UI labels match 128-143
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-  assert.ok(html.includes('128–140'), 'index.html research filter button must list 128–140');
+  assert.ok(html.includes('128–143'), 'index.html research filter button must list 128–143');
   const { I18N_EN } = await import('../js/i18n.js');
-  assert.ok(I18N_EN.flt_research.includes('128–140'), `EN flt_research must include 128–140, got: ${I18N_EN.flt_research}`);
+  assert.ok(I18N_EN.flt_research.includes('128–143'), `EN flt_research must include 128–143, got: ${I18N_EN.flt_research}`);
 
   // 2. Background-tab-safe nextFrame() resolves without requestAnimationFrame when document.hidden === true
   const prevDoc = globalThis.document;
@@ -1207,6 +1207,9 @@ test('P1 audit regressions: Exp 140 research group, pure syncControlsFromUnivers
     const hudMod = await import('../js/hud.js');
     const labUi = await import('../js/lab-ui.js');
     assert.ok(labUi.EXP_GROUPS.research.has(140), 'EXP_GROUPS.research must include Exp 140');
+    assert.ok(labUi.EXP_GROUPS.research.has(141), 'EXP_GROUPS.research must include Exp 141');
+    assert.ok(labUi.EXP_GROUPS.research.has(142), 'EXP_GROUPS.research must include Exp 142');
+    assert.ok(labUi.EXP_GROUPS.research.has(143), 'EXP_GROUPS.research must include Exp 143');
 
     const prevS = { ...stateMod.S };
     try {
@@ -3306,5 +3309,66 @@ test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-
     Object.assign(stateMod.S, prevS);
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
+  }
+});
+
+test('Phase 26 (Papers 2026): WASM execution of Exps 141-143, allowlisted tasks, and FLRW expansion selector', { skip: SKIP_WASM }, async () => {
+  const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
+  const { registerExperiments } = await import('../js/experiments.js');
+  const { EXP_EN } = await import('../js/i18n.js');
+  const mod = await import('../pkg/qca_spacetime_lab.js');
+  const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
+  const { QuantumSpacetimeUniverse: Universe } = mod;
+
+  for (const name of [
+    'cosmo_qcd_de_and_liv_systematics',
+    'via_b_multichain_rhat',
+    'proper_time_superoscillation',
+    'clock_interferometry_witness',
+    'schwinger_theta_vacuum_study',
+    'su2_4d_topological_mc',
+  ]) {
+    assert.ok(Object.hasOwn(ALLOWED_TASKS, name), `${name} must be in ALLOWED_TASKS`);
+  }
+  for (const id of [141, 142, 143]) {
+    assert.ok(EXP_EN[id]?.title && EXP_EN[id]?.desc, `EXP_EN must include Exp ${id}`);
+  }
+
+  const u = new Universe(16, 16, 1, 0.5, 0.0, 1);
+  try {
+    // FLRW expansion selector in gravity.rs
+    u.set_gravity(1, 5e-5);
+    u.set_expansion_model(2);
+    assert.equal(u.expansion_model(), 2);
+    u.seed_uniform_background(0.4, 1e-4, 42);
+    u.set_expansion(true, 10.0);
+    u.step_n(10);
+    assert.ok(u.scale_factor() > 1.0, 'QCD-DE expansion must advance scale factor');
+
+    // Execute Exps 141, 142, 143 directly against real WASM SIMD engine
+    const exps = [];
+    registerExperiments({
+      Universe,
+      S: {},
+      addExperiment: (e) => exps.push(e),
+      runInWorker: async (method, args = [], opts = {}) => executeAllowedTask(u, wasm.memory, method, args, opts).out,
+      yieldFrame: async () => {},
+      sliderSet: () => {},
+      scenarioUniverse: () => u,
+      f32view: () => new Float32Array(0),
+      f64view: () => new Float64Array(0),
+    });
+    const dummyCtx = { progress() {}, universe: () => u, run: async () => {} };
+    for (const expId of [141, 142, 143]) {
+      const exp = exps.find((e) => e.id === expId);
+      assert.ok(exp, `Experiment ${expId} must be registered`);
+      const res = await exp.run(dummyCtx);
+      assert.equal(res.id, expId);
+      assert.ok(Array.isArray(res.rows) && res.rows.length === 4, `Exp ${expId} must emit 4 rows`);
+      assert.ok(res.rows.every((r) => r.ok === true), `Exp ${expId} failed rows: ${JSON.stringify(res.rows)}`);
+      assert.ok(res.plot && Array.isArray(res.plot.series) && res.plot.series.length >= 2);
+    }
+  } finally {
+    u.free();
   }
 });

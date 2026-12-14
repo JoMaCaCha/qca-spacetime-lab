@@ -1905,4 +1905,108 @@ impl QuantumSpacetimeUniverse {
         let st = steps_per_stage as usize;
         run_via_b_wl_and_matter_sweep(st)
     }
+
+    /// Prioridad 1 (Vía B — convergencia MCMC multi-cadena): ejecuta `n_chains` cadenas
+    /// independientes en β = 0 (conjuntos causales 2D + N_f campos de Sorkin–Johnston) y calcula
+    /// R̂ de Gelman–Rubin, split-R̂, d_MM medio, SEM y τ_int medio.
+    pub fn via_b_multichain_rhat(&self, n_elem: u32, nf: u32, sweeps: u32, n_chains: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let (n, sw, nc) = (
+            (n_elem as usize).clamp(16, 32),
+            (sweeps as usize).clamp(120, 1200),
+            (n_chains as usize).clamp(2, 6),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (n, sw, nc) = (
+            (n_elem as usize).clamp(16, 48),
+            (sweeps as usize).clamp(120, 6000),
+            (n_chains as usize).clamp(2, 8),
+        );
+        run_via_b_multichain_rhat(n, (nf as usize).min(4), 0.80, sw, nc, 0x2606_B001)
+    }
+}
+
+/// Diagnóstico de convergencia multi-cadena de Gelman–Rubin (R̂ y split-R̂) sobre `n_chains`
+/// cadenas independientes de Metropolis en β = 0 para conjuntos causales 2D + Sorkin–Johnston.
+/// Devuelve `[N, N_f, n_chains, rhat_dmm, split_rhat_dmm, rhat_s, split_rhat_s, dmm_mean, dmm_sem, tau_mean]`.
+pub fn run_via_b_multichain_rhat(
+    n_elem: usize,
+    nf: usize,
+    m_scalar: f64,
+    sweeps: usize,
+    n_chains: usize,
+    seed: u64,
+) -> Vec<f64> {
+    let n = n_elem.clamp(16, 48);
+    let nc = n_chains.clamp(2, 8);
+    let sw = sweeps.clamp(120, 10_000);
+    let therm = sw / 3;
+    let moves = (n / 2).max(6);
+    let pairs_tot = (n * (n - 1)) as f64;
+    let ms = if m_scalar.is_finite() { m_scalar.clamp(-4.0, 4.0) } else { 0.80 };
+
+    let chain_ids: Vec<usize> = (0..nc).collect();
+    let chains_data: Vec<(Vec<f64>, Vec<f64>, f64)> = par_map(&chain_ids, |&cid| {
+        let mut rng = SplitMix64::new(seed ^ ((cid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let mut perm: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = rng.next_usize_bounded(i + 1);
+            perm.swap(i, j);
+        }
+        let mut sc = OrderEvalScratch::new(n, nf > 0);
+        let (mut s_cur, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
+        let mut d_hist = Vec::with_capacity(sw - therm);
+        let mut s_hist = Vec::with_capacity(sw - therm);
+        for step in 0..sw {
+            for _ in 0..moves {
+                let a = rng.next_usize_bounded(n);
+                let mut b = rng.next_usize_bounded(n - 1);
+                if b >= a {
+                    b += 1;
+                }
+                perm.swap(a, b);
+                let (sn, mn, rn) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
+                let dw = -(nf as f64) * (mn - m_cur);
+                if dw.is_finite() && (dw >= 0.0 || rng.next_f64() < dw.exp()) {
+                    s_cur = sn;
+                    m_cur = mn;
+                    r_cur = rn;
+                } else {
+                    perm.swap(a, b);
+                }
+            }
+            if step >= therm {
+                d_hist.push(mm_dim_2d(2.0 * r_cur as f64 / pairs_tot));
+                s_hist.push(s_cur / n as f64);
+            }
+        }
+        let tau = integrated_autocorr_time(&d_hist);
+        (d_hist, s_hist, tau)
+    });
+
+    let d_refs: Vec<&[f64]> = chains_data.iter().map(|(d, _, _)| d.as_slice()).collect();
+    let s_refs: Vec<&[f64]> = chains_data.iter().map(|(_, s, _)| s.as_slice()).collect();
+    let rhat_dmm = crate::research_io::gelman_rubin_rhat(&d_refs);
+    let split_rhat_dmm = crate::research_io::split_gelman_rubin_rhat(&d_refs);
+    let rhat_s = crate::research_io::gelman_rubin_rhat(&s_refs);
+    let split_rhat_s = crate::research_io::split_gelman_rubin_rhat(&s_refs);
+    let chain_means: Vec<f64> = chains_data
+        .iter()
+        .map(|(d, _, _)| d.iter().sum::<f64>() / d.len().max(1) as f64)
+        .collect();
+    let (dmm_mean, dmm_sem) = crate::research_io::mean_and_sem(&chain_means);
+    let tau_mean = chains_data.iter().map(|(_, _, t)| *t).sum::<f64>() / nc as f64;
+
+    vec![
+        n as f64,
+        nf as f64,
+        nc as f64,
+        rhat_dmm,
+        split_rhat_dmm,
+        rhat_s,
+        split_rhat_s,
+        dmm_mean,
+        dmm_sem,
+        tau_mean,
+    ]
 }

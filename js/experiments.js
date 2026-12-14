@@ -1,4 +1,4 @@
-// Facade registering all 140 computational physics experiments in canonical order.
+// Facade registering all 143 computational physics experiments in canonical order.
 
 import { createExperimentHelpers } from './experiments/helpers.js';
 import { registerSolitonsGravity } from './experiments/solitons-gravity.js';

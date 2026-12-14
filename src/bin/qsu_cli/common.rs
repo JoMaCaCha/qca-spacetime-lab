@@ -38,6 +38,7 @@ pub const VALID_TASKS: &[&str] = &[
     "study2",
     "study3",
     "reverse-physics",
+    "papers-2026",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn print_usage() {
     println!("  --help, -h   Muestra esta ayuda.");
     println!("  --resume     Reanuda checkpoints previos en tareas FSS (all, phase19, via-b-fss).");
     println!("               Por defecto las corridas son frescas y deterministas (resume=false).");
-    println!("Nota: la tarea 'all' ejecuta phase15..phase20; 'pub-checks' y 'reverse-physics' se invocan explícitamente.");
+    println!("Nota: la tarea 'all' ejecuta phase15..phase20; 'pub-checks', 'reverse-physics' y 'papers-2026' se invocan explícitamente.");
     println!("Tareas disponibles:");
     println!("  {}", VALID_TASKS.join(" | "));
 }

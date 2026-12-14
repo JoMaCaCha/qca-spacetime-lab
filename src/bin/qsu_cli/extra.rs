@@ -61,3 +61,74 @@ pub fn run_reverse_physics(ctx: &mut CliCtx) {
         );
     }
 }
+
+/// Subcomando `papers-2026`: ejecuta las 4 mejoras derivadas de arXiv:2606.20036 (Lee et al.,
+/// ApJ 2026) y arXiv:2611.12971 (Aharonov & Elitzur, 2026).
+pub fn run_papers_2026(ctx: &mut CliCtx) {
+    let t0 = Instant::now();
+    println!("=== [Papers 2026] arXiv:2606.20036 (QCD-DE / Bayes / Vacío θ) + arXiv:2611.12971 (Superoscilación de tiempo propio) ===");
+
+    let cosmo = batch::run_cosmo_qcd_de_and_liv_systematics(1500);
+    if ctx.check_len("cosmo_qcd_de_and_liv_systematics", &cosmo, 22) {
+        println!(
+            "  1) QCD-DE (Lee et al. 2026): H̄ = {:.2} km/s/Mpc, A_q = {:.4}, w_DE(0) = {:.4}, w_DE(1,5) = {:.4}, z_phantom = {:.3} (CPL: {:.3})",
+            cosmo[0], cosmo[1], cosmo[2], cosmo[3], cosmo[5], cosmo[6]
+        );
+        println!(
+            "     Adiabático |Ḣ|/(H·H̄): z=2 → {:.2}, z=0 → {:.2}, z=-0,5 → {:.3} | BAO(z=0,7) (DM, DH, DV)/ΛCDM = ({:.4}, {:.4}, {:.4})",
+            cosmo[7], cosmo[8], cosmo[9], cosmo[10], cosmo[11], cosmo[12]
+        );
+        println!(
+            "     Vía A LIV sistemática cosmológica: ΔK1(GRB090510) = {:.2}%, ΔK1(GRB221009A) = {:.2}% | SO(3) Bayes: dx_95(Haar) = {:.2e} vs perfil = {:.2e}, lnB(1e-6) = {:.2}, lnB(3e-6) = {:.2}, ΔDIC = {:.2}",
+            100.0 * cosmo[13], 100.0 * cosmo[14], cosmo[17], cosmo[16], cosmo[18], cosmo[19], cosmo[20]
+        );
+    }
+
+    let rhat = qca_spacetime_lab::via_b_causal_pt::run_via_b_multichain_rhat(24, 1, 0.80, 900, 4, 0x2606_B001);
+    if ctx.check_len("via_b_multichain_rhat", &rhat, 10) {
+        println!(
+            "  2) Vía B Gelman–Rubin (N={:.0}, Nf={:.0}, {:.0} cadenas): R̂(d_MM) = {:.4}, split-R̂ = {:.4}, R̂(S) = {:.4}, d_MM = {:.4}±{:.4} (τ_int = {:.2})",
+            rhat[0], rhat[1], rhat[2], rhat[3], rhat[4], rhat[5], rhat[7], rhat[8], rhat[9]
+        );
+    }
+
+    let sup = batch::run_proper_time_superoscillation(1.0e4, 10);
+    if ctx.check_len("proper_time_superoscillation", &sup, 20) {
+        println!(
+            "  3) Aharonov–Elitzur (arXiv:2611.12971): cruce 2 ramas τ₀*/τ_c = {:.3} (pred ~1,2), Markov margen = {:+.2e} (<0), N_crit = {:.1}, Cauchy–Schwarz margen = {:+.2e}",
+            sup[1], sup[6], sup[7], sup[10]
+        );
+        println!(
+            "     Baño unitario acotado 1D (τ₀ = 4 τ_c): ins = {:.4}, 2 ramas = {:.4} (falla), {:.0} ramas Berry = {:.4} (recupera; log10 P_f: {:.2} → {:.2}, κ₁ = {:.2e})",
+            sup[12], sup[13], sup[19], sup[14], sup[15], sup[16], sup[17]
+        );
+    }
+
+    let clk = batch::run_clock_interferometry_witness(0.04, 0.25, 0.05);
+    if ctx.check_len("clock_interferometry_witness", &clk, 12) {
+        println!(
+            "  4) Interferometría de relojes conformes: V_Q = {:.6} vs V_MF = {:.6}, Δφ_Dirac = {:.5} (pred {:.5}), p_exc: ins={:.5}, Q-post={:.5}, MF={:.5}",
+            clk[3], clk[4], clk[5], clk[6], clk[7], clk[8], clk[9]
+        );
+    }
+
+    let th = qca_spacetime_lab::via_c_schwinger2f::run_schwinger_theta_vacuum_study(32);
+    if ctx.check_len("schwinger_theta_vacuum_study", &th, 16) {
+        println!(
+            "  5) Schwinger 1+1D vacío θ (DMRG D=5 + TDVP): err ED–DMRG = {:.2e}, χ_top(m_phys=0) = {:.4} vs χ_top(masivo) = {:.4}, salto Coleman = {:.3} (m_phys=0: {:.3})",
+            th[0], th[1], th[2], th[4], th[3]
+        );
+        println!(
+            "     FSS 1/L (θ=π/2): c₁ = {:.4} (R²={:.5}), Δε_bulk = {:+.5}, TDVP rampa lenta ΔE = {:.2e} vs quench ΔE = {:.2e}",
+            th[9], th[10], th[11], th[12], th[13]
+        );
+    }
+
+    let ym = batch::run_su2_4d_topological_mc(4, 2.10, 64, 3, 0x2606_5024);
+    if ctx.check_len("su2_4d_topological_mc", &ym, 11) {
+        println!(
+            "  6) Yang–Mills SU(2) 4D topológico (L={:.0}, β={:.2}): ⟨P⟩ = {:.4} → cool {:.4}, ⟨Q⟩ = {:+.3}, ⟨Q²⟩ = {:.3}, χ_top = {:.2e}, R̂(P) = {:.4}, cal = {:.5}/{:.5} ({:.2} s)",
+            ym[0], ym[1], ym[2], ym[3], ym[4], ym[5], ym[6], ym[7], ym[9], ym[10], t0.elapsed().as_secs_f64()
+        );
+    }
+}

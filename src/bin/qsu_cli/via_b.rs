@@ -405,14 +405,23 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
         let (df_m, df_e) = mean_and_sem(&sub.iter().map(|w| w.barrier_df).collect::<Vec<_>>());
         let (d0_m, d0_e) = mean_and_sem(&sub.iter().map(|w| w.dmm_b0).collect::<Vec<_>>());
         let (vs_m, _) = mean_and_sem(&sub.iter().map(|w| w.visited_frac).collect::<Vec<_>>());
-        let ms_vals = [bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m];
+        let mc_diag = qca_spacetime_lab::via_b_causal_pt::run_via_b_multichain_rhat(
+            n,
+            nf,
+            0.80,
+            600,
+            4,
+            0x20B5_AA01 ^ ((gi as u64 + 1).wrapping_mul(7919)),
+        );
+        let rhat_d0 = mc_diag.get(3).copied().unwrap_or(f64::NAN);
+        let ms_vals = [bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m, rhat_d0];
         if !ctx.check_all_finite(&format!("via-b-multiseed(N={n},Nf={nf})"), &ms_vals) {
             wl_ok = false;
             continue;
         }
         println!(
-            "  WL {}-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%",
-            sub.len(), n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m
+            "  WL {}-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%, R̂(β=0)={:.4}",
+            sub.len(), n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m, rhat_d0
         );
         csv_ms.push_str(&format!(
             "{},{},{},{:.5},{:.5},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",

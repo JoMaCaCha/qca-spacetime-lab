@@ -84,6 +84,9 @@ fn main() {
     if task == "reverse-physics" {
         extra::run_reverse_physics(&mut ctx);
     }
+    if task == "papers-2026" {
+        extra::run_papers_2026(&mut ctx);
+    }
 
     if qca_spacetime_lab::via_b_causal_pt::pt_checkpoint_io_error_count() > 0 {
         ctx.had_err = true;

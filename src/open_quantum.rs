@@ -2009,4 +2009,351 @@ impl QuantumSpacetimeUniverse {
     pub fn wigner_grid_size(&self) -> u32 {
         self.batch.oq.wigner_n as u32
     }
+
+    /// Prioridad 2 (Aharonov y Elitzur, arXiv:2611.12971): superoscilación de tiempo propio,
+    /// frontera no-Markoviana en el tiempo de memoria τ_c = 1/Λ, baño unitario de red 1D de
+    /// espectro estrictamente acotado (2 ramas vs N ramas de Berry) y control Markoviano Lindblad.
+    pub fn proper_time_superoscillation(&self, lambda_ratio: f32, n_multi: u32) -> Vec<f64> {
+        let lr = clamp_finite(lambda_ratio as f64, 100.0, 1.0e6, 1.0e4);
+        let nm = (n_multi as usize).clamp(6, 12);
+        run_proper_time_superoscillation(lr, nm)
+    }
+}
+
+// ================================================================== 4. Superoscilación de tiempo propio (Aharonov y Elitzur, 2026)
+
+/// Amplitud de supervivencia A(τ) para línea lorentziana con corte lorentziano Λ (Ec. 17 de
+/// arXiv:2611.12971): `A(τ) = [Λ exp(−Γ|τ|/2) − (Γ/2) exp(−Λ|τ|)] / (Λ − Γ/2)`.
+#[inline]
+pub(crate) fn lorentz_cutoff_survival(tau: f64, gamma: f64, lambda: f64) -> f64 {
+    let t = tau.abs();
+    let hg = 0.5 * gamma;
+    let den = (lambda - hg).max(1e-30);
+    (lambda * (-hg * t).exp() - hg * (-lambda * t).exp()) / den
+}
+
+/// Déficit exacto `1 − A(τ)` sin cancelación catastrófica para `Λ|τ| ≪ 1` (incluso δ ~ 10⁻²⁵):
+/// el término lineal en `τ` se cancela analíticamente, dejando `½ ΔH² τ² = ¼ Γ Λ τ² + O(τ³)`.
+#[inline]
+pub(crate) fn lorentz_cutoff_one_minus_a(tau: f64, gamma: f64, lambda: f64) -> f64 {
+    let t = tau.abs();
+    let hg = 0.5 * gamma;
+    let lt = lambda * t;
+    if lt < 1.0e-3 {
+        // Serie exacta: (Λ(1 − e^{−gt}) − hg(1 − e^{−lt})) / (Λ − hg)
+        //   = hg·Λ·t²/2 · [1 − (Λ + hg) t / 3 + (Λ² + Λ·hg + hg²) t² / 12 − …]
+        let s1 = (lambda + hg) * t / 3.0;
+        let s2 = (lambda * lambda + lambda * hg + hg * hg) * t * t / 12.0;
+        let s3 = (lambda * lambda * lambda + lambda * lambda * hg + lambda * hg * hg + hg * hg * hg) * t * t * t / 60.0;
+        0.5 * hg * lambda * t * t * (1.0 - s1 + s2 - s3)
+    } else {
+        let den = (lambda - hg).max(1e-30);
+        (-lambda * (-hg * t).exp_m1() + hg * (-lt).exp_m1()) / den
+    }
+}
+
+#[inline]
+fn sinhc(u: f64) -> f64 {
+    let a = u.abs();
+    if a < 1.0e-4 {
+        let u2 = u * u;
+        1.0 + u2 / 6.0 + (u2 * u2) / 120.0
+    } else {
+        u.sinh() / u
+    }
+}
+
+/// Evalúa exactamente la fracción excitada post-seleccionada `p_exc(f)` (Ec. 15–16 de
+/// arXiv:2611.12971) para 2 ramas (`α_{1,2} = ᾱ ∓ δ`, `c_{1,2} = (1 ∓ K)/2`, `α_w = ᾱ − Kδ`)
+/// y `n_atoms` átomos idénticos en la celda, devolviendo `(p_exc, denom, p_f_exact)`.
+/// Usa la identidad exacta con `sinhc(u) = sinh(u)/u` y `expm1` para evitar cancelación
+/// catastrófica tanto en el numerador como en el denominador hasta `δ ~ 10⁻²⁵`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn two_branch_lorentz_p_exc(
+    tau_0: f64,
+    t_run: f64,
+    alpha_bar: f64,
+    delta: f64,
+    alpha_w: f64,
+    gamma: f64,
+    lambda: f64,
+    n_atoms: f64,
+) -> (f64, f64, f64) {
+    let k_amp = (alpha_bar - alpha_w) / delta.max(1e-30);
+    let t_mid = tau_0 + alpha_bar * t_run;
+    let h = (delta * t_run).abs();
+    let hg = 0.5 * gamma;
+    let num_amp = if t_mid > h && lambda > hg {
+        // Identidad analítica exacta sin cancelación para T > h > 0:
+        //   ½(A(T−h) + A(T+h)) + ½K(A(T−h) − A(T+h))
+        let den_lg = lambda - hg;
+        let e_g = (-hg * t_mid).exp();
+        let e_l = (-lambda * t_mid).exp();
+        let sym = (lambda * e_g * (hg * h).cosh() - hg * e_l * (lambda * h).cosh()) / den_lg;
+        let sh_g = sinhc(hg * h);
+        let sh_l = sinhc(lambda * h);
+        let diff_bracket = e_g * ((sh_g - sh_l) - sh_l * (-den_lg * t_mid).exp_m1());
+        let antisym = (alpha_bar - alpha_w) * t_run * (hg * lambda / den_lg) * diff_bracket;
+        sym + antisym
+    } else {
+        let a1 = lorentz_cutoff_survival(t_mid - h, gamma, lambda);
+        let a2 = lorentz_cutoff_survival(t_mid + h, gamma, lambda);
+        0.5 * (a1 + a2) + 0.5 * k_amp * (a1 - a2)
+    };
+    let num = num_amp * num_amp;
+    // Solapamiento entre ramas para N átomos: Re A_N(2δt) = A(2δt)^N = (1 − ε)^N
+    let eps = lorentz_cutoff_one_minus_a(2.0 * delta * t_run, gamma, lambda).clamp(0.0, 1.0);
+    let one_minus_a_n = if n_atoms * eps < 1.0e-5 {
+        -(-n_atoms * eps).exp_m1()
+    } else {
+        1.0 - (1.0 - eps).powf(n_atoms)
+    };
+    let denom = (1.0 + 0.5 * (k_amp * k_amp - 1.0) * one_minus_a_n).max(1e-30);
+    let p_exc = (num / denom).clamp(0.0, 1.0);
+    // Probabilidad exacta de post-selección para preparación óptima |⟨f|i⟩|² = 1/(1 + K²):
+    let pf_exact = denom / (1.0 + k_amp * k_amp);
+    (p_exc, denom, pf_exact)
+}
+
+/// Baño unitario microscópico discreto en red 1D (cadena tight-binding de `m_bath` sitios con
+/// salto `j_hop` ⇒ espectro estrictamente acotado `|E| ≤ 2 J_hop`, acoplado al átomo con fuerza `g`).
+/// Devuelve `(autovalores E_ν, pesos |⟨e,0|E_ν⟩|²)` mediante diagonalización exacta de Jacobi.
+pub(crate) fn build_bounded_lattice_bath_spectrum(m_bath: usize, j_hop: f64, g_coup: f64) -> (Vec<f64>, Vec<f64>) {
+    let dim = m_bath + 1;
+    let mut h = vec![0.0f64; dim * dim];
+    // Sitio 0 = átomo excitado |e, 0⟩; sitios 1..=m_bath = modos de red del campo de radiación
+    h[1] = g_coup;
+    h[dim] = g_coup;
+    for s in 1..m_bath {
+        h[s * dim + (s + 1)] = -j_hop;
+        h[(s + 1) * dim + s] = -j_hop;
+    }
+    let (evals, evecs) = jacobi_symmetric(&h, dim);
+    let mut weights = Vec::with_capacity(dim);
+    for vec in evecs.iter().take(dim) {
+        let c0 = vec[0];
+        weights.push(c0 * c0);
+    }
+    (evals, weights)
+}
+
+/// Evalúa exactamente la amplitud de supervivencia compleja `A_lat(τ) = Σ_ν w_ν exp(−i E_ν τ)`
+/// sobre el espectro discreto acotado.
+#[inline]
+pub(crate) fn eval_lattice_survival(evals: &[f64], weights: &[f64], tau: f64) -> C {
+    let mut re = 0.0;
+    let mut im = 0.0;
+    for (&e, &w) in evals.iter().zip(weights.iter()) {
+        let (s, c) = (e * tau).sin_cos();
+        re += w * c;
+        im -= w * s;
+    }
+    cx(re, im)
+}
+
+/// Evalúa la evolución condicional superoscilatoria de Berry con `n_steps + 1` ramas estrictamente
+/// hacia delante `α_k = ᾱ + δ·(2k − N)/N` (Ec. 5 y Ec. 15 de arXiv:2611.12971) sobre el baño
+/// unitario de red acotado. Devuelve `(p_exc, denom, p_f_opt, kappa_1)`.
+#[allow(clippy::too_many_arguments)]
+fn berry_n_branch_lattice_eval(
+    evals: &[f64],
+    weights: &[f64],
+    tau_0: f64,
+    t_run: f64,
+    alpha_bar: f64,
+    delta: f64,
+    alpha_w: f64,
+    n_steps: usize,
+) -> (f64, f64, f64, f64) {
+    let n = n_steps.max(1);
+    let a = (alpha_w - alpha_bar) / delta.max(1e-12);
+    let p_plus = 0.5 * (1.0 + a);
+    let p_minus = 0.5 * (1.0 - a);
+    // Suma L1 exacta κ₁ = Σ_k |c_k| con c_k = C(N, k) p_plus^k p_minus^{N-k}
+    let mut binom = 1.0f64;
+    let mut kappa_1 = 0.0f64;
+    for k in 0..=n {
+        if k > 0 {
+            binom = binom * (n + 1 - k) as f64 / k as f64;
+        }
+        let ck = binom * p_plus.powi(k as i32) * p_minus.powi((n - k) as i32);
+        kappa_1 += ck.abs();
+    }
+    // Evaluación directa en base de autoestados (exacta y sin coste cuadrático en N):
+    //   g(E) = Σ_k c_k exp(−i α_k E t) = exp(−i ᾱ E t) · (cos(δ E t / N) − i a sin(δ E t / N))^N
+    //   Numerador = |Σ_ν w_ν g(E_ν) exp(−i E_ν τ_0)|²
+    //   Denominador = Σ_ν w_ν |g(E_ν)|²
+    // (Equivalente algebraicamente a la Ec. 15, pero con máxima estabilidad en f64!)
+    let mut num_re = 0.0;
+    let mut num_im = 0.0;
+    let mut denom = 0.0;
+    for (&e, &w) in evals.iter().zip(weights.iter()) {
+        let theta = delta * e * t_run / n as f64;
+        let (st, ct) = theta.sin_cos();
+        let base = cx(ct, -a * st);
+        // base^n por exponenciación binaria
+        let mut pow = cx(1.0, 0.0);
+        let mut b = base;
+        let mut p = n;
+        while p > 0 {
+            if p & 1 == 1 {
+                pow *= b;
+            }
+            b *= b;
+            p >>= 1;
+        }
+        let (sb, cb) = (alpha_bar * e * t_run).sin_cos();
+        let g_e = pow * cx(cb, -sb);
+        denom += w * g_e.norm_sqr();
+        let (s0, c0) = (e * tau_0).sin_cos();
+        let prod = g_e * cx(c0, -s0);
+        num_re += w * prod.re;
+        num_im += w * prod.im;
+    }
+    let num = num_re * num_re + num_im * num_im;
+    let p_exc = if denom > 1e-30 { (num / denom).clamp(0.0, 1.0) } else { 0.0 };
+    // Probabilidad óptima de post-selección P_f = denom / (Σ |c_k|)² (saturando Cauchy–Schwarz)
+    let pf_opt = denom / (kappa_1 * kappa_1).max(1e-30);
+    (p_exc, denom, pf_opt, kappa_1)
+}
+
+/// Prioridad 2 (Aharonov y Elitzur, arXiv:2611.12971):
+/// 1) Reproducción exacta de la Fig. 2 con amplitud lorentziana con corte Λ (`τ_c = 1/Λ`):
+///    testigo proyectivo `p_exc(f) > |A(τ_0)|²` con 2 ramas, cruce en `τ_0 ≈ 1,2 τ_c`, fracaso
+///    inmediato en el control estrictamente Markoviano (Lindblad, Λ → ∞), umbral informacional
+///    de `N_atoms` (Ec. 23) y conservación del ensamble total / Cauchy–Schwarz (Ec. 24).
+/// 2) Baño unitario microscópico de red 1D (`M = 80`, espectro estrictamente acotado `|E| ≤ 2 J_b`):
+///    a `τ_0 = 4 τ_c` (pasado el tiempo de memoria), 2 ramas fracasan, mientras la superoscilación
+///    de Berry de `N` ramas recupera el testigo a coste exponencial `P_f ∝ |a|^{-2N}`.
+pub fn run_proper_time_superoscillation(lambda_ratio: f64, n_multi: usize) -> Vec<f64> {
+    let gamma = 1.0f64;
+    let lr = clamp_finite(lambda_ratio, 100.0, 1.0e6, 1.0e4);
+    let lambda = lr * gamma;
+    let tau_c = 1.0 / lambda;
+    let delta = 1.0e-6;
+    let alpha_bar = 1.0;
+
+    // 1. Curva logarítmica tipo Fig. 2: τ_0 / τ_c ∈ [10⁻², 10³] con t = τ_0 / 10 y α_w t = −τ_0
+    let n_curve = 31usize;
+    let mut curve = Vec::with_capacity(3 * n_curve);
+    let mut prev_ratio = 0.0f64;
+    let mut prev_margin = 0.0f64;
+    let mut tau_cross_over_tau_c = f64::NAN;
+    for i in 0..n_curve {
+        let log_r = -2.0 + 5.0 * i as f64 / (n_curve - 1) as f64;
+        let ratio = 10.0f64.powf(log_r);
+        let tau_0 = ratio * tau_c;
+        let t_run = 0.1 * tau_0;
+        let alpha_w = -tau_0 / t_run;
+        let a_ins = lorentz_cutoff_survival(tau_0, gamma, lambda);
+        let p_ins = a_ins * a_ins;
+        let dec_ins = (1.0 - p_ins).max(1e-16);
+        let (p_post, _, _) = two_branch_lorentz_p_exc(tau_0, t_run, alpha_bar, delta, alpha_w, gamma, lambda, 1.0);
+        let dec_post = (1.0 - p_post).max(1e-16);
+        let margin = p_post - p_ins;
+        if i > 0 && prev_margin > 0.0 && margin <= 0.0 && tau_cross_over_tau_c.is_nan() {
+            // Bisección fina del cruce exacto p_exc(f) = |A(τ_0)|²
+            let mut lo = prev_ratio;
+            let mut hi = ratio;
+            for _ in 0..45 {
+                let mid = 0.5 * (lo + hi);
+                let tm = mid * tau_c;
+                let tr = 0.1 * tm;
+                let am = lorentz_cutoff_survival(tm, gamma, lambda);
+                let (pm, _, _) = two_branch_lorentz_p_exc(tm, tr, alpha_bar, delta, -tm / tr, gamma, lambda, 1.0);
+                if pm > am * am {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            tau_cross_over_tau_c = 0.5 * (lo + hi);
+        }
+        prev_ratio = ratio;
+        prev_margin = margin;
+        curve.extend_from_slice(&[log_r, dec_ins.log10(), dec_post.log10()]);
+    }
+
+    // Puntos de referencia corto (0,2 τ_c) y largo (100 τ_c)
+    let eval_at = |ratio: f64| -> (f64, f64, f64) {
+        let t0 = ratio * tau_c;
+        let tr = 0.1 * t0;
+        let a0 = lorentz_cutoff_survival(t0, gamma, lambda);
+        let (pp, _, pf) = two_branch_lorentz_p_exc(t0, tr, alpha_bar, delta, -t0 / tr, gamma, lambda, 1.0);
+        (1.0 - a0 * a0, 1.0 - pp, pf)
+    };
+    let (p_dec_ins_short, p_dec_post_short, pf_short) = eval_at(0.2);
+    let (p_dec_ins_long, p_dec_post_long, _) = eval_at(100.0);
+
+    // Control estrictamente Markoviano (Lindblad puro: A(τ) = exp(−Γ|τ|/2), Λ → ∞):
+    // 1 − A(2δt) = Γδt es LINEAL en δt ⇒ denominador ~ 1 + ½ K² Γ δ t = 1 + ½ K (ᾱ − α_w) Γ t ≫ 1!
+    let t0_m = 0.2 * tau_c;
+    let tr_m = 0.1 * t0_m;
+    let k_m = (alpha_bar + t0_m / tr_m) / delta;
+    let a1_m = (-0.5 * gamma * (t0_m + (alpha_bar - delta) * tr_m)).exp();
+    let a2_m = (-0.5 * gamma * (t0_m + (alpha_bar + delta) * tr_m)).exp();
+    let num_m = (0.5 * (a1_m + a2_m) + 0.5 * k_m * (a1_m - a2_m)).powi(2);
+    let den_m = 1.0 + 0.5 * (k_m * k_m - 1.0) * (-(-gamma * delta * tr_m).exp_m1());
+    let p_exc_markov = num_m / den_m;
+    let markov_margin = p_exc_markov - (-gamma * t0_m).exp();
+
+    // Umbral informacional de N átomos (Ec. 23) en τ_0 = 0,5 τ_c:
+    let t0_na = 0.5 * tau_c;
+    let tr_na = 0.1 * t0_na;
+    let aw_na = -t0_na / tr_na;
+    let dh2 = 0.5 * gamma * lambda;
+    let n_atom_crit = 1.0 / (dh2 * ((alpha_bar - aw_na) * tr_na).powi(2)).max(1e-30);
+    let (p_exc_1atom, _, _) = two_branch_lorentz_p_exc(t0_na, tr_na, alpha_bar, delta, aw_na, gamma, lambda, 1.0);
+    let (p_exc_over_ncrit, _, _) =
+        two_branch_lorentz_p_exc(t0_na, tr_na, alpha_bar, delta, aw_na, gamma, lambda, 4.0 * n_atom_crit);
+
+    // Cota termodinámica de Cauchy–Schwarz / no-señalización (Ec. 24) en τ_0 = 0,2 τ_c:
+    let t0_cs = 0.2 * tau_c;
+    let tr_cs = 0.1 * t0_cs;
+    let a_b1 = lorentz_cutoff_survival(t0_cs + (alpha_bar - delta) * tr_cs, gamma, lambda);
+    let a_b2 = lorentz_cutoff_survival(t0_cs + (alpha_bar + delta) * tr_cs, gamma, lambda);
+    let p_exc_ensemble = 0.5 * (a_b1 * a_b1 + a_b2 * a_b2);
+    let p_joint_post_exc = pf_short * (1.0 - p_dec_post_short);
+    let cauchy_schwarz_margin = p_exc_ensemble - p_joint_post_exc;
+
+    // 2. Baño unitario microscópico discreto en red 1D (M = 80, J_b = 1, g = 0,55, |E| ≤ 2,0):
+    let (evals, weights) = build_bounded_lattice_bath_spectrum(80, 1.0, 0.55);
+    let lat_tau_c = 0.5; // 1 / Λ_lat con Λ_lat = 2 J_b = 2,0
+    let lat_tau_0 = 2.0; // 4 · τ_c (pasado el tiempo de memoria del baño discreto)
+    let lat_t_run = 1.0;
+    let lat_alpha_bar = 1.0;
+    let lat_delta = 0.9; // todas las ramas en [0,1; 1,9] > 0 (estrictamente hacia delante)
+    let lat_alpha_w = -lat_tau_0 / lat_t_run; // −2,0 (reversión completa α_w t = −τ_0)
+    let lat_p_exc_ins = eval_lattice_survival(&evals, &weights, lat_tau_0).norm_sqr();
+    let (lat_p_exc_2br, _, lat_pf_2br, _) =
+        berry_n_branch_lattice_eval(&evals, &weights, lat_tau_0, lat_t_run, lat_alpha_bar, lat_delta, lat_alpha_w, 1);
+    let nm = n_multi.clamp(6, 12);
+    let (lat_p_exc_multi, _, lat_pf_multi, lat_kappa1_multi) =
+        berry_n_branch_lattice_eval(&evals, &weights, lat_tau_0, lat_t_run, lat_alpha_bar, lat_delta, lat_alpha_w, nm);
+
+    let mut out = Vec::with_capacity(20 + curve.len());
+    out.extend_from_slice(&[
+        lr,
+        tau_cross_over_tau_c,
+        p_dec_ins_short,
+        p_dec_post_short,
+        p_dec_ins_long,
+        p_dec_post_long,
+        markov_margin,
+        n_atom_crit,
+        p_exc_1atom,
+        p_exc_over_ncrit,
+        cauchy_schwarz_margin,
+        lat_tau_c,
+        lat_p_exc_ins,
+        lat_p_exc_2br,
+        lat_p_exc_multi,
+        lat_pf_2br.max(1e-300).log10(),
+        lat_pf_multi.max(1e-300).log10(),
+        lat_kappa1_multi,
+        n_curve as f64,
+        nm as f64,
+    ]);
+    out.extend_from_slice(&curve);
+    out
 }

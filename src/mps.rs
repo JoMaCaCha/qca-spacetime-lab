@@ -525,9 +525,24 @@ impl Mps {
         chi_max: usize,
         tol: f64,
     ) -> usize {
-        if self.l == 0 || q_ext.len() < self.l || chi_max == 0 {
+        self.apply_schwinger_electric_mpo_theta(alpha, q_ext, 0.0, e_max, chi_max, tol)
+    }
+
+    /// Extensión con ángulo topológico continuo `theta` (`E_n → E_n + θ/(2π)`) del MPO de flujo eléctrico
+    /// `exp(−α · Σ_{n=0}^{L−2} (E_n + θ/(2π))²)` para estudiar el vacío θ en tiempo real o imaginario.
+    pub fn apply_schwinger_electric_mpo_theta(
+        &mut self,
+        alpha: C,
+        q_ext: &[i32],
+        theta: f64,
+        e_max: i32,
+        chi_max: usize,
+        tol: f64,
+    ) -> usize {
+        if self.l == 0 || q_ext.len() < self.l || chi_max == 0 || !theta.is_finite() {
             return 0;
         }
+        let theta_shift = theta / (2.0 * std::f64::consts::PI);
         self.right_canonical = false;
         let mut q_cum = 0i32;
         let mut q_peak = 0i32;
@@ -604,7 +619,8 @@ impl Mps {
                     let weight = if is_last {
                         cx(1.0, 0.0)
                     } else {
-                        (-alpha * ((e_out * e_out) as f64)).exp()
+                        let e_eff = e_out as f64 + theta_shift;
+                        (-alpha * (e_eff * e_eff)).exp()
                     };
                     for a_idx in 0..chi_new {
                         for b_idx in 0..chi_old {

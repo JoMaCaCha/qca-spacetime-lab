@@ -318,6 +318,11 @@
           </div>
           <div class="row">
             <button type="button" id="btn-lexp" data-i18n="btn_lexp">Expansión: a de 1 a 2 en 200 rondas</button>
+            <select id="light-exp-model" aria-label="Modelo de expansión FLRW">
+              <option value="1" data-i18n="opt_exp_eds">Einstein–de Sitter</option>
+              <option value="3" data-i18n="opt_exp_lcdm">ΛCDM</option>
+              <option value="4" data-i18n="opt_exp_qcdde">QCD-DE (2026)</option>
+            </select>
           </div>
           <div class="row">
             <button type="button" id="btn-lgw" data-i18n="btn_lgw">Onda gravitacional</button>
@@ -1164,9 +1169,15 @@
           </div>
           <div class="row">
             <label>
-              <input type="checkbox" id="chk-exp"> <span data-i18n="lbl_exp">Expansión de Einstein–de Sitter (solo
+              <input type="checkbox" id="chk-exp"> <span data-i18n="lbl_exp">Expansión cosmológica (solo
                 estática)</span>
             </label>
+            <label for="exp-model" data-i18n="lbl_exp_model">fondo</label>
+            <select id="exp-model">
+              <option value="0" data-i18n="opt_exp_eds">Einstein–de Sitter</option>
+              <option value="1" data-i18n="opt_exp_lcdm">ΛCDM</option>
+              <option value="2" data-i18n="opt_exp_qcdde">QCD-DE (2026)</option>
+            </select>
             <label for="amax" data-i18n="lbl_amax">a máx</label>
             <input id="amax" type="number" value="10" min="1.5" max="100" step="0.5" class="w-70">
           </div>
@@ -1240,7 +1251,7 @@
             <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
               data-i18n="flt_all">Todos</button>
             <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
-              data-i18n="flt_research">Investigación: Vías A, B y C (128–140)</button>
+              data-i18n="flt_research">Investigación: Vías A, B y C (128–143)</button>
             <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
               data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
             <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
@@ -1254,8 +1265,8 @@
           <input type="search" id="exp-search" placeholder="Buscar por número o tema…"
             aria-label="Buscar experimentos por número o tema" data-i18n-aria="aria_exp_search">
         </div>
-        <div class="hint" id="en-legacy-note" hidden>Research experiments 128–140 (Pathways A, B, C &amp; Reverse
-          Physics)
+        <div class="hint" id="en-legacy-note" hidden>Research experiments 128–143 (Pathways A, B, C, Reverse
+          Physics &amp; 2026 Papers)
           include English titles and descriptions below; foundational interactive experiments 1–127 remain in Spanish.
           See <a href="https://github.com/JoMaCaCha/qca-spacetime-lab/blob/main/RESEARCH_SUMMARY.md" target="_blank"
             rel="noopener noreferrer" class="link-accent">RESEARCH_SUMMARY.md</a> for full English documentation.</div>

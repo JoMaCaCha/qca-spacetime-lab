@@ -586,15 +586,31 @@ function bindGravityAndSimControls() {
         showToast(bi('La expansión necesita la gravedad estática.', 'Expansion requires static gravity.'), 'w-warn');
         return;
       }
+      if (typeof S.u.set_expansion_model === 'function') {
+        S.u.set_expansion_model(readInt('exp-model', 0, 0, 2));
+      }
       S.u.set_expansion(true, readFinite('amax', 10, 1.5, 100));
     } else {
       S.u.set_expansion(false, 10);
     }
     markDirty();
   });
+  $('exp-model')?.addEventListener('change', () => {
+    if (!S.u || S.crashed || isBusy()) return;
+    if (typeof S.u.set_expansion_model === 'function') {
+      S.u.set_expansion_model(readInt('exp-model', 0, 0, 2));
+    }
+    if ($('chk-exp')?.checked && readInt('grav-mode', 0, 0, 2) === 1) {
+      S.u.set_expansion(true, readFinite('amax', 10, 1.5, 100));
+      markDirty();
+    }
+  });
   $('amax')?.addEventListener('change', () => {
     if (!S.u || S.crashed || isBusy()) return;
     if ($('chk-exp')?.checked && readInt('grav-mode', 0, 0, 2) === 1) {
+      if (typeof S.u.set_expansion_model === 'function') {
+        S.u.set_expansion_model(readInt('exp-model', 0, 0, 2));
+      }
       S.u.set_expansion(true, readFinite('amax', 10, 1.5, 100));
       markDirty();
     }
@@ -785,7 +801,9 @@ function bindPhase7Controls() {
     if (!S.u || S.crashed || isBusy()) return;
     S.u.clear();
     S.u.inject_light_packet(S.W / 2, S.H / 2, 16, 16, 0.3);
-    S.u.set_light_metric_t(1, 2, 200 / (2 ** 1.5 - 1));
+    const rawKind = readInt('light-exp-model', 1, 1, 4);
+    const kind = (rawKind === 3 || rawKind === 4) ? rawKind : 1;
+    S.u.set_light_metric_t(kind, 2, 200 / (2 ** 1.5 - 1));
     S.lightTraj = [];
     markDirty();
   });

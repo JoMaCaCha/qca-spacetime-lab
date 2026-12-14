@@ -73,7 +73,7 @@ export const I18N_EN = {
   hist_hint: 'Mass histogram N showing whether typical soliton "species" emerge (connected components with E > 8⟨E⟩, ≥ 5 cells).',
   exp_intro: 'Each experiment runs directly inside the WebAssembly SIMD engine and reports prediction, measurement, and pass/fail tolerance.',
   flt_all: 'All',
-  flt_research: 'Research: Pathways A, B & C (128–140)',
+  flt_research: 'Research: Pathways A, B & C (128–143)',
   flt_lorentz: 'Lorentz & 3+1D QCA',
   flt_gravity: 'Gravity & Causal Sets',
   flt_qft: 'QFT, Gauge & Tensor Networks',
@@ -217,6 +217,10 @@ export const I18N_EN = {
   btn_lpx: 'Packet along x',
   btn_lpy: 'Packet along y',
   btn_lexp: 'Expansion: a from 1 to 2 in 200 rounds',
+  lbl_exp_model: 'background',
+  opt_exp_eds: 'Einstein–de Sitter',
+  opt_exp_lcdm: 'ΛCDM',
+  opt_exp_qcdde: 'QCD-DE (2026)',
   btn_lgw: 'Gravitational wave',
   lbl_period: 'period',
   hint_light: 'Massless fermion with c(r) = cos θ(r)/2 cells/step: optical metric ds² = dt² − n²·dx², which is not conformally flat. With n = 1 + 2GM/r (weak Schwarzschild in isotropic coordinates) light bends toward the mass by twice the Newtonian angle; Nordström predicts zero deflection. Click injects a packet. One step is a round of 4 walk substeps. Propagates light in a prescribed metric: Einstein’s equations are not solved and massive particles are not supported. Intrinsic cone transverse drift (−0.24 cells/round at q = 0.4) is removed by subtracting a control.',
@@ -336,6 +340,9 @@ export const EXP_EN = {
   138: { title: 'Pathway B (Multicanonical Wang–Landau): 1st-order barrier, mass m & large-N_f FSS', desc: 'Flatness-controlled Wang–Landau + frozen-g(S) multicanonical production directly measures latent heat Δs and free-energy barrier ΔF > 0 across the Surya transition, verifies near-massless stability (m = 0.05), and maps the large-N_f = 8 finite-size crossover.' },
   139: { title: 'Pathway C (Real-Time 2-site U(1)-TDVP + BKT): Light-cone synchronization & Néel phase', desc: 'Evolves local U(1)_A × U(1)_B-conserving density wavepackets in real time via complex 2-site U(1)-TDVP on the exact D = 7 MPO (L = 20 in WASM; L = 32 in qsu_cli), showing 5–8× light-cone synchronization at J = 0.50 and mapping the strong-coupling BKT Néel phase.' },
   140: { title: 'Reverse Physics (Carcassi–Aidala 2026): High-entropy classical limit, Hilbert topology & Lindblad measurement', desc: 'Quantitatively tests and qualifies three claims of Reverse Physics (arXiv:2411.00972 & quant-ph 2026): (1) 1-mode high-entropy classical limit (N_W → 0, S_Wig → S_vN) contrasted with the 2-mode same-purity entanglement nuance (Exp 112); (2) L² Hilbert-norm pathology vs. unbounded observables (Δ⟨H⟩, position Wasserstein-1 W_1^(q), H¹ graph norm); (3) degenerate Lüders nonselective measurement as Lindblad equilibration vs. reversible unitary control.' },
+  141: { title: 'Proper-Time Superoscillations & Memory Time (Aharonov–Elitzur 2026): Bounded Lattice Bath vs. Lindblad & Clock Interferometry', desc: 'Tests arXiv:2611.12971 quantitatively: (1) exact 2-branch projective reversal witness breakdown at the environment memory time τ_c = 1/Λ (τ₀* ≈ 1.2 τ_c), strictly Markovian Lindblad failure control, N_atoms visibility threshold, and Cauchy–Schwarz no-signaling bound; (2) microscopic bounded-spectrum 1D lattice bath showing N-branch Berry superoscillation recovery beyond τ_c at exponential P_f cost; (3) conformal Schwarzschild clock interferometry contrasting quantum superposed potentials against semiclassical mean-field gravity.' },
+  142: { title: 'QCD-DE Topological Vacuum Energy, SO(3) Bayesian Evidence & Gelman–Rubin R̂ (Lee et al. 2026)', desc: 'Implements and audits arXiv:2606.20036 (ApJ 2026): (1) exact QCD-DE H(z), adiabatic ratio |Ḣ|/(H·H̄), effective phantom crossing z_phantom ≈ 0.67 vs. CPL, and BAO distance ratios; (2) cosmological-background systematic shift on Pathway A Jacob–Piran GRB LIV integrals; (3) Haar-marginalized SO(3) Bayesian evidence ln B and ΔDIC for optical polarimetry; (4) multi-chain Gelman–Rubin R̂ / split-R̂ convergence audit on Pathway B 2D causal sets.' },
+  143: { title: 'Schwinger 1+1D θ-Vacuum (U(1)-DMRG/TDVP) & 4D SU(2) Topological Susceptibility χ_top', desc: 'Microscopic non-perturbative test of the gauge-vacuum assumptions cited in arXiv:2606.20036: (1) exact D = 5 U(1)-DMRG θ-vacuum cross-checked against Lanczos ED, topological susceptibility χ_top (massless vs. massive), Coleman CP-breaking jump across θ = π, 1/L finite-volume vacuum-energy scaling, and slow adiabatic vs. fast quench 2-site U(1)-TDVP ramps; (2) 4D Euclidean SU(2) clover topological charge Q_top with cooling, exact flux calibration, χ_top, and Gelman–Rubin R̂.' },
 };
 
 export const UI_TEXT = {

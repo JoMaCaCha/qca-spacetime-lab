@@ -30,9 +30,10 @@ pub struct Gravity {
     pub gbuf: Vec<Complex<f64>>,
     pub phi_min: f32,
     pub phi_max: f32,
-    // expansión (§2.6)
+    // expansión (§2.6 y Prioridad 4 FLRW: 0 = Einstein–de Sitter, 1 = ΛCDM, 2 = QCD-DE)
     pub exp_on: bool,
     pub exp_stopped: bool,
+    pub exp_model: u32,
     pub exp_tau: f64,
     pub exp_c: f64,
     pub exp_a: f64,
@@ -57,6 +58,7 @@ impl Gravity {
             phi_max: 0.0,
             exp_on: false,
             exp_stopped: false,
+            exp_model: 0,
             exp_tau: 0.0,
             exp_c: 0.0,
             exp_a: 1.0,
@@ -246,8 +248,43 @@ impl QuantumSpacetimeUniverse {
         }
         if self.grav.exp_on && !self.grav.exp_stopped {
             self.grav.exp_tau += 1.0;
-            let denom = 1.0 - 0.5 * self.grav.exp_c * self.grav.exp_tau;
-            let mut a = if denom > 1e-6 { 1.0 / (denom * denom) } else { f64::INFINITY };
+            let mut a = if self.grav.exp_model == 0 {
+                let denom = 1.0 - 0.5 * self.grav.exp_c * self.grav.exp_tau;
+                if denom > 1e-6 { 1.0 / (denom * denom) } else { f64::INFINITY }
+            } else {
+                // Integración RK4 en tiempo superconforme dτ = dt / a² para fondos FLRW
+                // (1 = ΛCDM, 2 = QCD-DE de Lee et al. 2026) partiendo de z_init = 2,0:
+                //   da/dτ = c · a³ · E(z = (1 + z_init)/a − 1) / E(z_init)
+                let model = if self.grav.exp_model == 2 {
+                    crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
+                } else {
+                    crate::noncubic_pheno::FlrwModel::desi_lcdm()
+                };
+                let z_init = 2.0f64;
+                let e_init = model.e_of_z(z_init).max(1e-12);
+                let c_rate = self.grav.exp_c;
+                let rhs = |av: f64| -> f64 {
+                    if !av.is_finite() || av <= 0.0 {
+                        return f64::INFINITY;
+                    }
+                    let z = ((1.0 + z_init) / av - 1.0).max(-0.999);
+                    c_rate * av * av * av * (model.e_of_z(z) / e_init)
+                };
+                let mut cur = self.grav.exp_a;
+                let sub = 4usize;
+                let h = 1.0 / sub as f64;
+                for _ in 0..sub {
+                    let k1 = rhs(cur);
+                    let k2 = rhs(cur + 0.5 * h * k1);
+                    let k3 = rhs(cur + 0.5 * h * k2);
+                    let k4 = rhs(cur + h * k3);
+                    cur += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+                    if !cur.is_finite() || cur >= self.grav.exp_a_max {
+                        break;
+                    }
+                }
+                cur
+            };
             if a >= self.grav.exp_a_max {
                 a = self.grav.exp_a_max;
                 self.grav.exp_stopped = true;
@@ -569,6 +606,17 @@ impl QuantumSpacetimeUniverse {
 
     pub fn expansion_stopped(&self) -> bool {
         self.grav.exp_stopped
+    }
+
+    /// Prioridad 4 (FLRW): elige el historial de expansión usado cuando `set_expansion(true, …)`
+    /// está activo: `0 = Einstein–de Sitter`, `1 = ΛCDM`, `2 = QCD-DE` (Lee et al., ApJ 2026).
+    pub fn set_expansion_model(&mut self, model: u32) {
+        self.grav.exp_model = model.min(2);
+    }
+
+    /// Modelo de expansión cosmológica FLRW activo (`0 = EdS`, `1 = ΛCDM`, `2 = QCD-DE`).
+    pub fn expansion_model(&self) -> u32 {
+        self.grav.exp_model
     }
 
     /// Fuente externa congelada: Φ de una masa gaussiana (σ, masa) que se calcula una vez y se

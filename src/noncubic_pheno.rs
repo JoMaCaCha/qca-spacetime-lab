@@ -144,28 +144,269 @@ pub fn run_noncubic_lattice_lv_map() -> Vec<f64> {
     ]
 }
 
-// ------------------------------------------------------------------ 2. Motor de verosimilitud estadística sobre catálogos reales
+// ------------------------------------------------------------------ 2. Cosmología FLRW enchufable (ΛCDM, CPL, QCD-DE; Lee et al. ApJ 2026) y verosimilitud estadística
 // Reutiliza las 16 cotas al 95 % de Kislat y Krawczynski (PRD 95, 083013, 2017, tabla IV) definidas en `crate::planck::KK_LIMITS`.
 
-/// Integral cosmológica de distancia de Jacob–Piran (2008) K_n(z) en segundos:
-///   K_n(z) = ((1 + n) / (2 H₀)) ∫_0^z (1 + z')^n / √(Ω_m (1+z')³ + Ω_Λ) dz'
-/// con parámetros Planck 2018: H₀ = 67,4 km/s/Mpc (1/H₀ = 4,578e17 s), Ω_m = 0,315, Ω_Λ = 0,685.
+/// Velocidad de la luz en km/s para distancias cosmológicas D_H = c/H(z) y D_M en Mpc.
+const C_KM_S: f64 = 299_792.458;
+/// Factor exacto de conversión de (km/s/Mpc)⁻¹ a segundos: 1 Mpc / (1 km/s) = 3,085677581491367e19 s.
+const MPC_PER_KM_S_IN_SEC: f64 = 3.085_677_581_491_367e19;
+
+/// Fondo cosmológico FLRW plano enchufable para integrales de distancia LIV (Jacob–Piran),
+/// cocientes BAO y escenarios de expansión:
+/// - `Lcdm`: constante cosmológica estándar w = −1.
+/// - `W0WaCdm`: parametrización CPL w(a) = w₀ + w_a (1 − a) (Chevallier–Polarski–Linder).
+/// - `QcdDe`: energía oscura topológica de vacío QCD sin campos propagantes
+///   (Lee, van de Bruck, Di Valentino, Van Waerbeke y Zhitnitsky, ApJ 1012, 172, 2026 / arXiv:2606.20036).
+#[derive(Clone, Copy, Debug)]
+pub enum FlrwModel {
+    Lcdm {
+        h0: f64,
+        omega_m: f64,
+        omega_r: f64,
+    },
+    W0WaCdm {
+        h0: f64,
+        omega_m: f64,
+        omega_r: f64,
+        w0: f64,
+        wa: f64,
+    },
+    QcdDe {
+        h0: f64,
+        omega_m: f64,
+        omega_r: f64,
+        z_q: f64,
+        dz_q: f64,
+    },
+}
+
+impl FlrwModel {
+    /// Parámetros de referencia Planck 2018 usados históricamente en `cosmic_k_n` (Ω_r = 0).
+    pub const fn planck_lcdm() -> Self {
+        FlrwModel::Lcdm { h0: 67.4, omega_m: 0.315, omega_r: 0.0 }
+    }
+
+    /// Parámetros ΛCDM de referencia para `CMB-SPA+DD+DESI` (Tabla 2 de Lee et al. 2026).
+    pub const fn desi_lcdm() -> Self {
+        FlrwModel::Lcdm { h0: 68.14, omega_m: 0.3049, omega_r: 9.0e-5 }
+    }
+
+    /// Parámetros CPL de referencia (Fig. 2/6 de Lee et al. 2026; cruce fantasma en z ~ 0,35).
+    pub const fn desi_w0wa() -> Self {
+        FlrwModel::W0WaCdm { h0: 67.49, omega_m: 0.3132, omega_r: 9.0e-5, w0: -0.77, wa: -0.88 }
+    }
+
+    /// Parámetros QCD-DE ajustados a `CMB-SPA+DD+DESI` (Tablas 2–3 de Lee et al. 2026:
+    /// H₀ = 67,74, Ω_m = 0,3109, z_q = 0,68, Δz_q = 0,82).
+    pub const fn lee2026_qcd_de() -> Self {
+        FlrwModel::QcdDe { h0: 67.74, omega_m: 0.3109, omega_r: 9.0e-5, z_q: 0.68, dz_q: 0.82 }
+    }
+
+    /// Constante de Hubble actual H₀ en km/s/Mpc.
+    pub fn h0(&self) -> f64 {
+        match *self {
+            FlrwModel::Lcdm { h0, .. }
+            | FlrwModel::W0WaCdm { h0, .. }
+            | FlrwModel::QcdDe { h0, .. } => h0,
+        }
+    }
+
+    /// Función de conmutación adiabática β(z), derivada a·dβ/d(ln a) y normalización A_q
+    /// (Ecs. 22–23 de arXiv:2606.20036). Devuelve `(1, 0, 1)` para modelos no QCD-DE.
+    pub fn qcd_beta_and_deriv(&self, z: f64) -> (f64, f64, f64) {
+        let FlrwModel::QcdDe { z_q, dz_q, .. } = *self else {
+            return (1.0, 0.0, 1.0);
+        };
+        let dz = dz_q.max(1e-6);
+        let arg_ds = (-(1.0 + z_q) / dz).clamp(-500.0, 500.0);
+        let a_q = 1.0 + arg_ds.exp();
+        let arg = ((z - z_q) / dz).clamp(-500.0, 500.0);
+        let beta = a_q / (1.0 + arg.exp());
+        let a_dbeta_dlna = beta * (a_q - beta) / (a_q * dz);
+        (beta, a_dbeta_dlna, a_q)
+    }
+
+    /// Constante de Hubble asintótica de de Sitter H̄ en km/s/Mpc (Ec. 9 y §2.5 de arXiv:2606.20036).
+    /// Para QCD-DE se fija mediante la ligadura plana ΣΩ_i = 1 en z = 0: H̄ = H₀ (1 − Ω_m − Ω_r) / β(0).
+    pub fn h_bar_km_s_mpc(&self) -> f64 {
+        match *self {
+            FlrwModel::Lcdm { h0, omega_m, omega_r } => h0 * (1.0 - omega_m - omega_r).max(0.0).sqrt(),
+            FlrwModel::W0WaCdm { h0, omega_m, omega_r, .. } => h0 * (1.0 - omega_m - omega_r).max(0.0).sqrt(),
+            FlrwModel::QcdDe { h0, omega_m, omega_r, .. } => {
+                let (beta0, _, _) = self.qcd_beta_and_deriv(0.0);
+                h0 * (1.0 - omega_m - omega_r).max(0.0) / beta0.max(1e-12)
+            }
+        }
+    }
+
+    /// Parámetro de Hubble H(z) en km/s/Mpc (Ec. 17 para QCD-DE; válido para z > −1).
+    pub fn hubble_km_s_mpc(&self, z: f64) -> f64 {
+        if !z.is_finite() || z <= -1.0 {
+            return if z <= -1.0 { self.h_bar_km_s_mpc() } else { f64::NAN };
+        }
+        let opz = 1.0 + z;
+        match *self {
+            FlrwModel::Lcdm { h0, omega_m, omega_r } => {
+                let ode = (1.0 - omega_m - omega_r).max(0.0);
+                h0 * (omega_m * opz.powi(3) + omega_r * opz.powi(4) + ode).max(0.0).sqrt()
+            }
+            FlrwModel::W0WaCdm { h0, omega_m, omega_r, w0, wa } => {
+                let ode = (1.0 - omega_m - omega_r).max(0.0);
+                let f_de = opz.powf(3.0 * (1.0 + w0 + wa)) * (-3.0 * wa * z / opz).exp();
+                h0 * (omega_m * opz.powi(3) + omega_r * opz.powi(4) + ode * f_de).max(0.0).sqrt()
+            }
+            FlrwModel::QcdDe { h0, omega_m, omega_r, .. } => {
+                let h_bar = self.h_bar_km_s_mpc();
+                let (beta, _, _) = self.qcd_beta_and_deriv(z);
+                let half = 0.5 * h_bar * beta;
+                let rho_term = h0 * h0 * (omega_m * opz.powi(3) + omega_r * opz.powi(4));
+                half + (half * half + rho_term).max(0.0).sqrt()
+            }
+        }
+    }
+
+    /// Factor de expansión adimensional E(z) = H(z)/H₀.
+    #[inline]
+    pub fn e_of_z(&self, z: f64) -> f64 {
+        self.hubble_km_s_mpc(z) / self.h0().max(1e-12)
+    }
+
+    /// Derivada temporal Ḣ(z) en (km/s/Mpc)² (Ec. 20 exacta para QCD-DE).
+    pub fn h_dot_km_s_mpc2(&self, z: f64) -> f64 {
+        if !z.is_finite() || z <= -1.0 {
+            return 0.0;
+        }
+        let opz = 1.0 + z;
+        let h = self.hubble_km_s_mpc(z);
+        match *self {
+            FlrwModel::Lcdm { h0, omega_m, omega_r } => {
+                -0.5 * h0 * h0 * (3.0 * omega_m * opz.powi(3) + 4.0 * omega_r * opz.powi(4))
+            }
+            FlrwModel::W0WaCdm { h0, omega_m, omega_r, w0, wa } => {
+                let ode = (1.0 - omega_m - omega_r).max(0.0);
+                let w_de = w0 + wa * z / opz;
+                let f_de = opz.powf(3.0 * (1.0 + w0 + wa)) * (-3.0 * wa * z / opz).exp();
+                -0.5 * h0 * h0
+                    * (3.0 * omega_m * opz.powi(3) + 4.0 * omega_r * opz.powi(4) + 3.0 * (1.0 + w_de) * ode * f_de)
+            }
+            FlrwModel::QcdDe { h0, omega_m, omega_r, .. } => {
+                let h_bar = self.h_bar_km_s_mpc();
+                let (beta, a_dbeta_dlna, _) = self.qcd_beta_and_deriv(z);
+                let dbeta_dlna = opz * a_dbeta_dlna;
+                let denom = (2.0 * h * h - h_bar * h * beta).max(1e-30);
+                let stress = h0 * h0 * (3.0 * omega_m * opz.powi(3) + 4.0 * omega_r * opz.powi(4));
+                (h * h / denom) * (h_bar * h * dbeta_dlna - stress)
+            }
+        }
+    }
+
+    /// Condición adiabática |Ḣ| / (H · H̄) (Ec. 13 y Fig. 2b de arXiv:2606.20036; ≪ 1 en régimen adiabático).
+    pub fn adiabatic_ratio(&self, z: f64) -> f64 {
+        let h = self.hubble_km_s_mpc(z);
+        let h_bar = self.h_bar_km_s_mpc();
+        let h_dot = self.h_dot_km_s_mpc2(z);
+        h_dot.abs() / (h * h_bar).max(1e-30)
+    }
+
+    /// Ecuación de estado efectiva de energía oscura w_DE(z) = P_DE / ρ_DE (Ecs. 18–20).
+    pub fn w_de(&self, z: f64) -> f64 {
+        if !z.is_finite() || z <= -1.0 {
+            return -1.0;
+        }
+        let opz = 1.0 + z;
+        match *self {
+            FlrwModel::Lcdm { .. } => -1.0,
+            FlrwModel::W0WaCdm { w0, wa, .. } => w0 + wa * z / opz,
+            FlrwModel::QcdDe { h0, omega_r, .. } => {
+                let h = self.hubble_km_s_mpc(z);
+                let h_bar = self.h_bar_km_s_mpc();
+                let (beta, _, _) = self.qcd_beta_and_deriv(z);
+                let h_dot = self.h_dot_km_s_mpc2(z);
+                let denom = 3.0 * h_bar * h * beta;
+                if denom <= 1e-30 {
+                    return -1.0;
+                }
+                let p_rad_8pig = h0 * h0 * omega_r * opz.powi(4);
+                (-(2.0 * h_dot + 3.0 * h * h) - p_rad_8pig) / denom
+            }
+        }
+    }
+
+    /// Encuentra el corrimiento al rojo z_phantom ∈ (0, 3) donde w_DE(z) cruza −1 (bisección exacta).
+    pub fn find_phantom_crossing_z(&self) -> f64 {
+        let mut lo = 0.0f64;
+        let mut f_lo = self.w_de(lo) + 1.0;
+        for step in 1..=300 {
+            let hi = 3.0 * step as f64 / 300.0;
+            let f_hi = self.w_de(hi) + 1.0;
+            if f_lo * f_hi <= 0.0 {
+                let mut a = lo;
+                let mut b = hi;
+                let mut fa = f_lo;
+                for _ in 0..60 {
+                    let mid = 0.5 * (a + b);
+                    let fm = self.w_de(mid) + 1.0;
+                    if fa * fm <= 0.0 {
+                        b = mid;
+                    } else {
+                        a = mid;
+                        fa = fm;
+                    }
+                }
+                return 0.5 * (a + b);
+            }
+            lo = hi;
+            f_lo = f_hi;
+        }
+        f64::NAN
+    }
+
+    /// Distancia comóvil transversal D_M(z) = ∫_0^z c/H(z') dz' en Mpc (universo plano, punto medio 400 pasos).
+    pub fn comoving_distance_mpc(&self, z: f64) -> f64 {
+        if !z.is_finite() || z <= 0.0 {
+            return 0.0;
+        }
+        let steps = 400usize;
+        let dz = z / steps as f64;
+        let mut sum = 0.0;
+        for i in 0..steps {
+            let zp = (i as f64 + 0.5) * dz;
+            sum += C_KM_S / self.hubble_km_s_mpc(zp);
+        }
+        sum * dz
+    }
+
+    /// Tres indicadores de distancia BAO (Ec. 31 de arXiv:2606.20036) en Mpc: `(D_M, D_H, D_V)`.
+    pub fn bao_distances_mpc(&self, z: f64) -> (f64, f64, f64) {
+        let dm = self.comoving_distance_mpc(z);
+        let dh = C_KM_S / self.hubble_km_s_mpc(z);
+        let dv = (z.max(0.0) * dm * dm * dh).cbrt();
+        (dm, dh, dv)
+    }
+
+    /// Integral cosmológica de distancia de Jacob–Piran (2008) K_n(z) en segundos:
+    ///   K_n(z) = ((1 + n) / (2 H₀)) ∫_0^z (1 + z')^n / E(z') dz'.
+    pub fn jacob_piran_k_n(&self, z: f64, n: i32) -> f64 {
+        if !z.is_finite() || z <= 0.0 {
+            return 0.0;
+        }
+        let inv_h0 = MPC_PER_KM_S_IN_SEC / self.h0().max(1e-12);
+        let steps = 400usize;
+        let dz = z / steps as f64;
+        let mut sum = 0.0;
+        for i in 0..steps {
+            let zp = (i as f64 + 0.5) * dz;
+            sum += (1.0 + zp).powi(n) / self.e_of_z(zp);
+        }
+        0.5 * (1 + n) as f64 * inv_h0 * sum * dz
+    }
+}
+
+/// Integral cosmológica de distancia de Jacob–Piran (2008) K_n(z) en segundos (Planck 2018 ΛCDM,
+/// preservando compatibilidad exacta con la Vía A histórica).
 fn cosmic_k_n(z: f64, n: i32) -> f64 {
-    if !z.is_finite() || z <= 0.0 {
-        return 0.0;
-    }
-    let inv_h0 = 4.578e17f64; // segundos
-    let om = 0.315;
-    let ol = 0.685;
-    let steps = 400usize;
-    let dz = z / steps as f64;
-    let mut sum = 0.0;
-    for i in 0..steps {
-        let zp = (i as f64 + 0.5) * dz;
-        let ez = (om * (1.0 + zp).powi(3) + ol).sqrt();
-        sum += (1.0 + zp).powi(n) / ez;
-    }
-    0.5 * (1 + n) as f64 * inv_h0 * sum * dz
+    FlrwModel::planck_lcdm().jacob_piran_k_n(z, n)
 }
 
 /// Proyección analítica exacta sobre los armónicos esféricos Y_{3,m} (m = 0..3) del campo puro j = 3
@@ -523,4 +764,153 @@ impl QuantumSpacetimeUniverse {
         let m = clamp_finite(m_bulk as f64, 0.15, 0.85, 0.45);
         run_kaplan_sen_and_4comp_qca(l_slab as usize, m)
     }
+
+    /// Prioridad 1 (Lee et al., ApJ 2026 / arXiv:2606.20036): fondo cosmológico QCD-DE vs ΛCDM/CPL,
+    /// cruce fantasma efectivo, condición adiabática, cocientes BAO, sistemática cosmológica LIV
+    /// en integrales de Jacob–Piran y evidencia bayesiana marginalizada en SO(3) (ln B y ΔDIC).
+    pub fn cosmo_qcd_de_and_liv_systematics(&self, norients: u32) -> Vec<f64> {
+        run_cosmo_qcd_de_and_liv_systematics(norients as usize)
+    }
+}
+
+/// Prioridad 1 (Lee et al., ApJ 2026 / arXiv:2606.20036):
+/// 1) Evalúa la cosmología QCD-DE (H̄, A_q, w_DE(z), cruce fantasma z_phantom, razón adiabática
+///    |Ḣ|/(H·H̄) y cocientes BAO D_M, D_H, D_V respecto a ΛCDM) frente a ΛCDM y w₀w_aCDM.
+/// 2) Cuantifica la incertidumbre sistemática del fondo cosmológico sobre las integrales de
+///    Jacob–Piran K_n(z) de la Vía A (GRB 090510 y GRB 221009A).
+/// 3) Calcula la evidencia bayesiana marginalizada con medida de Haar en SO(3) (ln B), el ΔDIC
+///    y la cota bayesiana al 95 % sobre Δx/ℓ_P para Mlodinow–Brun frente a invariancia de Lorentz.
+pub fn run_cosmo_qcd_de_and_liv_systematics(norients: usize) -> Vec<f64> {
+    let n_or = norients.clamp(200, 3000);
+    let lcdm = FlrwModel::desi_lcdm();
+    let cpl = FlrwModel::desi_w0wa();
+    let qcd = FlrwModel::lee2026_qcd_de();
+
+    let h_bar = qcd.h_bar_km_s_mpc();
+    let (_, _, a_q) = qcd.qcd_beta_and_deriv(0.0);
+    let w_de_z0 = qcd.w_de(0.0);
+    let w_de_z15 = qcd.w_de(1.5);
+    let w_de_ds = qcd.w_de(-0.99);
+    let z_ph_qcd = qcd.find_phantom_crossing_z();
+    let z_ph_cpl = cpl.find_phantom_crossing_z();
+    let adiab_z2 = qcd.adiabatic_ratio(2.0);
+    let adiab_z0 = qcd.adiabatic_ratio(0.0);
+    let adiab_zm05 = qcd.adiabatic_ratio(-0.5);
+
+    let (dm_l, dh_l, dv_l) = lcdm.bao_distances_mpc(0.7);
+    let (dm_q, dh_q, dv_q) = qcd.bao_distances_mpc(0.7);
+    let dm_rat = dm_q / dm_l.max(1e-30);
+    let dh_rat = dh_q / dh_l.max(1e-30);
+    let dv_rat = dv_q / dv_l.max(1e-30);
+
+    // Sistemática cosmológica en las integrales LIV K_n(z) de la Vía A
+    let rel_diff = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+    let k1_090510_shift = rel_diff(qcd.jacob_piran_k_n(0.903, 1), lcdm.jacob_piran_k_n(0.903, 1));
+    let k1_221009a_shift = rel_diff(qcd.jacob_piran_k_n(0.151, 1), lcdm.jacob_piran_k_n(0.151, 1));
+    let k2_221009a_shift = rel_diff(qcd.jacob_piran_k_n(0.151, 2), lcdm.jacob_piran_k_n(0.151, 2));
+
+    // Evidencia bayesiana SO(3) (Haar) + ΔDIC frente a invariancia de Lorentz (χ²_LI = 0)
+    let j3_lims: Vec<(usize, bool, f64)> = crate::planck::KK_LIMITS
+        .iter()
+        .filter(|&&(j, _, _, _)| j == 3)
+        .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))
+        .collect();
+    let indices: Vec<usize> = (0..n_or).collect();
+    let all_s: Vec<f64> = par_map(&indices, |&idx| {
+        let mut rng = SplitMix64::new(0xBA7E_5030u64 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rot = random_rotation_so3([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
+        let k3 = exact_k3_from_rot(&rot);
+        let mut s_chi2 = 0.0;
+        for &(m, re, sig) in &j3_lims {
+            let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
+            let z_score = val / sig;
+            s_chi2 += z_score * z_score;
+        }
+        s_chi2
+    });
+    let s_min = all_s.iter().copied().fold(f64::INFINITY, f64::min).max(1e-30);
+    let dx_95_profile = (3.8414588 / s_min).sqrt();
+
+    // Evidencia Haar Z(x) = (1/N) Σ_R exp(−½ x² S(R)) para x = Δx/ℓ_P
+    let ln_evidence_at = |x: f64| -> f64 {
+        let log_likes: Vec<f64> = all_s.iter().map(|&s| -0.5 * x * x * s).collect();
+        crate::research_io::log_sum_exp(&log_likes) - (all_s.len() as f64).ln()
+    };
+    let ln_b_1e6 = ln_evidence_at(1.0e-6);
+    let ln_b_3e6 = ln_evidence_at(3.0e-6);
+
+    // ΔDIC posterior ponderado por exp(−½ x² S(R)) sobre SO(3) en x = 10⁻⁶
+    let x_ref = 1.0e-6;
+    let log_w: Vec<f64> = all_s.iter().map(|&s| -0.5 * x_ref * x_ref * s).collect();
+    let lse_w = crate::research_io::log_sum_exp(&log_w);
+    let mut w_mean_c = 0.0;
+    let mut w_mean_c2 = 0.0;
+    for (&s, &lw) in all_s.iter().zip(&log_w) {
+        let w = (lw - lse_w).exp();
+        let c = x_ref * x_ref * s;
+        w_mean_c += w * c;
+        w_mean_c2 += w * c * c;
+    }
+    let var_c = (w_mean_c2 - w_mean_c * w_mean_c).max(0.0);
+    let delta_dic_1e6 = w_mean_c + 0.5 * var_c;
+
+    // Cota superior bayesiana al 95 % (prior plano en Δx/ℓ_P ∈ [0, 5×10⁻⁶]) marginalizando sobre SO(3)
+    let nx = 250usize;
+    let x_max = 5.0e-6;
+    let dx_step = x_max / nx as f64;
+    let mut post_x = Vec::with_capacity(nx);
+    let mut tot_p = 0.0;
+    for i in 0..nx {
+        let x = (i as f64 + 0.5) * dx_step;
+        let p = ln_evidence_at(x).exp();
+        post_x.push((x, p));
+        tot_p += p;
+    }
+    let mut cdf = 0.0;
+    let mut dx_95_bayes = x_max;
+    for &(x, p) in &post_x {
+        cdf += p / tot_p.max(1e-300);
+        if cdf >= 0.95 {
+            dx_95_bayes = x;
+            break;
+        }
+    }
+
+    // Curva en z ∈ [−0,80; 2,50] (34 puntos) para w_DE(z), razón adiabática y cociente D_H/D_H_ΛCDM
+    let n_z = 34usize;
+    let mut out = Vec::with_capacity(22 + 5 * n_z);
+    out.extend_from_slice(&[
+        h_bar,
+        a_q,
+        w_de_z0,
+        w_de_z15,
+        w_de_ds,
+        z_ph_qcd,
+        z_ph_cpl,
+        adiab_z2,
+        adiab_z0,
+        adiab_zm05,
+        dm_rat,
+        dh_rat,
+        dv_rat,
+        k1_090510_shift,
+        k1_221009a_shift,
+        k2_221009a_shift,
+        dx_95_profile,
+        dx_95_bayes,
+        ln_b_1e6,
+        ln_b_3e6,
+        delta_dic_1e6,
+        n_z as f64,
+    ]);
+    for i in 0..n_z {
+        let z = -0.80 + 3.30 * i as f64 / (n_z - 1) as f64;
+        let dh_r = if z >= 0.0 {
+            lcdm.hubble_km_s_mpc(z) / qcd.hubble_km_s_mpc(z)
+        } else {
+            1.0
+        };
+        out.extend_from_slice(&[z, qcd.w_de(z), cpl.w_de(z), qcd.adiabatic_ratio(z), dh_r]);
+    }
+    out
 }

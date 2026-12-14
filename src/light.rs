@@ -75,6 +75,8 @@ impl Light {
     }
 
     /// θ_x y θ_y uniformes de la métrica que depende del tiempo, en el instante t (rondas).
+    /// `metric_kind`: 0 = fija, 1 = Einstein–de Sitter, 2 = onda gravitacional,
+    /// 3 = expansión FLRW ΛCDM, 4 = expansión FLRW QCD-DE (Lee et al., ApJ 2026).
     pub fn metric_thetas(&self, t: f64) -> (f64, f64) {
         if !t.is_finite() {
             return (self.theta0, self.theta0);
@@ -90,6 +92,43 @@ impl Light {
             2 => {
                 let h = (self.metric_amp * (2.0 * PI * t / self.metric_period.max(1e-9)).sin()).clamp(-0.999, 0.999);
                 ((c0 / (1.0 + h).sqrt()).clamp(-1.0, 1.0).acos(), (c0 / (1.0 - h).sqrt()).clamp(-1.0, 1.0).acos())
+            }
+            3 | 4 => {
+                let a_max = self.metric_amp.max(1.0);
+                let t_pos = t.max(0.0);
+                let a = if t_pos == 0.0 {
+                    1.0
+                } else {
+                    let model = if self.metric_kind == 4 {
+                        crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
+                    } else {
+                        crate::noncubic_pheno::FlrwModel::desi_lcdm()
+                    };
+                    let z_init = 2.0f64;
+                    let e_init = model.e_of_z(z_init).max(1e-12);
+                    let h_init = (2.0 / 3.0) / self.metric_period.max(1e-9);
+                    let rhs = |av: f64| -> f64 {
+                        let z = ((1.0 + z_init) / av.max(1e-6) - 1.0).max(-0.999);
+                        h_init * av * (model.e_of_z(z) / e_init)
+                    };
+                    let steps = ((t_pos * 0.5).ceil() as usize).clamp(8, 128);
+                    let dt = t_pos / steps as f64;
+                    let mut cur = 1.0f64;
+                    for _ in 0..steps {
+                        let k1 = rhs(cur);
+                        let k2 = rhs(cur + 0.5 * dt * k1);
+                        let k3 = rhs(cur + 0.5 * dt * k2);
+                        let k4 = rhs(cur + dt * k3);
+                        cur += (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+                        if !cur.is_finite() || cur >= a_max {
+                            cur = a_max;
+                            break;
+                        }
+                    }
+                    cur.min(a_max)
+                };
+                let th = (c0 / a).clamp(-1.0, 1.0).acos();
+                (th, th)
             }
             _ => (self.theta0, self.theta0),
         }
@@ -463,15 +502,16 @@ impl QuantumSpacetimeUniverse {
         self.light_inject(x as f64, y as f64, s, s, [0.5 * PI, 0.5 * PI + qv]);
     }
 
-    /// §2.19, uniforme y dependiente del tiempo: 0 = nada; 1 = expansión a(t) = (1 + t/t₁)^(2/3)
-    /// con t₁ = period (amplitude = a máximo); 2 = onda gravitacional h(t) = amplitude·sin(2πt/period).
+    /// §2.19, uniforme y dependiente del tiempo: 0 = nada; 1 = expansión Einstein–de Sitter
+    /// a(t) = (1 + t/t₁)^(2/3) con t₁ = period (amplitude = a máximo); 2 = onda gravitacional
+    /// h(t) = amplitude·sin(2πt/period); 3 = expansión FLRW ΛCDM; 4 = expansión FLRW QCD-DE.
     /// t en rondas desde ahora.
     pub fn set_light_metric_t(&mut self, kind: u32, amplitude: f32, period: f32) {
         if self.scenario != 4 || !(amplitude.is_finite() && period.is_finite()) {
             return;
         }
         if let Some(l) = self.scenario_state.light_mut() {
-            l.metric_kind = kind.min(2);
+            l.metric_kind = kind.min(4);
             l.metric_amp = clamp_finite(amplitude as f64, -1e6, 1e6, 0.0);
             l.metric_period = clamp_finite(period as f64, 1e-6, 1e9, 1.0);
             l.rounds = 0;

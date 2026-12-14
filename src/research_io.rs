@@ -258,6 +258,184 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     crate::util::fit_linear_r2(xs, ys)
 }
 
+/// Estadístico de convergencia multi-cadena de Gelman–Rubin R̂ (Gelman y Rubin 1992; usado con
+/// R̂ − 1 < 0,01 en Lee et al., ApJ 2026 / arXiv:2606.20036).
+/// Requiere al menos 2 cadenas con ≥ 4 muestras finitas; si sus longitudes difieren, usa las
+/// últimas `n = min_len` muestras de cada cadena. Devuelve `NaN` ante entradas inválidas.
+pub fn gelman_rubin_rhat(chains: &[&[f64]]) -> f64 {
+    let m = chains.len();
+    if m < 2 {
+        return f64::NAN;
+    }
+    let Some(n) = chains.iter().map(|c| c.len()).min() else {
+        return f64::NAN;
+    };
+    if n < 4 {
+        return f64::NAN;
+    }
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+    let nf = n as f64;
+    let nf_m1 = (n - 1) as f64;
+    for &c in chains {
+        let tail = &c[c.len() - n..];
+        if tail.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
+        let mu = tail.iter().sum::<f64>() / nf;
+        let v = tail.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / nf_m1;
+        if !(mu.is_finite() && v.is_finite()) {
+            return f64::NAN;
+        }
+        means.push(mu);
+        vars.push(v);
+    }
+    let mf = m as f64;
+    let grand_mean = means.iter().sum::<f64>() / mf;
+    let w = vars.iter().sum::<f64>() / mf;
+    let b = nf * means.iter().map(|&mu| (mu - grand_mean) * (mu - grand_mean)).sum::<f64>() / (mf - 1.0);
+    if !(w.is_finite() && b.is_finite()) {
+        return f64::NAN;
+    }
+    if w <= 1e-30 {
+        return if b <= 1e-30 { 1.0 } else { f64::INFINITY };
+    }
+    let var_hat = ((nf - 1.0) / nf) * w + b / nf;
+    (var_hat / w).max(1.0).sqrt()
+}
+
+/// Gelman–Rubin dividido (*split-R̂*, Gelman et al. 2013): divide cada cadena en primera y segunda
+/// mitad para detectar tanto desacuerdo entre cadenas como deriva no estacionaria interna.
+pub fn split_gelman_rubin_rhat(chains: &[&[f64]]) -> f64 {
+    if chains.is_empty() {
+        return f64::NAN;
+    }
+    let Some(min_len) = chains.iter().map(|c| c.len()).min() else {
+        return f64::NAN;
+    };
+    let half = min_len / 2;
+    if half < 4 {
+        return f64::NAN;
+    }
+    let mut halves: Vec<&[f64]> = Vec::with_capacity(chains.len() * 2);
+    for &c in chains {
+        let start = c.len() - 2 * half;
+        halves.push(&c[start..start + half]);
+        halves.push(&c[start + half..start + 2 * half]);
+    }
+    gelman_rubin_rhat(&halves)
+}
+
+/// Suma log-exponencial numéricamente estable: ln(Σ_i exp(vals[i])).
+pub fn log_sum_exp(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let mut mx = f64::NEG_INFINITY;
+    for &v in vals {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    if !mx.is_finite() {
+        return mx;
+    }
+    let sum: f64 = vals.iter().map(|&v| (v - mx).exp()).sum();
+    mx + sum.ln()
+}
+
+/// Criterio de información de Akaike: AIC = χ²_ML + 2k (Akaike 1974; Ec. 24 de arXiv:2606.20036).
+#[inline]
+pub fn aic(chi2_ml: f64, k_params: usize) -> f64 {
+    if !chi2_ml.is_finite() {
+        return f64::NAN;
+    }
+    chi2_ml + 2.0 * k_params as f64
+}
+
+/// Criterio de información bayesiano: BIC = χ²_ML + k·ln(N).
+#[inline]
+pub fn bic(chi2_ml: f64, k_params: usize, n_data: usize) -> f64 {
+    if !chi2_ml.is_finite() || n_data == 0 {
+        return f64::NAN;
+    }
+    chi2_ml + (k_params as f64) * (n_data as f64).ln()
+}
+
+/// Criterio de información de desviación (Spiegelhalter et al. 2002; Gelman et al. 2013; Ec. 26 de
+/// arXiv:2606.20036): `DIC = mean(χ²) + p_D` con complejidad bayesiana `p_D = ½ Var(χ²)` sobre las
+/// muestras del posterior. Devuelve `(dic, mean_chi2, p_d)`.
+pub fn dic_from_chi2_samples(chi2_samples: &[f64]) -> (f64, f64, f64) {
+    let n = chi2_samples.len();
+    if n < 2 || chi2_samples.iter().any(|v| !v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let (mean_c, std_c) = mean_and_std(chi2_samples);
+    let p_d = 0.5 * std_c * std_c;
+    (mean_c + p_d, mean_c, p_d)
+}
+
+/// Clasificación en la escala de Jeffreys (Trotta 2008; Fig. 7 de arXiv:2606.20036) para `|ln B|`.
+pub fn jeffreys_evidence_tier(abs_ln_b: f64) -> &'static str {
+    if !abs_ln_b.is_finite() {
+        return "invalid";
+    }
+    let x = abs_ln_b.abs();
+    if x < 1.0 {
+        "inconclusive"
+    } else if x < 2.5 {
+        "weak"
+    } else if x < 5.0 {
+        "moderate"
+    } else {
+        "strong"
+    }
+}
+
+/// Resumen completo de comparación entre un modelo alternativo y un modelo de referencia (incluso no anidados).
+#[derive(Clone, Copy, Debug)]
+pub struct ModelComparisonSummary {
+    pub delta_chi2: f64,
+    pub delta_aic: f64,
+    pub delta_dic: f64,
+    pub p_d_alt: f64,
+    pub ln_bayes_factor: f64,
+    pub jeffreys_tier: &'static str,
+}
+
+/// Datos de entrada resumidos de un modelo para comparación estadística no anidada.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelFitInput<'a> {
+    pub chi2_ml: f64,
+    pub k_params: usize,
+    pub chi2_samples: &'a [f64],
+    pub ln_evidence: f64,
+}
+
+/// Compara un modelo alternativo frente a una referencia usando Δχ², ΔAIC, ΔDIC y ln B = ln Z_alt − ln Z_ref.
+pub fn compare_non_nested_models(
+    alt: ModelFitInput<'_>,
+    reference: ModelFitInput<'_>,
+) -> ModelComparisonSummary {
+    let delta_chi2 = alt.chi2_ml - reference.chi2_ml;
+    let delta_aic = aic(alt.chi2_ml, alt.k_params) - aic(reference.chi2_ml, reference.k_params);
+    let (dic_alt, _, p_d_alt) = dic_from_chi2_samples(alt.chi2_samples);
+    let (dic_ref, _, _) = dic_from_chi2_samples(reference.chi2_samples);
+    let delta_dic = dic_alt - dic_ref;
+    let ln_b = alt.ln_evidence - reference.ln_evidence;
+    ModelComparisonSummary {
+        delta_chi2,
+        delta_aic,
+        delta_dic,
+        p_d_alt,
+        ln_bayes_factor: ln_b,
+        jeffreys_tier: jeffreys_evidence_tier(ln_b),
+    }
+}
+
 /// Formatea un `f64` en punto fijo para JSON válido según RFC 8259 (`null` si no es finito).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn format_json_f64(v: f64, decimals: usize) -> String {

@@ -308,6 +308,238 @@ impl Lattice4D {
         let inv = 1.0 / cnt.max(1) as f64;
         (w11 * inv, w21 * inv, w22 * inv)
     }
+
+    /// Un barrido de enfriamiento local (*cooling* de acción de Wilson): alinea cada enlace con su
+    /// suma de grapas normalizada para eliminar fluctuaciones UV preservando sectores topológicos.
+    fn cool_sweep(&mut self) {
+        let l = self.l;
+        for x0 in 0..l {
+            for x1 in 0..l {
+                for x2 in 0..l {
+                    for x3 in 0..l {
+                        let c = [x0, x1, x2, x3];
+                        for mu in 0..4 {
+                            let v = self.staple_sum(c, mu);
+                            let k = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                            if k > 1e-12 && k.is_finite() {
+                                let inv = 1.0 / k;
+                                self.set(c, mu, [v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Plaqueta media ⟨P⟩ = ½ ⟨Re Tr U_□⟩ sobre toda la malla 4D.
+    fn mean_plaquette(&self) -> f64 {
+        let l = self.l;
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for x0 in 0..l {
+            for x1 in 0..l {
+                for x2 in 0..l {
+                    for x3 in 0..l {
+                        let c = [x0, x1, x2, x3];
+                        for mu in 0..4 {
+                            let c_m = self.shift(c, mu, 1);
+                            let u_m = self.get(c, mu);
+                            for nu in (mu + 1)..4 {
+                                let c_n = self.shift(c, nu, 1);
+                                let p = q_mul(
+                                    q_mul(u_m, self.get(c_m, nu)),
+                                    q_mul(q_dag(self.get(c_n, mu)), q_dag(self.get(c, nu))),
+                                );
+                                sum += p[0];
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sum / cnt.max(1) as f64
+    }
+
+    /// Tensor de campo *clover* en el sitio `c` y plano `(mu, nu)` (promedio de los 4 cuadrantes
+    /// con idéntica orientación, proyectado a la parte imaginaria de cuaternión su(2)).
+    fn clover_im(&self, c: [usize; 4], mu: usize, nu: usize) -> [f64; 3] {
+        let cp_m = self.shift(c, mu, 1);
+        let cm_m = self.shift(c, mu, -1);
+        let cp_n = self.shift(c, nu, 1);
+        let cm_n = self.shift(c, nu, -1);
+        let cm_m_pn = self.shift(cm_m, nu, 1);
+        let cm_m_mn = self.shift(cm_m, nu, -1);
+        let cp_m_mn = self.shift(cp_m, nu, -1);
+
+        // (+μ, +ν): U_μ(x) U_ν(x+μ) U_μ†(x+ν) U_ν†(x)
+        let p1 = q_mul(q_mul(self.get(c, mu), self.get(cp_m, nu)), q_mul(q_dag(self.get(cp_n, mu)), q_dag(self.get(c, nu))));
+        // (−μ, +ν): U_ν(x) U_μ†(x−μ+ν) U_ν†(x−μ) U_μ(x−μ)
+        let p2 = q_mul(q_mul(self.get(c, nu), q_dag(self.get(cm_m_pn, mu))), q_mul(q_dag(self.get(cm_m, nu)), self.get(cm_m, mu)));
+        // (−μ, −ν): U_μ†(x−μ) U_ν†(x−μ−ν) U_μ(x−μ−ν) U_ν(x−ν)
+        let p3 = q_mul(q_mul(q_dag(self.get(cm_m, mu)), q_dag(self.get(cm_m_mn, nu))), q_mul(self.get(cm_m_mn, mu), self.get(cm_n, nu)));
+        // (+μ, −ν): U_ν†(x−ν) U_μ(x−ν) U_ν(x+μ−ν) U_μ†(x)
+        let p4 = q_mul(q_mul(q_dag(self.get(cm_n, nu)), self.get(cm_n, mu)), q_mul(self.get(cp_m_mn, nu), q_dag(self.get(c, mu))));
+        [
+            0.25 * (p1[1] + p2[1] + p3[1] + p4[1]),
+            0.25 * (p1[2] + p2[2] + p3[2] + p4[2]),
+            0.25 * (p1[3] + p2[3] + p3[3] + p4[3]),
+        ]
+    }
+
+    /// Carga topológica de red *clover* Q_top = (1 / 2π²) Σ_x (q_01·q_23 − q_02·q_13 + q_03·q_12).
+    fn topological_charge_clover(&self) -> f64 {
+        let l = self.l;
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut sum = 0.0;
+        for x0 in 0..l {
+            for x1 in 0..l {
+                for x2 in 0..l {
+                    for x3 in 0..l {
+                        let c = [x0, x1, x2, x3];
+                        let q01 = self.clover_im(c, 0, 1);
+                        let q23 = self.clover_im(c, 2, 3);
+                        let q02 = self.clover_im(c, 0, 2);
+                        let q13 = self.clover_im(c, 1, 3);
+                        let q03 = self.clover_im(c, 0, 3);
+                        let q12 = self.clover_im(c, 1, 2);
+                        sum += dot(q01, q23) - dot(q02, q13) + dot(q03, q12);
+                    }
+                }
+            }
+        }
+        sum / (2.0 * PI * PI)
+    }
+
+    /// Configura un campo abeliano suave de flujo magnético constante en los planos (0,1) y (2,3)
+    /// con `n_flux` cuantos de flujo `2π` en cada toro 2D (carga topológica exacta en continuo
+    /// `Q_exact = 2 · n_flux²`, usado para calibración exacta del operador *clover*).
+    fn set_constant_abelian_flux(&mut self, n_flux: usize) {
+        let l = self.l;
+        let phi = 2.0 * PI * n_flux as f64 / (l * l) as f64;
+        for x0 in 0..l {
+            for x1 in 0..l {
+                for x2 in 0..l {
+                    for x3 in 0..l {
+                        let c = [x0, x1, x2, x3];
+                        // Plano (0, 1): A_1 = φ x_0 σ_3, enlace de costura en x_0 = L−1: A_0 = −φ L x_1 σ_3
+                        let a0 = if x0 + 1 == l { -phi * l as f64 * x1 as f64 } else { 0.0 };
+                        let a1 = phi * x0 as f64;
+                        // Plano (2, 3): A_3 = φ x_2 σ_3, enlace de costura en x_2 = L−1: A_2 = −φ L x_3 σ_3
+                        let a2 = if x2 + 1 == l { -phi * l as f64 * x3 as f64 } else { 0.0 };
+                        let a3 = phi * x2 as f64;
+                        let u_z = |ang: f64| [ang.cos(), 0.0, 0.0, ang.sin()];
+                        self.set(c, 0, u_z(a0));
+                        self.set(c, 1, u_z(a1));
+                        self.set(c, 2, u_z(a2));
+                        self.set(c, 3, u_z(a3));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calibración exacta del operador de carga topológica *clover* en toro 4D `L⁴` con flujo abeliano
+/// constante `n_flux = 1` (continuo `Q = 2,0`, discretización exacta `2 · (sin(2π/L²)/(2π/L²))²`).
+pub fn su2_4d_clover_flux_calibration(l_size: usize) -> (f64, f64) {
+    let l = l_size.clamp(4, 8);
+    let mut lat = Lattice4D::new(l);
+    lat.set_constant_abelian_flux(1);
+    let q_meas = lat.topological_charge_clover();
+    let phi = 2.0 * PI / (l * l) as f64;
+    let sinc = phi.sin() / phi;
+    let q_exact_lat = 2.0 * sinc * sinc;
+    (q_meas, q_exact_lat)
+}
+
+/// Prioridad 3 (Yang–Mills cuántico SU(2) 4D — carga y susceptibilidad topológica χ_top):
+/// ejecuta 2 cadenas independientes de baño térmico de Kennedy–Pendleton en `L⁴` a acoplamiento `β`,
+/// aplica `cool_steps` barridos de enfriamiento (*cooling*) a cada configuración muestreada, y mide:
+/// plaqueta media sin/con enfriamiento, ⟨Q_top⟩ (≈ 0 por CP), ⟨Q_top²⟩, susceptibilidad topológica
+/// χ_top = ⟨Q_top²⟩ / L⁴, calibración exacta del operador *clover* y R̂ de Gelman–Rubin entre cadenas.
+/// Devuelve `[L, beta, plaq_raw, plaq_cool, q_mean, q2_mean, chi_top, rhat_plaq, rhat_q2, cal_meas, cal_exact]`.
+pub fn run_su2_4d_topological_mc(
+    l_size: usize,
+    beta: f64,
+    sweeps: usize,
+    cool_steps: usize,
+    seed: u64,
+) -> Vec<f64> {
+    let l = l_size.clamp(4, 6);
+    let b = if beta.is_finite() { beta.clamp(1.2, 3.2) } else { 2.25 };
+    let n_sw = sweeps.clamp(24, 160);
+    let n_cool = cool_steps.clamp(2, 16);
+    let therm = n_sw / 3;
+    let vol = (l * l * l * l) as f64;
+
+    let (cal_meas, cal_exact) = su2_4d_clover_flux_calibration(l);
+
+    struct Su2TopoChain {
+        p_raw: Vec<f64>,
+        p_cool: Vec<f64>,
+        q: Vec<f64>,
+        q2: Vec<f64>,
+    }
+
+    let chain_ids = [0usize, 1usize];
+    let chains: Vec<Su2TopoChain> = par_map(&chain_ids, |&cid| {
+        let mut lat = Lattice4D::new(l);
+        let mut rng = SplitMix64::new(seed ^ 0x7090_5024u64 ^ ((cid as u64 + 1).wrapping_mul(0x9E37_79B9)));
+        for _ in 0..therm {
+            lat.heatbath_sweep(b, &mut rng);
+        }
+        let n_meas = n_sw - therm;
+        let mut p_raw_h = Vec::with_capacity(n_meas);
+        let mut p_cool_h = Vec::with_capacity(n_meas);
+        let mut q_h = Vec::with_capacity(n_meas);
+        let mut q2_h = Vec::with_capacity(n_meas);
+        for _ in 0..n_meas {
+            lat.heatbath_sweep(b, &mut rng);
+            lat.heatbath_sweep(b, &mut rng);
+            p_raw_h.push(lat.mean_plaquette());
+            let mut cooled = Lattice4D { l: lat.l, links: lat.links.clone() };
+            for _ in 0..n_cool {
+                cooled.cool_sweep();
+            }
+            p_cool_h.push(cooled.mean_plaquette());
+            let q = cooled.topological_charge_clover();
+            q_h.push(q);
+            q2_h.push(q * q);
+        }
+        Su2TopoChain { p_raw: p_raw_h, p_cool: p_cool_h, q: q_h, q2: q2_h }
+    });
+
+    let p_refs = [chains[0].p_raw.as_slice(), chains[1].p_raw.as_slice()];
+    let q2_refs = [chains[0].q2.as_slice(), chains[1].q2.as_slice()];
+    let rhat_plaq = crate::research_io::gelman_rubin_rhat(&p_refs);
+    let rhat_q2 = crate::research_io::gelman_rubin_rhat(&q2_refs);
+
+    let mean_all = |sel: fn(&Su2TopoChain) -> &[f64]| -> f64 {
+        let tot: f64 = chains.iter().flat_map(|c| sel(c).iter()).sum();
+        let cnt: usize = chains.iter().map(|c| sel(c).len()).sum();
+        tot / cnt.max(1) as f64
+    };
+    let plaq_raw = mean_all(|c| &c.p_raw);
+    let plaq_cool = mean_all(|c| &c.p_cool);
+    let q_mean = mean_all(|c| &c.q);
+    let q2_mean = mean_all(|c| &c.q2);
+    let chi_top = q2_mean / vol;
+
+    vec![
+        l as f64,
+        b,
+        plaq_raw,
+        plaq_cool,
+        q_mean,
+        q2_mean,
+        chi_top,
+        rhat_plaq,
+        rhat_q2,
+        cal_meas,
+        cal_exact,
+    ]
 }
 
 /// Simulación Monte Carlo de Yang–Mills cuántico SU(2) en 3+1D euclídeo (malla L⁴) a través del
@@ -462,5 +694,15 @@ impl QuantumSpacetimeUniverse {
     /// factor 2 de deflexión de Einstein frente a modelos escalares y obstrucción de Weinberg–Witten.
     pub fn spin2_emergent_gravity_check(&self) -> Vec<f64> {
         run_spin2_emergent_gravity_check()
+    }
+
+    /// Prioridad 3 (Yang–Mills cuántico SU(2) 4D): carga topológica *clover* Q_top con *cooling*,
+    /// susceptibilidad topológica χ_top = ⟨Q_top²⟩/L⁴, calibración de flujo exacto y R̂ de Gelman–Rubin.
+    pub fn su2_4d_topological_mc(&self, l: u32, beta: f32, sweeps: u32, cool_steps: u32, seed: u32) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        let (ll, sw, cs) = ((l as usize).clamp(4, 4), (sweeps as usize).clamp(24, 48), (cool_steps as usize).clamp(2, 8));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (ll, sw, cs) = ((l as usize).clamp(4, 6), (sweeps as usize).clamp(24, 160), (cool_steps as usize).clamp(2, 16));
+        run_su2_4d_topological_mc(ll, beta as f64, sw, cs, seed as u64)
     }
 }

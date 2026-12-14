@@ -70,17 +70,22 @@ pub mod batch {
         search_3d_lightlike_obstruction,
     };
     pub use crate::gaussian_open::run_gaussian_same_purity_comparison;
+    pub use crate::metric::run_clock_interferometry_witness;
     pub use crate::mps::{
         run_mps_interacting_velocity, run_mps_schwinger_confinement, run_mps_schwinger_string_breaking,
     };
     pub use crate::noncubic_pheno::{
-        run_kaplan_sen_and_4comp_qca, run_noncubic_lattice_lv_map, run_real_catalog_lv_likelihood,
+        run_cosmo_qcd_de_and_liv_systematics, run_kaplan_sen_and_4comp_qca, run_noncubic_lattice_lv_map,
+        run_real_catalog_lv_likelihood, FlrwModel,
     };
     pub use crate::open_quantum::{
-        run_reverse_physics_high_entropy_limit, run_reverse_physics_hilbert_topology,
-        run_reverse_physics_lindblad_measurement,
+        run_proper_time_superoscillation, run_reverse_physics_high_entropy_limit,
+        run_reverse_physics_hilbert_topology, run_reverse_physics_lindblad_measurement,
     };
-    pub use crate::qgravity::{run_causal_set_bd_mc, run_spin2_emergent_gravity_check, run_su2_4d_mc};
+    pub use crate::qgravity::{
+        run_causal_set_bd_mc, run_spin2_emergent_gravity_check, run_su2_4d_mc, run_su2_4d_topological_mc,
+        su2_4d_clover_flux_calibration,
+    };
     pub use crate::spacetime::{run_causal_set_analysis, run_dynamic_graph_walk};
     pub use crate::studies::{
         run_study1_two_species_lorentz_phases, run_study2_3d_qca_triple_classification,
