@@ -451,7 +451,7 @@ pub fn run_parallel_tempering_2d(
     let sweeps = sweeps.clamp(1, 50_000);
     #[cfg(not(target_arch = "wasm32"))]
     let sweeps = sweeps.clamp(1, 1_000_000);
-    let betas: Vec<f64> = betas.iter().map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+    let betas: Vec<f64> = betas.iter().take(64).map(|&b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
     if betas.is_empty() {
         return PtRunResult {
             n_elem: n,
@@ -495,6 +495,21 @@ pub fn run_parallel_tempering_2d(
         } else {
             eval_2order_fast_scratch(&p, m_scalar, matter_mode > 0, &mut sc)
         };
+        if !(sb.is_finite() && mt.is_finite()) {
+            return PtRunResult {
+                n_elem: n,
+                matter_mode,
+                swap_acceptance: f64::NAN,
+                min_pair_swap: f64::NAN,
+                beta_c_est: f64::NAN,
+                chi_peak: f64::NAN,
+                beta_c_main: f64::NAN,
+                chi_peak_main: f64::NAN,
+                binder_min_main: f64::NAN,
+                beta_zero_idx: 0,
+                replicas: Vec::new(),
+            };
+        }
         perms.push(p);
         spins.push(sp);
         s_cur[r] = sb;
@@ -502,154 +517,65 @@ pub fn run_parallel_tempering_2d(
         r_cur[r] = nr;
     }
 
+    let mut ens = PtEnsemble {
+        perms,
+        spins,
+        adj_cache: if is_ising { vec![None; m_rep] } else { Vec::new() },
+        s_cur,
+        m_cur,
+        r_cur,
+    };
+    let sweep_params = PtSweepParams {
+        n,
+        m_rep,
+        matter_mode,
+        m_scalar,
+        nf,
+        j_ising,
+        moves_per_sweep: (n / 2).max(6),
+    };
     let n_meas = sweeps - therm;
     let mut s_hist = vec![Vec::with_capacity(n_meas); m_rep];
     let mut sn_hist = vec![Vec::with_capacity(n_meas); m_rep];
     let mut d_hist = vec![Vec::with_capacity(n_meas); m_rep];
     let mut m_hist = vec![Vec::with_capacity(n_meas); m_rep];
-    let mut swap_tries = 0usize;
-    let mut swap_accs = 0usize;
     let mut pair_tries = vec![0usize; m_rep.saturating_sub(1)];
     let mut pair_accs = vec![0usize; m_rep.saturating_sub(1)];
 
-    let mut adj_cache: Vec<Option<[u128; 128]>> = vec![None; m_rep];
-    let moves_per_sweep = (n / 2).max(6);
     for sw in 0..sweeps {
-        // 1. Movimientos locales de Metropolis dentro de cada réplica
-        for r in 0..m_rep {
-            let beta = betas[r];
-            for _ in 0..moves_per_sweep {
-                let a = rng.next_usize_bounded(n);
-                let mut b = rng.next_usize_bounded(n - 1);
-                if b >= a {
-                    b += 1;
-                }
-                perms[r].swap(a, b);
-                let (sn, mn, rn) = if is_ising {
-                    eval_2order_with_ising(&perms[r], &spins[r])
-                } else {
-                    eval_2order_fast_scratch(&perms[r], m_scalar, matter_mode > 0, &mut sc)
-                };
-                let dw = if is_ising {
-                    beta * (sn - s_cur[r]) - j_ising * (mn - m_cur[r])
-                } else {
-                    beta * (sn - s_cur[r]) - nf * (mn - m_cur[r])
-                };
-                if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                    s_cur[r] = sn;
-                    m_cur[r] = mn;
-                    r_cur[r] = rn;
-                    if is_ising {
-                        adj_cache[r] = None;
-                    }
-                } else {
-                    perms[r].swap(a, b);
-                }
-            }
-            // Si hay espines de Ising, hacemos además un barrido O(deg) de giro de espines a orden fijo
-            if is_ising {
-                ising_spin_sweep_fixed_order(&perms[r], &mut adj_cache[r], &mut spins[r], &mut m_cur[r], j_ising, &mut rng);
-            }
-        }
-
-        // 2. Intercambio de réplicas adyacentes (Parallel Tempering con balance detallado exacto)
-        // Como todas las réplicas comparten N_f (o J_Ising), la acción de materia se cancela exactamente!
-        let start = sw % 2;
-        let mut r = start;
-        while r + 1 < m_rep {
-            let dw = (betas[r + 1] - betas[r]) * (s_cur[r] - s_cur[r + 1]);
-            swap_tries += 1;
-            pair_tries[r] += 1;
-            if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                perms.swap(r, r + 1);
-                spins.swap(r, r + 1);
-                adj_cache.swap(r, r + 1);
-                s_cur.swap(r, r + 1);
-                m_cur.swap(r, r + 1);
-                r_cur.swap(r, r + 1);
-                swap_accs += 1;
-                pair_accs[r] += 1;
-            }
-            r += 2;
-        }
-
+        pt_sweep_once(
+            sw,
+            &sweep_params,
+            &betas,
+            &mut ens,
+            &mut pair_tries,
+            &mut pair_accs,
+            &mut sc,
+            &mut rng,
+        );
         if sw >= therm {
             for r in 0..m_rep {
-                s_hist[r].push(s_cur[r]);
-                sn_hist[r].push(s_cur[r] / n as f64);
-                d_hist[r].push(mm_dim_2d(2.0 * r_cur[r] as f64 / pairs_tot));
-                m_hist[r].push(m_cur[r] / n as f64);
+                s_hist[r].push(ens.s_cur[r]);
+                sn_hist[r].push(ens.s_cur[r] / n as f64);
+                d_hist[r].push(mm_dim_2d(2.0 * ens.r_cur[r] as f64 / pairs_tot));
+                m_hist[r].push(ens.m_cur[r] / n as f64);
             }
         }
     }
 
-    let mut replicas = Vec::with_capacity(m_rep);
-    let mut best_chi = -1.0f64;
-    let mut best_beta_c = 0.0;
-    let mut best_chi_main = -1.0f64;
-    let mut best_beta_c_main = 0.0;
-    let mut binder_min_main = f64::INFINITY;
-    let mut beta_zero_idx = 0usize;
-    let mut best_zero_dist = f64::INFINITY;
-    for r in 0..m_rep {
-        let tau = integrated_autocorr_time(&sn_hist[r]);
-        let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
-        let (sm, se) = block_bootstrap_mean_err(&sn_hist[r], blk, 160, seed ^ (r as u64 * 131));
-        let (dm, de) = block_bootstrap_mean_err(&d_hist[r], blk, 160, seed ^ (r as u64 * 997));
-        let (chi, cv, binder) = susceptibility_cv_binder(&s_hist[r], betas[r], n);
-        let mm = m_hist[r].iter().sum::<f64>() / m_hist[r].len().max(1) as f64;
-        if betas[r].abs() < best_zero_dist {
-            best_zero_dist = betas[r].abs();
-            beta_zero_idx = r;
-        }
-        // El pico de susceptibilidad en la rama positiva β ≥ 0 localiza β_c(N, N_f) de la transición de Surya
-        if betas[r] >= 0.0 && chi > best_chi {
-            best_chi = chi;
-            best_beta_c = betas[r];
-        }
-        // Ventana principal de la transición variedad ↔ cristalina de Surya: β ∈ [0,00; 0,35]
-        if betas[r] >= 0.0 && betas[r] <= 0.35 {
-            if chi > best_chi_main {
-                best_chi_main = chi;
-                best_beta_c_main = betas[r];
-            }
-            if binder < binder_min_main {
-                binder_min_main = binder;
-            }
-        }
-        replicas.push(PtReplicaResult {
-            beta: betas[r],
-            s_mean: sm,
-            s_err: se,
-            dmm_mean: dm,
-            dmm_err: de,
-            chi_s: chi,
-            cv,
-            binder,
-            tau_int: tau,
-            mat_mean: mm,
-        });
-    }
-
-    let min_pair_swap = pair_accs
-        .iter()
-        .zip(&pair_tries)
-        .map(|(&a, &t)| a as f64 / t.max(1) as f64)
-        .fold(1.0f64, f64::min);
-
-    PtRunResult {
-        n_elem: n,
+    pt_summarize_run(PtSummaryInput {
+        n,
         matter_mode,
-        swap_acceptance: swap_accs as f64 / swap_tries.max(1) as f64,
-        min_pair_swap,
-        beta_c_est: best_beta_c,
-        chi_peak: best_chi,
-        beta_c_main: best_beta_c_main,
-        chi_peak_main: best_chi_main,
-        binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
-        beta_zero_idx,
-        replicas,
-    }
+        betas: &betas,
+        fixed_zero_idx: None,
+        s_hist: &s_hist,
+        sn_hist: &sn_hist,
+        d_hist: &d_hist,
+        m_hist: &m_hist,
+        pair_tries: &pair_tries,
+        pair_accs: &pair_accs,
+        seed,
+    })
 }
 
 /// Escalera optimizada de 12 temperaturas β que muestrea densamente la ventana crítica β ∈ [0; 0,50].
@@ -753,6 +679,175 @@ struct PtEnsemble {
     r_cur: Vec<usize>,
 }
 
+/// Parámetros invariantes por barrido de Parallel Tempering (compartidos por modo fijo y adaptativo).
+struct PtSweepParams {
+    n: usize,
+    m_rep: usize,
+    matter_mode: i32,
+    m_scalar: f64,
+    nf: f64,
+    j_ising: f64,
+    moves_per_sweep: usize,
+}
+
+/// Ejecuta un barrido completo de Parallel Tempering: movimientos locales de Metropolis + espines Ising
+/// (si `matter_mode < 0`) + intercambios par/impar entre réplicas adyacentes con balance detallado exacto.
+#[allow(clippy::too_many_arguments)]
+fn pt_sweep_once(
+    sw: usize,
+    params: &PtSweepParams,
+    betas_ref: &[f64],
+    ens: &mut PtEnsemble,
+    pair_tries: &mut [usize],
+    pair_accs: &mut [usize],
+    sc: &mut OrderEvalScratch,
+    rng: &mut SplitMix64,
+) {
+    let is_ising = params.matter_mode < 0;
+    let need_sj = params.matter_mode > 0;
+    for (r, &beta) in betas_ref.iter().enumerate().take(params.m_rep) {
+        for _ in 0..params.moves_per_sweep {
+            let a = rng.next_usize_bounded(params.n);
+            let mut b = rng.next_usize_bounded(params.n - 1);
+            if b >= a {
+                b += 1;
+            }
+            ens.perms[r].swap(a, b);
+            let (sn, mn, rn) = if is_ising {
+                eval_2order_with_ising(&ens.perms[r], &ens.spins[r])
+            } else {
+                eval_2order_fast_scratch(&ens.perms[r], params.m_scalar, need_sj, sc)
+            };
+            let dw = if is_ising {
+                beta * (sn - ens.s_cur[r]) - params.j_ising * (mn - ens.m_cur[r])
+            } else {
+                beta * (sn - ens.s_cur[r]) - params.nf * (mn - ens.m_cur[r])
+            };
+            if dw >= 0.0 || rng.next_f64() < dw.exp() {
+                ens.s_cur[r] = sn;
+                ens.m_cur[r] = mn;
+                ens.r_cur[r] = rn;
+                if is_ising {
+                    ens.adj_cache[r] = None;
+                }
+            } else {
+                ens.perms[r].swap(a, b);
+            }
+        }
+        if is_ising {
+            ising_spin_sweep_fixed_order(
+                &ens.perms[r],
+                &mut ens.adj_cache[r],
+                &mut ens.spins[r],
+                &mut ens.m_cur[r],
+                params.j_ising,
+                rng,
+            );
+        }
+    }
+    let mut r = sw % 2;
+    while r + 1 < params.m_rep {
+        let dw = (betas_ref[r + 1] - betas_ref[r]) * (ens.s_cur[r] - ens.s_cur[r + 1]);
+        pair_tries[r] += 1;
+        if dw >= 0.0 || rng.next_f64() < dw.exp() {
+            ens.perms.swap(r, r + 1);
+            ens.spins.swap(r, r + 1);
+            if is_ising {
+                ens.adj_cache.swap(r, r + 1);
+            }
+            ens.s_cur.swap(r, r + 1);
+            ens.m_cur.swap(r, r + 1);
+            ens.r_cur.swap(r, r + 1);
+            pair_accs[r] += 1;
+        }
+        r += 2;
+    }
+}
+
+/// Entradas para resumir series de Parallel Tempering (autocorrelación, block bootstrap, χ_S, C_V y Binder).
+struct PtSummaryInput<'a> {
+    n: usize,
+    matter_mode: i32,
+    betas: &'a [f64],
+    fixed_zero_idx: Option<usize>,
+    s_hist: &'a [Vec<f64>],
+    sn_hist: &'a [Vec<f64>],
+    d_hist: &'a [Vec<f64>],
+    m_hist: &'a [Vec<f64>],
+    pair_tries: &'a [usize],
+    pair_accs: &'a [usize],
+    seed: u64,
+}
+
+fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
+    let m_rep = inp.betas.len();
+    let mut replicas = Vec::with_capacity(m_rep);
+    let (mut best_chi, mut best_beta_c) = (-1.0f64, 0.0);
+    let (mut best_chi_main, mut best_beta_c_main) = (-1.0f64, 0.0);
+    let mut binder_min_main = f64::INFINITY;
+    let mut beta_zero_idx = inp.fixed_zero_idx.unwrap_or(0);
+    let mut best_zero_dist = f64::INFINITY;
+    for r in 0..m_rep {
+        let tau = integrated_autocorr_time(&inp.sn_hist[r]);
+        let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
+        let (sm, se) = block_bootstrap_mean_err(&inp.sn_hist[r], blk, 160, inp.seed ^ (r as u64 * 131));
+        let (dm, de) = block_bootstrap_mean_err(&inp.d_hist[r], blk, 160, inp.seed ^ (r as u64 * 997));
+        let (chi, cv, binder) = susceptibility_cv_binder(&inp.s_hist[r], inp.betas[r], inp.n);
+        let mm = inp.m_hist[r].iter().sum::<f64>() / inp.m_hist[r].len().max(1) as f64;
+        if inp.fixed_zero_idx.is_none() && inp.betas[r].abs() < best_zero_dist {
+            best_zero_dist = inp.betas[r].abs();
+            beta_zero_idx = r;
+        }
+        if inp.betas[r] >= 0.0 && chi > best_chi {
+            best_chi = chi;
+            best_beta_c = inp.betas[r];
+        }
+        if inp.betas[r] >= 0.0 && inp.betas[r] <= 0.35 {
+            if chi > best_chi_main {
+                best_chi_main = chi;
+                best_beta_c_main = inp.betas[r];
+            }
+            if binder < binder_min_main {
+                binder_min_main = binder;
+            }
+        }
+        replicas.push(PtReplicaResult {
+            beta: inp.betas[r],
+            s_mean: sm,
+            s_err: se,
+            dmm_mean: dm,
+            dmm_err: de,
+            chi_s: chi,
+            cv,
+            binder,
+            tau_int: tau,
+            mat_mean: mm,
+        });
+    }
+    let tot_acc: usize = inp.pair_accs.iter().sum();
+    let tot_try: usize = inp.pair_tries.iter().sum();
+    let min_pair_swap = inp
+        .pair_accs
+        .iter()
+        .zip(inp.pair_tries)
+        .map(|(&a, &t)| a as f64 / t.max(1) as f64)
+        .fold(1.0f64, f64::min);
+
+    PtRunResult {
+        n_elem: inp.n,
+        matter_mode: inp.matter_mode,
+        swap_acceptance: tot_acc as f64 / tot_try.max(1) as f64,
+        min_pair_swap,
+        beta_c_est: best_beta_c,
+        chi_peak: best_chi,
+        beta_c_main: best_beta_c_main,
+        chi_peak_main: best_chi_main,
+        binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
+        beta_zero_idx,
+        replicas,
+    }
+}
+
 /// Inicializa `m_rep` permutaciones aleatorias (Fisher-Yates sin sesgo) y configuraciones de espín ±1.
 fn init_random_replicas(m_rep: usize, n: usize, rng: &mut SplitMix64) -> (Vec<Vec<usize>>, Vec<Vec<i8>>) {
     let mut ps = Vec::with_capacity(m_rep);
@@ -815,12 +910,31 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             };
             match outcome {
                 CkptLoadOutcome::Loaded(ck) => {
-                    betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
-                    if let Some(rs) = ck.rng_seed {
-                        rng = SplitMix64::from_state(rs);
+                    let expected_lo = betas[0];
+                    let expected_hi = betas[m_rep - 1];
+                    let expected_has_zero = betas.iter().any(|b| b.abs() < 1e-12);
+                    let loaded_has_zero = ck.betas.iter().any(|b| b.abs() < 1e-12);
+                    let endpoints_ok = ck.betas.len() == m_rep
+                        && (ck.betas[0] - expected_lo).abs() <= 1e-6
+                        && (ck.betas[m_rep - 1] - expected_hi).abs() <= 1e-6;
+                    if !endpoints_ok || (expected_has_zero && !loaded_has_zero) {
+                        eprintln!(
+                            "[via_b] ADVERTENCIA: --resume rechazó checkpoint '{}' (escalera betas incompatible con extremos [{:.4}, {:.4}] o sin β=0); se conserva sin sobrescribir y se inicia corrida fresca.",
+                            ckpt_tag.unwrap_or(""),
+                            expected_lo,
+                            expected_hi
+                        );
+                        record_pt_checkpoint_io_error();
+                        preserve_corrupt_ckpt = true;
+                        init_random_replicas(m_rep, n, &mut rng)
+                    } else {
+                        betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
+                        if let Some(rs) = ck.rng_seed {
+                            rng = SplitMix64::from_state(rs);
+                        }
+                        resumed = true;
+                        (ck.perms, ck.spins)
                     }
-                    resumed = true;
-                    (ck.perms, ck.spins)
                 }
                 CkptLoadOutcome::Corrupt(reason) => {
                     eprintln!(
@@ -862,6 +976,21 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         } else {
             eval_2order_fast_scratch(&perms[r], m_scalar, matter_mode > 0, &mut sc)
         };
+        if !(sb.is_finite() && mt.is_finite()) {
+            return PtRunResult {
+                n_elem: n,
+                matter_mode,
+                swap_acceptance: f64::NAN,
+                min_pair_swap: f64::NAN,
+                beta_c_est: f64::NAN,
+                chi_peak: f64::NAN,
+                beta_c_main: f64::NAN,
+                chi_peak_main: f64::NAN,
+                binder_min_main: f64::NAN,
+                beta_zero_idx: zero_idx,
+                replicas: Vec::new(),
+            };
+        }
         s_cur[r] = sb;
         m_cur[r] = mt;
         r_cur[r] = nr;
@@ -870,67 +999,19 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     let mut ens = PtEnsemble {
         perms,
         spins,
-        adj_cache: vec![None; m_rep],
+        adj_cache: if is_ising { vec![None; m_rep] } else { Vec::new() },
         s_cur,
         m_cur,
         r_cur,
     };
-    let moves_per_sweep = (n / 2).max(6);
-    let do_sweep = |sw: usize,
-                    betas_ref: &[f64],
-                    ens: &mut PtEnsemble,
-                    pair_tries: &mut [usize],
-                    pair_accs: &mut [usize],
-                    sc: &mut OrderEvalScratch,
-                    rng: &mut SplitMix64| {
-        for (r, &beta) in betas_ref.iter().enumerate().take(m_rep) {
-            for _ in 0..moves_per_sweep {
-                let a = rng.next_usize_bounded(n);
-                let mut b = rng.next_usize_bounded(n - 1);
-                if b >= a {
-                    b += 1;
-                }
-                ens.perms[r].swap(a, b);
-                let (sn, mn, rn) = if is_ising {
-                    eval_2order_with_ising(&ens.perms[r], &ens.spins[r])
-                } else {
-                    eval_2order_fast_scratch(&ens.perms[r], m_scalar, matter_mode > 0, sc)
-                };
-                let dw = if is_ising {
-                    beta * (sn - ens.s_cur[r]) - j_ising * (mn - ens.m_cur[r])
-                } else {
-                    beta * (sn - ens.s_cur[r]) - nf * (mn - ens.m_cur[r])
-                };
-                if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                    ens.s_cur[r] = sn;
-                    ens.m_cur[r] = mn;
-                    ens.r_cur[r] = rn;
-                    if is_ising {
-                        ens.adj_cache[r] = None;
-                    }
-                } else {
-                    ens.perms[r].swap(a, b);
-                }
-            }
-            if is_ising {
-                ising_spin_sweep_fixed_order(&ens.perms[r], &mut ens.adj_cache[r], &mut ens.spins[r], &mut ens.m_cur[r], j_ising, rng);
-            }
-        }
-        let mut r = sw % 2;
-        while r + 1 < m_rep {
-            let dw = (betas_ref[r + 1] - betas_ref[r]) * (ens.s_cur[r] - ens.s_cur[r + 1]);
-            pair_tries[r] += 1;
-            if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                ens.perms.swap(r, r + 1);
-                ens.spins.swap(r, r + 1);
-                ens.adj_cache.swap(r, r + 1);
-                ens.s_cur.swap(r, r + 1);
-                ens.m_cur.swap(r, r + 1);
-                ens.r_cur.swap(r, r + 1);
-                pair_accs[r] += 1;
-            }
-            r += 2;
-        }
+    let sweep_params = PtSweepParams {
+        n,
+        m_rep,
+        matter_mode,
+        m_scalar,
+        nf,
+        j_ising,
+        moves_per_sweep: (n / 2).max(6),
     };
 
     // Fase 1: calentamiento y ajuste adaptativo de la escalera β (2 rondas iterativas cuando N ≥ 48
@@ -946,7 +1027,16 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             let mut w_tries = vec![0usize; m_rep - 1];
             let mut w_accs = vec![0usize; m_rep - 1];
             for sw in 0..warmup {
-                do_sweep(sw, &betas, &mut ens, &mut w_tries, &mut w_accs, &mut sc, &mut rng);
+                pt_sweep_once(
+                    sw,
+                    &sweep_params,
+                    &betas,
+                    &mut ens,
+                    &mut w_tries,
+                    &mut w_accs,
+                    &mut sc,
+                    &mut rng,
+                );
             }
             let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
             adapt_beta_segment(&mut betas, &w_rates, 0, zero_idx);
@@ -965,7 +1055,16 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     let mut pair_accs = vec![0usize; m_rep - 1];
 
     for sw in 0..(therm + n_meas) {
-        do_sweep(sw, &betas, &mut ens, &mut pair_tries, &mut pair_accs, &mut sc, &mut rng);
+        pt_sweep_once(
+            sw,
+            &sweep_params,
+            &betas,
+            &mut ens,
+            &mut pair_tries,
+            &mut pair_accs,
+            &mut sc,
+            &mut rng,
+        );
         if sw >= therm {
             for r in 0..m_rep {
                 s_hist[r].push(ens.s_cur[r]);
@@ -976,64 +1075,19 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         }
     }
 
-    let mut replicas = Vec::with_capacity(m_rep);
-    let (mut best_chi, mut best_beta_c) = (-1.0f64, 0.0);
-    let (mut best_chi_main, mut best_beta_c_main) = (-1.0f64, 0.0);
-    let mut binder_min_main = f64::INFINITY;
-    for r in 0..m_rep {
-        let tau = integrated_autocorr_time(&sn_hist[r]);
-        let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
-        let (sm, se) = block_bootstrap_mean_err(&sn_hist[r], blk, 160, seed ^ (r as u64 * 131));
-        let (dm, de) = block_bootstrap_mean_err(&d_hist[r], blk, 160, seed ^ (r as u64 * 997));
-        let (chi, cv, binder) = susceptibility_cv_binder(&s_hist[r], betas[r], n);
-        let mm = m_hist[r].iter().sum::<f64>() / m_hist[r].len().max(1) as f64;
-        if betas[r] >= 0.0 && chi > best_chi {
-            best_chi = chi;
-            best_beta_c = betas[r];
-        }
-        if betas[r] >= 0.0 && betas[r] <= 0.35 {
-            if chi > best_chi_main {
-                best_chi_main = chi;
-                best_beta_c_main = betas[r];
-            }
-            if binder < binder_min_main {
-                binder_min_main = binder;
-            }
-        }
-        replicas.push(PtReplicaResult {
-            beta: betas[r],
-            s_mean: sm,
-            s_err: se,
-            dmm_mean: dm,
-            dmm_err: de,
-            chi_s: chi,
-            cv,
-            binder,
-            tau_int: tau,
-            mat_mean: mm,
-        });
-    }
-    let tot_acc: usize = pair_accs.iter().sum();
-    let tot_try: usize = pair_tries.iter().sum();
-    let min_pair_swap = pair_accs
-        .iter()
-        .zip(&pair_tries)
-        .map(|(&a, &t)| a as f64 / t.max(1) as f64)
-        .fold(1.0f64, f64::min);
-
-    let res = PtRunResult {
-        n_elem: n,
+    let res = pt_summarize_run(PtSummaryInput {
+        n,
         matter_mode,
-        swap_acceptance: tot_acc as f64 / tot_try.max(1) as f64,
-        min_pair_swap,
-        beta_c_est: best_beta_c,
-        chi_peak: best_chi,
-        beta_c_main: best_beta_c_main,
-        chi_peak_main: best_chi_main,
-        binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
-        beta_zero_idx: zero_idx,
-        replicas,
-    };
+        betas: &betas,
+        fixed_zero_idx: Some(zero_idx),
+        s_hist: &s_hist,
+        sn_hist: &sn_hist,
+        d_hist: &d_hist,
+        m_hist: &m_hist,
+        pair_tries: &pair_tries,
+        pair_accs: &pair_accs,
+        seed,
+    });
 
     #[cfg(not(target_arch = "wasm32"))]
     if !preserve_corrupt_ckpt {
@@ -1102,7 +1156,12 @@ pub fn run_via_b_fss_suite_ex(
         }
     }
 
-    let runs: Vec<PtRunResult> = par_map(&tasks, |&(idx, n, m, sw)| {
+    // Regla LPT (Longest Processing Time first): encolar primero los N mayores (O(N^3))
+    // para minimizar latencia de cola en `par_map`, preservando semilla `idx` y orden canónico final.
+    let mut dispatch = tasks;
+    dispatch.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut runs_with_idx: Vec<(usize, PtRunResult)> = par_map(&dispatch, |&(idx, n, m, sw)| {
         #[cfg(not(target_arch = "wasm32"))]
         let tag = if save_ckpt {
             Some(format!("via_b_N{}_m{}", n, if m < 0 { "ising".to_string() } else { m.to_string() }))
@@ -1114,25 +1173,36 @@ pub fn run_via_b_fss_suite_ex(
             let _ = (save_ckpt, resume);
             None
         };
-        run_parallel_tempering_adaptive_ex(PtAdaptiveConfig {
-            n_elem: n,
-            base_betas: &VIA_B_BETAS_20,
-            zero_idx: 4,
-            sweeps: sw,
-            matter_mode: m,
-            seed: 0x19B0_2026 ^ (idx as u64).wrapping_mul(104729),
-            ckpt_tag: tag.as_deref(),
-            resume,
-        })
+        (
+            idx,
+            run_parallel_tempering_adaptive_ex(PtAdaptiveConfig {
+                n_elem: n,
+                base_betas: &VIA_B_BETAS_20,
+                zero_idx: 4,
+                sweeps: sw,
+                matter_mode: m,
+                seed: 0x19B0_2026 ^ (idx as u64).wrapping_mul(104729),
+                ckpt_tag: tag.as_deref(),
+                resume,
+            }),
+        )
     });
+    runs_with_idx.sort_by_key(|(idx, _)| *idx);
+    let runs: Vec<PtRunResult> = runs_with_idx.into_iter().map(|(_, r)| r).collect();
 
     let mut fits = Vec::with_capacity(modes.len());
     for &m in &modes {
         let mruns: Vec<&PtRunResult> = runs.iter().filter(|r| r.matter_mode == m).collect();
         let ln_n: Vec<f64> = mruns.iter().map(|r| (r.n_elem as f64).ln()).collect();
-        let ln_chi: Vec<f64> = mruns.iter().map(|r| r.chi_peak_main.max(1e-6).ln()).collect();
+        let ln_chi: Vec<f64> = mruns
+            .iter()
+            .map(|r| if r.chi_peak_main.is_finite() { r.chi_peak_main.max(1e-6).ln() } else { f64::NAN })
+            .collect();
         let inv_n: Vec<f64> = mruns.iter().map(|r| 1.0 / r.n_elem as f64).collect();
-        let dmms: Vec<f64> = mruns.iter().map(|r| r.replicas[r.beta_zero_idx].dmm_mean).collect();
+        let dmms: Vec<f64> = mruns
+            .iter()
+            .map(|r| r.replicas.get(r.beta_zero_idx).map_or(f64::NAN, |rep| rep.dmm_mean))
+            .collect();
         let bcs: Vec<f64> = mruns.iter().map(|r| r.beta_c_main).collect();
         let (_, gamma_chi, r2_chi) = lin_fit_r2(&ln_n, &ln_chi);
         let (dmm_inf, dmm_slope, _) = lin_fit_r2(&inv_n, &dmms);

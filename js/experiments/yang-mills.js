@@ -64,6 +64,8 @@ async function wongEnsemble(o, yieldCb, onStep) {
   const N1 = new Float64Array(N), N2 = new Float64Array(N), N3 = new Float64Array(N).fill(o.colour);
   for (let p = 0; p < N; p++) { X[p] = o.x0 + sx * rnd(); Y[p] = o.y0 + sx * rnd(); KX[p] = o.k0 + sk * rnd(); KY[p] = sk * rnd(); }
   const out = [circularCentroid(Y, o.H)];
+  const hSign = o.sign * 0.5;
+  const f0 = o.flux[0], f1 = o.flux[1], f2 = o.flux[2];
   for (let t = 1; t <= o.steps; t++) {
     for (let p = 0; p < N; p++) {
       const cx = Math.cos(KX[p]), snx = Math.sin(KX[p]), cy = Math.cos(KY[p]), sny = Math.sin(KY[p]);
@@ -74,12 +76,12 @@ async function wongEnsemble(o, yieldCb, onStep) {
       if (o.a) { const c = Math.cos(o.a * vx), s = Math.sin(o.a * vx); const a2 = c * n2 - s * n3, a3 = s * n2 + c * n3; n2 = a2; n3 = a3; }
       if (o.b) { const c = Math.cos(o.b * vy), s = Math.sin(o.b * vy); const b3 = c * n3 - s * n1, b1 = s * n3 + c * n1; n3 = b3; n1 = b1; }
       N1[p] = n1; N2[p] = n2; N3[p] = n3;
-      const g = o.sign * 0.5 * (o.flux[0] * n1 + o.flux[1] * n2 + o.flux[2] * n3);
+      const g = hSign * (f0 * n1 + f1 * n2 + f2 * n3);
       KX[p] += g * vy; KY[p] -= g * vx;
       X[p] += vx; Y[p] += vy;
     }
     out.push(circularCentroid(Y, o.H));
-    if (yieldCb && (t % 12 === 0 || t === o.steps)) {
+    if (yieldCb && (t % 4 === 0 || t === o.steps)) {
       if (onStep) onStep(t / o.steps);
       await yieldCb();
     }

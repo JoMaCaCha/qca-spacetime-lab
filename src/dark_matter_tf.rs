@@ -265,8 +265,13 @@ impl QuantumSpacetimeUniverse {
     /// §2.6: problema radial en el espacio infinito: [N, borde TF, R½ TF, R½ GP, ρ₀ GP].
     pub fn thomas_fermi_radial(&mut self, g: f32, gamma: f32, mass_eff: f32, rho0: f32) -> *const f64 {
         let (res, ..) = thomas_fermi_profiles(g as f64, gamma as f64, mass_eff as f64, rho0 as f64, self.e_max as f64);
-        self.an.out = res;
-        self.an.out.as_ptr()
+        self.batch.tf_radial = res;
+        self.batch.tf_radial.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `thomas_fermi_radial`.
+    pub fn thomas_fermi_radial_len(&self) -> u32 {
+        self.batch.tf_radial.len() as u32
     }
 
     /// Perfiles del último cálculo radial: [n_TF, r_TF…, ρ_TF…, n_GP, r_GP…, ρ_GP…] (para dibujar).
@@ -284,22 +289,26 @@ impl QuantumSpacetimeUniverse {
         out.extend(gsel.iter().map(|&i| grho[i]));
         out
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Carga el perfil de Thomas–Fermi con saturación de ρ₀ (espinor simétrico) centrado en la malla:
     /// el de la caja periódica, con ⟨ρ⟩ = N/V restada en la fuente (autoconsistente), como el Poisson
     /// de red. Devuelve [N, borde, R½].
     pub fn seed_thomas_fermi(&mut self, rho0: f32) -> Vec<f64> {
         let gamma = self.grav.gamma_eff() as f64;
-        if !rho0.is_finite()
+        if self.dim != 3
+            || !rho0.is_finite()
             || rho0 <= 0.0
             || !gamma.is_finite()
             || gamma <= 0.0
             || !self.g.is_finite()
+            || self.g >= 0.0
             || !(self.e_max > 0.0 && self.e_max.is_finite())
         {
             return vec![f64::NAN; 3];
         }
-        let ga = (self.g as f64).abs().clamp(1e-8, 1e3);
+        let ga = (-self.g as f64).clamp(1e-8, 1e3);
         let rho0_clamped = (rho0 as f64).clamp(1e-6, 1e3);
         let gamma_clamped = gamma.clamp(1e-8, 1e3);
         let vol = self.n as f64;
@@ -379,6 +388,8 @@ impl QuantumSpacetimeUniverse {
                 self.ym_store_gauss_ref();
             } else if self.higgs.mode > 0 {
                 self.higgs_store_gauss_ref();
+            } else if self.em.mode == 2 {
+                self.em_init_gauss();
             }
         }
         vec![n_tf, edge, rh]

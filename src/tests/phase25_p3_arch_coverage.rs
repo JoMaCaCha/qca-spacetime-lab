@@ -586,7 +586,7 @@ fn t237_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
     use crate::mps::mps_interacting_lightcone;
 
     // 1. `seed_thomas_fermi`: evita R½ negativo si la densidad media satura ρ₀ y respeta `ncol > 1`
-    let mut utf = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.05, 1.0);
+    let mut utf = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, -0.05, 1.0);
     utf.set_gravity(1, 1e-6);
     let tf_small = utf.seed_thomas_fermi(0.05);
     assert_eq!(tf_small.len(), 3);
@@ -595,7 +595,7 @@ fn t237_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
         "seed_thomas_fermi en caja menor que la estrella debe devolver R½ = NaN (no negativo): {:?}",
         tf_small
     );
-    let mut utf_col = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.5, 1.0);
+    let mut utf_col = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, -0.5, 1.0);
     utf_col.set_gauge_group(2);
     utf_col.set_gravity(1, 0.05);
     let tf_col = utf_col.seed_thomas_fermi(0.5);
@@ -840,6 +840,7 @@ fn t240_p0_audit_fixes() {
         ],
         bond_s: vec![vec![1.0]],
         right_canonical: false,
+        scratch: Default::default(),
     };
     let sz = mps.expect_sz();
     assert!(
@@ -860,6 +861,7 @@ fn t240_p0_audit_fixes() {
         ],
         bond_s: vec![vec![1.0]],
         right_canonical: false,
+        scratch: Default::default(),
     };
     let (e_xy, _) = mps_xy.schwinger_energy(1.0, 0.0, 0.0, &[0, 0]);
     assert!(
@@ -1293,10 +1295,10 @@ fn t242_p2_audit_fixes() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let fname = format!("_p2_atomic_roundtrip_{}.tmp", std::process::id());
+        let _guard = crate::tests::common::TempPathGuard(std::path::Path::new("datos_investigacion").join(&fname));
         let payload = "alpha,beta\n1,2\n";
         crate::research_io::write_research_file(&fname, payload).expect("roundtrip write");
         let got = crate::research_io::read_research_file_result(&fname).expect("roundtrip read");
-        let _ = std::fs::remove_file(std::path::Path::new("datos_investigacion").join(&fname));
         assert_eq!(got, payload);
     }
 
@@ -1735,4 +1737,110 @@ fn t245_p3_audit_round2_modularity_guards_and_microperf() {
         let parsed = crate::via_b_causal_pt::parse_pt_checkpoint_json(ck_json, 4, 0, 2);
         assert!(parsed.is_some(), "parse_pt_checkpoint_json modularizado debe validar JSON válido");
     }
+}
+
+/// Test 249 (P3 ronda 3): verificación arquitectónica de la fachada `batch` sin estado, deduplicación
+/// de utilidades (`cx`, `circular_mean_trig`, `fit_linear_r2`), modularización `src/linalg/`, y
+/// núcleos unificados en `via_b_causal_pt` y `open_quantum`.
+#[test]
+fn t249_p3_audit_round3_arch_dedup() {
+    use crate::util::{circular_mean_trig, cx, fit_linear, fit_linear_r2};
+
+    // 1. Constructor canónico `cx` y `circular_mean_trig` (casos normales, nulos y NaN)
+    let z = cx(3.0, -4.0);
+    assert_eq!(z, crate::spinor::cx(3.0, -4.0));
+    assert_eq!(z, crate::dirac2d::c(3.0, -4.0));
+    assert!((circular_mean_trig(1.0, 0.0, 16.0) - 4.0).abs() < 1e-12);
+    assert!(circular_mean_trig(0.0, 0.0, 16.0).is_nan());
+    assert!(circular_mean_trig(f64::NAN, 1.0, 16.0).is_nan());
+    assert!(circular_mean_trig(1.0, 0.0, 0.0).is_nan());
+
+    // 2. Regresión lineal unificada: `util::fit_linear_r2` == `research_io::lin_fit_r2` y `fit_linear`
+    let xs = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let ys = [2.5, 4.5, 6.5, 8.5, 10.5];
+    let (a1, b1, r2_1) = fit_linear_r2(&xs, &ys);
+    let (a2, b2, r2_2) = crate::research_io::lin_fit_r2(&xs, &ys);
+    let (a3, b3) = fit_linear(&xs, &ys);
+    assert!((a1 - 0.5).abs() < 1e-12 && (b1 - 2.0).abs() < 1e-12 && (r2_1 - 1.0).abs() < 1e-12);
+    assert_eq!((a1, b1, r2_1), (a2, b2, r2_2));
+    assert_eq!((a1, b1), (a3, b3));
+    assert!(fit_linear_r2(&[1.0, f64::NAN], &[1.0, 2.0]).0.is_nan());
+
+    // 3. Fachada sin estado `crate::batch::*` (sin instanciar QuantumSpacetimeUniverse) coincide con wrappers WASM
+    let u_dummy = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.1, 1.0);
+    let sp_batch = crate::batch::run_spin2_emergent_gravity_check();
+    let sp_wasm = u_dummy.spin2_emergent_gravity_check();
+    assert_eq!(sp_batch.len(), sp_wasm.len());
+    assert!(sp_batch.iter().all(|v| v.is_finite()));
+    for (x, y) in sp_batch.iter().zip(&sp_wasm) {
+        assert!((x - y).abs() < 1e-12);
+    }
+
+    let flv_batch = crate::batch::fermion_cpt_cohen_glashow_bounds();
+    let flv_wasm = u_dummy.fermion_cpt_lorentz_bounds();
+    assert_eq!(flv_batch, flv_wasm);
+    assert!(flv_batch.len() >= 5 && flv_batch.iter().all(|v| v.is_finite()));
+
+    let gp_batch = crate::batch::run_gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
+    let gp_wasm = u_dummy.gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
+    assert_eq!(gp_batch.len(), 9);
+    for (x, y) in gp_batch.iter().zip(&gp_wasm) {
+        assert!((x - y).abs() < 1e-6, "gaussian batch vs wasm mismatch: {x} vs {y}");
+    }
+
+    let lm_batch = crate::batch::run_reverse_physics_lindblad_measurement(2.5, 6.0);
+    assert!(lm_batch.len() >= 9 && lm_batch.iter().all(|v| v.is_finite()));
+
+    // 4. Núcleo PT unificado (`run_parallel_tempering_2d` y `run_parallel_tempering_adaptive_ex`) determinista y finito
+    let betas = [-0.2, 0.0, 0.2, 0.5];
+    let pt_a = crate::via_b_causal_pt::run_parallel_tempering_2d(12, &betas, 40, 0, 777);
+    let pt_b = crate::via_b_causal_pt::run_parallel_tempering_2d(12, &betas, 40, 0, 777);
+    assert_eq!(pt_a.replicas.len(), 4);
+    assert!((pt_a.swap_acceptance - pt_b.swap_acceptance).abs() < 1e-15);
+    assert!(pt_a.replicas.iter().all(|r| r.s_mean.is_finite() && r.dmm_mean.is_finite()));
+
+    let pt_ad = crate::via_b_causal_pt::run_parallel_tempering_adaptive_ex(crate::via_b_causal_pt::PtAdaptiveConfig {
+        n_elem: 12,
+        base_betas: &betas,
+        zero_idx: 1,
+        sweeps: 60,
+        matter_mode: 0,
+        seed: 777,
+        ckpt_tag: None,
+        resume: false,
+    });
+    assert_eq!(pt_ad.replicas.len(), 4);
+    assert_eq!(pt_ad.beta_zero_idx, 1);
+    assert!(pt_ad.replicas.iter().all(|r| r.s_mean.is_finite() && r.dmm_mean.is_finite()));
+
+    // 5. Núcleo Fock/CPTP unificado en `open_quantum` (`run_wigner_open_oscillator` + `run_reverse_physics_high_entropy_limit`)
+    let (w_sum, w_grid) = crate::open_quantum::run_wigner_open_oscillator(crate::open_quantum::WignerOscConfig {
+        omega: 1.0,
+        xi: 0.0,
+        g3: 0.0,
+        g4: 0.0,
+        gamma_phi: 0.1,
+        gamma_th: 0.2,
+        n_th: 0.5,
+        init_kind: 2,
+        alpha0: 1.2,
+        t_max: 0.4,
+        steps: 10,
+        grid_n: 16,
+        lim: 4.0,
+    });
+    assert_eq!(w_sum.len(), 11);
+    assert_eq!(w_grid.len(), 256);
+    assert!(w_sum.iter().all(|v| v.is_finite()) && w_grid.iter().all(|v| v.is_finite()));
+    assert!(w_sum[6] < 1e-4, "error de traza Wigner demasiado grande: {}", w_sum[6]);
+
+    // 6. Submódulos de `src/linalg/` (`mod`, `eigen`, `svd`, `krylov`) operativos y coherentes
+    let sym = [2.0, -1.0, -1.0, 2.0];
+    let (ev, _) = crate::linalg::jacobi_symmetric(&sym, 2);
+    assert!((ev[0] - 1.0).abs() < 1e-12 && (ev[1] - 3.0).abs() < 1e-12);
+    let (e_gs, v_gs) = crate::linalg::lanczos_real_ground(2, &[1.0, 0.2], 4, |x, y| {
+        y[0] = 2.0 * x[0] - x[1];
+        y[1] = -x[0] + 2.0 * x[1];
+    });
+    assert!((e_gs - 1.0).abs() < 1e-12 && (v_gs[0] - v_gs[1]).abs() < 1e-11);
 }

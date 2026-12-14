@@ -18,10 +18,7 @@ pub type C64 = Complex<f64>;
 /// Matriz 2×2 compleja (alias unificado de `linalg::M2x2`).
 pub type M2 = crate::linalg::M2x2;
 
-#[inline]
-pub fn c(re: f64, im: f64) -> C64 {
-    Complex::new(re, im)
-}
+pub use crate::util::cx as c;
 
 #[inline(always)]
 pub fn mat2_mul(a: &M2, b: &M2) -> M2 {
@@ -287,6 +284,9 @@ impl QuantumSpacetimeUniverse {
         let mut norm = 0.0f64;
         let rc = 4.0 * sigma;
         for i in 0..self.w * self.h {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let (x, y, _) = self.coords(i);
             let dx = min_image(x as f64 - x0, w);
             let dy = min_image(y as f64 - y0, h);
@@ -307,6 +307,9 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         for i in 0..self.w * self.h {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let (x, y, _) = self.coords(i);
             let dx = min_image(x as f64 - x0, w);
             let dy = min_image(y as f64 - y0, h);

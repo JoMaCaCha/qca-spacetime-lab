@@ -260,7 +260,8 @@ pub fn run_dynamic_graph_walk(l: usize, theta0: f64, lam_geom: f64, gamma_geom: 
             cs += e * c;
             sn += e * s;
         }
-        (sn.atan2(cs) * nf / (2.0 * PI)).rem_euclid(nf)
+        let cm = crate::util::circular_mean_trig(sn, cs, nf);
+        if cm.is_finite() { cm } else { 0.0 }
     };
     let run_one = |lam: f64| -> (f64, f64, f64, Vec<f64>) {
         // Dos campos independientes en el mismo grafo dinámico:

@@ -294,8 +294,13 @@ impl QuantumSpacetimeUniverse {
     /// dt ≤ 1,5 < π/2 para evitar plegado de zona de Brillouin de Floquet).
     pub fn unruh_occupations(&mut self, ell: u32, dt: f32) -> *const f64 {
         let dt = clamp_finite(dt as f64, 0.0, 1.5, 0.0);
-        self.an.out = unruh_levels(ell as usize, dt, 10);
-        self.an.out.as_ptr()
+        self.batch.unruh_occ = unruh_levels(ell as usize, dt, 10);
+        self.batch.unruh_occ.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `unruh_occupations`.
+    pub fn unruh_occupations_len(&self) -> u32 {
+        self.batch.unruh_occ.len() as u32
     }
 
     /// Espectro de entrelazamiento ε = ln((1 − ν)/ν) de la correlación del intervalo (los `count`

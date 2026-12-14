@@ -4,6 +4,7 @@ import {
   $,
   readFinite,
   readInt,
+  safeDpr,
   CancelledError,
   nextFrame,
   fmt,
@@ -173,7 +174,9 @@ export async function plCompute() {
     );
     if (p === 'z') {
       const s2 = readFinite('s-pls2', 0.2312, 0, 0.5);
-      const b = Array.from(f64view(u.z_branching_ptr(s2), 4));
+      const zPtr = u.z_branching_ptr(s2);
+      const zLen = typeof u.z_branching_len === 'function' ? Math.min(4, u.z_branching_len()) : 4;
+      const b = Array.from(f64view(zPtr, zLen));
       txt += bi(
         ` Fracciones del Z con s² = ${s2}: invisible ${fmt(100 * b[0], 1)} %, hadrones ${fmt(100 * b[1], 1)} %, leptones cargados ${fmt(100 * b[2], 1)} % (PDG: 20,0, 69,9 y 10,1 %).`,
         ` Z branching at s² = ${s2}: invisible ${fmt(100 * b[0], 1)}%, hadrons ${fmt(100 * b[1], 1)}%, charged leptons ${fmt(100 * b[2], 1)}% (PDG: 20.0, 69.9, and 10.1%).`,
@@ -196,16 +199,21 @@ export async function plCompute() {
     const N = info[0];
     for (let k = 0; k < 300; k++) {
       checkStop();
-      const o = Array.from(f64view(u.string_breaking_step(4), 5));
+      const oPtr = u.string_breaking_step(4);
+      const oLen = typeof u.string_breaking_out_len === 'function' ? Math.min(5, u.string_breaking_out_len()) : 5;
+      const o = Array.from(f64view(oPtr, oLen));
       if (k % 5 === 0) {
-        const pr = Array.from(f64view(u.string_breaking_profiles_ptr(), 2 * N));
-        const xs = pr.slice(0, N).map((_, i) => i);
+        const prPtr = u.string_breaking_profiles_ptr();
+        const prLen = typeof u.string_breaking_profiles_len === 'function' ? u.string_breaking_profiles_len() : 2 * N;
+        const half = Math.floor(prLen / 2);
+        const pr = Array.from(f64view(prPtr, 2 * half));
+        const xs = pr.slice(0, half).map((_, i) => i);
         drawPlot(cv, {
-          xlabel: bi('x (anillo de 128 celdas)', 'x (128-cell ring)'),
+          xlabel: bi(`x (anillo de ${half} celdas)`, `x (${half}-cell ring)`),
           ylabel: bi('E(x) y 5·(n − 1)', 'E(x) and 5·(n − 1)'),
           series: [
-            { x: xs, y: pr.slice(0, N), label: 'E(x)' },
-            { x: xs, y: pr.slice(N).map((v) => 5 * v), label: '5·(n(x) − 1)', color: '#f0883e' },
+            { x: xs, y: pr.slice(0, half), label: 'E(x)' },
+            { x: xs, y: pr.slice(half).map((v) => 5 * v), label: '5·(n(x) − 1)', color: '#f0883e' },
           ],
         });
         st.textContent = bi(
@@ -244,7 +252,10 @@ export async function plCompute() {
 
 export function shellPower(u) {
   const p = u.gauge_shell_power_ptr();
-  const n = f64view(p, 1)[0];
+  const maxLen = typeof u.gauge_shell_power_len === 'function' ? u.gauge_shell_power_len() : null;
+  if (maxLen !== null && maxLen < 1) return [];
+  const rawN = Math.floor(f64view(p, 1)[0]);
+  const n = maxLen !== null ? Math.min(Math.max(0, rawN), Math.floor((maxLen - 1) / 4)) : Math.max(0, rawN);
   const d = f64view(p, 1 + 4 * n);
   const out = [];
   for (let i = 0; i < n; i++) out.push({ k2: d[1 + 4 * i], w: d[2 + 4 * i], z: d[3 + 4 * i], g: d[4 + 4 * i] });
@@ -283,13 +294,16 @@ export function phase9Frame() {
     d.t.push(t);
     d.y.push(S.u.charged_gluon_energy());
   }
-  if (d.t.length > 400) for (const k of ['t', 'w', 'z', 'g', 'y']) if (d[k]) d[k].shift();
+  if (d.t.length > 480) {
+    const drop = d.t.length - 400;
+    for (const k of ['t', 'w', 'z', 'g', 'y']) if (d[k]) d[k].splice(0, drop);
+  }
 }
 
 export function phase9Diag(x1, y0, w, h) {
   const d = S.diagSeries;
   if (!d || d.t.length < 2) return false;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   drawAxes(dctx, x1, y0, w, h, d.title);
   const ser = d.kind === 'hosc'
     ? [['#6cb6ff', d.w, 'W±'], ['#f0883e', d.z, 'Z'], ['#f2cc60', d.g, bi('fotón (todas las capas)', 'photon (all shells)')]]
@@ -351,7 +365,10 @@ export function phase9Diag(x1, y0, w, h) {
   }
   dctx.restore();
   dctx.fillStyle = '#8b95a7';
-  dctx.fillText(`t = ${t0} … ${t1} (${bi('discontinuas: Floquet', 'dashed: Floquet')})`, x1 + w - 200 * dpr, y0 + h - 4 * dpr);
+  const foot = `t = ${t0} … ${t1} (${bi('discontinuas: Floquet', 'dashed: Floquet')})`;
+  const footW = typeof dctx.measureText === 'function' ? dctx.measureText(foot).width : 200 * dpr;
+  const footX = Math.max(x1 + 6 * dpr, x1 + w - footW - 6 * dpr);
+  dctx.fillText(foot, footX, y0 + h - 4 * dpr, Math.max(10, w - 12 * dpr));
   return true;
 }
 

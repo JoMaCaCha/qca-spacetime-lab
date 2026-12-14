@@ -17,6 +17,7 @@ pub struct RenderScratch {
     pub gauge_b: Vec<f32>,
     pub kap_dens: Vec<f64>,
     pub kap_col: Vec<f32>,
+    pub ym_dens_key: Option<(u32, usize, usize, u32)>,
 }
 
 impl RenderScratch {
@@ -31,6 +32,7 @@ impl RenderScratch {
             gauge_b: Vec::new(),
             kap_dens: Vec::new(),
             kap_col: Vec::new(),
+            ym_dens_key: None,
         }
     }
 
@@ -79,6 +81,7 @@ impl RenderScratch {
         self.gauge_b = Vec::new();
         self.kap_dens = Vec::new();
         self.kap_col = Vec::new();
+        self.ym_dens_key = None;
     }
 }
 
@@ -86,11 +89,17 @@ impl RenderScratch {
 /// (`x <= 0`, `x >= 1`, `gamma = 0.5` vía `sqrt`, `gamma = 1.0`, `gamma = 2.0`).
 #[inline(always)]
 fn apply_gamma(x: f32, gamma: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_infinite() && x > 0.0 { 1.0 } else { 0.0 };
+    }
     if x <= 0.0 {
         return 0.0;
     }
     if x >= 1.0 {
         return 1.0;
+    }
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return x;
     }
     if (gamma - 0.5).abs() < 1e-6 {
         x.sqrt()
@@ -233,13 +242,15 @@ impl QuantumSpacetimeUniverse {
         let gauge = self.render_mode == 4 && self.em.mode != 0 && nco == 1;
         let ym_gauge = self.render_mode == 4 && self.em.mode != 0 && nco > 1;
         if ym_gauge {
-            self.compute_colour_field_densities();
-            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
+            self.refresh_ym_densities_cached();
         }
         let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };
         let mut emax = 0.0f32;
         for i in 0..n {
-            emax = emax.max(self.density(i));
+            let e = self.density(i);
+            if e.is_finite() {
+                emax = emax.max(e);
+            }
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let need_spin = self.render_mode == 3;
@@ -415,8 +426,7 @@ impl QuantumSpacetimeUniverse {
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
-            self.compute_colour_field_densities();
-            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
+            self.refresh_ym_densities_cached();
         }
         let gauge = self.render_mode == 4 && self.em.mode != 0 && self.ncol == 1;
         let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };
@@ -726,12 +736,19 @@ impl QuantumSpacetimeUniverse {
         // préstamos disjuntos (la tira y la imagen) y sin vectores temporales: nada se asigna aquí
         let img = &mut self.image;
         let rows = st.hist_rows.min(st.hist.len() / sw);
-        let scale = if rows > 0 { st.hist.iter().fold(1e-12f32, |m, v| m.max(v.abs())) } else { 1.0 };
+        let scale = if rows > 0 {
+            st.hist.iter().fold(1e-12f32, |m, &v| if v.is_finite() { m.max(v.abs()) } else { m })
+        } else {
+            1.0
+        };
         let gsub = st.g_sub.abs().max(1e-12);
         let dmax = if rows > 0 {
             1.0
         } else {
-            (0..sw).fold(1e-12f32, |m, x| m.max((st.density(x) / st.rho - 1.0).abs() as f32))
+            (0..sw).fold(1e-12f32, |m, x| {
+                let val = (st.density(x) / st.rho - 1.0).abs() as f32;
+                if val.is_finite() { m.max(val) } else { m }
+            })
         };
         if rows == 0 {
             // Fila única idéntica en todas las filas `y`: calcula `w` píxeles una vez y replica por `copy_within`.
@@ -810,7 +827,10 @@ impl QuantumSpacetimeUniverse {
         }
         let mut emax = 0.0f64;
         for i in 0..n {
-            emax = emax.max(light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr());
+            let e = light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr();
+            if e.is_finite() {
+                emax = emax.max(e);
+            }
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let c0 = light.theta0.cos();
@@ -1080,11 +1100,29 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Recalcula `ym.energy_density` y `ym_dens_max` filtrando no finitos y cacheando por paso `t > 0`
+    /// para evitar recomputar plaquetas 3×3 en cada frame mientras la simulación está en pausa.
+    fn refresh_ym_densities_cached(&mut self) {
+        let key = (self.t, self.n, self.ncol, self.em.mode);
+        if self.t > 0
+            && self.render_scratch.ym_dens_key == Some(key)
+            && self.ym.energy_density.len() == self.n
+        {
+            return;
+        }
+        self.compute_colour_field_densities();
+        self.ym_dens_max = self
+            .ym
+            .energy_density
+            .iter()
+            .fold(0.0f32, |m, &v| if v.is_finite() { m.max(v) } else { m });
+        self.render_scratch.ym_dens_key = Some(key);
+    }
+
     fn render_matter(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
         if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
-            self.compute_colour_field_densities();
-            self.ym_dens_max = self.ym.energy_density.iter().fold(0.0f32, |m, v| m.max(*v));
+            self.refresh_ym_densities_cached();
         }
         let gauge = self.render_mode == 4 && self.em.mode != 0 && self.ncol == 1;
         let bmax = if gauge { self.fill_gauge_b() } else { 0.0 };

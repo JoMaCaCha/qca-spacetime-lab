@@ -23,6 +23,17 @@ import { drawPlot } from '../js/plots.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WASM_PATH = path.join(ROOT, 'pkg', 'qca_spacetime_lab_bg.wasm');
+const REQUIRE_WASM = process.env.CI === 'true' || process.env.REQUIRE_WASM === '1';
+const SKIP_WASM = !fs.existsSync(WASM_PATH) && !REQUIRE_WASM;
+
+test('WASM artifact presence guard (fails fast in CI / REQUIRE_WASM=1)', () => {
+  if (REQUIRE_WASM) {
+    assert.ok(
+      fs.existsSync(WASM_PATH),
+      `Missing required WASM artifact at ${WASM_PATH} (run: node scripts/build_wasm.mjs)`,
+    );
+  }
+});
 
 test('utils.fmt handles finite numbers, non-finite values, and invalid types', () => {
   assert.equal(fmt(3.14159, 2), '3.14');
@@ -194,7 +205,7 @@ test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, 
   }
 });
 
-test('WASM SIMD128 runtime smoke & physics/render/memory regression test', { skip: !fs.existsSync(WASM_PATH) }, async () => {
+test('WASM SIMD128 runtime smoke & physics/render/memory regression test', { skip: SKIP_WASM }, async () => {
   const mod = await import('../pkg/qca_spacetime_lab.js');
   const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
   const mem = wasm.memory;
@@ -581,12 +592,16 @@ test('P1: ALLOWED_TASKS matches WASM exports, rejects sparse arrays / DataView, 
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
   const { createWorkerClient } = await import('../js/worker-client.js');
 
-  // 1. Every allowlisted task method must exist on QuantumSpacetimeUniverse.prototype
-  if (fs.existsSync(WASM_PATH)) {
+  // 1. Every allowlisted task method (and declared lenGetter) must exist on QuantumSpacetimeUniverse.prototype
+  if (fs.existsSync(WASM_PATH) || REQUIRE_WASM) {
     const mod = await import('../pkg/qca_spacetime_lab.js');
     const proto = mod.QuantumSpacetimeUniverse.prototype;
     const missing = Object.keys(ALLOWED_TASKS).filter((k) => typeof proto[k] !== 'function');
     assert.deepEqual(missing, [], `Missing WASM methods for ALLOWED_TASKS: ${missing.join(', ')}`);
+    const missingGetters = Object.entries(ALLOWED_TASKS)
+      .filter(([, spec]) => spec.lenGetter && typeof proto[spec.lenGetter] !== 'function')
+      .map(([k, spec]) => `${k} -> ${spec.lenGetter}`);
+    assert.deepEqual(missingGetters, [], `Missing WASM lenGetter methods: ${missingGetters.join(', ')}`);
   }
 
   // 2. Sparse arrays and DataView outputs must be rejected
@@ -2315,16 +2330,16 @@ test('P1 audit regressions (round 2): worker cancelEpoch, restoreFallback, bindS
     stateMod.refreshCanvasBindings();
   }
 
-  // 4. H-18: grabar_demos.py uses #exp-130 instead of broken h4 selector
-  const pySrc = fs.readFileSync(
-    path.join(ROOT, 'videos_divulgacion', 'video2_tres_vias_investigacion', 'grabar_demos.py'),
-    'utf8',
-  );
-  assert.ok(pySrc.includes("getElementById('exp-130')"), 'grabar_demos.py must target #exp-130');
-  assert.ok(!pySrc.includes("querySelector('h4')"), 'grabar_demos.py must not use broken h4 selector');
+  // 4. H-18: grabar_demos.py uses #exp-130 instead of broken h4 selector (local-only private video pipeline)
+  const grabarPath = path.join(ROOT, 'videos_divulgacion', 'video2_tres_vias_investigacion', 'grabar_demos.py');
+  if (fs.existsSync(grabarPath)) {
+    const pySrc = fs.readFileSync(grabarPath, 'utf8');
+    assert.ok(pySrc.includes("getElementById('exp-130')"), 'grabar_demos.py must target #exp-130');
+    assert.ok(!pySrc.includes("querySelector('h4')"), 'grabar_demos.py must not use broken h4 selector');
+  }
 });
 
-test('P2 audit regressions (round 2): on-demand rAF loop, worker argMulPtr/bigint tasks, and deterministic Exp 109', { skip: !fs.existsSync(WASM_PATH) }, async () => {
+test('P2 audit regressions (round 2): on-demand rAF loop, worker argMulPtr/bigint tasks, and deterministic Exp 109', { skip: SKIP_WASM }, async () => {
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
   const mod = await import('../pkg/qca_spacetime_lab.js');
   const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
@@ -2546,4 +2561,750 @@ test('P3 audit regressions (round 2): LRU cache, cached filter, step_n in ctx.ru
   assert.ok(uniSrc.includes("showToast(bi("), 'universe.js fallback toast must use bi()');
   const smFlSrc = fs.readFileSync(path.join(ROOT, 'js', 'phases', 'sm-flavour.js'), 'utf8');
   assert.ok(smFlSrc.includes("bi('Sin quarks:"), 'sm-flavour.js toast must use bi()');
+});
+
+test('P0 audit regressions (round 3): live dirty throttling, background worker isolation/cancel, and setBusy crash guard', async () => {
+  const { createWorkerClient } = await import('../js/worker-client.js');
+  const { CancelledError } = await import('../js/utils.js');
+
+  // 1. P0-6a: cancelBackgroundWork terminates idle background Worker without firing onCancel
+  let terminated = 0;
+  let cancelToasts = 0;
+  class HangingWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+    }
+    postMessage() { /* intentionally pending */ }
+    terminate() { terminated++; }
+  }
+  const bgClient = createWorkerClient({
+    getWasm: () => null,
+    getPlLab: () => null,
+    resetPlLabBuffers: () => {},
+    isCancelled: () => false,
+    isBusy: () => false,
+    getCancelMessage: () => 'cancelled',
+    onCancel: () => { cancelToasts++; },
+    onFatal: () => {},
+    WorkerCtor: HangingWorker,
+  });
+  const bgPromise = bgClient.runInWorker('parametric_resonance', [0.5, -0.03, 0.5, 2, 64, 0], { background: true });
+  bgClient.cancelBackgroundWork();
+  await assert.rejects(bgPromise, CancelledError, 'cancelBackgroundWork must reject pending background task');
+  assert.equal(terminated, 1, 'cancelBackgroundWork must terminate worker running only background tasks');
+  assert.equal(cancelToasts, 0, 'cancelBackgroundWork must be silent (no user cancel toast)');
+
+  // 2. P0-6b: Main-thread fallback background task aborts BEFORE runOnMainThread/resetPlLabBuffers when busy turns true
+  let busyFlag = false;
+  let mainCalls = 0;
+  let resetCalls = 0;
+  const fallbackClient = createWorkerClient({
+    getWasm: () => ({ memory: { buffer: new ArrayBuffer(64) } }),
+    getPlLab: () => ({
+      parametric_resonance() {
+        mainCalls++;
+        return new Float64Array([0.1]);
+      },
+    }),
+    resetPlLabBuffers: () => { resetCalls++; },
+    isCancelled: () => false,
+    isBusy: () => busyFlag,
+    getCancelMessage: () => 'cancelled',
+    onCancel: () => {},
+    onFatal: () => {},
+    WorkerCtor: null,
+  });
+  const fbPromise = fallbackClient.runInWorker('parametric_resonance', [0.5, -0.03, 0.5, 2, 64, 0], { background: true });
+  // Foreground Pair Lab becomes busy while the background task awaits nextFrame()
+  busyFlag = true;
+  await assert.rejects(fbPromise, CancelledError, 'fallback background probe must abort when foreground work turns busy');
+  assert.equal(mainCalls, 0, 'background probe must not touch S.plU while foreground task is busy');
+  assert.equal(resetCalls, 0, 'background probe must not call resetPlLabBuffers() while foreground task is busy');
+
+  // 3. P0-5 + crash guard: markLiveDirty throttles FFT/DOM, bindSlider flushes on change, setBusy(false) respects S.crashed
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevImageData = globalThis.ImageData;
+  try {
+    const els = new Map();
+    const makeEl = (id, tag = 'div') => {
+      const listeners = new Map();
+      const el = {
+        id,
+        tagName: tag.toUpperCase(),
+        value: '0.2',
+        min: '0',
+        max: '1',
+        textContent: '',
+        hidden: false,
+        disabled: false,
+        width: 300,
+        height: 150,
+        dataset: {},
+        style: {},
+        classList: { toggle() {}, add() {}, remove() {} },
+        setAttribute() {},
+        getAttribute() { return ''; },
+        closest() { return null; },
+        replaceChildren() {},
+        getBoundingClientRect() { return { width: 300, height: 150 }; },
+        getContext() {
+          return {
+            clearRect() {}, strokeRect() {}, fillRect() {}, fillText() {},
+            beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, save() {}, restore() {},
+            rect() {}, clip() {}, setLineDash() {}, putImageData() {},
+            measureText(s) { return { width: String(s).length * 6 }; },
+          };
+        },
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        dispatchEvent(ev) {
+          for (const fn of listeners.get(ev.type) || []) fn(ev);
+        },
+      };
+      els.set(id, el);
+      return el;
+    };
+    const getEl = (id) => els.get(id) || makeEl(id);
+    const langBtn = makeEl('btn-lang-en', 'button');
+    const asideBtn = makeEl('btn-soup', 'button');
+    const asideEl = {
+      querySelectorAll() { return [asideBtn]; },
+    };
+    globalThis.ImageData = class MockImageData {
+      constructor(data, w, h) { this.data = data; this.width = w; this.height = h; }
+    };
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.window = { devicePixelRatio: 1, matchMedia: () => ({ matches: false }) };
+    globalThis.document = {
+      hidden: false,
+      getElementById: (id) => (els.has(id) ? els.get(id) : (['view', 'overlay', 'diag', 'hud', 'warnings', 'toast'].includes(id) ? getEl(id) : null)),
+      querySelector: (sel) => (sel === 'aside' ? asideEl : null),
+      querySelectorAll: (sel) => (sel === '#lang-seg button' ? [langBtn] : []),
+      createElement: (tag) => makeEl(`anon-${Math.random()}`, tag),
+    };
+
+    const stateMod = await import('../js/state.js');
+    const renderMod = await import('../js/render.js');
+    const controlsMod = await import('../js/controls.js');
+    const universeMod = await import('../js/universe.js');
+    stateMod.refreshCanvasBindings();
+    const prevS = { ...stateMod.S };
+    const prevWasm = stateMod.getWasm();
+    try {
+      // 3a. markLiveDirty must NOT set diagDirty or spectrumDirty
+      stateMod.S.dirty = false;
+      stateMod.S.overlayDirty = false;
+      stateMod.S.diagDirty = false;
+      stateMod.S.spectrumDirty = false;
+      stateMod.S.diagPending = false;
+      stateMod.S.spectrumPending = false;
+      stateMod.markLiveDirty();
+      assert.equal(stateMod.S.dirty, true);
+      assert.equal(stateMod.S.diagDirty, false, 'markLiveDirty must not bypass frame throttle via diagDirty');
+      assert.equal(stateMod.S.spectrumDirty, false, 'markLiveDirty must not force immediate FFT via spectrumDirty');
+      assert.equal(stateMod.S.diagPending, true);
+      assert.equal(stateMod.S.spectrumPending, true);
+
+      // 3b. bindSlider uses markLiveDirty on trusted input and flushes markDirty on change
+      const sEl = getEl('s-live-p0');
+      getEl('o-live-p0');
+      controlsMod.bindSlider('s-live-p0', () => {}, 2, true);
+      stateMod.S.diagDirty = false;
+      stateMod.S.spectrumDirty = false;
+      stateMod.S.diagPending = false;
+      stateMod.S.spectrumPending = false;
+      stateMod.S.crashed = false;
+      stateMod.S.busy = false;
+      stateMod.S.labRunning = false;
+      stateMod.S.plBusy = false;
+      sEl.value = '0.6';
+      sEl.dispatchEvent({ type: 'input', isTrusted: true });
+      assert.equal(stateMod.S.diagDirty, false, 'trusted slider drag input must throttle diagnostics');
+      assert.equal(stateMod.S.diagPending, true, 'trusted slider drag input must mark diagnostics pending');
+      sEl.dispatchEvent({ type: 'change', isTrusted: true });
+      assert.equal(stateMod.S.diagDirty, true, 'slider change (release) must flush markDirty');
+      assert.equal(stateMod.S.diagPending, false);
+
+      // 3c. 20 frames of live dragging (markLiveDirty every frame) must NOT invoke compute_power_spectrum 20 times
+      const fakeMem = new ArrayBuffer(1024);
+      stateMod.setWasm({ memory: { buffer: fakeMem } });
+      let spectrumCalls = 0;
+      const uFake = {
+        time_step: () => 0,
+        render_rgba() {},
+        get_image_ptr: () => 16,
+        get_image_len: () => 16,
+        width: () => 2,
+        height: () => 2,
+        depth: () => 1,
+        em_mode: () => 0,
+        higgs_mode: () => 0,
+        compute_power_spectrum() { spectrumCalls++; },
+        spectrum_len: () => 0,
+        analyze_solitons: () => 0,
+        ipr: () => 1.25,
+        total_norm: () => 1,
+        max_density: () => 0.5,
+        gauge_group: () => 1,
+        gravity_mode: () => 0,
+        capacity: () => 0,
+        capacity_activity: () => 0,
+        capacity_last_iterations: () => 0,
+        e_max: () => 1,
+        g: () => 0.1,
+        effective_mass: () => 1,
+        mass: () => 0.5,
+        alpha: () => 0.5,
+      };
+      Object.assign(stateMod.S, {
+        u: uFake, W: 2, H: 2, D: 1, dim: 2, nc: 4, scenario: 0,
+        paused: true, pointer: null, crashed: false, busy: false, labRunning: false, plBusy: false,
+        frame: 0, lastDiagStep: 0, lastSpectrumStep: 0, lastAnalysedStep: 0,
+        dirty: false, overlayDirty: false, diagDirty: false, spectrumDirty: false,
+        diagPending: false, spectrumPending: false, autoSpec: null, an: null,
+        memBuf: null, imageData: null, imgPtr: 0, imgW: 0, imgH: 0,
+      });
+      for (let f = 0; f < 20; f++) {
+        stateMod.markLiveDirty();
+        renderMod.frame(100 + f * 16);
+      }
+      assert.equal(spectrumCalls, 0, '20 frames of live dragging (frames 1..20) must not trigger 60fps FFT storm');
+      // On frame 30 it runs once, and after flush it clears pending
+      for (let f = 20; f < 30; f++) {
+        stateMod.markLiveDirty();
+        renderMod.frame(100 + f * 16);
+      }
+      assert.equal(spectrumCalls, 1, '30 frames of live dragging must compute_power_spectrum at most once (2 Hz)');
+
+      // 3d. setBusy(false) must NOT unlock UI controls when S.crashed === true
+      stateMod.S.crashed = false;
+      asideBtn.disabled = false;
+      langBtn.disabled = false;
+      universeMod.setBusy(true, 'exp');
+      assert.equal(asideBtn.disabled, true);
+      assert.equal(langBtn.disabled, true);
+      stateMod.S.crashed = true;
+      universeMod.setBusy(false);
+      assert.equal(asideBtn.disabled, true, 'setBusy(false) must keep aside controls disabled after fatal crash');
+      assert.equal(langBtn.disabled, true, 'setBusy(false) must keep #lang-seg disabled after fatal crash');
+      assert.equal(asideBtn.dataset.busyDisabled, undefined);
+    } finally {
+      stateMod.setWasm(prevWasm);
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.ImageData = prevImageData;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+});
+
+test('P1 audit regressions (round 3): pre-call argMulPtr guard, lenGetter bounds, visibility-safe nextFrame, shared WebAssembly.Module', async () => {
+  // 1. P1-3: argMulPtr must validate/clamp BEFORE invoking the WASM method
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const f64 = new Float64Array(mem.buffer);
+  f64.set([1.5, 2.5, 3.5, 4.5], 8);
+  let seaCalls = 0;
+  let seaLastSteps = -1;
+  const mockU = {
+    homogeneous_sea_run(_m, _th, _q, _e0, _back, steps) {
+      seaCalls++;
+      seaLastSteps = steps;
+      return 64;
+    },
+    homogeneous_sea_len() {
+      return 4;
+    },
+    vortex_radial_bdg() {
+      return 64;
+    },
+    vortex_radial_bdg_len() {
+      return 1; // intentionally shorter than fixedPtr len=2
+    },
+  };
+  assert.throws(
+    () => executeAllowedTask(mockU, mem, 'homogeneous_sea_run', [0.1, 0.3, 0.1, 0.01, false, -1]),
+    TypeError,
+    'negative argMulPtr count must throw TypeError before calling WASM',
+  );
+  assert.equal(seaCalls, 0, 'WASM homogeneous_sea_run must NOT be called when count is negative');
+  assert.throws(
+    () => executeAllowedTask(mockU, mem, 'homogeneous_sea_run', [0.1, 0.3, 0.1, 0.01, false]),
+    TypeError,
+    'missing argMulPtr count must throw TypeError before calling WASM',
+  );
+  assert.equal(seaCalls, 0, 'WASM homogeneous_sea_run must NOT be called when count is missing');
+
+  const clamped = executeAllowedTask(mockU, mem, 'homogeneous_sea_run', [0.1, 0.3, 0.1, 0.01, false, 999_999]);
+  assert.equal(seaCalls, 1);
+  assert.equal(seaLastSteps, 20_000, 'argMulPtr must clamp count to maxArg BEFORE passing to WASM');
+  assert.equal(clamped.out.length, 4, 'argMulPtr must cap slice length by authoritative homogeneous_sea_len()');
+
+  assert.throws(
+    () => executeAllowedTask(mockU, mem, 'vortex_radial_bdg', [2, 9.5, 2]),
+    RangeError,
+    'fixedPtr must throw RangeError when authoritative lenGetter reports fewer elements than expected',
+  );
+
+  // 2. P1-5: nextFrame() resolves and cancels pending rAF if document.hidden flips true after rAF is registered
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  try {
+    const visListeners = new Set();
+    let cancelledId = null;
+    globalThis.document = {
+      hidden: false,
+      addEventListener(ev, fn) { if (ev === 'visibilitychange') visListeners.add(fn); },
+      removeEventListener(ev, fn) { if (ev === 'visibilitychange') visListeners.delete(fn); },
+    };
+    globalThis.requestAnimationFrame = () => 77;
+    globalThis.cancelAnimationFrame = (id) => { cancelledId = id; };
+    const { nextFrame } = await import('../js/utils.js');
+    const p = nextFrame();
+    assert.equal(visListeners.size, 1, 'nextFrame must subscribe to visibilitychange while rAF is pending');
+    globalThis.document.hidden = true;
+    for (const fn of Array.from(visListeners)) fn();
+    await p;
+    assert.equal(cancelledId, 77, 'nextFrame must cancel pending rAF when tab becomes hidden');
+    assert.equal(visListeners.size, 0, 'nextFrame must remove visibilitychange listener after resolving');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+
+  // 3. P1-8: createWorkerClient forwards precompiled WebAssembly.Module on worker spawn
+  const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const compiledMod = await WebAssembly.compile(minimalWasm);
+  const posted = [];
+  class InitMockWorker {
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.id !== undefined) {
+        queueMicrotask(() => this.onmessage && this.onmessage({ data: { id: msg.id, ok: true, result: 42 } }));
+      }
+    }
+    terminate() {}
+  }
+  const client = createWorkerClient({
+    getWasm: () => null,
+    getWasmModule: () => compiledMod,
+    getPlLab: () => null,
+    resetPlLabBuffers: () => {},
+    isCancelled: () => false,
+    isBusy: () => false,
+    getCancelMessage: () => 'cancelled',
+    onCancel: () => {},
+    onFatal: () => {},
+    WorkerCtor: InitMockWorker,
+  });
+  const res = await client.runInWorker('sea_inertness', [8, 2, 1n]);
+  assert.equal(res, 42);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].type, 'init');
+  assert.strictEqual(posted[0].module, compiledMod, 'Worker must receive precompiled WebAssembly.Module before first task');
+  client.cancelActiveWork();
+});
+
+test('P2 audit regressions (round 3): DPR cap, pagehide Worker cleanup, utils domain guards, strict CSP/WCAG & i18n', async () => {
+  const { safeDpr, pushCapped, leapOmega, sinFit, sinFitDrift, minImage, forgacsF } = await import('../js/utils.js');
+  const { setLangState, getLang, translateWasmMessage } = await import('../js/i18n.js');
+  const { createWorkerClient } = await import('../js/worker-client.js');
+
+  // 1. P2-9: safeDpr caps devicePixelRatio at 2
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { devicePixelRatio: 4 };
+    assert.equal(safeDpr(), 2, 'safeDpr must cap 4x DPR at 2');
+    globalThis.window = { devicePixelRatio: 1.5 };
+    assert.equal(safeDpr(), 1.5, 'safeDpr must preserve DPR <= 2');
+    globalThis.window = { devicePixelRatio: NaN };
+    assert.equal(safeDpr(), 1, 'safeDpr must fallback to 1 on NaN');
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // 2. P2-9: pushCapped bounds history array cleanly without per-step shift
+  const hist = [];
+  for (let i = 0; i < 150; i++) pushCapped(hist, i, 50);
+  assert.ok(hist.length <= 82 && hist.length >= 50, `unexpected capped length: ${hist.length}`);
+  assert.equal(hist[hist.length - 1], 149);
+
+  // 3. P2-9: worker-client terminates active Worker on pagehide (bfcache eligibility)
+  const pageHideListeners = new Set();
+  let terminated = 0;
+  class PageHideMockWorker {
+    postMessage(msg) {
+      if (msg.id !== undefined) {
+        queueMicrotask(() => this.onmessage && this.onmessage({ data: { id: msg.id, ok: true, result: 7 } }));
+      }
+    }
+    terminate() { terminated++; }
+  }
+  const prevWin2 = globalThis.window;
+  try {
+    globalThis.window = {
+      addEventListener: (ev, fn) => { if (ev === 'pagehide') pageHideListeners.add(fn); },
+      removeEventListener: (ev, fn) => { if (ev === 'pagehide') pageHideListeners.delete(fn); },
+    };
+    const wc = createWorkerClient({
+      getWasm: () => null,
+      getPlLab: () => null,
+      resetPlLabBuffers: () => {},
+      isCancelled: () => false,
+      isBusy: () => false,
+      getCancelMessage: () => 'cancelled',
+      onCancel: () => {},
+      onFatal: () => {},
+      WorkerCtor: PageHideMockWorker,
+    });
+    assert.equal(pageHideListeners.size, 1, 'worker-client must register a pagehide listener');
+    assert.equal(await wc.runInWorker('sea_inertness', [8, 2, 1n]), 7);
+    assert.equal(terminated, 0);
+    for (const fn of Array.from(pageHideListeners)) fn();
+    assert.equal(terminated, 1, 'pagehide must terminate active Worker immediately');
+    wc.dispose();
+    assert.equal(pageHideListeners.size, 0, 'dispose() must detach pagehide listener');
+  } finally {
+    globalThis.window = prevWin2;
+  }
+
+  // 4. P2-7: utils domain guards (leapOmega, sinFit, sinFitDrift, minImage, forgacsF)
+  assert.ok(Number.isFinite(leapOmega(1.0, Math.PI, 0.5, 1)), 'leapOmega must clamp asin arg instead of NaN');
+  assert.ok(Number.isNaN(leapOmega(0.25, 0.1, 0.1, 0)), 'leapOmega must return NaN when s <= 0');
+  assert.ok(Number.isNaN(minImage(1.0, 0)), 'minImage must return NaN for L <= 0');
+  assert.ok(Number.isNaN(forgacsF(-1)), 'forgacsF must return NaN for r < 0');
+  assert.ok(Number.isNaN(sinFit([], [], 0.1, 1.0).w), 'sinFit must return NaN on empty input');
+  assert.ok(Number.isNaN(sinFit([0, 1, 2], [0, 1, 0], 1.0, 0.5).w), 'sinFit must return NaN when wlo >= whi');
+  assert.ok(Number.isNaN(sinFitDrift([0, 1, 2], [0, 1, 0], 0.1, 1.0).w), 'sinFitDrift must require >= 4 points');
+
+  // 5. P2-2 & Sec. 6: strict CSP without data:, favicon.svg exists, WCAG 2.1 AA landmarks/live regions & contrast
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.ok(fs.existsSync(path.join(ROOT, 'favicon.svg')), 'static favicon.svg must exist at repo root');
+  assert.ok(html.includes('href="./favicon.svg"'), 'index.html must link ./favicon.svg');
+  assert.ok(html.includes("img-src 'self';") && !html.includes("img-src 'self' data:"), 'CSP must restrict img-src to self without data:');
+  assert.ok(html.includes('class="skip-link" href="#stage"'), 'index.html must include skip-to-content link');
+  assert.ok(html.includes('id="view"') && html.includes('role="application"') && html.includes('aria-keyshortcuts=') && html.includes('aria-describedby="view-kbd-hint"'), '#view canvas must use interactive ARIA attributes');
+  assert.ok(html.includes('id="fatal-live" class="sr-only" role="alert"'), 'persistent #fatal-live alert region must be present');
+  assert.ok(!html.includes('id="aside-busy-bar" class="row row-nowrap" role="status"'), '#aside-busy-bar must not wrap interactive cancel button inside role="status"');
+  assert.ok(html.includes('id="warnings" role="region" aria-label='), '#warnings must remain a named region while #toast/#fatal-live own live announcements');
+  assert.ok(html.includes('<section id="lab" aria-labelledby="lab-heading">'), '#lab must be a named landmark');
+  assert.ok(html.includes('id="insp-body" class="hint" data-i18n="insp_hint"'), '#insp-body must wire data-i18n="insp_hint"');
+  assert.ok(html.includes('data-i18n="hud_loading"'), '#hud initial text must be localizable via data-i18n');
+
+  const plotsSrc = fs.readFileSync(path.join(ROOT, 'js', 'plots.js'), 'utf8');
+  const renderSrc = fs.readFileSync(path.join(ROOT, 'js', 'render.js'), 'utf8');
+  assert.ok(!plotsSrc.includes("'#555'") && plotsSrc.includes("'#7d8796'"), 'plots.js reference line must meet WCAG contrast');
+  assert.ok(!renderSrc.includes("'#555'") && renderSrc.includes("'#7d8796'"), 'render.js reference line must meet WCAG contrast');
+
+  // 6. Sec. 6: translateWasmMessage translates Rust messages in EN mode and preserves ES in ES mode
+  const prevLang = getLang();
+  try {
+    const sampleEs = 'El escenario luz es solo 2D (§2.19).';
+    setLangState('es');
+    assert.equal(translateWasmMessage(sampleEs), sampleEs);
+    setLangState('en');
+    assert.equal(translateWasmMessage(sampleEs), 'Light scenario is 2D only (§2.19).');
+    assert.equal(translateWasmMessage('El escenario 99 aún no existe en esta versión.'), 'Scenario 99 does not exist in this version.');
+  } finally {
+    setLangState(prevLang);
+  }
+});
+
+test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-lab, twd-skyrme-floquet, app boot, controls-pointer & real experiments', { skip: SKIP_WASM }, async () => {
+  const pkgMod = await import('../pkg/qca_spacetime_lab.js');
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+  const wasm = pkgMod.initSync({ module: wasmBytes });
+  const Universe = pkgMod.QuantumSpacetimeUniverse;
+  const compiledMod = await WebAssembly.compile(wasmBytes);
+
+  // 1. Real js/worker.js protocol execution (init with WebAssembly.Module, valid run, disallowed rejection)
+  const prevSelf = globalThis.self;
+  try {
+    const listeners = [];
+    const posted = [];
+    globalThis.self = {
+      addEventListener(type, fn) {
+        if (type === 'message') listeners.push(fn);
+      },
+      postMessage(msg) {
+        posted.push(msg);
+      },
+    };
+    await import(`../js/worker.js?p3=${Date.now()}`);
+    assert.equal(listeners.length, 1, 'worker.js must register a single message listener');
+    const dispatch = (data) => listeners[0]({ data });
+    dispatch({ type: 'init', module: compiledMod });
+
+    const waitMsg = (id) => new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const poll = () => {
+        const hit = posted.find((m) => m && m.id === id);
+        if (hit) return resolve(hit);
+        if (Date.now() > deadline) return reject(new Error(`Timeout waiting for worker message id=${id}`));
+        setTimeout(poll, 5);
+      };
+      poll();
+    });
+
+    dispatch({ id: 101, method: 'spin2_emergent_gravity_check', args: [] });
+    const okMsg = await waitMsg(101);
+    assert.equal(okMsg.ok, true, `worker.js valid task failed: ${okMsg.error}`);
+    assert.ok(okMsg.result instanceof Float64Array && okMsg.result.length >= 7);
+    assert.ok(Array.from(okMsg.result).every((v) => Number.isFinite(v)));
+
+    dispatch({ id: 102, method: 'clear', args: [] });
+    const badMsg = await waitMsg(102);
+    assert.equal(badMsg.ok, false, 'worker.js must reject non-allowlisted method');
+    assert.match(badMsg.error, /Disallowed worker task/);
+  } finally {
+    if (prevSelf === undefined) delete globalThis.self;
+    else globalThis.self = prevSelf;
+  }
+
+  // 2. Real executeAllowedTask execution for `prefixPtr` (gaussian_desqueezing_run) and `opts.setup` (bdg_power_rate)
+  const uTask = new Universe(8, 8, 1, 0.5, 0.1, 1);
+  try {
+    const pref = executeAllowedTask(uTask, wasm.memory, 'gaussian_desqueezing_run', [0, 0.5, 0.2, 0.1, 0, 1.0, 40]);
+    assert.ok(pref.out instanceof Float64Array && pref.out.length >= 7, 'prefixPtr must return full header+body slice');
+    assert.ok(Array.from(pref.out).every((v) => Number.isFinite(v)), 'gaussian_desqueezing_run output must be finite');
+    assert.equal(pref.out.length, 7 + 4 * Math.floor(pref.out[6]));
+
+    const setupRes = executeAllowedTask(
+      uTask,
+      wasm.memory,
+      'bdg_power_rate',
+      [10],
+      { setup: [['acoustic_strip_init', [64, 4, -0.05, -0.4, 8, 0.5]]] },
+    );
+    assert.equal(typeof setupRes.out, 'number');
+    assert.ok(Number.isFinite(setupRes.out), `bdg_power_rate with opts.setup must return finite number, got ${setupRes.out}`);
+
+    assert.throws(
+      () => executeAllowedTask(uTask, wasm.memory, 'bdg_power_rate', [10], { setup: [['clear', []]] }),
+      /Disallowed worker setup method/,
+    );
+  } finally {
+    uTask.free();
+  }
+
+  // 3. Real js/pair-lab.js analytical helpers & plUI DOM state switching + js/plots.js fallback heatmap path
+  const pairLab = await import('../js/pair-lab.js');
+  assert.equal(pairLab.nodeLabel(0), '(0, 0, 0)');
+  assert.equal(pairLab.nodeOdd(0), false);
+  assert.equal(pairLab.nodeOdd(1), true);
+  assert.ok(Number.isFinite(pairLab.schPred(0.1, 0.02, 0.5)) && pairLab.schPred(0.1, 0.02, 0.5) > 0);
+  assert.ok(Number.isFinite(pairLab.decayPred(0, 0.1, 0.5, 0.05)));
+  assert.ok(Number.isFinite(pairLab.decayPred(1, 0.1, 0.5, 0.05)));
+  assert.ok(Number.isFinite(pairLab.decayPred(2, 0.1, 0.5, 0.05)));
+  const cDir3 = pairLab.colourDir('3');
+  assert.ok(cDir3 instanceof Float32Array && cDir3.length === 8 && cDir3[2] === 1);
+
+  // Exercise plots.js fillRect fallback heatmap path (when document.createElement is unavailable)
+  const prevDocPlot = globalThis.document;
+  const prevWinPlot = globalThis.window;
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    globalThis.document = undefined;
+    let rectCount = 0;
+    const mockCtx = {
+      fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left',
+      clearRect() {}, fillRect() { rectCount++; },
+      strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+      fillText() {}, setLineDash() {}, save() {}, restore() {}, rect() {}, clip() {},
+      measureText: () => ({ width: 20 }),
+    };
+    const mockCanvas = {
+      width: 0, height: 0,
+      getBoundingClientRect: () => ({ width: 160, height: 120 }),
+      getContext: () => mockCtx,
+    };
+    drawPlot(mockCanvas, {
+      heatmap: { n: 4, data: new Float64Array([-1, -0.5, 0, 0.5, 1, NaN, 0.2, -0.2, 0, 0, 0.5, -0.5, 0.1, -0.1, 0.8, -0.8]) },
+      xlabel: 'q', ylabel: 'p',
+    });
+    assert.ok(rectCount >= 16, `plots.js heatmap fallback must render 4x4 cells, got ${rectCount}`);
+  } finally {
+    globalThis.document = prevDocPlot;
+    globalThis.window = prevWinPlot;
+  }
+
+  // 4. Real js/phases/twd-skyrme-floquet.js (twdConfigure, skyInit, flqConfigure, phase10Click, phase10Analysis)
+  //    + js/controls-pointer.js (togglePause) + js/app.js (bootApp)
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const stateMod = await import('../js/state.js');
+  const prevS = { ...stateMod.S };
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    const els = new Map();
+    const mkEl = (id, props = {}) => {
+      const listeners = new Map();
+      const el = {
+        id, value: '0', checked: false, hidden: false, disabled: false,
+        textContent: '', className: '', dataset: {}, style: {},
+        addEventListener: (ev, fn) => {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        dispatchEvent: (ev) => {
+          for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+        },
+        setAttribute() {},
+        replaceChildren() {},
+        append() {},
+        classList: { add() {}, remove() {}, toggle() {} },
+        querySelectorAll: () => [],
+        getContext: () => null,
+        getBoundingClientRect: () => ({ width: 64, height: 64, left: 0, top: 0 }),
+        ...props,
+      };
+      els.set(id, el);
+      return el;
+    };
+    mkEl('s-twm', { value: '0.15' });
+    mkEl('s-twdt', { value: '0.25' });
+    mkEl('s-twq', { value: '0' });
+    mkEl('twd-dyn', { checked: false });
+    mkEl('sky-h', { value: '0.3' });
+    mkEl('sky-cen', { checked: true });
+    mkEl('flq-lat', { value: '0' });
+    mkEl('flq-dis', { checked: false });
+    mkEl('btn-pause', { textContent: 'Pausa' });
+    mkEl('pl-proc', { value: 'hig' });
+    mkEl('pl-node-row');
+    mkEl('pl-walk-row');
+    mkEl('s-plm', { value: '0.1' });
+    mkEl('o-plm');
+    mkEl('s-plth', { value: '0.3' });
+    mkEl('o-plth');
+    mkEl('hud');
+    mkEl('warnings');
+    mkEl('toast');
+
+    globalThis.document = {
+      hidden: false,
+      getElementById: (id) => els.get(id) || null,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: () => mkEl(`dyn-${Math.random()}`),
+    };
+
+    pairLab.plUI();
+    assert.equal(els.get('pl-node-row').hidden, false, 'plUI(hig) must show #pl-node-row');
+    assert.equal(els.get('pl-walk-row').hidden, true, 'plUI(hig) must hide #pl-walk-row');
+
+    const twdMod = await import('../js/phases/twd-skyrme-floquet.js');
+    const ptrMod = await import('../js/controls-pointer.js');
+    const u3 = new Universe(8, 8, 8, 0.5, 0.1, 1);
+    try {
+      stateMod.setWasm(wasm);
+      Object.assign(stateMod.S, {
+        u: u3, W: 8, H: 8, D: 8, dim: 3, nc: 6, ncol: 1, scenario: 7,
+        crashed: false, busy: false, labRunning: false, plBusy: false,
+        paused: false, fps: 60, fpsAcc: 10, fpsFrames: 5, hist: [],
+        sol: [], solCount: 0, solVersion: 0, twdCfg: null, skyCentered: false,
+      });
+
+      twdMod.twdConfigure();
+      assert.deepEqual(stateMod.S.twdCfg, { m: 0.15, dt: 0.25, q: 0, dyn: false });
+      assert.ok(u3.twd_norm() > 0.5, 'twdConfigure must inject normalized TWD packet');
+      assert.equal(twdMod.phase10Click({ x: 4, y: 4, fx: 4, fy: 4 }), true);
+      assert.equal(twdMod.phase10Analysis(true), true);
+      assert.equal(stateMod.S.hist.length, 1);
+
+      stateMod.S.scenario = 8;
+      twdMod.skyInit(1);
+      assert.equal(stateMod.S.skyCentered, true, 'skyInit must sync S.skyCentered from #sky-cen');
+
+      stateMod.S.scenario = 9;
+      twdMod.flqConfigure();
+      assert.ok(u3.floquet_size() > 0, 'flqConfigure must initialize Floquet strip');
+      assert.equal(twdMod.phase10Click({ x: 4, y: 4, fx: 4, fy: 4 }), true);
+
+      // togglePause shared between #btn-pause and P keydown
+      ptrMod.togglePause();
+      assert.equal(stateMod.S.paused, true);
+      assert.equal(stateMod.S.fps, 0);
+      ptrMod.togglePause();
+      assert.equal(stateMod.S.paused, false);
+    } finally {
+      u3.free();
+    }
+
+    // 5. Real js/app.js bootApp protocol branches (file:, load error, ok)
+    const appMod = await import('../js/app.js');
+    const bootCalls = [];
+    const rFile = await appMod.bootApp({
+      loc: { protocol: 'file:' },
+      onBootError: (kind) => bootCalls.push(kind),
+    });
+    assert.equal(rFile, 'file');
+    assert.deepEqual(bootCalls, ['file']);
+
+    const rLoad = await appMod.bootApp({
+      loc: { protocol: 'https:' },
+      compileModule: async () => { throw new Error('network down'); },
+      onBootError: (kind) => bootCalls.push(kind),
+    });
+    assert.equal(rLoad, 'load');
+    assert.deepEqual(bootCalls, ['file', 'load']);
+
+    let readyRan = false;
+    const rOk = await appMod.bootApp({
+      loc: { protocol: 'https:' },
+      compileModule: async () => compiledMod,
+      initWasm: async () => wasm,
+      onBootError: () => { throw new Error('unexpected boot error'); },
+      onFatal: () => { throw new Error('unexpected fatal error'); },
+      onReady: () => { readyRan = true; },
+    });
+    assert.equal(rOk, 'ok');
+    assert.equal(readyRan, true);
+
+    // 6. Real behavioral execution of additional registered experiments (Exp 121 & Exp 125)
+    const { registerExperiments } = await import('../js/experiments.js');
+    const uExp = new Universe(8, 8, 1, 0.5, 0.1, 1);
+    try {
+      const exps = [];
+      registerExperiments({
+        S: stateMod.S,
+        addExperiment: (e) => exps.push(e),
+        runInWorker: async (method, args = [], opts = {}) => executeAllowedTask(uExp, wasm.memory, method, args, opts).out,
+        yieldFrame: async () => {},
+        sliderSet: () => {},
+        scenarioUniverse: () => uExp,
+        f32view: () => new Float32Array(0),
+        f64view: () => new Float64Array(0),
+      });
+      const dummyCtx = { progress() {}, universe: () => uExp, run: async () => {} };
+      for (const expId of [121, 125]) {
+        const exp = exps.find((e) => e.id === expId);
+        assert.ok(exp, `Experiment ${expId} must be registered`);
+        const res = await exp.run(dummyCtx);
+        assert.equal(res.id, expId);
+        assert.ok(Array.isArray(res.rows) && res.rows.length > 0, `Experiment ${expId} must emit rows`);
+        assert.ok(res.rows.every((row) => row.ok !== false), `Experiment ${expId} rows must pass: ${JSON.stringify(res.rows)}`);
+      }
+    } finally {
+      uExp.free();
+    }
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });

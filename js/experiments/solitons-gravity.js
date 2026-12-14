@@ -447,20 +447,22 @@ addExperiment({
   async run(ctx) {
     const n = 96, g = 3e-6;
     const parts = [], ctrls = []; let run = 0; let pred = 0;
+    // Liberar el universo interactivo previo antes de asignar `base` y reutilizar una sola instancia `3d-96`.
+    const u = ctx.universe('3d-96');
     await withAuxAsync(auxUniverse(n, n, n), async (base) => {
       base.inject_energy_blob(48, 48, 48, 6, 3000);
       for (let i = 0; i < 20; i++) { base.step_n(10); ctx.progress(0.1 * (i + 1) / 20, 'relajando el solitón'); await nextFrame(); }
       base.mask_outside(48, 48, 48, 14);
       {
-        // Reutilizar el universo principal `3d-96` para `pred` (evita mantener 3 universos 96³ simultáneos)
-        const src = ctx.universe('3d-96');
-        src.add_field_from(base, -20, 0, 0, 0); src.set_gravity(1, g); src.add_field_from(base, 20, 0, 0, 0);
-        pred = 2 * g * Math.abs(src.mean_gravity_gradient(0, 68, 48, 48, 12)) / 1.32;
+        u.clear(); u.set_gravity(0, 0);
+        u.add_field_from(base, -20, 0, 0, 0); u.set_gravity(1, g); u.add_field_from(base, 20, 0, 0, 0);
+        pred = 2 * g * Math.abs(u.mean_gravity_gradient(0, 68, 48, 48, 12)) / 1.32;
       }
       for (let q = 0; q < 4; q++) {
         const acc = [];
         for (const grav of [true, false]) {
-          const u = ctx.universe('3d-96'); u.add_field_from(base, -20, 0, 0, 0); u.add_field_from(base, 20, 0, 0, q * Math.PI / 2);
+          u.clear(); u.set_gravity(0, 0); setGravUI(0, 0);
+          u.add_field_from(base, -20, 0, 0, 0); u.add_field_from(base, 20, 0, 0, q * Math.PI / 2);
           if (grav) { u.set_gravity(1, g); setGravUI(1, g); }
           const tl = tracker(u, 28, 48, 48, 10), tr = tracker(u, 68, 48, 48, 10); tl.update(); tr.update();
           const ts = [0], ds = [tr.un[0] - tl.un[0]];

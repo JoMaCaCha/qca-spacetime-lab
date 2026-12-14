@@ -44,6 +44,30 @@ def max_propagating_nan(a: float, b: float) -> float:
     return a if a >= b else b
 
 
+def lin_fit_r2(xs: Any, ys: Any) -> tuple[float, float, float]:
+    """Ordinary least-squares fit y = a + b*x returning (intercept, slope, R^2); NaN-safe."""
+    x_list = [float(v) for v in xs]
+    y_list = [float(v) for v in ys]
+    n = len(x_list)
+    if n < 2 or n != len(y_list):
+        return math.nan, math.nan, math.nan
+    if not (all(math.isfinite(v) for v in x_list) and all(math.isfinite(v) for v in y_list)):
+        return math.nan, math.nan, math.nan
+    mx = sum(x_list) / n
+    my = sum(y_list) / n
+    sxx = sum((x - mx) ** 2 for x in x_list)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(x_list, y_list))
+    syy = sum((y - my) ** 2 for y in y_list)
+    if not (math.isfinite(sxx) and math.isfinite(sxy) and math.isfinite(syy)) or sxx <= 1e-30:
+        return math.nan, math.nan, math.nan
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    r2 = (sxy * sxy) / (sxx * syy) if syy > 1e-30 else 1.0
+    if not (math.isfinite(intercept) and math.isfinite(slope) and math.isfinite(r2)):
+        return math.nan, math.nan, math.nan
+    return intercept, slope, max(0.0, min(1.0, r2))
+
+
 def escape_latex(text: str) -> str:
     """Escape all LaTeX special characters in a single pass."""
     return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], text)
@@ -90,11 +114,14 @@ def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]
 
 
 def load_json(path: pathlib.Path) -> dict[str, Any]:
-    """Read a UTF-8 JSON object from disk, raising FileNotFoundError if absent."""
+    """Read a UTF-8 JSON object from disk, raising FileNotFoundError if absent or ValueError if not a dict."""
     if not path.exists():
         raise FileNotFoundError(f"Missing dataset {path}.")
     with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}.")
+    return data
 
 
 def set_pub_style(
@@ -153,17 +180,20 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
         raise
 
 
-def atomic_save_fig(fig: Any, target: pathlib.Path) -> None:
-    """Atomically render a Matplotlib figure to `target` without following symlinks."""
+def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> None:
+    """Atomically render a Matplotlib figure to `target` without closing/reopening or following symlinks."""
     if target.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink destination: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    suffix = target.suffix or ".tmp"
+    out_fmt = (fmt or target.suffix.lstrip(".") or "png").lower()
+    suffix = target.suffix or f".{out_fmt}"
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=suffix)
-    os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
-        fig.savefig(tmp_path)
+        with os.fdopen(fd, "wb") as f:
+            fig.savefig(f, format=out_fmt)
+            f.flush()
+            os.fsync(f.fileno())
         if os.name != "nt":
             os.chmod(tmp_path, _default_file_mode())
         os.replace(tmp_path, target)

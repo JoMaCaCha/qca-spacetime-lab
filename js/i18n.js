@@ -1,6 +1,9 @@
 // Bilingual (ES / EN) localization dictionaries and helpers.
 
 export const I18N_EN = {
+  skip_main: 'Skip to main content',
+  view_kbd_hint: 'Interactive lattice canvas: press Enter or Space to act at the center, Up or Down arrow to change 3D slice, and P to pause or resume.',
+  hud_loading: 'Loading WebAssembly…',
   cta_research: 'Research Experiments (Pathways A–C)',
   diag_hint: 'Left: IPR(t) (blue) and soliton count (orange). Right: density power spectrum P(k) on log scale, with predicted condensation scale k*.',
   sum_sim: 'Simulation',
@@ -490,4 +493,76 @@ export function tr(key, ...args) {
 
 export function bi(es, en) {
   return currentLang === 'en' ? en : es;
+}
+
+const WASM_MSG_EN = Object.freeze({
+  'Hawking por lotes: primero acoustic_strip_init.': 'Batch Hawking: initialize the acoustic strip first.',
+  'Los montajes de gravedad análoga son del escenario 10.': 'Analog gravity setups belong to scenario 10.',
+  'El vórtice en un disco es 2D: cambia a una malla 2D (160² o mayor).': 'Vortex in a disk is 2D: switch to a 2D grid (160² or larger).',
+  'La reconexión de anillos es 3D: cambia a una malla 3D (96³).': 'Ring reconnection is 3D: switch to a 3D grid (96³).',
+  'Hace falta el escenario electrodébil de Higgs sin el modelo estándar activo (set_higgs con modo 2).': 'Requires the electroweak Higgs mode without the Standard Model active (set_higgs mode 2).',
+  'El condensado de W requiere una malla 3D.': 'The W condensate requires a 3D grid.',
+  'El campo de color uniforme es del escenario materia en 3D (SU(N) puro).': 'Uniform chromomagnetic field requires the 3D Matter scenario (pure SU(N)).',
+  "El campo EM uniforme requiere dim >= 2 y g' != 0.": "Uniform EM field requires dim >= 2 and g' != 0.",
+  'Malla demasiado grande para capturar instantáneas del campo dentro del presupuesto de memoria.': 'Grid too large to capture field snapshots within the memory budget.',
+  'inject_dirac_packet necesita el escenario Dirac en 2D de un solo sabor.': 'inject_dirac_packet requires the single-flavor 2D Dirac scenario.',
+  'Con el campo de Higgs activo el campo gauge debe permanecer dinámico (modo 2).': 'While the Higgs field is active, the gauge field must remain dynamic (mode 2).',
+  'Los anillos de vórtice necesitan una malla 3D.': 'Vortex rings require a 3D grid.',
+  'La mezcla de sabores necesita el escenario Dirac en 2D sin color (o en una tira 1D).': 'Flavor mixing requires the colorless 2D Dirac scenario (or a 1D strip).',
+  'Expansión detenida: γ_ef·(max Φ − min Φ) ya no es pequeña frente a m (§2.6).': 'Expansion halted: γ_eff·(max Φ − min Φ) is no longer small compared to m (§2.6).',
+  'La gravedad newtoniana de §2.6 solo está activa en los escenarios de materia/vórtices.': 'Newtonian gravity (§2.6) is only active in the Matter/Vortices scenarios.',
+  'La expansión solo funciona con la gravedad estática: se ha desactivado.': 'Expansion only works with static gravity and has been disabled.',
+  'La expansión necesita la gravedad estática (modo 1).': 'Expansion requires static gravity (mode 1).',
+  'La expansión necesita γ > 0 (§2.6).': 'Expansion requires γ > 0 (§2.6).',
+  'El Higgs adjunto se activa con set_adjoint_higgs (§2.12, 3D).': 'Adjoint Higgs is enabled via set_adjoint_higgs (§2.12, 3D).',
+  'No se puede desactivar el Higgs mientras el modelo estándar esté activo.': 'Cannot disable Higgs while the Standard Model scenario is active.',
+  'El campo de Higgs se usa en el escenario materia (la materia queda en pausa).': 'The Higgs field runs in the Matter scenario (matter evolution pauses).',
+  'En el modelo estándar los acoplamientos electrodébiles se configuran con set_scenario_sm.': 'In the Standard Model, electroweak couplings are configured with set_scenario_sm.',
+  'El flujo neto en el toro exige la energía magnética compacta (§2.12).': 'Net flux on the torus requires compact magnetic energy (§2.12).',
+  'Los monopolos externos son del Higgs abeliano en 3D.': 'External monopoles require the 3D Abelian Higgs mode.',
+  "El Higgs adjunto y el monopolo de 't Hooft–Polyakov son 3D.": "Adjoint Higgs and the 't Hooft–Polyakov monopole require 3D.",
+  'Primero activa el Higgs adjunto (set_adjoint_higgs).': 'Enable the adjoint Higgs first (set_adjoint_higgs).',
+  'La burbuja de vacío requiere v > 0 y λ > 0.': 'Vacuum bubble requires v > 0 and λ > 0.',
+  'El sesgo ε supera el límite espinodal: no existe falso vacío metaestable.': 'Bias ε exceeds the spinodal limit: no metastable false vacuum exists.',
+  'El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 96 celdas.': 'Exact Kaplan spectrum in browser supports strips up to Ls = 96 cells.',
+  'El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).': 'Vortices scenario is 2D only: in 3D vortices are lines (§2.7).',
+  'El escenario luz es solo 2D (§2.19).': 'Light scenario is 2D only (§2.19).',
+  'El escenario del modelo estándar es 3D (§2.21).': 'The Standard Model scenario requires 3D (§2.21).',
+  'El escenario del modelo estándar es 3D.': 'The Standard Model scenario requires 3D.',
+  'En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.': 'In WebAssembly, the Standard Model is capped at 32³ cells to avoid exhausting memory.',
+  'El modelo estándar de 1 generación está limitado a 64³ celdas.': 'The 1-generation Standard Model is capped at 64³ cells.',
+  'Con tres generaciones la malla está limitada a 24³ (§2.22).': 'With three generations the grid is limited to 24³ (§2.22).',
+  'El motor sin dobladores necesita una malla 3D con lados pares (§2.25).': 'The doubler-free Wilson engine requires a 3D grid with even side lengths (§2.25).',
+  'En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.': 'In WebAssembly, the doubler-free scenario supports up to 64³ cells to avoid exhausting memory.',
+  'Con SU(N) el tope está desactivado: ninguna corriente en los enlaces compensa el reparto (§2.5).': 'With SU(N) the energy cap is disabled: no link current compensates redistribution (§2.5).',
+  'El potencial conforme necesita el escenario Dirac 2D sin mezcla de sabores (§2.15).': 'Conformal potential requires the 2D Dirac scenario without flavor mixing (§2.15).',
+  'seed_dirac_condensate necesita el escenario Dirac 3D.': 'seed_dirac_condensate requires the 3D Dirac scenario.',
+  'Las matrices de Yukawa necesitan el escenario 6 con tres generaciones.': 'Yukawa matrices require scenario 6 with three generations.',
+  'Las matrices de Yukawa deben tener 18 f32 finitos por sector (e, d, u).': 'Yukawa matrices must have 18 finite f32 values per sector (e, d, u).',
+  'Límite de 16 partes simultáneas en modo espinores alcanzado.': 'Limit of 16 simultaneous spinor wavepackets reached.',
+  'inject_dirac_packet_3d necesita el escenario Dirac 3D o Weyl.': 'inject_dirac_packet_3d requires the 3D Dirac or Weyl scenario.',
+  'Aviso: la proyección sobre la banda supone A = 0; con este campo es aproximada.': 'Notice: band projection assumes A = 0; with a gauge field it is approximate.',
+  'set_dirac_slice solo actúa en el escenario Dirac en 2D.': 'set_dirac_slice only applies to the 2D Dirac scenario.',
+  'La cuerda de Higgs necesita el escenario Dirac 3D (o su corte 2D).': 'Higgs string requires the 3D Dirac scenario (or its 2D slice).',
+  'El fondo de monopolos necesita el Dirac 3D con SU(2) (set_dirac_colour(2)).': 'Monopole background requires 3D Dirac with SU(2) (set_dirac_colour(2)).',
+  'Primero crea la cuerda con set_higgs_string.': 'Create the Higgs string first with set_higgs_string.',
+  'dt > 0,5: las cuasi-energías de los dobladores se acercan a ±π (pseudo-dobladores); el motor necesita dt ≲ 0,5.': 'dt > 0.5: doubler quasi-energies approach ±π (pseudo-doublers); engine requires dt ≲ 0.5.',
+  'La masa de Yukawa con paredes es del escenario Dirac 2D (§2.13).': 'Yukawa mass with domain walls requires the 2D Dirac scenario (§2.13).',
+  'Primero activa la masa de Yukawa (set_yukawa).': 'Enable Yukawa mass first (set_yukawa).',
+  'El filtro de la rama quiral necesita el escenario Weyl 3D U(1) con orden fijo o bombeos.': 'Chiral branch filter requires 3D U(1) Weyl with fixed order or spin-pumps.',
+  'Desbordamiento de tamaño de búfer en resize_colour.': 'Buffer size overflow in resize_colour.',
+  'El grupo gauge solo se elige en el escenario materia (en Dirac, con set_dirac_colour).': 'The gauge group can only be selected in Matter (for Dirac, use set_dirac_colour).',
+  'set_dirac_colour solo actúa en el escenario Dirac.': 'set_dirac_colour only applies in the Dirac scenario.',
+});
+
+export function translateWasmMessage(msg) {
+  if (!msg || currentLang !== 'en') return msg;
+  if (Object.hasOwn(WASM_MSG_EN, msg)) return WASM_MSG_EN[msg];
+  let m = /^La región central no es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);
+  if (m) return `Central region is not supersonic: v = ${m[1]} and c_s = ${m[2]}.`;
+  m = /^La región exterior ya es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);
+  if (m) return `Outer region is already supersonic: v = ${m[1]} and c_s = ${m[2]}.`;
+  m = /^El escenario (\d+) aún no existe en esta versión\.$/.exec(msg);
+  if (m) return `Scenario ${m[1]} does not exist in this version.`;
+  return msg;
 }

@@ -520,8 +520,21 @@ fn apply_two_site_heff(theta: &[f64], out: &mut [f64], ctx: &TwoSiteHeffCtx<'_>,
 pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f64, RealMps) {
     let l = mpo.l;
     let dw = mpo.d_bond;
-    if l < 2 || dw == 0 || mpo.entries.len() < l || chi_max == 0 {
-        return (0.0, RealMps::initial_neel_perturbed(l, seed));
+    #[cfg(target_arch = "wasm32")]
+    let (max_l, max_dw, max_chi) = (128usize, 32usize, 128usize);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (max_l, max_dw, max_chi) = (512usize, 64usize, 256usize);
+    if l < 2 || l > max_l || dw == 0 || dw > max_dw || mpo.entries.len() < l || chi_max == 0 {
+        return (if l < 2 || dw == 0 || chi_max == 0 { 0.0 } else { f64::NAN }, RealMps::initial_neel_perturbed(l.min(max_l), seed));
+    }
+    let chi_max = chi_max.clamp(1, max_chi);
+    let max_env_ok = dw
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(chi_max))
+        .is_some_and(|v| v <= 32_000_000);
+    if !max_env_ok {
+        return (f64::NAN, RealMps::initial_neel_perturbed(l, seed));
     }
     let dw_at = |bond: usize| if bond == 0 || bond == l { 1 } else { dw };
     for (site, entries) in mpo.entries.iter().enumerate().take(l) {
@@ -533,7 +546,6 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             }
         }
     }
-    let chi_max = chi_max.clamp(1, 256);
     let mut mps = RealMps::initial_neel_perturbed(l, seed);
 
     let mut l_envs: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
@@ -569,7 +581,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         let dm = mps.dr[i];
         let dr = mps.dr[i + 1];
         // Tensor inicial de dos sitios Θ(l, s0, s1, r) reutilizando búfer `theta0`
-        let th_len = dl * 4 * dr;
+        let Some(th_len) = dl.checked_mul(4).and_then(|v| v.checked_mul(dr)) else {
+            return f64::NAN;
+        };
         let mut theta0 = std::mem::take(&mut scratch.theta0);
         HeffScratch::reset(&mut theta0, th_len);
         for ll in 0..dl {
@@ -604,11 +618,15 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             apply_two_site_heff(x, y, &heff_ctx, scratch);
         });
         scratch.theta0 = theta0;
+        // Comprobar finitud de e0 y theta_opt ANTES de sobrescribir los tensores MPS.
+        if !e0.is_finite() || theta_opt.len() < th_len || !theta_opt[..th_len].iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
         let rows = dl * 2;
         let cols = 2 * dr;
         let (u, svals, vt) = svd_real_tall(&theta_opt, rows, cols);
         let k_full = svals.len();
-        if k_full == 0 {
+        if k_full == 0 || !svals.iter().all(|v| v.is_finite()) {
             return f64::NAN;
         }
         let smax = svals.first().copied().unwrap_or(0.0).max(1e-30);
@@ -619,7 +637,10 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             }
         }
         chi = chi.max(1).min(k_full);
-        let sn = svals[..chi].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+        let sn = svals[..chi].iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !sn.is_finite() || sn <= 1e-30 {
+            return f64::NAN;
+        }
         mps.bond_s[i] = svals[..chi].iter().map(|v| v / sn).collect();
 
         let mut na0 = vec![0.0; rows * chi];

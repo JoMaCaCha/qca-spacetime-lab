@@ -1,6 +1,9 @@
 // Layer 5: Canvas rendering, diagnostic charts, vector overlays, and main animation loop.
 
 import {
+  safeDpr,
+} from './utils.js';
+import {
   tr,
 } from './i18n.js';
 import {
@@ -15,6 +18,7 @@ import {
   diag,
   dctx,
   markDirty,
+  markLiveDirty,
   registerFrameWake,
   isBusy,
   f32view,
@@ -49,7 +53,7 @@ export function drawDiag() {
   }
   const W = diag.width;
   const H = diag.height;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   dctx.clearRect(0, 0, W, H);
   dctx.font = `${11 * dpr}px system-ui`;
   const pad = 8 * dpr;
@@ -106,7 +110,7 @@ export function drawDiag() {
     dctx.stroke();
     const iy = pad + topBand + (1 - (1 + 1 / S.nc) / imax) * plotH;
     dctx.setLineDash([4 * dpr, 4 * dpr]);
-    dctx.strokeStyle = '#555';
+    dctx.strokeStyle = '#7d8796';
     dctx.beginPath();
     dctx.moveTo(pad, iy);
     dctx.lineTo(pad + half, iy);
@@ -208,7 +212,7 @@ export function drawOverlay() {
   const W = overlay.width;
   const H = overlay.height;
   if (!(W > 0 && H > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   octx.clearRect(0, 0, W, H);
   const sx = W / S.W;
   const sy = H / S.H;
@@ -286,7 +290,7 @@ export function frame(now) {
 
     let advanced = false;
     if (!isBusy()) {
-      if (applyPointer()) markDirty();
+      if (applyPointer()) markLiveDirty();
       if (!S.paused) {
         S.u.step_n(S.spf);
         advanced = true;
@@ -319,7 +323,7 @@ export function frame(now) {
     if (advanced || wasDirty) {
       S.u.render_rgba();
       ensureViews();
-      vctx.putImageData(S.imageData, 0, 0);
+      if (vctx && S.imageData) vctx.putImageData(S.imageData, 0, 0);
       drawOverlay();
       S.dirty = false;
       S.overlayDirty = false;
@@ -330,7 +334,7 @@ export function frame(now) {
 
     S.frame++;
     if (!isBusy()) {
-      if (advanced || S.diagDirty) {
+      if (advanced || S.diagDirty || S.diagPending) {
         if (S.diagDirty || S.frame % 10 === 0) {
           const changed = refreshAnalysis();
           updateHUD();
@@ -338,10 +342,15 @@ export function frame(now) {
         }
         if (S.diagDirty || S.frame % 30 === 0) {
           const step = S.u.time_step();
-          if (step !== S.lastDiagStep || S.diagDirty) {
+          if (step !== S.lastDiagStep || S.diagDirty || S.spectrumPending) {
+            if (S.spectrumPending) {
+              S.spectrumDirty = true;
+              S.spectrumPending = false;
+            }
             drawDiag();
             S.lastDiagStep = step;
             S.diagDirty = false;
+            S.diagPending = false;
           }
           updatePopulation();
         }

@@ -92,8 +92,29 @@ impl TwdBox {
 /// `(z, y, x)` con paso 2 sobre el eje `j` (sin divisiones enteras ni sitios descartados).
 pub fn twd_layer(psi: &mut [C], bx: &TwdBox, j: usize, p: usize, g0: &G8, ph: &[C], cur: Option<&mut [f64]>) {
     let [lx, ly, lz] = bx.dims;
-    let lxy = lx * ly;
-    let n = lxy * lz;
+    if j >= 3
+        || p >= 2
+        || lx == 0
+        || ly == 0
+        || lz == 0
+        || !lx.is_multiple_of(2)
+        || !ly.is_multiple_of(2)
+        || !lz.is_multiple_of(2)
+    {
+        return;
+    }
+    let Some(lxy) = lx.checked_mul(ly) else {
+        return;
+    };
+    let Some(n) = lxy.checked_mul(lz) else {
+        return;
+    };
+    if psi.len() < 4 * n || (!ph.is_empty() && ph.len() < 3 * n) {
+        return;
+    }
+    if cur.as_ref().is_some_and(|c| c.len() < 3 * n) {
+        return;
+    }
     let mut cur = cur;
     let j_off = j * n;
     let twist_j = bx.twist[j];
@@ -599,17 +620,6 @@ impl QuantumSpacetimeUniverse {
         self.twd_store_gauss();
     }
 
-    /// Guarda la ley de Gauss actual como referencia.
-    pub fn twd_store_gauss(&mut self) {
-        if !self.twd_ready() {
-            return;
-        }
-        let g: Vec<f64> = (0..self.n).map(|i| self.twd_gauss_at(i)).collect();
-        if let Some(twd) = self.scenario_state.twd_mut() {
-            twd.g_ref = g;
-        }
-    }
-
     /// Fondo U(1) aleatorio: A uniforme en [−amp, amp] por enlace (con E = 0).
     pub fn twd_random_field(&mut self, amp: f32, seed: u32) {
         if !self.twd_ready() || !amp.is_finite() {
@@ -623,39 +633,6 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.twd_store_gauss();
-    }
-
-    /// Transformación gauge aleatoria (ψ → e^{iqχ}ψ, A → A + χ(r + â) − χ(r)).
-    pub fn twd_random_gauge(&mut self, amp: f32, seed: u32) {
-        if !self.twd_ready() || !amp.is_finite() {
-            return;
-        }
-        let mut rng = SplitMix64::new(seed as u64 ^ 0x6A);
-        let (w, h, d, n) = (self.w, self.h, self.d, self.n);
-        let chi: Vec<f64> = (0..n).map(|_| amp as f64 * rng.gauss()).collect();
-        if let Some(twd) = self.scenario_state.twd_mut() {
-            let q = twd.q;
-            for (i, &ci) in chi.iter().enumerate() {
-                let p = C::from_polar(1.0, q * ci);
-                for a in 0..4 {
-                    twd.psi[4 * i + a] *= p;
-                }
-            }
-            for a in 0..3 {
-                for i in 0..n {
-                    let x = i % w;
-                    let y = (i / w) % h;
-                    let z = i / (w * h);
-                    let (nx, ny, nz) = match a {
-                        0 => (if x + 1 == w { 0 } else { x + 1 }, y, z),
-                        1 => (x, if y + 1 == h { 0 } else { y + 1 }, z),
-                        _ => (x, y, if z + 1 == d { 0 } else { z + 1 }),
-                    };
-                    let ip = (nz * h + ny) * w + nx;
-                    twd.a[a * n + i] += chi[ip] - chi[i];
-                }
-            }
-        }
     }
 
     pub fn twd_norm(&self) -> f64 {
@@ -675,16 +652,6 @@ impl QuantumSpacetimeUniverse {
         };
         (0..self.n)
             .map(|i| (self.twd_gauss_at(i) - twd.g_ref.get(i).copied().unwrap_or(0.0)).abs())
-            .fold(0.0, crate::util::max_propagating_nan)
-    }
-
-    /// Distancia máxima entre las densidades de dos universos del escenario 7 (copias gauge).
-    pub fn twd_density_distance(&self, other: &QuantumSpacetimeUniverse) -> f64 {
-        if !self.twd_ready() || !other.twd_ready() || other.n != self.n {
-            return f64::NAN;
-        }
-        (0..self.n)
-            .map(|i| (self.twd_density(i) - other.twd_density(i)).abs())
             .fold(0.0, crate::util::max_propagating_nan)
     }
 
@@ -953,6 +920,11 @@ impl QuantumSpacetimeUniverse {
         self.batch.twd_out.as_ptr()
     }
 
+    /// Longitud en `f64` del resultado de `twd_homogeneous_run`.
+    pub fn twd_homogeneous_len(&self) -> u32 {
+        self.batch.twd_out.len() as u32
+    }
+
     /// §3.23, anomalía en 3+1D (E ∥ B): plano transversal de L×L sitios en espacio real con `flux`
     /// cuantos (qB·L² = 2π·flux, gauge de Landau con costura), Bloch en z con nz momentos de celda (2
     /// sitios en z), mar lleno, E constante a lo largo de z. Devuelve dj_z/dt (corriente por sitio y por
@@ -1028,6 +1000,62 @@ impl QuantumSpacetimeUniverse {
         let ts: Vec<f64> = (t0..steps).map(|t| (t + 1) as f64 * dt).collect();
         let slope = crate::util::fit_linear(&ts, &js[t0..]).1;
         slope / (qb / (2.0 * PI) * qe / PI)
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    /// Guarda la ley de Gauss actual como referencia.
+    pub fn twd_store_gauss(&mut self) {
+        if !self.twd_ready() {
+            return;
+        }
+        let g: Vec<f64> = (0..self.n).map(|i| self.twd_gauss_at(i)).collect();
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            twd.g_ref = g;
+        }
+    }
+
+    /// Transformación gauge aleatoria (ψ → e^{iqχ}ψ, A → A + χ(r + â) − χ(r)).
+    pub fn twd_random_gauge(&mut self, amp: f32, seed: u32) {
+        if !self.twd_ready() || !amp.is_finite() {
+            return;
+        }
+        let mut rng = SplitMix64::new(seed as u64 ^ 0x6A);
+        let (w, h, d, n) = (self.w, self.h, self.d, self.n);
+        let chi: Vec<f64> = (0..n).map(|_| amp as f64 * rng.gauss()).collect();
+        if let Some(twd) = self.scenario_state.twd_mut() {
+            let q = twd.q;
+            for (i, &ci) in chi.iter().enumerate() {
+                let p = C::from_polar(1.0, q * ci);
+                for a in 0..4 {
+                    twd.psi[4 * i + a] *= p;
+                }
+            }
+            for a in 0..3 {
+                for i in 0..n {
+                    let x = i % w;
+                    let y = (i / w) % h;
+                    let z = i / (w * h);
+                    let (nx, ny, nz) = match a {
+                        0 => (if x + 1 == w { 0 } else { x + 1 }, y, z),
+                        1 => (x, if y + 1 == h { 0 } else { y + 1 }, z),
+                        _ => (x, y, if z + 1 == d { 0 } else { z + 1 }),
+                    };
+                    let ip = (nz * h + ny) * w + nx;
+                    twd.a[a * n + i] += chi[ip] - chi[i];
+                }
+            }
+        }
+    }
+
+    /// Distancia máxima entre las densidades de dos universos del escenario 7 (copias gauge).
+    pub fn twd_density_distance(&self, other: &QuantumSpacetimeUniverse) -> f64 {
+        if !self.twd_ready() || !other.twd_ready() || other.n != self.n {
+            return f64::NAN;
+        }
+        (0..self.n)
+            .map(|i| (self.twd_density(i) - other.twd_density(i)).abs())
+            .fold(0.0, crate::util::max_propagating_nan)
     }
 }
 

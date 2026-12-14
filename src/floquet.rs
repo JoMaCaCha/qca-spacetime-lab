@@ -297,6 +297,16 @@ impl QuantumSpacetimeUniverse {
         (x as usize) < f.l && (y as usize) < f.l && f.mask[y as usize * f.l + x as usize]
     }
 
+    /// [modos casi nulos de quiralidad +, de quiralidad −, suma de quiralidades, total].
+    pub fn chiral_mode_counts(&self, lattice: u32, flux_quanta: u32, jitter: f32) -> Vec<f64> {
+        if !jitter.is_finite() {
+            return vec![f64::NAN; 4];
+        }
+        chiral_counts(lattice, if lattice == 0 { 27 } else { 3 }, flux_quanta, jitter as f64, 0.05).to_vec()
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// Suma de las quiralidades de los modos casi nulos (|E| < 0,05) del fermión ingenuo con
     /// `flux_quanta` cuantos: 0 = red cuadrada 27×27, 1 = alfombra de nivel 3; `jitter`, saltos aleatorios.
     pub fn chiral_index(&self, lattice: u32, flux_quanta: u32, jitter: f32) -> f64 {
@@ -304,13 +314,5 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         chiral_counts(lattice, if lattice == 0 { 27 } else { 3 }, flux_quanta, jitter as f64, 0.05)[2]
-    }
-
-    /// [modos casi nulos de quiralidad +, de quiralidad −, suma de quiralidades, total].
-    pub fn chiral_mode_counts(&self, lattice: u32, flux_quanta: u32, jitter: f32) -> Vec<f64> {
-        if !jitter.is_finite() {
-            return vec![f64::NAN; 4];
-        }
-        chiral_counts(lattice, if lattice == 0 { 27 } else { 3 }, flux_quanta, jitter as f64, 0.05).to_vec()
     }
 }

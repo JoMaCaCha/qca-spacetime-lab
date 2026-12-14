@@ -11,7 +11,6 @@
 use crate::sun::{quat_conj, quat_exp_minus_i, quat_load, quat_mul, quat_store, Mat, C};
 use crate::util::{max_propagating_nan, min_image};
 use crate::QuantumSpacetimeUniverse;
-use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
@@ -86,10 +85,7 @@ fn plane(a: usize, b: usize) -> usize {
     a + b - 1
 }
 
-#[inline(always)]
-fn cx(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
+use crate::util::cx;
 
 impl QuantumSpacetimeUniverse {
     /// Enforza la condición CFL de leapfrog para todos los modos activos del sector de Higgs
@@ -1097,7 +1093,9 @@ impl QuantumSpacetimeUniverse {
         }
         s
     }
+}
 
+impl QuantumSpacetimeUniverse {
     pub fn higgs_energy_density_ptr(&self) -> *const f32 {
         self.higgs.energy_density.as_ptr()
     }
@@ -1105,7 +1103,10 @@ impl QuantumSpacetimeUniverse {
     pub fn higgs_energy_density_len(&self) -> u32 {
         self.higgs.energy_density.len() as u32
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Residuo de Gauss del Higgs: [SU(2) o abeliano, U(1) del doblete].
     pub fn higgs_gauss_residuals(&self) -> Vec<f64> {
         if self.higgs.mode == 0 {
@@ -1124,7 +1125,9 @@ impl QuantumSpacetimeUniverse {
         let k = (k as usize).min(self.higgs.nf - 1);
         self.higgs.phi[i * self.higgs.nf + k]
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// |φ| en una celda.
     pub fn higgs_abs_at(&self, x: i32, y: i32, z: i32) -> f64 {
         if self.higgs.mode == 0 {
@@ -1134,7 +1137,10 @@ impl QuantumSpacetimeUniverse {
         let nf = self.higgs.nf;
         self.higgs.phi[i * nf..(i + 1) * nf].iter().map(|v| v * v).sum::<f64>().sqrt()
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Masas del vacío: abeliano [m_γ, m_H, λ_L, ξ_H]; doblete [M_W, M_Z, cos θ_W, m_H];
     /// adjunto [m_W, m_H, 4πκv/g, 0].
     pub fn higgs_masses(&self) -> Vec<f64> {
@@ -1165,7 +1171,9 @@ impl QuantumSpacetimeUniverse {
             _ => vec![0.0; 4],
         }
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Siembra φ = v + amp_phi·ruido complejo y π = amp_pi·ruido (y lo guarda como referencia de
     /// Gauss): el estado aleatorio de los tests de Gauss.
     pub fn seed_higgs_random(&mut self, amp_phi: f32, amp_pi: f32, seed: u32) {
@@ -1188,7 +1196,10 @@ impl QuantumSpacetimeUniverse {
         }
         self.higgs_store_gauss_ref();
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Ruido en φ (φ += amp·ruido) sin tocar π: la semilla de las relajaciones.
     pub fn add_higgs_noise(&mut self, amp: f32, seed: u32) {
         if self.higgs.mode == 0 || !amp.is_finite() {
@@ -1293,7 +1304,9 @@ impl QuantumSpacetimeUniverse {
             }
         }
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Fija solo la fase de φ (abeliano) en las celdas a menos de `radius` de (x, y): el devanado
     /// alrededor de la plaqueta, y con él la posición del vórtice, queda fijo, pero |φ| y los
     /// campos gauge se relajan libremente (fijar el valor entero sesga la energía del núcleo).
@@ -1323,7 +1336,10 @@ impl QuantumSpacetimeUniverse {
             }
         }
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Perfil radial de |φ| alrededor de (x, y) (2D, abeliano o cualquier modo): pares
     /// [r₀, |φ|₀, r₁, |φ|₁, …] en los radios discretos de las celdas, hasta rmax.
     pub fn higgs_radial_profile(&self, x: f32, y: f32, rmax: f32) -> Vec<f64> {
@@ -1737,6 +1753,25 @@ impl QuantumSpacetimeUniverse {
         vec![px as f64, py as f64, pz as f64, best.0.sqrt()]
     }
 
+    /// B de la plaqueta (a, b) con esquina en (x, y, z) incluidas las cuerdas de Dirac (abeliano).
+    /// Con la energía compacta, q·B se toma en (−π, π] (el flujo físico).
+    pub fn higgs_plaquette_b(&self, x: i32, y: i32, z: i32, a: u32, b: u32) -> f64 {
+        let i = self.wrap_cell(x, y, z);
+        let (a, b) = ((a as usize).min(self.dim - 1), (b as usize).min(self.dim - 1));
+        if a == b {
+            return 0.0;
+        }
+        let bb = self.higgs_bt(i, a, b);
+        let q = self.higgs_q();
+        if self.em.compact && q != 0.0 {
+            crate::util::wrap_angle(q * bb) / q
+        } else {
+            bb
+        }
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// Razón Σ½c²|DΦ|² / Σ(1/g²)·2κ(2 − Re Tr P) en la corteza r0 < r < r1 alrededor de (x, y, z)
     /// (Bogomolny: 1).
     pub fn higgs_bogomolny_ratio(&self, x: f32, y: f32, z: f32, r0: f32, r1: f32) -> f64 {
@@ -1775,23 +1810,6 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// B de la plaqueta (a, b) con esquina en (x, y, z) incluidas las cuerdas de Dirac (abeliano).
-    /// Con la energía compacta, q·B se toma en (−π, π] (el flujo físico).
-    pub fn higgs_plaquette_b(&self, x: i32, y: i32, z: i32, a: u32, b: u32) -> f64 {
-        let i = self.wrap_cell(x, y, z);
-        let (a, b) = ((a as usize).min(self.dim - 1), (b as usize).min(self.dim - 1));
-        if a == b {
-            return 0.0;
-        }
-        let bb = self.higgs_bt(i, a, b);
-        let q = self.higgs_q();
-        if self.em.compact && q != 0.0 {
-            crate::util::wrap_angle(q * bb) / q
-        } else {
-            bb
-        }
-    }
-
     /// Puntero a φ (f64, nf por celda) y a π.
     pub fn higgs_phi_ptr(&self) -> *const f64 {
         self.higgs.phi.as_ptr()
@@ -1812,7 +1830,10 @@ impl QuantumSpacetimeUniverse {
     pub fn higgs_components(&self) -> u32 {
         self.higgs.nf as u32
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Sesgo lineal −ε·Re φ en el potencial del Higgs abeliano (falso vacío en −v, verdadero en +v;
     /// pensado para campo escalar real con q = 0: con q ≠ 0 rompe la simetría gauge U(1)).
     pub fn set_higgs_bias(&mut self, eps: f32) {

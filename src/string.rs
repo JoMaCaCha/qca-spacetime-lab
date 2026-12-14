@@ -153,7 +153,9 @@ impl QuantumSpacetimeUniverse {
         self.sw.string_xi = xi;
         self.sw.string_cores = cores;
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Fase θ del fondo de la cuerda en la celda (x, y) (0 sin cuerda).
     pub fn higgs_string_phase(&self, x: i32, y: i32) -> f64 {
         if self.sw.mass_kind != 1 {
@@ -171,7 +173,10 @@ impl QuantumSpacetimeUniverse {
         let i = self.wrap_cell(x, y, 0);
         self.sw.mass_cell[3 * i + 1].hypot(self.sw.mass_cell[3 * i + 2]).atan2(self.sw.mass_cell[3 * i])
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// §3.9: fondo estático de un par monopolo-antimonopolo de 't Hooft–Polyakov para un quark
     /// isoespinor (Dirac 3D con SU(2)): φ̂ del ansatz de Nambu (como `seed_monopole_pair`), |φ| =
     /// v·tanh(r₁/ξ)·tanh(r₂/ξ), enlaces U_a(r) que giran φ̂(r) en φ̂(r + â) (la rotación mínima, así

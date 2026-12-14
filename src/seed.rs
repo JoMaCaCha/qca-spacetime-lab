@@ -344,7 +344,9 @@ impl QuantumSpacetimeUniverse {
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
         self.add_symmetric_packet([cx as f64, cy as f64, cz as f64], radius as f64 / 2.0, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Variante con centro real (para el laboratorio): igual que `inject_wavepacket`.
     #[allow(clippy::too_many_arguments)]
     pub fn inject_wavepacket_at(&mut self, x: f32, y: f32, z: f32, sigma: f32, amount: f32, kx: f32, ky: f32, kz: f32, phase: f32) {
@@ -356,7 +358,10 @@ impl QuantumSpacetimeUniverse {
         let cz = if self.dim == 3 { z as f64 } else { 0.0 };
         self.add_symmetric_packet([x as f64, y as f64, cz], sigma as f64, amount, [kx as f64, ky as f64, kz], phase as f64);
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Fija V = v (limitado a [−π, π]) en el rectángulo (prisma en 3D). No acumula (§2.4).
     #[allow(clippy::too_many_arguments)]
     pub fn add_barrier(&mut self, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32, v: f32) {
@@ -486,7 +491,9 @@ impl QuantumSpacetimeUniverse {
         }
         self.sol.reset();
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Desplaza todo el campo (dx, dy, dz) celdas en el toro (equivale a mover el resto de la escena).
     pub fn translate_field(&mut self, dx: i32, dy: i32, dz: i32) {
         if !self.is_matter_buffer_engine() {
@@ -506,7 +513,11 @@ impl QuantumSpacetimeUniverse {
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
-            dst[j * stride..(j + 1) * stride].copy_from_slice(&src[i * stride..(i + 1) * stride]);
+            if self.has_walls && self.wall[j] != 0 {
+                dst[j * stride..(j + 1) * stride].fill(0.0);
+            } else {
+                dst[j * stride..(j + 1) * stride].copy_from_slice(&src[i * stride..(i + 1) * stride]);
+            }
         }
         self.buffer_read = dst;
         if had_write {
@@ -514,7 +525,10 @@ impl QuantumSpacetimeUniverse {
         }
         self.sol.reset();
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Pone a cero la amplitud fuera de |r − r₀| < radius (recorta un solitón relajado y deja
     /// fuera la radiación que emitió al formarse).
     pub fn mask_outside(&mut self, x: f32, y: f32, z: f32, radius: f32) {
@@ -571,6 +585,9 @@ impl QuantumSpacetimeUniverse {
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
+            if self.has_walls && self.wall[j] != 0 {
+                continue;
+            }
             for k in 0..namp {
                 let re = other.buffer_read[i * stride + 2 * k];
                 let im = other.buffer_read[i * stride + 2 * k + 1];
@@ -630,9 +647,9 @@ impl QuantumSpacetimeUniverse {
             let kz = if self.dim == 3 { crate::fftn::wavenumber(z, self.d) } else { 0.0 };
             let amp = (-(kx * kx + ky * ky + kz * kz) / (2.0 * k0 * k0)).exp();
             let th = 2.0 * std::f64::consts::PI * rng.next_f64();
-            *v = rustfft::num_complex::Complex::new((amp * th.cos()) as f32, (amp * th.sin()) as f32);
+            *v = rustfft::num_complex::Complex::new(amp * th.cos(), amp * th.sin());
         }
-        self.ensure_fft32();
+        self.ensure_fft();
         if let Some(fft) = self.fft.as_mut() {
             fft.inverse(&mut buf);
         }
@@ -642,7 +659,7 @@ impl QuantumSpacetimeUniverse {
             if self.has_walls && self.wall[i] != 0 {
                 continue;
             }
-            s += c.norm_sqr() as f64;
+            s += c.norm_sqr();
             cnt += 1;
         }
         let scale = if s > 0.0 { ((mean_density * cnt as f64) / s).sqrt() } else { 0.0 };
@@ -655,8 +672,8 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[b..b + stride].fill(0.0);
                 continue;
             }
-            let re = (c.re as f64 * scale * inv) as f32;
-            let im = (c.im as f64 * scale * inv) as f32;
+            let re = (c.re * scale * inv) as f32;
+            let im = (c.im * scale * inv) as f32;
             for k in 0..namp {
                 self.buffer_read[b + 2 * k] = re;
                 self.buffer_read[b + 2 * k + 1] = im;

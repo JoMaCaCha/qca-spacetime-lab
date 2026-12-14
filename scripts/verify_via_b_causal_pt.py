@@ -27,9 +27,7 @@ Independent Python / NumPy / SciPy verification of Pathway B
 
 from __future__ import annotations
 
-import csv
 import itertools
-import json
 import math
 import pathlib
 import sys
@@ -38,9 +36,27 @@ from scipy.optimize import brentq
 from scipy.special import gamma as gamma_fn
 
 try:
-    from scripts._common import check, max_propagating_nan
+    from scripts._common import (
+        DATA_DIR,
+        check,
+        lin_fit_r2,
+        load_csv,
+        load_json,
+        max_propagating_nan,
+        parse_int,
+        require_finite,
+    )
 except ImportError:
-    from _common import check, max_propagating_nan
+    from _common import (
+        DATA_DIR,
+        check,
+        lin_fit_r2,
+        load_csv,
+        load_json,
+        max_propagating_nan,
+        parse_int,
+        require_finite,
+    )
 
 
 def myrheim_meyer_r(d: float) -> float:
@@ -107,20 +123,6 @@ def eval_sj_dense_and_recursive(c: np.ndarray, m_scalar: float) -> tuple[float, 
     _, logdet_rec = np.linalg.slogdet(np.eye(n) + delta_rec.T @ delta_rec)
     s_rec = 0.5 * float(logdet_rec)
     return s_dense, s_rec
-
-
-def lin_fit_r2(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float, float]:
-    mx = float(np.mean(xs))
-    my = float(np.mean(ys))
-    dx = xs - mx
-    dy = ys - my
-    sxx = float(np.dot(dx, dx))
-    sxy = float(np.dot(dx, dy))
-    syy = float(np.dot(dy, dy))
-    slope = sxy / sxx if sxx > 1e-30 else 0.0
-    intercept = my - slope * mx
-    r2 = (sxy * sxy) / (sxx * syy) if (sxx > 1e-30 and syy > 1e-30) else 1.0
-    return intercept, slope, max(0.0, min(1.0, r2))
 
 
 def _canonical_moments(
@@ -207,46 +209,63 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
     check(fits_path.exists(), f"Missing {fits_path}")
 
     by_mode: dict[str, list[dict[str, float]]] = {}
-    with summary_path.open("r", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh):
-            mode = row["matter_mode"]
-            by_mode.setdefault(mode, []).append({
-                "N": float(row["N"]),
-                "swap_acc": float(row["swap_acc"]),
-                "beta_c_main": float(row["beta_c_main"]),
-                "chi_peak_main": float(row["chi_peak_main"]),
-                "binder_min_main": float(row["binder_min_main"]),
-                "dmm_b0": float(row["dmm_b0"]),
-            })
+    for row in load_csv(summary_path):
+        mode = row["matter_mode"]
+        by_mode.setdefault(mode, []).append({
+            "N": float(parse_int(row["N"], f"{mode}.N")),
+            "swap_acc": require_finite(row["swap_acc"], f"{mode}.swap_acc"),
+            "beta_c_main": require_finite(row["beta_c_main"], f"{mode}.beta_c_main"),
+            "chi_peak_main": require_finite(row["chi_peak_main"], f"{mode}.chi_peak_main"),
+            "binder_min_main": require_finite(row["binder_min_main"], f"{mode}.binder_min_main"),
+            "dmm_b0": require_finite(row["dmm_b0"], f"{mode}.dmm_b0"),
+        })
 
-    fits_doc = json.loads(fits_path.read_text(encoding="utf-8"))
+    expected_sizes = [20, 28, 36, 48, 64]
+    fits_doc = load_json(fits_path)
     check(fits_doc.get("via") == "B-FSS", f"Unexpected via tag: {fits_doc.get('via')}")
-    check(fits_doc.get("sizes") == [20, 28, 36, 48, 64], f"Unexpected sizes: {fits_doc.get('sizes')}")
+    check(fits_doc.get("sizes") == expected_sizes, f"Unexpected sizes: {fits_doc.get('sizes')}")
 
     for entry in fits_doc["fits"]:
         mode = entry["mode"]
+        check(mode in by_mode, f"Missing mode {mode!r} in {summary_path}")
         rows = sorted(by_mode[mode], key=lambda r: r["N"])
-        check(len(rows) == 5, f"{mode}: expected 5 sizes, got {len(rows)}")
+        actual_sizes = [int(r["N"]) for r in rows]
+        check(actual_sizes == expected_sizes, f"{mode}: expected sizes {expected_sizes}, got {actual_sizes}")
         ns = np.array([r["N"] for r in rows], dtype=np.float64)
         inv_n = 1.0 / ns
         ln_n = np.log(ns)
-        ln_chi = np.log(np.array([r["chi_peak_main"] for r in rows], dtype=np.float64))
+        chis = np.array([r["chi_peak_main"] for r in rows], dtype=np.float64)
+        check(bool(np.all(chis > 0.0)), f"{mode}: non-positive chi_peak_main {chis}")
+        ln_chi = np.log(chis)
         dmms = np.array([r["dmm_b0"] for r in rows], dtype=np.float64)
         bcs = np.array([r["beta_c_main"] for r in rows], dtype=np.float64)
 
         _, gamma_chi, r2_chi = lin_fit_r2(ln_n, ln_chi)
         dmm_inf, dmm_slope, _ = lin_fit_r2(inv_n, dmms)
         beta_c_inf, _, _ = lin_fit_r2(inv_n, bcs)
-        min_swap = min(r["swap_acc"] for r in rows)
-        binder_64 = rows[-1]["binder_min_main"]
+        swaps = [require_finite(r["swap_acc"], f"{mode}.swap_acc") for r in rows]
+        min_swap = min(swaps)
+        binder_64 = require_finite(rows[-1]["binder_min_main"], f"{mode}.binder_min_64")
+        check(
+            all(math.isfinite(v) for v in (gamma_chi, r2_chi, dmm_inf, dmm_slope, beta_c_inf, min_swap, binder_64)),
+            f"{mode}: non-finite recomputed FSS metric",
+        )
 
-        check(abs(gamma_chi - entry["gamma_chi"]) < 5e-4, f"{mode}: gamma_chi mismatch {gamma_chi} vs {entry['gamma_chi']}")
-        check(abs(r2_chi - entry["r2_chi"]) < 5e-4, f"{mode}: r2_chi mismatch {r2_chi} vs {entry['r2_chi']}")
-        check(abs(dmm_inf - entry["dmm_inf"]) < 5e-4, f"{mode}: dmm_inf mismatch {dmm_inf} vs {entry['dmm_inf']}")
-        check(abs(dmm_slope - entry["dmm_slope"]) < 5e-3, f"{mode}: dmm_slope mismatch {dmm_slope} vs {entry['dmm_slope']}")
-        check(abs(beta_c_inf - entry["beta_c_inf"]) < 5e-4, f"{mode}: beta_c_inf mismatch {beta_c_inf} vs {entry['beta_c_inf']}")
-        check(abs(min_swap - entry["min_swap"]) < 5e-4, f"{mode}: min_swap mismatch {min_swap} vs {entry['min_swap']}")
-        check(abs(binder_64 - entry["binder_min_64"]) < 5e-4, f"{mode}: binder_64 mismatch {binder_64} vs {entry['binder_min_64']}")
+        ref_gamma = require_finite(entry["gamma_chi"], f"{mode}.ref.gamma_chi")
+        ref_r2 = require_finite(entry["r2_chi"], f"{mode}.ref.r2_chi")
+        ref_dmm_inf = require_finite(entry["dmm_inf"], f"{mode}.ref.dmm_inf")
+        ref_dmm_slope = require_finite(entry["dmm_slope"], f"{mode}.ref.dmm_slope")
+        ref_bc_inf = require_finite(entry["beta_c_inf"], f"{mode}.ref.beta_c_inf")
+        ref_min_swap = require_finite(entry["min_swap"], f"{mode}.ref.min_swap")
+        ref_binder_64 = require_finite(entry["binder_min_64"], f"{mode}.ref.binder_min_64")
+
+        check(abs(gamma_chi - ref_gamma) < 5e-4, f"{mode}: gamma_chi mismatch {gamma_chi} vs {ref_gamma}")
+        check(abs(r2_chi - ref_r2) < 5e-4, f"{mode}: r2_chi mismatch {r2_chi} vs {ref_r2}")
+        check(abs(dmm_inf - ref_dmm_inf) < 5e-4, f"{mode}: dmm_inf mismatch {dmm_inf} vs {ref_dmm_inf}")
+        check(abs(dmm_slope - ref_dmm_slope) < 5e-3, f"{mode}: dmm_slope mismatch {dmm_slope} vs {ref_dmm_slope}")
+        check(abs(beta_c_inf - ref_bc_inf) < 5e-4, f"{mode}: beta_c_inf mismatch {beta_c_inf} vs {ref_bc_inf}")
+        check(abs(min_swap - ref_min_swap) < 5e-4, f"{mode}: min_swap mismatch {min_swap} vs {ref_min_swap}")
+        check(abs(binder_64 - ref_binder_64) < 5e-4, f"{mode}: binder_64 mismatch {binder_64} vs {ref_binder_64}")
 
         if mode.startswith("Puro") or mode.startswith("SJ"):
             check(abs(dmm_inf - 2.0) < 0.02, f"{mode}: expected dmm_inf ~ 2.00, got {dmm_inf:.4f}")
@@ -262,16 +281,15 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     check(wl_ms_path.exists(), f"Missing {wl_ms_path}")
     check(large_nf_path.exists(), f"Missing {large_nf_path}")
 
-    with wl_ms_path.open("r", encoding="utf-8", newline="") as fh:
-        wl_rows = list(csv.DictReader(fh))
+    wl_rows = load_csv(wl_ms_path)
     check(len(wl_rows) >= 6, f"Expected >= 6 WL multiseed rows, got {len(wl_rows)}")
     for r in wl_rows:
-        n = int(r["N"])
-        nf = int(r["Nf"])
-        bc = float(r["beta_c_mean"])
-        ds = float(r["ds_mean"])
-        df = float(r["df_mean"])
-        dmm0 = float(r["dmm0_mean"])
+        n = parse_int(r["N"], "WL.N")
+        nf = parse_int(r["Nf"], "WL.Nf")
+        bc = require_finite(r["beta_c_mean"], f"WL(N={n},Nf={nf}).beta_c_mean")
+        ds = require_finite(r["ds_mean"], f"WL(N={n},Nf={nf}).ds_mean")
+        df = require_finite(r["df_mean"], f"WL(N={n},Nf={nf}).df_mean")
+        dmm0 = require_finite(r["dmm0_mean"], f"WL(N={n},Nf={nf}).dmm0_mean")
         check(0.05 < bc < 0.20, f"WL N={n} Nf={nf}: unexpected beta_c={bc}")
         check(ds > 4.0, f"WL N={n} Nf={nf}: expected positive latent heat Delta S > 4, got {ds}")
         check(df > 0.5, f"WL N={n} Nf={nf}: expected positive barrier Delta F > 0.5, got {df}")
@@ -279,23 +297,71 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
 
     # Verify finite-size screening of large-Nf (Nf = 8) crumpling: dmm drops monotonically with N
     nf8: dict[int, float] = {}
-    with large_nf_path.open("r", encoding="utf-8", newline="") as fh:
-        for r in csv.DictReader(fh):
-            if int(r["Nf"]) == 8:
-                nf8[int(r["N"])] = float(r["dmm_mean"])
+    for r in load_csv(large_nf_path):
+        if parse_int(r["Nf"], "large_nf.Nf") == 8:
+            n_val = parse_int(r["N"], "large_nf.N")
+            nf8[n_val] = require_finite(r["dmm_mean"], f"large_nf(N={n_val}).dmm_mean")
     check(24 in nf8 and 36 in nf8 and 48 in nf8, f"Missing Nf=8 sizes in {large_nf_path}: {nf8}")
     check(nf8[24] > nf8[36] > nf8[48],
           f"Expected monotone finite-size screening at Nf=8 (24 > 36 > 48), got {nf8}")
-    print(f"  WL multiseed ({len(wl_rows)} rows): all latent heats > 4, barriers > 0.5, d_MM ~ 2.0 [OK]")
+    # Verify multicanonical Wang-Landau dataset (via_b_wl_multicanonical.csv)
+    wl_mc_path = data_dir / "via_b_wl_multicanonical.csv"
+    check(wl_mc_path.exists(), f"Missing {wl_mc_path}")
+    wl_mc_rows = load_csv(wl_mc_path)
+    check(len(wl_mc_rows) >= 6, f"Expected >= 6 WL multicanonical rows, got {len(wl_mc_rows)}")
+    chi_nf0: dict[int, float] = {}
+    for r in wl_mc_rows:
+        n = parse_int(r["N"], "WLmc.N")
+        nf = parse_int(r["Nf"], "WLmc.Nf")
+        require_finite(r["m_scalar"], f"WLmc(N={n},Nf={nf}).m_scalar")
+        bc = require_finite(r["beta_c_wl"], f"WLmc(N={n},Nf={nf}).beta_c_wl")
+        chi_pk = require_finite(r["chi_peak_wl"], f"WLmc(N={n},Nf={nf}).chi_peak_wl")
+        b4_min = require_finite(r["binder_min_wl"], f"WLmc(N={n},Nf={nf}).binder_min_wl")
+        lat = require_finite(r["latent_heat"], f"WLmc(N={n},Nf={nf}).latent_heat")
+        df = require_finite(r["barrier_df"], f"WLmc(N={n},Nf={nf}).barrier_df")
+        dmm0 = require_finite(r["dmm_b0"], f"WLmc(N={n},Nf={nf}).dmm_b0")
+        vfrac = require_finite(r["visited_frac"], f"WLmc(N={n},Nf={nf}).visited_frac")
+        check(0.05 < bc < 0.20 and chi_pk > 100.0 and b4_min < -1.0 and lat > 4.0 and df > 0.5
+              and 1.70 < dmm0 < 2.20 and 0.5 < vfrac <= 1.0 + 1e-9,
+              f"WL multicanonical bounds failed for N={n}, Nf={nf}: {r}")
+        if nf == 0:
+            chi_nf0[n] = chi_pk
+    check(20 in chi_nf0 and 28 in chi_nf0 and 36 in chi_nf0 and 48 in chi_nf0,
+          f"Missing Nf=0 sizes in {wl_mc_path}: {chi_nf0}")
+    check(chi_nf0[20] < chi_nf0[28] < chi_nf0[36] < chi_nf0[48],
+          f"Expected monotone chi_peak growth with N for Nf=0 WL: {chi_nf0}")
+
+    # Verify mass & Nf sweep dataset (via_b_matter_mass_nf.csv)
+    mass_nf_path = data_dir / "via_b_matter_mass_nf.csv"
+    check(mass_nf_path.exists(), f"Missing {mass_nf_path}")
+    mn_rows = load_csv(mass_nf_path)
+    check(len(mn_rows) >= 8, f"Expected >= 8 matter mass/Nf rows, got {len(mn_rows)}")
+    dmm_by_nf: dict[int, float] = {}
+    for r in mn_rows:
+        n = parse_int(r["N"], "mass_nf.N")
+        nf = parse_int(r["Nf"], "mass_nf.Nf")
+        m_sc = require_finite(r["m_scalar"], f"mass_nf(Nf={nf}).m_scalar")
+        dmm = require_finite(r["dmm_mean"], f"mass_nf(Nf={nf},m={m_sc}).dmm_mean")
+        derr = require_finite(r["dmm_err"], f"mass_nf(Nf={nf},m={m_sc}).dmm_err")
+        tau = require_finite(r["tau_int"], f"mass_nf(Nf={nf},m={m_sc}).tau_int")
+        check(n >= 20 and derr > 0.0 and tau >= 0.5 and 1.5 < dmm < 3.5,
+              f"Invalid matter mass/Nf row: {r}")
+        if abs(m_sc - 0.80) < 1e-6:
+            dmm_by_nf[nf] = dmm
+    check(0 in dmm_by_nf and 1 in dmm_by_nf and 8 in dmm_by_nf,
+          f"Missing Nf=0/1/8 rows at m=0.80 in {mass_nf_path}: {dmm_by_nf}")
+    check(abs(dmm_by_nf[0] - 2.0) < 0.08 and abs(dmm_by_nf[1] - 2.0) < 0.08 and dmm_by_nf[8] > 2.30,
+          f"Unexpected Nf=0/1/8 d_MM contrast in {mass_nf_path}: {dmm_by_nf}")
+
+    print(f"  WL multiseed ({len(wl_rows)} rows) & multicanonical ({len(wl_mc_rows)} rows): all latent heats > 4, barriers > 0.5 [OK]")
+    print(f"  Matter mass/Nf ({len(mn_rows)} rows): Nf=0 ({dmm_by_nf[0]:.3f}), Nf=1 ({dmm_by_nf[1]:.3f}), Nf=8 ({dmm_by_nf[8]:.3f}) [OK]")
     print(f"  Large-Nf=8 FSS screening: N=24 ({nf8[24]:.3f}) > N=36 ({nf8[36]:.3f}) > N=48 ({nf8[48]:.3f}) [OK]")
 
 
 def main() -> int:
-    root = pathlib.Path(__file__).resolve().parent.parent
-    data_dir = root / "datos_investigacion"
     verify_exact_small_n()
-    verify_fss_datasets(data_dir)
-    verify_wl_and_large_nf(data_dir)
+    verify_fss_datasets(DATA_DIR)
+    verify_wl_and_large_nf(DATA_DIR)
     print("ALL PATHWAY B INDEPENDENT VERIFICATIONS PASSED.")
     return 0
 

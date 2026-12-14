@@ -152,10 +152,7 @@ pub struct Mat {
     pub a: [C; 9],
 }
 
-#[inline(always)]
-fn c(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
+use crate::util::cx as c;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod simd_c64 {

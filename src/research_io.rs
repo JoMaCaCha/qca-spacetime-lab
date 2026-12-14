@@ -8,19 +8,23 @@
 use crate::rng::SplitMix64;
 
 /// Versión del esquema de exportación JSON/CSV en `datos_investigacion/`.
+#[cfg(not(target_arch = "wasm32"))]
 pub const RESEARCH_SCHEMA_VERSION: &str = "1.1";
 
 /// Commit Git corto capturado en tiempo de compilación (`build.rs`), o `"unknown"`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_git_sha() -> &'static str {
     option_env!("QCA_GIT_SHA").unwrap_or("unknown")
 }
 
 /// Versión del compilador `rustc` capturada en tiempo de compilación (`build.rs`), o `"unknown"`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_rustc_version() -> &'static str {
     option_env!("QCA_RUSTC_VERSION").unwrap_or("unknown")
 }
 
 /// Campos JSON de proveniencia (con sangría de 2 espacios y coma final) para insertar al inicio de cada resumen/checkpoint.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_provenance_json_fields() -> String {
     format!(
         "  \"schema_version\": {},\n  \"crate_version\": {},\n  \"git_sha\": {},\n  \"rustc_version\": {},\n",
@@ -248,67 +252,14 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
 }
 
 /// Regresión lineal ordinaria y = a + b·x devolviendo (intercepto a, pendiente b, R²).
+/// Delegada a `crate::util::fit_linear_r2` para evitar duplicación.
+#[inline]
 pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
-    let n = xs.len().min(ys.len());
-    if n < 2 {
-        return (0.0, 0.0, 0.0);
-    }
-    if !xs[..n].iter().all(|v| v.is_finite()) || !ys[..n].iter().all(|v| v.is_finite()) {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    let nf = n as f64;
-    let x_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let y_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
-    let mx = if x_scale > 0.0 {
-        (xs[..n].iter().map(|&x| x / x_scale).sum::<f64>() / nf) * x_scale
-    } else {
-        0.0
-    };
-    let my = if y_scale > 0.0 {
-        (ys[..n].iter().map(|&y| y / y_scale).sum::<f64>() / nf) * y_scale
-    } else {
-        0.0
-    };
-    if !mx.is_finite() || !my.is_finite() {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
-    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
-    if !sx_scale.is_finite() || !sy_scale.is_finite() {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    if sx_scale <= 1e-14 * x_scale.max(f64::MIN_POSITIVE) {
-        let r2 = if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) { 1.0 } else { 0.0 };
-        return (my, 0.0, r2);
-    }
-    if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) {
-        return (my, 0.0, 1.0);
-    }
-    let inv_sx = 1.0 / sx_scale;
-    let inv_sy = 1.0 / sy_scale;
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    let mut syy = 0.0;
-    for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
-        let dx = (x - mx) * inv_sx;
-        let dy = (y - my) * inv_sy;
-        sxx += dx * dx;
-        sxy += dx * dy;
-        syy += dy * dy;
-    }
-    if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) || sxx <= 0.0 || syy <= 0.0 {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    let b = (sxy / sxx) * (sy_scale * inv_sx);
-    let a = my - b * mx;
-    let r2 = (sxy * sxy) / (sxx * syy);
-    if !(a.is_finite() && b.is_finite() && r2.is_finite()) {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    (a, b, r2.clamp(0.0, 1.0))
+    crate::util::fit_linear_r2(xs, ys)
 }
 
 /// Formatea un `f64` en punto fijo para JSON válido según RFC 8259 (`null` si no es finito).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn format_json_f64(v: f64, decimals: usize) -> String {
     if v.is_finite() {
         format!("{v:.decimals$}")
@@ -318,6 +269,7 @@ pub fn format_json_f64(v: f64, decimals: usize) -> String {
 }
 
 /// Formatea un `f64` en notación científica para JSON válido según RFC 8259 (`null` si no es finito).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn format_json_exp(v: f64, decimals: usize) -> String {
     if v.is_finite() {
         format!("{v:.decimals$e}")
@@ -327,6 +279,7 @@ pub fn format_json_exp(v: f64, decimals: usize) -> String {
 }
 
 /// Escapa una cadena como literal JSON seguro según RFC 8259.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -389,9 +342,8 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
             "research path must be a non-empty relative path without backslashes or control characters",
         ));
     }
-    let base = PathBuf::from("datos_investigacion");
-    reject_if_symlink(&base)?;
-    let mut clean = base.clone();
+    let mut clean = PathBuf::from("datos_investigacion");
+    reject_if_symlink(&clean)?;
     let mut normal_count = 0usize;
     for comp in rel.components() {
         match comp {
@@ -504,14 +456,42 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
             "research destination path is an existing directory",
         ));
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let (tmp, mut file) = {
+        let mut opened = None;
+        let mut last_open_err = None;
+        for _ in 0..32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(f) => {
+                    opened = Some((cand, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_open_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                return Err(last_open_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "exhausted unique temporary file names in datos_investigacion/",
+                    )
+                }));
+            }
+        }
+    };
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -549,6 +529,12 @@ pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
     use std::io::Read;
 
     let p = safe_research_path(rel_path)?;
+    // Verificar ausencia de enlaces simbólicos sobre cada componente de la ruta original ANTES de canonizar.
+    let mut cur = std::path::PathBuf::new();
+    for comp in p.components() {
+        cur.push(comp);
+        reject_if_symlink(&cur)?;
+    }
     let canon_base = std::fs::canonicalize("datos_investigacion")?;
     let canon_p = std::fs::canonicalize(&p)?;
     if !canon_p.starts_with(&canon_base) {
@@ -557,9 +543,6 @@ pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
             "resolved research file escapes datos_investigacion/",
         ));
     }
-    // Verificar tipo de archivo antes y después de abrir sobre el descriptor (sin `libc` externo,
-    // `symlink_metadata` + `file.metadata().is_file()` + re-verificación canónica acota la ventana TOCTOU).
-    reject_if_symlink(&canon_p)?;
     let pre_meta = std::fs::symlink_metadata(&canon_p)?;
     if !pre_meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -574,6 +557,16 @@ pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
             std::io::ErrorKind::InvalidInput,
             "research path must be a regular file",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "research file changed concurrently during open",
+            ));
+        }
     }
     if meta.len() > MAX_RESEARCH_READ_BYTES {
         return Err(std::io::Error::new(
@@ -615,6 +608,7 @@ mod tests {
         assert!(safe_research_path("sub/ok_file.csv").is_ok());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn json_format_handles_non_finite_and_escapes() {
         assert_eq!(format_json_f64(f64::NAN, 4), "null");

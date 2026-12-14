@@ -1515,7 +1515,9 @@ impl QuantumSpacetimeUniverse {
         let e_mix = emix_e + emix_b;
         vec![e_vis + e_dark + e_mix, e_vis, e_dark, ed_m, e_mix]
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Potencial vectorial oscuro A_D en el enlace r → r + â.
     pub fn dark_link_a(&self, x: i32, y: i32, z: i32, axis: u32) -> f64 {
         if !self.em.dp_active || self.em.dp_a.len() < self.dim * self.n {

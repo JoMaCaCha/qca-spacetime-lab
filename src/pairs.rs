@@ -895,6 +895,11 @@ impl QuantumSpacetimeUniverse {
         self.batch.pairs.sea_run.as_ptr()
     }
 
+    /// Longitud en `f64` del resultado de `homogeneous_sea_run`.
+    pub fn homogeneous_sea_len(&self) -> u32 {
+        self.batch.pairs.sea_run.len() as u32
+    }
+
     /// §3.21: el mar de la caminata convencional en un anillo de `cells` celdas con fases de enlace
     /// aleatorias en [−π, π) que cambian cada paso: máximo de |n − 1| y de |j| en `steps` pasos.
     pub fn sea_inertness(&mut self, cells: u32, steps: u32, seed: u64) -> f64 {
@@ -953,9 +958,19 @@ impl QuantumSpacetimeUniverse {
         self.batch.pairs.out.as_ptr()
     }
 
+    /// Longitud en `f64` del resultado de `string_breaking_step`.
+    pub fn string_breaking_out_len(&self) -> u32 {
+        self.batch.pairs.out.len() as u32
+    }
+
     /// E(x) y n(x) − 1 del anillo (2N valores) para dibujarlos.
     pub fn string_breaking_profiles_ptr(&self) -> *const f64 {
         self.batch.pairs.profiles.as_ptr()
+    }
+
+    /// Longitud en `f64` del búfer `string_breaking_profiles_ptr`.
+    pub fn string_breaking_profiles_len(&self) -> u32 {
+        self.batch.pairs.profiles.len() as u32
     }
 
     /// Celdas del anillo y posiciones de las cargas: [N, x₊, x₋, paso].
@@ -975,18 +990,6 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// §2.23, 3D homogéneo: kind 0 = Higgs → f f̄ (Dirac, m(t) = m_f + amplitude·cos(m_boson·t)),
-    /// 1 = W¹ → ℓν (doblete L sin masa, θ(t) = amplitude·cos(m_boson·t)); node 0–63 (16·i_x + 4·i_y +
-    /// i_z con k_a ∈ {0, π/2, π, −π/2}); 24 direcciones, |q| ∈ [0,01; 0,40] con paso 0,0004. Pares
-    /// por celda y paso.
-    pub fn pair_rate_decay(&mut self, kind: u32, node: u32, m_f: f32, m_boson: f32, amplitude: f32, steps: u32) -> f64 {
-        let mf = clamp_finite(m_f as f64, -10.0, 10.0, 0.1);
-        let mb = clamp_finite(m_boson as f64, -10.0, 10.0, 0.4);
-        let amp = clamp_finite(amplitude as f64, -10.0, 10.0, 0.0);
-        let p = if kind == 0 { Process3::Higgs { mf, mh: mb, dm: amp } } else { Process3::W { mw: mb, theta0: amp } };
-        node_rate(p, node, 0.01, 0.40, 0.0004, 24, steps)
-    }
-
     /// La misma integral en una ventana de |q| elegida (para una ventana estrecha alrededor de la
     /// resonancia, o un cálculo más rápido en el navegador).
     #[allow(clippy::too_many_arguments)]
@@ -1003,18 +1006,15 @@ impl QuantumSpacetimeUniverse {
         node_rate(p, node, qmin as f64, qmax as f64, dq as f64, 24, steps)
     }
 
-    /// §2.23: Weyl sin masa (L o R) con una fase abeliana homogénea φ(t) = φ₀·cos(M·t) en los enlaces
-    /// z (la φ_f del Z); pares por celda y paso en el nodo.
-    pub fn pair_rate_z(&mut self, node: u32, right_handed: bool, m_z: f32, phase_amplitude: f32, steps: u32) -> f64 {
-        let mz = clamp_finite(m_z as f64, -10.0, 10.0, 0.4);
-        let phi0 = clamp_finite(phase_amplitude as f64, -10.0, 10.0, 0.0);
-        node_rate(Process3::Z { right: right_handed, mz, phi0 }, node, 0.01, 0.40, 0.0004, 24, steps)
-    }
-
     /// Fracciones del Z a nivel árbol: [invisible, hadrones, leptones cargados, Γ(νν̄)/Γ(ℓ⁺ℓ⁻)].
     pub fn z_branching_ptr(&mut self, s2w: f32) -> *const f64 {
         self.batch.pairs.z_branch = z_branching(clamp_finite(s2w as f64, 0.0, 1.0, 0.231)).to_vec();
         self.batch.pairs.z_branch.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `z_branching_ptr`.
+    pub fn z_branching_len(&self) -> u32 {
+        self.batch.pairs.z_branch.len() as u32
     }
 
     /// §2.23: quarks en un campo de color constante en 1D, SU(3) completo: U = exp(−i·θ(t)·n·T) con
@@ -1341,5 +1341,27 @@ impl QuantumSpacetimeUniverse {
         let ratio = if r_mu > 0.0 { r_bs / r_mu } else { f64::NAN };
         let expected = 6.0 * (gb * gb) / (gm * gm);
         vec![r_bs, r_mu, ratio, expected]
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    /// §2.23, 3D homogéneo: kind 0 = Higgs → f f̄ (Dirac, m(t) = m_f + amplitude·cos(m_boson·t)),
+    /// 1 = W¹ → ℓν (doblete L sin masa, θ(t) = amplitude·cos(m_boson·t)); node 0–63 (16·i_x + 4·i_y +
+    /// i_z con k_a ∈ {0, π/2, π, −π/2}); 24 direcciones, |q| ∈ [0,01; 0,40] con paso 0,0004. Pares
+    /// por celda y paso.
+    pub fn pair_rate_decay(&mut self, kind: u32, node: u32, m_f: f32, m_boson: f32, amplitude: f32, steps: u32) -> f64 {
+        let mf = clamp_finite(m_f as f64, -10.0, 10.0, 0.1);
+        let mb = clamp_finite(m_boson as f64, -10.0, 10.0, 0.4);
+        let amp = clamp_finite(amplitude as f64, -10.0, 10.0, 0.0);
+        let p = if kind == 0 { Process3::Higgs { mf, mh: mb, dm: amp } } else { Process3::W { mw: mb, theta0: amp } };
+        node_rate(p, node, 0.01, 0.40, 0.0004, 24, steps)
+    }
+
+    /// §2.23: Weyl sin masa (L o R) con una fase abeliana homogénea φ(t) = φ₀·cos(M·t) en los enlaces
+    /// z (la φ_f del Z); pares por celda y paso en el nodo.
+    pub fn pair_rate_z(&mut self, node: u32, right_handed: bool, m_z: f32, phase_amplitude: f32, steps: u32) -> f64 {
+        let mz = clamp_finite(m_z as f64, -10.0, 10.0, 0.4);
+        let phi0 = clamp_finite(phase_amplitude as f64, -10.0, 10.0, 0.0);
+        node_rate(Process3::Z { right: right_handed, mz, phi0 }, node, 0.01, 0.40, 0.0004, 24, steps)
     }
 }

@@ -196,15 +196,30 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let k = 2.0 * PI * k_index as f64 / w as f64;
-        let sc: Vec<(f64, f64)> = (0..w).map(|x| (k * x as f64).sin_cos()).collect();
+        let mut sc_stack = [(0.0f64, 0.0f64); 1024];
+        let sc_heap: Vec<(f64, f64)>;
+        let sc: &[(f64, f64)] = if w <= sc_stack.len() {
+            for (x, dst) in sc_stack[..w].iter_mut().enumerate() {
+                *dst = (k * x as f64).sin_cos();
+            }
+            &sc_stack[..w]
+        } else {
+            sc_heap = (0..w).map(|x| (k * x as f64).sin_cos()).collect();
+            &sc_heap
+        };
         let (mut sum_r, mut sum_cos, mut sum_sin, mut c_raw, mut s_raw) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (i, phi_chunk) in self.higgs.phi.as_chunks::<4>().0.iter().take(n).enumerate() {
+        let mut x = 0usize;
+        for phi_chunk in self.higgs.phi.as_chunks::<4>().0.iter().take(n) {
             let r = (phi_chunk[0] * phi_chunk[0]
                 + phi_chunk[1] * phi_chunk[1]
                 + phi_chunk[2] * phi_chunk[2]
                 + phi_chunk[3] * phi_chunk[3])
                 .sqrt();
-            let (sn, cs) = sc[i % w];
+            let (sn, cs) = sc[x];
+            x += 1;
+            if x == w {
+                x = 0;
+            }
             sum_r += r;
             sum_cos += cs;
             sum_sin += sn;
@@ -307,6 +322,11 @@ impl QuantumSpacetimeUniverse {
         }
         self.bos.shell = out;
         self.bos.shell.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `gauge_shell_power_ptr`.
+    pub fn gauge_shell_power_len(&self) -> u32 {
+        self.bos.shell.len() as u32
     }
 
     /// Reparto de la energía: [total, Higgs (|Π|² + κ|DΦ|² + V), eléctrica de W±, de Z y de fotón].
@@ -459,7 +479,9 @@ impl QuantumSpacetimeUniverse {
         };
         ln_rho / nsteps as f64
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Siembra un solo modo de gauge transverso en los enlaces y, con k = k_index·2π/N_x a lo largo
     /// de x: 0 = W¹, 1 = Z puro, 2 = fotón puro, 3 = W³ solo; `amplitude` es la del campo eléctrico
     /// físico. Gauss sigue exacta (div = 0).
@@ -522,6 +544,10 @@ impl QuantumSpacetimeUniverse {
         }
         2.0 * c.hypot(s) / n as f64
     }
+}
+
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
 
     /// §2.24: el vacío Φ = (0, v) con un W¹ uniforme en los enlaces z (U_z = exp(−iθ₀T¹), Ẽ = 0) y un
     /// modo radial del Higgs con k = higgs_mode_k·2π/N_x a lo largo de x y amplitud `seed`. Empieza a

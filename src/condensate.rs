@@ -47,7 +47,6 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
-#[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Cuasi-energías ε_b(k) (ordenadas) de la caminata de Grover lineal en k: U(k)·v = e^{−iε}·v.
     pub fn grover_bands(&self, kx: f32, ky: f32, kz: f32) -> Vec<f64> {
@@ -61,6 +60,13 @@ impl QuantumSpacetimeUniverse {
         w
     }
 
+    pub fn clear_field_snapshots(&mut self) {
+        self.modes.frames.clear();
+    }
+}
+
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Frecuencia del fotón de red en k: 2s·arcsin((√κ/s)·√(Σ_a sin²(k_a/2))).
     pub fn lattice_photon_omega(&self, kx: f32, ky: f32, kz: f32) -> f64 {
         if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) {
@@ -88,10 +94,6 @@ impl QuantumSpacetimeUniverse {
             vec![0.0; self.dim * self.n]
         };
         self.modes.frames.push_back(frame);
-    }
-
-    pub fn clear_field_snapshots(&mut self) {
-        self.modes.frames.clear();
     }
 
     /// Modo que crece (2D): [k_x, k_y, ω, fracción longitudinal, ω_fotón(k), desajuste mínimo de

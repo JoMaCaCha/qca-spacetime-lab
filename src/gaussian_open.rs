@@ -8,6 +8,66 @@ use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
 use wasm_bindgen::prelude::*;
 
+/// Núcleo puro (sin estado de universo) para comparar dos estados gaussianos abiertos con igual pureza γ
+/// (Micheli et al., PRD 2026). Devuelve `[γ_A, r_A, ν̃_−A, E_NA, γ_B, r_B, ν̃_−B, E_NB, γ_diff_B]`.
+pub fn run_gaussian_same_purity_comparison(lambda_a: f64, lambda_b: f64, gamma_a: f64, n_th: f64, t_max: f64) -> Vec<f64> {
+    let la = clamp_finite(lambda_a, 0.05, 10.0, 1.0);
+    let lb = clamp_finite(lambda_b, 0.0, 10.0, 0.2);
+    let ga = clamp_finite(gamma_a, 1e-4, 1e3, 0.1);
+    let nt = clamp_finite(n_th, 0.0, 1e6, 0.0);
+    let tm_cap = (15.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
+    let tm = clamp_finite(t_max, 0.2, tm_cap, 2.0_f64.min(tm_cap));
+    let steps = 400usize;
+    let sig_a = gaussian_two_mode_final(0.0, la, ga, nt, 0.0, tm, steps);
+    let inv_a = gaussian_invariants(&sig_a);
+    let target_pur = inv_a.0;
+    if !target_pur.is_finite() {
+        return vec![f64::NAN; 9];
+    }
+    // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
+    let mut lo = 0.0f64;
+    let mut hi = 50.0f64;
+    let mut bracketed = false;
+    while hi < 1e9 {
+        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
+        let pur = gaussian_invariants(&s).0;
+        if !pur.is_finite() {
+            return vec![f64::NAN; 9];
+        }
+        if pur <= target_pur {
+            bracketed = true;
+            break;
+        }
+        lo = hi;
+        hi *= 2.0;
+    }
+    if !bracketed {
+        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
+        let pur = gaussian_invariants(&s).0;
+        if !pur.is_finite() || pur > target_pur + 1e-12 {
+            return vec![f64::NAN; 9];
+        }
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, mid, tm, steps);
+        let pur = gaussian_invariants(&s).0;
+        if !pur.is_finite() {
+            hi = mid;
+            continue;
+        }
+        if pur > target_pur {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let gdiff = 0.5 * (lo + hi);
+    let sig_b = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, gdiff, tm, steps);
+    let inv_b = gaussian_invariants(&sig_b);
+    vec![inv_a.0, inv_a.1, inv_a.3, inv_a.4, inv_b.0, inv_b.1, inv_b.3, inv_b.4, gdiff]
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 14 (Micheli, Oshima y Takahashi, PRD 2026): evolución gaussiana de dos modos (k, −k)
@@ -32,67 +92,16 @@ impl QuantumSpacetimeUniverse {
         self.an.out.as_ptr()
     }
 
+    /// Longitud en `f64` de la salida de `gaussian_desqueezing_run`.
+    pub fn gaussian_desqueezing_len(&self) -> u32 {
+        self.an.out.len() as u32
+    }
+
     /// Fase 14 (Micheli et al., PRD 2026): construye dos estados gaussianos abiertos de dos modos
-    /// con la MISMA pureza γ (ajustada por bisección a < 10⁻¹⁰):
-    ///   A: compresión fuerte `lambda_a` + disipación térmica (`gamma_a`, `n_th`) → sigue entrelazado.
-    ///   B: compresión más débil / des-comprimido `lambda_b` + difusión de cuadratura → separable.
+    /// con la MISMA pureza γ (ajustada por bisección a < 10⁻¹⁰).
     /// Devuelve [γ_A, r_A, ν̃_−A, E_NA, γ_B, r_B, ν̃_−B, E_NB, γ_diff_B].
     pub fn gaussian_same_purity_comparison(&self, lambda_a: f32, lambda_b: f32, gamma_a: f32, n_th: f32, t_max: f32) -> Vec<f64> {
-        let la = clamp_finite(lambda_a as f64, 0.05, 10.0, 1.0);
-        let lb = clamp_finite(lambda_b as f64, 0.0, 10.0, 0.2);
-        let ga = clamp_finite(gamma_a as f64, 1e-4, 1e3, 0.1);
-        let nt = clamp_finite(n_th as f64, 0.0, 1e6, 0.0);
-        let tm_cap = (15.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
-        let tm = clamp_finite(t_max as f64, 0.2, tm_cap, 2.0_f64.min(tm_cap));
-        let steps = 400usize;
-        let sig_a = gaussian_two_mode_final(0.0, la, ga, nt, 0.0, tm, steps);
-        let inv_a = gaussian_invariants(&sig_a);
-        let target_pur = inv_a.0;
-        if !target_pur.is_finite() {
-            return vec![f64::NAN; 9];
-        }
-        // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
-        let mut lo = 0.0f64;
-        let mut hi = 50.0f64;
-        let mut bracketed = false;
-        while hi < 1e9 {
-            let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
-            let pur = gaussian_invariants(&s).0;
-            if !pur.is_finite() {
-                return vec![f64::NAN; 9];
-            }
-            if pur <= target_pur {
-                bracketed = true;
-                break;
-            }
-            lo = hi;
-            hi *= 2.0;
-        }
-        if !bracketed {
-            let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
-            let pur = gaussian_invariants(&s).0;
-            if !pur.is_finite() || pur > target_pur + 1e-12 {
-                return vec![f64::NAN; 9];
-            }
-        }
-        for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
-            let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, mid, tm, steps);
-            let pur = gaussian_invariants(&s).0;
-            if !pur.is_finite() {
-                hi = mid;
-                continue;
-            }
-            if pur > target_pur {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let gdiff = 0.5 * (lo + hi);
-        let sig_b = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, gdiff, tm, steps);
-        let inv_b = gaussian_invariants(&sig_b);
-        vec![inv_a.0, inv_a.1, inv_a.3, inv_a.4, inv_b.0, inv_b.1, inv_b.3, inv_b.4, gdiff]
+        run_gaussian_same_purity_comparison(lambda_a as f64, lambda_b as f64, gamma_a as f64, n_th as f64, t_max as f64)
     }
 
     /// Diagnóstico gaussiano de un par de Bogoliubov con parámetro de compresión `r_sq` (p. ej.

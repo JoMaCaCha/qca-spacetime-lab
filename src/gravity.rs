@@ -27,7 +27,7 @@ pub struct Gravity {
     pub has_ext: bool,
     /// 4π/λ(k), con λ(k) = Σ_a 2(1 − cos k_a) el autovalor de −∇²_red; 0 en k = 0.
     pub poisson_kernel: Vec<f32>,
-    pub gbuf: Vec<Complex<f32>>,
+    pub gbuf: Vec<Complex<f64>>,
     pub phi_min: f32,
     pub phi_max: f32,
     // expansión (§2.6)
@@ -144,6 +144,32 @@ impl QuantumSpacetimeUniverse {
         self.grav.phi_max = if hi.is_finite() { hi } else { 0.0 };
     }
 
+    /// Densidad de materia usada como fuente gravitatoria (lee `sw_density` cuando el motor
+    /// de espinores 3D/Weyl está activo, incluyendo partículas distinguibles y color SU(N)).
+    #[inline]
+    fn gravity_matter_density(&self, i: usize) -> f32 {
+        if self.sw.active {
+            self.sw_density(i) as f32
+        } else {
+            self.density(i)
+        }
+    }
+
+    fn gravity_mean_density(&self) -> f32 {
+        if self.sw.active {
+            if self.n == 0 {
+                return 0.0;
+            }
+            let mut tot = 0.0f64;
+            for i in 0..self.n {
+                tot += self.sw_density(i);
+            }
+            (tot / self.n as f64) as f32
+        } else {
+            self.mean_density() as f32
+        }
+    }
+
     /// Resuelve −∇²_red Φ = 4π(ρ − ⟨ρ⟩) por FFT para la densidad `rho` (N_celdas) y deja Φ en `out`.
     pub(crate) fn poisson_solve(&mut self, rho_source: PoissonSource, out_ext: bool) {
         if out_ext {
@@ -156,9 +182,9 @@ impl QuantumSpacetimeUniverse {
         let mut buf = std::mem::take(&mut self.grav.gbuf);
         match rho_source {
             PoissonSource::Matter => {
-                let mean = self.mean_density() as f32;
+                let mean = self.gravity_mean_density();
                 for (i, v) in buf.iter_mut().enumerate().take(n) {
-                    *v = Complex::new(self.density(i) - mean, 0.0);
+                    *v = Complex::new((self.gravity_matter_density(i) - mean) as f64, 0.0);
                 }
             }
             PoissonSource::Gaussian { x, y, z, mass, sigma } => {
@@ -172,37 +198,37 @@ impl QuantumSpacetimeUniverse {
                     let r2 = dx * dx + dy * dy + dz * dz;
                     let e = (-r2 / (2.0 * sigma * sigma)).exp();
                     tot += e;
-                    *v = Complex::new(e as f32, 0.0);
+                    *v = Complex::new(e, 0.0);
                 }
                 if !tot.is_finite() || tot <= 0.0 {
                     self.grav.gbuf = buf;
                     return;
                 }
-                let s = (mass / tot) as f32;
-                let mean = (mass / n as f64) as f32;
+                let s = mass / tot;
+                let mean = mass / n as f64;
                 for v in buf.iter_mut().take(n) {
                     v.re = v.re * s - mean;
                 }
             }
         }
-        self.ensure_fft32();
+        self.ensure_fft();
         if let Some(fft) = self.fft.as_mut() {
             fft.forward(&mut buf);
         }
         for (v, k) in buf.iter_mut().zip(self.grav.poisson_kernel.iter()) {
-            *v *= *k;
+            *v *= *k as f64;
         }
         if let Some(fft) = self.fft.as_mut() {
             fft.inverse(&mut buf);
         }
         if out_ext {
             for (dst, src) in self.grav.phi_ext.iter_mut().zip(buf.iter()).take(n) {
-                *dst += src.re;
+                *dst += src.re as f32;
             }
             self.grav.has_ext = true;
         } else {
             for (dst, src) in self.grav.phi.iter_mut().zip(buf.iter()).take(n) {
-                *dst = src.re;
+                *dst = src.re as f32;
             }
         }
         self.grav.gbuf = buf;
@@ -243,7 +269,7 @@ impl QuantumSpacetimeUniverse {
     fn gravity_wave_step(&mut self) {
         self.ensure_gravity_buffers();
         let (w, h, d) = (self.w, self.h, self.d);
-        let mean = self.mean_density() as f32;
+        let mean = self.gravity_mean_density();
         let c2 = self.grav.cg * self.grav.cg;
         let half_eta = 0.5 * self.grav.eta;
         let inv_den = 1.0 / (1.0 + half_eta);
@@ -267,7 +293,7 @@ impl QuantumSpacetimeUniverse {
                     if d > 1 {
                         lap += phi[(zm * h + y) * w + x] + phi[(zp * h + y) * w + x] - 2.0 * p;
                     }
-                    let src = four_pi * (self.density(i) - mean);
+                    let src = four_pi * (self.gravity_matter_density(i) - mean);
                     prev[i] = (2.0 * p - damp_prev * prev[i] + c2 * (lap + src)) * inv_den;
                 }
             }
@@ -502,14 +528,6 @@ impl QuantumSpacetimeUniverse {
         self.grav.phi_max - self.grav.phi_min
     }
 
-    /// Recalcula Φ estático con la materia actual (para medir sin dar un paso).
-    pub fn refresh_gravity(&mut self) {
-        if self.grav.mode != 0 {
-            self.poisson_solve(PoissonSource::Matter, false);
-            self.update_phi_minmax();
-        }
-    }
-
     /// §2.6: universo de Einstein–de Sitter en tiempo superconforme (solo con la variante estática).
     /// Toma γ₀ = γ y ⟨E⟩ actuales y m\* de la banda, y pone a = 1.
     pub fn set_expansion(&mut self, on: bool, a_max: f32) {
@@ -546,15 +564,6 @@ impl QuantumSpacetimeUniverse {
             self.grav.exp_a
         } else {
             1.0
-        }
-    }
-
-    /// τ_∞ = 2/C de la expansión activa (pasos hasta la divergencia de a).
-    pub fn expansion_tau_infinity(&self) -> f64 {
-        if self.grav.exp_c > 0.0 {
-            2.0 / self.grav.exp_c
-        } else {
-            f64::INFINITY
         }
     }
 
@@ -706,5 +715,29 @@ impl QuantumSpacetimeUniverse {
     /// Pares [⟨E⟩ de la capa, número de celdas] de `compute_radial_profile`.
     pub fn radial_profile_ptr(&self) -> *const f64 {
         self.radial.as_ptr()
+    }
+
+    /// Longitud total en `f64` del búfer `radial_profile_ptr`.
+    pub fn radial_profile_len(&self) -> u32 {
+        self.radial.len() as u32
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    /// Recalcula Φ estático con la materia actual (para medir sin dar un paso).
+    pub fn refresh_gravity(&mut self) {
+        if self.grav.mode != 0 {
+            self.poisson_solve(PoissonSource::Matter, false);
+            self.update_phi_minmax();
+        }
+    }
+
+    /// τ_∞ = 2/C de la expansión activa (pasos hasta la divergencia de a).
+    pub fn expansion_tau_infinity(&self) -> f64 {
+        if self.grav.exp_c > 0.0 {
+            2.0 / self.grav.exp_c
+        } else {
+            f64::INFINITY
+        }
     }
 }

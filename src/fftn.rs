@@ -8,25 +8,71 @@ use rustfft::{Fft, FftNum, FftPlanner};
 use std::cell::RefCell;
 use std::sync::Arc;
 
+const MAX_CACHED_PLANS: usize = 64;
+
+struct BoundedPlannerF64 {
+    planner: FftPlanner<f64>,
+    seen_lens: Vec<usize>,
+}
+
+impl BoundedPlannerF64 {
+    fn new() -> Self {
+        Self {
+            planner: FftPlanner::new(),
+            seen_lens: Vec::with_capacity(16),
+        }
+    }
+
+    fn touch(&mut self, len: usize) {
+        if !self.seen_lens.contains(&len) {
+            if self.seen_lens.len() >= MAX_CACHED_PLANS {
+                self.planner = FftPlanner::new();
+                self.seen_lens.clear();
+            }
+            self.seen_lens.push(len);
+        }
+    }
+}
+
 thread_local! {
-    static PLANNER_F64: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
+    static PLANNER_F64: RefCell<BoundedPlannerF64> = RefCell::new(BoundedPlannerF64::new());
 }
 
-/// Planifica y cachea en hilo local una FFT directa 1D en `f64` (evita reconstruir `FftPlanner::new()`).
+/// Planifica y cachea en hilo local una FFT directa 1D en `f64` (con cota de 64 longitudes
+/// distintas para evitar crecimiento indefinido de memoria TLS).
 pub(crate) fn plan_fft_forward_f64(len: usize) -> Arc<dyn Fft<f64>> {
-    PLANNER_F64.with(|p| p.borrow_mut().plan_fft_forward(len.max(1)))
+    let n = len.max(1);
+    PLANNER_F64.with(|p| {
+        let mut b = p.borrow_mut();
+        b.touch(n);
+        b.planner.plan_fft_forward(n)
+    })
 }
 
-/// Planifica y cachea en hilo local una FFT inversa 1D en `f64`.
+/// Planifica y cachea en hilo local una FFT inversa 1D en `f64` (acotada en TLS).
 pub(crate) fn plan_fft_inverse_f64(len: usize) -> Arc<dyn Fft<f64>> {
-    PLANNER_F64.with(|p| p.borrow_mut().plan_fft_inverse(len.max(1)))
+    let n = len.max(1);
+    PLANNER_F64.with(|p| {
+        let mut b = p.borrow_mut();
+        b.touch(n);
+        b.planner.plan_fft_inverse(n)
+    })
 }
 
 /// Libera los planes 1D cacheados en `PLANNER_F64` del hilo actual para evitar retención indefinida.
 pub(crate) fn clear_planner_cache() {
     PLANNER_F64.with(|p| {
-        *p.borrow_mut() = FftPlanner::new();
+        *p.borrow_mut() = BoundedPlannerF64::new();
     });
+}
+
+#[inline(always)]
+fn padded_tile_stride(len: usize) -> usize {
+    if len >= 16 && len.is_power_of_two() {
+        len + 1
+    } else {
+        len
+    }
 }
 
 const TILE: usize = 16;
@@ -45,18 +91,23 @@ pub struct FftN<T: FftNum> {
     tile_buf: Vec<Complex<T>>,
 }
 
-impl<T: FftNum> FftN<T> {
+impl FftN<f64> {
     pub fn new(w: usize, h: usize, d: usize) -> Self {
-        let mut p = FftPlanner::<T>::new();
         let valid_total = w
             .checked_mul(h)
             .and_then(|wh| wh.checked_mul(d))
             .filter(|&t| t > 0);
-        let tile_len = valid_total.and_then(|_| h.max(d).max(1).checked_mul(TILE));
-        let zero = Complex::new(T::zero(), T::zero());
+        let need_tile = h > 1 || d > 1;
+        let max_stride = padded_tile_stride(h).max(padded_tile_stride(d));
+        let tile_len = if need_tile {
+            valid_total.and_then(|_| max_stride.checked_mul(TILE))
+        } else {
+            valid_total.map(|_| 0usize)
+        };
+        let zero = Complex::new(0.0f64, 0.0f64);
         let Some(tile_len) = tile_len else {
-            let f1 = p.plan_fft_forward(1);
-            let i1 = p.plan_fft_inverse(1);
+            let f1 = plan_fft_forward_f64(1);
+            let i1 = plan_fft_inverse_f64(1);
             return FftN {
                 w: 0,
                 h: 0,
@@ -71,12 +122,12 @@ impl<T: FftNum> FftN<T> {
                 tile_buf: Vec::new(),
             };
         };
-        let fx = p.plan_fft_forward(w);
-        let ix = p.plan_fft_inverse(w);
-        let fy = p.plan_fft_forward(h);
-        let iy = p.plan_fft_inverse(h);
-        let fz = p.plan_fft_forward(d);
-        let iz = p.plan_fft_inverse(d);
+        let fx = plan_fft_forward_f64(w);
+        let ix = plan_fft_inverse_f64(w);
+        let fy = plan_fft_forward_f64(h);
+        let iy = plan_fft_inverse_f64(h);
+        let fz = plan_fft_forward_f64(d);
+        let iz = plan_fft_inverse_f64(d);
         let mut s = 0;
         for f in [&fx, &ix, &fy, &iy, &fz, &iz] {
             s = s.max(f.get_inplace_scratch_len());
@@ -92,9 +143,12 @@ impl<T: FftNum> FftN<T> {
             fz,
             iz,
             scratch: vec![zero; s.max(1)],
-            tile_buf: vec![zero; tile_len],
+            tile_buf: if tile_len > 0 { vec![zero; tile_len] } else { Vec::new() },
         }
     }
+}
+
+impl<T: FftNum> FftN<T> {
 
     pub fn len(&self) -> usize {
         self.w
@@ -124,6 +178,7 @@ impl<T: FftNum> FftN<T> {
                 let f = if inverse { &*self.iy } else { &*self.fy };
                 let buf = &mut self.tile_buf;
                 let scratch = &mut self.scratch;
+                let stride = padded_tile_stride(h);
                 for z in 0..d {
                     let plane = z * h * w;
                     let mut x0 = 0;
@@ -132,14 +187,21 @@ impl<T: FftNum> FftN<T> {
                         for y in 0..h {
                             let row = plane + y * w + x0;
                             for tx in 0..tw {
-                                buf[tx * h + y] = data[row + tx];
+                                buf[tx * stride + y] = data[row + tx];
                             }
                         }
-                        f.process_with_scratch(&mut buf[..tw * h], scratch);
+                        if stride == h {
+                            f.process_with_scratch(&mut buf[..tw * h], scratch);
+                        } else {
+                            for tx in 0..tw {
+                                let off = tx * stride;
+                                f.process_with_scratch(&mut buf[off..off + h], scratch);
+                            }
+                        }
                         for y in 0..h {
                             let row = plane + y * w + x0;
                             for tx in 0..tw {
-                                data[row + tx] = buf[tx * h + y];
+                                data[row + tx] = buf[tx * stride + y];
                             }
                         }
                         x0 += tw;
@@ -153,6 +215,7 @@ impl<T: FftNum> FftN<T> {
                 let f = if inverse { &*self.iz } else { &*self.fz };
                 let buf = &mut self.tile_buf;
                 let scratch = &mut self.scratch;
+                let stride = padded_tile_stride(d);
                 let wh = w * h;
                 for y in 0..h {
                     let yw = y * w;
@@ -163,14 +226,21 @@ impl<T: FftNum> FftN<T> {
                         for z in 0..d {
                             let row = z * wh + base;
                             for tx in 0..tw {
-                                buf[tx * d + z] = data[row + tx];
+                                buf[tx * stride + z] = data[row + tx];
                             }
                         }
-                        f.process_with_scratch(&mut buf[..tw * d], scratch);
+                        if stride == d {
+                            f.process_with_scratch(&mut buf[..tw * d], scratch);
+                        } else {
+                            for tx in 0..tw {
+                                let off = tx * stride;
+                                f.process_with_scratch(&mut buf[off..off + d], scratch);
+                            }
+                        }
                         for z in 0..d {
                             let row = z * wh + base;
                             for tx in 0..tw {
-                                data[row + tx] = buf[tx * d + z];
+                                data[row + tx] = buf[tx * stride + z];
                             }
                         }
                         x0 += tw;

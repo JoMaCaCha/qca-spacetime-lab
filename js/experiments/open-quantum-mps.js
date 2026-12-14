@@ -84,18 +84,30 @@ addExperiment({
     rows.push({ label: 'cota por birrefringencia (Kislat y Krawczynski, 2017)', pred: 'SME: Σ Y_jm·k_(V)jm^(5) = A₁(n̂)·Δx/2 (la separación de helicidades es A₁·k²·Δx = 2k²·Σ Y·k); con las 16 cotas de polarización óptica (72 fuentes) y la red en cualquier orientación, Δx < 1,4·10⁻⁶·ℓ_P (mediana) y < 2,45·10⁻⁶·ℓ_P (supremo) para Mlodinow y Brun; la mitad con el orden fijo como fotón', meas: `Mlodinow y Brun: ${e3(c[5][7])}·ℓ_P (mediana) y ${e3(c[5][8])}·ℓ_P (peor de 800 orientaciones); orden fijo: ${e3(c[0][7])} y ${e3(c[0][8])}; norma de k_(V)^(5): ${fmt(c[5][9], 4)}·Δx y ${fmt(c[0][9], 4)}·Δx (√(4π/105)/2 = 0,1730)`, ok: Math.abs(c[5][7] / 1.38e-6 - 1) < 0.1 && c[5][8] > 2.0e-6 && c[5][8] < 2.45e-6 && Math.abs(c[0][8] / c[5][8] - 0.5) < 0.01 && [1, 2, 3, 4].every(w => Number.isNaN(c[w][7])) });
     // cotas de línea de visión por polarización de GRB (Data Tables 2026, tabla D21; deducidas por razones teóricas)
     const grb = [[27, 6, 2e-34], [112, 279, 7e-35], [61, 229, 2e-34], [129, 333, 1e-34], [37, 0, 1.2e-34]].map(([t, f, L]) => { const th = t * Math.PI / 180, ph = f * Math.PI / 180; return [Math.sin(th) * Math.cos(ph), Math.sin(th) * Math.sin(ph), Math.cos(th), L]; });
-    const gb = [];
+    const gb = new Float64Array(100000);
     for (let i = 0; i < 100000; i++) {
-      if (i > 0 && i % 20000 === 0) await nextFrame();
-      // orientación uniforme: cuaternión normalizado (semilla determinista)
-      let q = [rng(), rng(), rng(), rng()]; const qn = Math.hypot(...q); q = q.map(v => v / qn);
-      const [a, b, cq, d] = q;
-      const R = [[a * a + b * b - cq * cq - d * d, 2 * (b * cq - a * d), 2 * (b * d + a * cq)], [2 * (b * cq + a * d), a * a - b * b + cq * cq - d * d, 2 * (cq * d - a * b)], [2 * (b * d - a * cq), 2 * (cq * d + a * b), a * a - b * b - cq * cq + d * d]];
+      if (i > 0 && i % 10000 === 0) await nextFrame();
+      // orientación uniforme: cuaternión normalizado (semilla determinista, sin arrays temporales)
+      let a = rng(), b = rng(), cq = rng(), d = rng();
+      const invQ = 1 / Math.hypot(a, b, cq, d);
+      a *= invQ; b *= invQ; cq *= invQ; d *= invQ;
+      const aa = a * a, bb = b * b, cc = cq * cq, dd = d * d;
+      const r00 = aa + bb - cc - dd, r01 = 2 * (b * cq - a * d), r02 = 2 * (b * d + a * cq);
+      const r10 = 2 * (b * cq + a * d), r11 = aa - bb + cc - dd, r12 = 2 * (cq * d - a * b);
+      const r20 = 2 * (b * d - a * cq), r21 = 2 * (cq * d + a * b), r22 = aa - bb - cc + dd;
       let best = Infinity;
-      for (const g of grb) { const m = [0, 1, 2].map(j => R[0][j] * g[0] + R[1][j] * g[1] + R[2][j] * g[2]); best = Math.min(best, 2 * g[3] / Math.max(Math.abs(m[0] * m[1] * m[2]), 1e-300)); }
-      gb.push(best * EP);
+      for (let gi = 0; gi < grb.length; gi++) {
+        const g = grb[gi];
+        const g0 = g[0], g1 = g[1], g2 = g[2];
+        const m0 = r00 * g0 + r10 * g1 + r20 * g2;
+        const m1 = r01 * g0 + r11 * g1 + r21 * g2;
+        const m2 = r02 * g0 + r12 * g1 + r22 * g2;
+        const val = 2 * g[3] / Math.max(Math.abs(m0 * m1 * m2), 1e-300);
+        if (val < best) best = val;
+      }
+      gb[i] = best * EP;
     }
-    gb.sort((x, y) => x - y);
+    gb.sort();
     rows.push({ label: 'cota por polarización de GRB (línea de visión, 5 direcciones)', pred: '|Σ Y_jm(θ, φ)·k_(V)jm^(5)| < 0,7–2·10⁻³⁴ GeV⁻¹ (Kostelecký y Mewes, 2013; Stecker, 2011; deducidas por razones teóricas): c·Δx < 1,64·10⁻¹⁴·ℓ_P (mediana) y < 3,44·10⁻¹³·ℓ_P (supremo)', meas: `mediana ${e3(gb[gb.length >> 1])}·ℓ_P; la peor de 10⁵ orientaciones, ${e3(gb[gb.length - 1])}·ℓ_P`, ok: Math.abs(gb[gb.length >> 1] / 1.64e-14 - 1) < 0.1 && gb[gb.length - 1] < 3.45e-13 });
     // la caminata de Grover con k ≫ m
     const dirs = [[1, 0, 0], [1, 1, 0], [1, 1, 1], [2, 1, 0], [3, 2, 1]], vs = [];

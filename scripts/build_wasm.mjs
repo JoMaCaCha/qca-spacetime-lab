@@ -78,10 +78,15 @@ function findWasmOpt() {
 
   for (const dir of cacheRoots) {
     if (!fs.existsSync(dir)) continue;
-    for (const entry of fs.readdirSync(dir)) {
-      if (!entry.startsWith('wasm-opt-')) continue;
+    const entries = fs
+      .readdirSync(dir)
+      .filter((entry) => entry.startsWith('wasm-opt-'))
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const entry of entries) {
       const cand = path.join(dir, entry, 'bin', exe);
-      if (fs.existsSync(cand)) return cand;
+      if (fs.existsSync(cand) && spawnSync(cand, ['--version'], { stdio: 'ignore' }).status === 0) {
+        return cand;
+      }
     }
   }
   return null;
@@ -91,6 +96,11 @@ function runStep(cmd, args) {
   const res = spawnSync(cmd, args, { cwd: ROOT, stdio: 'inherit' });
   if (res.error) {
     const err = new Error(`Failed to launch ${cmd}: ${res.error.message}`);
+    err.exitCode = 1;
+    throw err;
+  }
+  if (res.signal) {
+    const err = new Error(`${cmd} terminated by signal ${res.signal}`);
     err.exitCode = 1;
     throw err;
   }
@@ -114,13 +124,13 @@ try {
   const wasmOptFlags = readWasmOptFlags();
   const wasmOptBin = findWasmOpt();
   if (wasmOptBin) {
-    const tmpOut = `${PKG_WASM}.opt.tmp`;
+    const tmpOut = `${PKG_WASM}.opt.${process.pid}.${Date.now()}.tmp`;
     console.log(`[build_wasm] ${wasmOptBin} ${wasmOptFlags.join(' ')} ${path.relative(ROOT, PKG_WASM)}`);
     try {
       runStep(wasmOptBin, [...wasmOptFlags, PKG_WASM, '-o', tmpOut]);
       fs.renameSync(tmpOut, PKG_WASM);
     } finally {
-      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      try { fs.rmSync(tmpOut, { force: true }); } catch (_) { /* ignore */ }
     }
   } else if (requireWasmOpt) {
     const err = new Error('[build_wasm] ERROR: wasm-opt not found (required by --require-wasm-opt)');

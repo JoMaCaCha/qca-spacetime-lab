@@ -288,7 +288,6 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
-#[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// W₃ de la variante de Weyl actual (§3.14): malla de n³ (n par), en la zona completa o en la
     /// media zona |k_z| < π/2.
@@ -335,7 +334,10 @@ impl QuantumSpacetimeUniverse {
         });
         found.into_iter().flatten().collect()
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Escenario Weyl 3D (orden fijo o bombeos, con B uniforme): paquete gaussiano isótropo de
     /// anchura σ con portadora en el nodo (k_x, k_y, k_z), filtrado sobre la rama quiral de
     /// quiralidad χ (ventana |ε − ε_c| < half_width, T = steps pasos a cada lado). Usa el espín de
@@ -378,7 +380,9 @@ impl QuantumSpacetimeUniverse {
         let c0 = [x as f64, y as f64, z as f64];
         self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize).1
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Rama adiabática exacta del escenario Weyl en 2D (k_z fijo, con el campo estático actual): se
     /// diagonaliza el operador del corte en k_z creciente y se sigue el estado por máximo solapamiento
     /// con el anterior (proyectado sobre el grupo de autovectores degenerados), empezando por el
@@ -608,7 +612,10 @@ impl QuantumSpacetimeUniverse {
         self.sw_mirror();
         out
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Anchura en el eje: √⟨(x − x̄)²⟩ con x̄ la media circular (el paquete puede cruzar la costura).
     pub fn spinor_width(&self, axis: u32) -> f64 {
         if !self.sw.active {

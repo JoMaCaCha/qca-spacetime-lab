@@ -551,15 +551,17 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    pub fn kaplan_length(&self) -> u32 {
+        self.scenario_state.kaplan().map_or(0, |k| k.ls as u32)
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// |ψ(s)|² de la tira (L_s valores) para dibujarla.
     pub fn kaplan_density(&self) -> Vec<f64> {
         let Some(kap) = self.scenario_state.kaplan() else {
             return Vec::new();
         };
         (0..kap.ls).map(|s| (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum()).collect()
-    }
-
-    pub fn kaplan_length(&self) -> u32 {
-        self.scenario_state.kaplan().map_or(0, |k| k.ls as u32)
     }
 }

@@ -5,6 +5,7 @@
 use crate::research_io::{format_json_exp, format_json_f64, read_research_file_result, write_research_file};
 use crate::via_b_causal_pt::PtRunResult;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Valida que la etiqueta de checkpoint contenga solo `[A-Za-z0-9_-]`.
@@ -65,24 +66,26 @@ pub(crate) fn save_pt_checkpoint(
 ) {
     let PtCheckpointMeta { tag, n_elem, matter_mode, sweeps, rng_seed } = meta;
     let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
+        record_pt_checkpoint_io_error();
         eprintln!("[via_b] etiqueta de checkpoint inválida rechazada: {:?}", tag);
         return;
     };
-    let mut s = String::new();
+    let mut s = String::with_capacity(512 + perms.len().saturating_mul(n_elem.saturating_mul(6) + 24));
     s.push_str("{\n");
     s.push_str(&crate::research_io::build_provenance_json_fields());
-    s.push_str(&format!(
-        "  \"n_elem\": {},\n  \"matter_mode\": {},\n  \"sweeps\": {},\n  \"rng_seed\": {},\n",
-        n_elem, matter_mode, sweeps, rng_seed
-    ));
-    s.push_str(&format!(
+    let _ = write!(
+        s,
+        "  \"n_elem\": {n_elem},\n  \"matter_mode\": {matter_mode},\n  \"sweeps\": {sweeps},\n  \"rng_seed\": {rng_seed},\n"
+    );
+    let _ = write!(
+        s,
         "  \"swap_acc\": {},\n  \"min_pair_swap\": {},\n  \"beta_c_main\": {},\n  \"chi_peak_main\": {},\n  \"binder_min_main\": {},\n",
         format_json_f64(res.swap_acceptance, 6),
         format_json_f64(res.min_pair_swap, 6),
         format_json_f64(res.beta_c_main, 6),
         format_json_f64(res.chi_peak_main, 6),
         format_json_f64(res.binder_min_main, 6)
-    ));
+    );
     s.push_str("  \"betas\": [");
     for (i, &b) in betas.iter().enumerate() {
         if i > 0 {
@@ -97,7 +100,7 @@ pub(crate) fn save_pt_checkpoint(
             if i > 0 {
                 s.push(',');
             }
-            s.push_str(&v.to_string());
+            let _ = write!(s, "{v}");
         }
         s.push_str(if r + 1 < perms.len() { "],\n" } else { "]\n" });
     }
@@ -108,13 +111,13 @@ pub(crate) fn save_pt_checkpoint(
             if i > 0 {
                 s.push(',');
             }
-            s.push_str(&v.to_string());
+            let _ = write!(s, "{v}");
         }
         s.push_str(if r + 1 < spins.len() { "],\n" } else { "]\n" });
     }
     s.push_str("  ]\n}\n");
     if let Err(e) = write_research_file(&format!("checkpoints/{}.json", clean_tag), &s) {
-        PT_CHECKPOINT_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+        record_pt_checkpoint_io_error();
         eprintln!("[via_b] error guardando checkpoint {}: {}", clean_tag, e);
     }
 }
@@ -391,16 +394,52 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    fn skip_string(&mut self) -> Option<()> {
+        self.eat(b'"')?;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek()?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                self.eat(b'\\')?;
+                                self.eat(b'u')?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+
     fn skip_value(&mut self, depth: usize) -> Option<()> {
         if depth > MAX_JSON_DEPTH {
             return None;
         }
         self.skip_ws();
         match self.peek()? {
-            b'"' => {
-                let _ = self.parse_string()?;
-                Some(())
-            }
+            b'"' => self.skip_string(),
             b'-' | b'0'..=b'9' => {
                 let _ = self.scan_number()?;
                 Some(())
@@ -487,6 +526,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     }
 
     let mut root_keys: HashSet<String> = HashSet::with_capacity(16);
+    let mut parsed_schema: Option<String> = None;
     let mut parsed_n_elem: Option<i64> = None;
     let mut parsed_matter_mode: Option<i64> = None;
     let mut rng_seed: Option<u64> = None;
@@ -504,6 +544,7 @@ pub(crate) fn parse_pt_checkpoint_json(
         cur.eat(b':')?;
         cur.skip_ws();
         match key.as_str() {
+            "schema_version" => parsed_schema = Some(cur.parse_string()?),
             "n_elem" => parsed_n_elem = Some(cur.parse_i64()?),
             "matter_mode" => parsed_matter_mode = Some(cur.parse_i64()?),
             "rng_seed" => rng_seed = Some(cur.parse_u64()?),
@@ -529,6 +570,11 @@ pub(crate) fn parse_pt_checkpoint_json(
         return None;
     }
 
+    if let Some(sv) = parsed_schema {
+        if sv != crate::research_io::RESEARCH_SCHEMA_VERSION {
+            return None;
+        }
+    }
     if parsed_n_elem? != expected_n || parsed_matter_mode? != expected_mode {
         return None;
     }

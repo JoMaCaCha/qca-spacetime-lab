@@ -15,6 +15,8 @@ crate-type = ["cdylib", "rlib"]
 wasm-bindgen = "0.2"
 rustfft = { version = "6", features = ["wasm_simd"] }
 
+# Nota: wasm-pack solo reconoce `profile.{dev,profiling,release}` en metadata;
+# `scripts/build_wasm.mjs` lee exactamente estas banderas y las aplica tras compilar `--profile wasm-release`.
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Os", "--enable-simd", "--enable-bulk-memory", "--enable-reference-types", "--enable-nontrapping-float-to-int"]
 

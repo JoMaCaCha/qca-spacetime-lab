@@ -3,8 +3,8 @@
 import init from '../pkg/qca_spacetime_lab.js';
 import {
   WASM_SIMD_PROBE,
-  S,
   setWasm,
+  setWasmModule,
   renderBootError,
   haltWithFatalError,
   unitsHint,
@@ -14,9 +14,6 @@ import { createUniverse, seedSoup } from './universe.js';
 import { updateHUD, updatePopulation } from './hud.js';
 import { scheduleFrame, bindVisibilityHandler } from './render.js';
 import { bindPreBootUI, bindSimulationControls } from './controls.js';
-
-bindPreBootUI();
-bindVisibilityHandler();
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   const isWasmTrap = (err) => typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
@@ -32,34 +29,72 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   });
 }
 
-async function boot() {
-  if (location.protocol === 'file:') {
-    renderBootError('file');
-    return;
+async function compileSharedWasmModule() {
+  if (typeof fetch !== 'function' || typeof WebAssembly.compile !== 'function') return null;
+  const url = new URL('../pkg/qca_spacetime_lab_bg.wasm', import.meta.url);
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Failed to fetch WebAssembly binary (${resp.status})`);
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(resp.clone());
+    } catch (_) {
+      // Fall back to ArrayBuffer compilation when the server omits application/wasm MIME.
+    }
+  }
+  return WebAssembly.compile(await resp.arrayBuffer());
+}
+
+export async function bootApp(deps = {}) {
+  const {
+    loc = typeof location !== 'undefined' ? location : null,
+    initWasm = init,
+    compileModule = compileSharedWasmModule,
+    onBootError = renderBootError,
+    onFatal = haltWithFatalError,
+    onReady = () => {
+      unitsHint();
+      resizeDiag();
+      createUniverse('2d-256');
+      bindSimulationControls();
+      seedSoup();
+      updateHUD();
+      updatePopulation(true);
+      scheduleFrame();
+    },
+  } = deps;
+
+  if (loc && loc.protocol === 'file:') {
+    onBootError('file');
+    return 'file';
   }
   if (typeof WebAssembly === 'undefined' || !WebAssembly.validate(WASM_SIMD_PROBE)) {
-    renderBootError('simd');
-    return;
+    onBootError('simd');
+    return 'simd';
   }
   try {
-    setWasm(await init());
+    const mod = await compileModule();
+    if (mod) {
+      setWasmModule(mod);
+      setWasm(await initWasm({ module_or_path: mod }));
+    } else {
+      setWasm(await initWasm());
+    }
   } catch (err) {
-    renderBootError('load', err);
-    return;
+    onBootError('load', err);
+    return 'load';
   }
   try {
-    unitsHint();
-    resizeDiag();
-    createUniverse('2d-256');
-    bindSimulationControls();
-    seedSoup();
-    updateHUD();
-    updatePopulation(true);
-    scheduleFrame();
+    onReady();
+    return 'ok';
   } catch (err) {
     console.error('Boot initialization failed:', err);
-    haltWithFatalError(err);
+    onFatal(err);
+    return 'fatal';
   }
 }
 
-boot();
+if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('view')) {
+  bindPreBootUI();
+  bindVisibilityHandler();
+  bootApp();
+}

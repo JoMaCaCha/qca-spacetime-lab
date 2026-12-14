@@ -348,7 +348,8 @@ impl QuantumSpacetimeUniverse {
         if sw <= 0.0 || emax <= 0.0 {
             return 0.0;
         }
-        let c0 = (ss.atan2(sc) / (2.0 * PI) * l).rem_euclid(l);
+        let c0_raw = crate::util::circular_mean_trig(ss, sc, l);
+        let c0 = if c0_raw.is_finite() { c0_raw } else { 0.0 };
         let mut s1 = 0.0f64;
         let mut sw2 = 0.0f64;
         let mut acc_lin = |i: usize, c: [usize; 3]| {
@@ -459,7 +460,8 @@ impl QuantumSpacetimeUniverse {
             let base = s * SOLITON_FIELDS;
             for a in 0..3 {
                 let c = if a < self.dim {
-                    (acc[2 + 2 * a].atan2(acc[1 + 2 * a]) / (2.0 * PI) * dims[a]).rem_euclid(dims[a])
+                    let cm = crate::util::circular_mean_trig(acc[2 + 2 * a], acc[1 + 2 * a], dims[a]);
+                    if cm.is_finite() { cm } else { 0.0 }
                 } else {
                     0.0
                 };
@@ -757,11 +759,14 @@ impl QuantumSpacetimeUniverse {
             _ => d,
         };
         let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
-        self.ensure_fft32();
+        self.ensure_fft();
         let mut buf = std::mem::take(&mut self.cbuf);
         for k in 0..self.nc * self.ncol {
             for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
-                *slot = Complex::new(self.buffer_read[i * stride + 2 * k], self.buffer_read[i * stride + 2 * k + 1]);
+                *slot = Complex::new(
+                    self.buffer_read[i * stride + 2 * k] as f64,
+                    self.buffer_read[i * stride + 2 * k + 1] as f64,
+                );
             }
             if let Some(fft) = self.fft.as_mut() {
                 fft.forward(&mut buf);
@@ -772,14 +777,14 @@ impl QuantumSpacetimeUniverse {
                     match a {
                         0 => {
                             for (x, &kk) in k_tab.iter().enumerate() {
-                                total += kk * buf[row + x].norm_sqr() as f64;
+                                total += kk * buf[row + x].norm_sqr();
                             }
                         }
                         1 => {
                             let kk = k_tab[y];
                             let mut row_s = 0.0f64;
                             for v in &buf[row..row + w] {
-                                row_s += v.norm_sqr() as f64;
+                                row_s += v.norm_sqr();
                             }
                             total += kk * row_s;
                         }
@@ -787,7 +792,7 @@ impl QuantumSpacetimeUniverse {
                             let kk = k_tab[z];
                             let mut row_s = 0.0f64;
                             for v in &buf[row..row + w] {
-                                row_s += v.norm_sqr() as f64;
+                                row_s += v.norm_sqr();
                             }
                             total += kk * row_s;
                         }
@@ -849,10 +854,10 @@ impl QuantumSpacetimeUniverse {
         if self.cbuf.len() != self.n {
             self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
         }
-        self.ensure_fft32();
+        self.ensure_fft();
         let mut buf = std::mem::take(&mut self.cbuf);
         for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
-            *slot = Complex::new((self.density(i) as f64 * inv - 1.0) as f32, 0.0);
+            *slot = Complex::new(self.density(i) as f64 * inv - 1.0, 0.0);
         }
         if let Some(fft) = self.fft.as_mut() {
             fft.forward(&mut buf);
@@ -873,7 +878,7 @@ impl QuantumSpacetimeUniverse {
                     let kk = (kyz2 + kx * kx).sqrt();
                     let bin = (kk / dk).round() as usize;
                     if bin < self.spectrum_len {
-                        spec_acc[bin] += buf[row + x].norm_sqr() as f64 * norm;
+                        spec_acc[bin] += buf[row + x].norm_sqr() * norm;
                         self.spectrum_count[bin] += 1;
                     }
                 }

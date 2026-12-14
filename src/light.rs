@@ -265,26 +265,31 @@ impl QuantumSpacetimeUniverse {
         self.t = self.t.wrapping_add(4);
         if tracking {
             let c = self.light_circular_centroid();
-            if let Some(l) = self.scenario_state.light_mut() {
-                for (a, &len) in [w as f64, h as f64].iter().enumerate() {
-                    l.unwrapped[a] += min_image(c[a] - l.last[a], len);
+            if c[0].is_finite() && c[1].is_finite() {
+                if let Some(l) = self.scenario_state.light_mut() {
+                    for (a, &len) in [w as f64, h as f64].iter().enumerate() {
+                        l.unwrapped[a] += min_image(c[a] - l.last[a], len);
+                    }
+                    l.last = c;
                 }
-                l.last = c;
             }
         }
     }
 
-    /// Centroide circular de |ψ|² mediante marginales 1D (O(W + H) evaluaciones trigonométricas).
+    /// Centroide circular de |ψ|² mediante marginales 1D (O(W + H) evaluaciones trigonométricas,
+    /// sin asignación en heap para W ≤ 1024; devuelve `[NaN, NaN]` si el campo está vacío).
     pub(crate) fn light_circular_centroid(&self) -> [f64; 2] {
         let Some(l) = self.scenario_state.light() else {
-            return [0.0, 0.0];
+            return [f64::NAN, f64::NAN];
         };
         let (w, h) = (self.w, self.h);
         let n = w * h;
         if w == 0 || h == 0 || l.psi.len() < 2 * n {
-            return [0.0, 0.0];
+            return [f64::NAN, f64::NAN];
         }
-        let mut col_sum = vec![0.0f64; w];
+        let mut stack_cols = [0.0f64; 1024];
+        let mut heap_cols = if w > stack_cols.len() { vec![0.0f64; w] } else { Vec::new() };
+        let col_sum: &mut [f64] = if w <= stack_cols.len() { &mut stack_cols[..w] } else { &mut heap_cols };
         let (mut cys, mut sys) = (0.0f64, 0.0f64);
         let inv_h = 2.0 * PI / h as f64;
         for y in 0..h {
@@ -311,10 +316,9 @@ impl QuantumSpacetimeUniverse {
                 sxs += csum * sx;
             }
         }
-        [
-            (sxs.atan2(cxs) * w as f64 / (2.0 * PI)).rem_euclid(w as f64),
-            (sys.atan2(cys) * h as f64 / (2.0 * PI)).rem_euclid(h as f64),
-        ]
+        let cx_out = crate::util::circular_mean_trig(sxs, cxs, w as f64);
+        let cy_out = crate::util::circular_mean_trig(sys, cys, h as f64);
+        [cx_out, cy_out]
     }
 
     fn light_inject(&mut self, x0: f64, y0: f64, sx: f64, sy: f64, k0: [f64; 2]) {
@@ -477,9 +481,13 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Centroide sin envolver del paquete (seguido de ronda en ronda desde la inyección).
+    /// Centroide sin envolver del paquete (seguido de ronda en ronda desde la inyección;
+    /// devuelve `NaN` cuando el escenario luz no está activo o el campo está vacío).
     pub fn light_centroid(&self, axis: u32) -> f64 {
-        self.scenario_state.light().map_or(0.0, |l| l.unwrapped[(axis as usize).min(1)])
+        self.scenario_state
+            .light()
+            .filter(|l| l.tracking)
+            .map_or(f64::NAN, |l| l.unwrapped[(axis as usize).min(1)])
     }
 
     pub fn light_rounds(&self) -> u32 {
@@ -497,7 +505,9 @@ impl QuantumSpacetimeUniverse {
         }
         self.light_mode_amplitude([kx as f64, ky as f64]).arg()
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Velocidad del cono (por paso) en la dirección (dx, dy) con θ uniforme, por autovalores:
     /// ω(|q|)/(4|q|) con |q| = 0,02 alrededor de (π/2, π/2).
     pub fn light_cone_speed(&self, theta: f32, dx: f32, dy: f32) -> f64 {
@@ -514,7 +524,10 @@ impl QuantumSpacetimeUniverse {
         let k = [0.5 * PI + q * dx as f64 / nn, 0.5 * PI + q * dy as f64 / nn];
         light_upper(th, th, k).0 / (4.0 * q)
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Cuasi-energía por ronda de la banda superior en k con los θ de la métrica en el instante t.
     pub fn light_band_energy(&self, kx: f32, ky: f32, t: f32) -> f64 {
         if !(kx.is_finite() && ky.is_finite() && t.is_finite()) {

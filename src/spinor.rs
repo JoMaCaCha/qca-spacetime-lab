@@ -17,17 +17,13 @@ use crate::linalg::{eig, orthonormalize_columns};
 use crate::sun::{basis_colour, C};
 use crate::util::{max_propagating_nan, min_image, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
-use rustfft::num_complex::Complex;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use wasm_bindgen::prelude::*;
 
 /// Matriz 4×4 compleja (con 2 componentes se usa el bloque 2×2 de arriba a la izquierda).
 pub type M4 = [[C; 4]; 4];
 
-#[inline(always)]
-pub fn cx(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
+pub use crate::util::cx;
 
 pub fn m4_zero() -> M4 {
     [[cx(0.0, 0.0); 4]; 4]
@@ -504,10 +500,24 @@ impl QuantumSpacetimeUniverse {
     #[inline]
     pub(crate) fn sw_density(&self, i: usize) -> f64 {
         let st = 2 * self.sw_namp();
-        if self.sw.distinct && !self.sw.parts.is_empty() {
-            return self.sw.parts.iter().map(|p| p[i * st..(i + 1) * st].iter().map(|v| v * v).sum::<f64>()).sum();
+        if st == 0 {
+            return 0.0;
         }
-        self.sw.psi[i * st..(i + 1) * st].iter().map(|v| v * v).sum()
+        let b = i * st;
+        let e = b + st;
+        if self.sw.distinct && !self.sw.parts.is_empty() {
+            return self
+                .sw
+                .parts
+                .iter()
+                .filter(|p| e <= p.len())
+                .map(|p| p[b..e].iter().map(|v| v * v).sum::<f64>())
+                .sum();
+        }
+        if e > self.sw.psi.len() {
+            return 0.0;
+        }
+        self.sw.psi[b..e].iter().map(|v| v * v).sum()
     }
 
     /// ρ^c(r) = Σ_p Σ_k ψ_pk†·T^c·ψ_pk con partes distinguibles.
@@ -1193,6 +1203,14 @@ impl QuantumSpacetimeUniverse {
                             }
                         }
                         if tr < 1e-18 {
+                            // Nodo degenerado (W ≈ ±I): `sw_projector` aplica equipartición ½·I
+                            // (50% en cada banda), así que ningún vector no nulo es puro de una banda;
+                            // anular este modo garantiza pureza de banda en paquetes proyectados.
+                            for a in 0..nco {
+                                for kk in 0..ns {
+                                    comps[kk * nco + a][i] = cx(0.0, 0.0);
+                                }
+                            }
                             continue;
                         }
                         band_projector_eig(&w, ns, band)
@@ -1548,6 +1566,28 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// true (por defecto): el paquete lleva e^{iq·A(r₀)·(r − r₀)} y su momento cinético es k₀.
+    /// false: el gaussiano tal cual en el gauge del campo (en el de Landau se mueve con −q·A(r₀)).
+    pub fn set_packet_gauge_compensation(&mut self, on: bool) {
+        self.sw.gauge_compensation = on;
+    }
+
+    /// Centroide lineal de la parte p (o de todo el estado si p ≥ número de partes) en el eje.
+    pub fn part_centroid(&self, p: u32, axis: u32) -> f64 {
+        if !self.sw.active {
+            return f64::NAN;
+        }
+        let a = (axis as usize).min(2);
+        let p = p as usize;
+        if p < self.sw.parts.len() {
+            self.sw_buffer_centroid(&self.sw.parts[p], self.sw.part_centers[p])[a]
+        } else {
+            self.sw_buffer_centroid(&self.sw.psi, self.sw.center)[a]
+        }
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// Partes distinguibles (cada paquete, una partícula: el campo lo crean Σ_p ρ_p y Σ_p J_p,
     /// sin interferencia entre partes) o indistinguibles (una sola función de onda, por defecto).
     pub fn set_distinguishable_parts(&mut self, on: bool) {
@@ -1570,28 +1610,8 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// true (por defecto): el paquete lleva e^{iq·A(r₀)·(r − r₀)} y su momento cinético es k₀.
-    /// false: el gaussiano tal cual en el gauge del campo (en el de Landau se mueve con −q·A(r₀)).
-    pub fn set_packet_gauge_compensation(&mut self, on: bool) {
-        self.sw.gauge_compensation = on;
-    }
-
     pub fn part_count(&self) -> u32 {
         self.sw.parts.len() as u32
-    }
-
-    /// Centroide lineal de la parte p (o de todo el estado si p ≥ número de partes) en el eje.
-    pub fn part_centroid(&self, p: u32, axis: u32) -> f64 {
-        if !self.sw.active {
-            return f64::NAN;
-        }
-        let a = (axis as usize).min(2);
-        let p = p as usize;
-        if p < self.sw.parts.len() {
-            self.sw_buffer_centroid(&self.sw.parts[p], self.sw.part_centers[p])[a]
-        } else {
-            self.sw_buffer_centroid(&self.sw.psi, self.sw.center)[a]
-        }
     }
 
     pub fn part_norm(&self, p: u32) -> f64 {
@@ -1599,7 +1619,10 @@ impl QuantumSpacetimeUniverse {
         let b = if p < self.sw.parts.len() { &self.sw.parts[p] } else { &self.sw.psi };
         b.iter().map(|v| v * v).sum()
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// §2.16: paquete gaussiano proyectado sobre la banda ±1 (Dirac 3D o Weyl), con el color dado
     /// (SU(N)) y el espín de `set_packet_spin`. Inyecta antes de activar el campo: la proyección
     /// supone A = 0.
@@ -1880,10 +1903,9 @@ impl QuantumSpacetimeUniverse {
     /// Norma y centroide (media circular en el eje) de la parte del estado a menos de `radius` del
     /// eje (x₀, y₀) paralelo a z. Devuelve [norma, centroide].
     pub fn spinor_tube_stats(&self, x0: f32, y0: f32, radius: f32, axis: u32) -> Vec<f64> {
-        if !self.sw.active || !(x0.is_finite() && y0.is_finite() && radius.is_finite()) {
-            return vec![0.0, 0.0];
+        if !self.sw.active || !(x0.is_finite() && y0.is_finite() && radius.is_finite()) || radius < 0.0 {
+            return vec![0.0, f64::NAN];
         }
-        let st_ = 2 * self.sw_namp();
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
         let a = (axis as usize).min(2);
         let l = [w, h, d][a];
@@ -1895,13 +1917,16 @@ impl QuantumSpacetimeUniverse {
             if dx * dx + dy * dy > (radius as f64).powi(2) {
                 continue;
             }
-            let e: f64 = self.sw.psi[i * st_..(i + 1) * st_].iter().map(|v| v * v).sum();
+            let e = self.sw_density(i);
             let th = 2.0 * PI * [x as f64, y as f64, z as f64][a] / l;
             tot += e;
             cs += e * th.cos();
             sn += e * th.sin();
         }
-        let c = (sn.atan2(cs) * l / (2.0 * PI)).rem_euclid(l);
+        if !tot.is_finite() || tot <= 0.0 || !cs.is_finite() || !sn.is_finite() {
+            return vec![if tot.is_finite() { tot } else { f64::NAN }, f64::NAN];
+        }
+        let c = crate::util::circular_mean_trig(sn, cs, l);
         vec![tot, c]
     }
 }

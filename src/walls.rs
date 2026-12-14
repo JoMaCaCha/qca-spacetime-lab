@@ -100,7 +100,8 @@ fn mode_stats(p: &[f64]) -> (f64, f64) {
         sc += v * th.cos();
         ss += v * th.sin();
     }
-    let xc = (ss.atan2(sc) / (2.0 * PI) * w).rem_euclid(w);
+    let xc_raw = crate::util::circular_mean_trig(ss, sc, w);
+    let xc = if xc_raw.is_finite() { xc_raw } else { 0.0 };
     let peak = p.iter().enumerate().fold((0usize, 0.0f64), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
     // decaimiento: pendiente de ln|ψ|² entre 3 y 15 celdas del pico, a cada lado
     let wi = p.len();
@@ -332,7 +333,9 @@ impl QuantumSpacetimeUniverse {
         self.conf_kind = 0;
         self.dmass_refresh();
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Vuelve a la masa global uniforme y libera los búferes de masa variable / Yukawa.
     pub fn clear_dirac_mass(&mut self) {
         self.dmass.active = false;
@@ -351,7 +354,10 @@ impl QuantumSpacetimeUniverse {
         }
         self.dmass.m[self.wrap_cell(x, y, 0)]
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// 0 = masa fija, 1 = m = y·φ con el Higgs real estático, 2 = dinámico (el fermión empuja al
     /// Higgs). λ = m_H²/(2v²), así que m_H² = 2λv². Al activarlo, φ = v uniforme.
     pub fn set_yukawa(&mut self, mode: u32, y: f32, v: f32, m_h: f32) {
@@ -411,14 +417,19 @@ impl QuantumSpacetimeUniverse {
         }
         self.yukawa_to_mass();
     }
+}
 
+impl QuantumSpacetimeUniverse {
     pub fn yukawa_phi_at(&self, x: i32, y: i32) -> f64 {
         if self.dmass.phi.len() != self.n {
             return 0.0;
         }
         self.dmass.phi[self.wrap_cell(x, y, 0)]
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Paso por cero de φ (media sobre las filas) más cercano a x, interpolado: la posición del kink.
     pub fn yukawa_kink_position(&self, x: f32) -> f64 {
         if self.dmass.phi.len() != self.n || !x.is_finite() {
@@ -656,6 +667,17 @@ impl QuantumSpacetimeUniverse {
         strip_modes(&masses, ky as f64, omega_max as f64, near as f64)
     }
 
+    /// Estados con |ω| < omega_max del perfil de masa real de la fila `row` (paredes pintadas o Yukawa).
+    pub fn dirac_row_modes(&self, row: u32, ky: f32, omega_max: f32, near: f32) -> Vec<f64> {
+        if self.w > 256 || !(ky.is_finite() && omega_max.is_finite() && near.is_finite()) {
+            return Vec::new();
+        }
+        let masses = self.mass_row(row as usize);
+        strip_modes(&masses, ky as f64, omega_max as f64, near as f64)
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// Perfil |ψ(x)|² del estado de la tira sintética con ω más cercano a `omega`.
     pub fn dirac_strip_mode_profile(&self, width: u32, m_out: f32, m_in: f32, inner: f32, ky: f32, omega: f32) -> Vec<f64> {
         if ![m_out, m_in, inner, ky, omega].iter().all(|v| v.is_finite()) {
@@ -670,14 +692,5 @@ impl QuantumSpacetimeUniverse {
             .min_by(|&a, &b| (omega_of(e.values[a]) - omega as f64).abs().total_cmp(&(omega_of(e.values[b]) - omega as f64).abs()))
             .unwrap_or(0);
         mode_profile(&e.vectors[k])
-    }
-
-    /// Estados con |ω| < omega_max del perfil de masa real de la fila `row` (paredes pintadas o Yukawa).
-    pub fn dirac_row_modes(&self, row: u32, ky: f32, omega_max: f32, near: f32) -> Vec<f64> {
-        if self.w > 256 || !(ky.is_finite() && omega_max.is_finite() && near.is_finite()) {
-            return Vec::new();
-        }
-        let masses = self.mass_row(row as usize);
-        strip_modes(&masses, ky as f64, omega_max as f64, near as f64)
     }
 }

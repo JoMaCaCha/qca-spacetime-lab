@@ -1,12 +1,13 @@
 //! Subcomando `reverse-physics` (Fase 14 — Carcassi, Aidala et al. 2026).
 
 use crate::common::CliCtx;
+use qca_spacetime_lab::batch;
 use std::time::Instant;
 
 pub fn run_reverse_physics(ctx: &mut CliCtx) {
     let t0 = Instant::now();
     println!("=== [Fase 14 — Reverse Physics] Carcassi, Aidala et al. (2026) ===");
-    let he = ctx.univ().reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
+    let he = batch::run_reverse_physics_high_entropy_limit(1.6, 0.5, 2.0);
     if ctx.check_len("reverse_physics_high_entropy_limit", &he, 8) {
         println!(
             "  1) Límite clásico de alta entropía (arXiv:2411.00972, gato α=1,6, γ_th=0,5, n_th=2,0):"
@@ -16,14 +17,14 @@ pub fn run_reverse_physics(ctx: &mut CliCtx) {
             he[0], he[3], he[4], he[1], he[2], he[5], he[6], he[7]
         );
     }
-    let cmp = ctx.univ().gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
+    let cmp = batch::run_gaussian_same_purity_comparison(0.75, 0.10, 0.35, 0.2, 2.0);
     if ctx.check_len("gaussian_same_purity_comparison", &cmp, 8) {
         println!(
             "     Matiz 2 modos (Micheli et al., PRD 2026): igual pureza γ_A={:.6} = γ_B={:.6}, pero E_NA={:.4} (entrelazado) vs E_NB={:.4} (separable)",
             cmp[0], cmp[4], cmp[3], cmp[7]
         );
     }
-    let ht = ctx.univ().reverse_physics_hilbert_topology();
+    let ht = batch::run_reverse_physics_hilbert_topology();
     let (na, nb) = if ht.len() >= 3 && ht[0].is_finite() && ht[1].is_finite() && ht[0] >= 1.0 && ht[1] >= 1.0 {
         (ht[0] as usize, ht[1] as usize)
     } else {
@@ -52,7 +53,7 @@ pub fn run_reverse_physics(ctx: &mut CliCtx) {
             b0[0], bf[0], b0[2], bf[2], bf[3], b0[4], bf[4], b0[5], bf[5], b0[6], bf[6], ht[2]
         );
     }
-    let lm = ctx.univ().reverse_physics_lindblad_measurement(2.5, 12.0);
+    let lm = batch::run_reverse_physics_lindblad_measurement(2.5, 12.0);
     if ctx.check_len("reverse_physics_lindblad_measurement", &lm, 9) {
         println!(
             "  3) Medida no selectiva (Lüders degenerada) como Lindblad: dist_Lüders = {:.2e}, err_coh_deg = {:.2e}, err_Born = {:.2e}, S_vN = {:.2e}→{:.6} (H_Born={:.6}), mono_viol = {:.2e}, S_unit = {:.2e} ({:.2} s)",

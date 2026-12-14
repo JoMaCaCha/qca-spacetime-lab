@@ -3,6 +3,8 @@
 import {
   $,
   readInt,
+  safeDpr,
+  pushCapped,
   CancelledError,
   fmt,
   e3,
@@ -21,6 +23,7 @@ import {
   isBusy,
   haltWithFatalError,
   runInWorker,
+  cancelBackgroundWork,
   showToast,
   clearAnalogTimer,
   resetHistory,
@@ -70,16 +73,20 @@ export function analogEnsureGrid() {
 }
 
 let analogProbeSeq = 0;
+let analogProbeInFlight = 0;
 
-/** Invalidates any in-flight analog background probe and clears its pending timer. */
+/** Invalidates any in-flight analog background probe, clears its timer, and stops idle background worker work. */
 export function cancelAnalogProbe() {
   analogProbeSeq++;
   clearAnalogTimer();
+  if (analogProbeInFlight > 0) {
+    cancelBackgroundWork();
+  }
 }
 
 export function analogConfigure() {
-  const probeSeq = ++analogProbeSeq;
-  clearAnalogTimer();
+  cancelAnalogProbe();
+  const probeSeq = analogProbeSeq;
   const u = S.u;
   if (!u) return;
   let st = readInt('an-setup', 0, 0, 4);
@@ -145,18 +152,40 @@ export function analogConfigure() {
           }
           return;
         }
+        analogProbeInFlight++;
         try {
           const f0 = anRef.fluid;
           if (f0 && f0.length >= 7 && Number.isFinite(f0[3]) && f0[3] > 0) {
-            const pr = Array.from(await runInWorker('parametric_resonance', [f0[0], f0[2], f0[3], S.dim === 3 ? 3 : 2, st === 2 ? 1024 : 96, 0]));
+            if (!isCurrent()) return;
+            if (isBusy()) {
+              anRef.probeState = 'failed';
+              clearProbeOut();
+              return;
+            }
+            const pr = Array.from(await runInWorker(
+              'parametric_resonance',
+              [f0[0], f0[2], f0[3], S.dim === 3 ? 3 : 2, st === 2 ? 1024 : 96, 0],
+              { background: true },
+            ));
             if (!isCurrent()) return;
             anRef.fluid = [...f0.slice(0, 7), pr[0]];
           }
           if (st === 2 && Number.isFinite(anRef.fluid[4]) && anRef.fluid[4] > 0) {
-            const re = Array.from(await runInWorker('vortex_radial_bdg', [2, Math.min(76, S.W / 2 - 2) / anRef.fluid[4], 2]));
+            if (!isCurrent()) return;
+            if (isBusy()) {
+              anRef.probeState = 'failed';
+              clearProbeOut();
+              return;
+            }
+            const re = Array.from(await runInWorker(
+              'vortex_radial_bdg',
+              [2, Math.min(76, S.W / 2 - 2) / anRef.fluid[4], 2],
+              { background: true },
+            ));
             if (!isCurrent()) return;
             anRef.re = re;
           }
+          if (!isCurrent()) return;
           anRef.probeState = 'done';
           clearProbeOut();
           markDirty();
@@ -171,6 +200,8 @@ export function analogConfigure() {
           markDirty();
           if (err instanceof CancelledError) return;
           console.error('Analog background probe error:', err);
+        } finally {
+          analogProbeInFlight = Math.max(0, analogProbeInFlight - 1);
         }
       };
       S.anTimer = setTimeout(runAnalogProbe, 80);
@@ -202,9 +233,11 @@ export function phase11Analysis(stepChanged) {
       a.linfo = Array.from(u.vortex_line_info());
       a.pts = u.vortex_line_points();
     }
-    for (const k of ['t', 'a', 'b']) if (a[k].length > 2000) a[k].shift();
-    S.hist.push({ t, ipr: 0, n: 0 });
-    if (S.hist.length > 600) S.hist.shift();
+    if (a.t.length > 2256) {
+      const drop = a.t.length - 2000;
+      for (const k of ['t', 'a', 'b']) if (a[k].length >= drop) a[k].splice(0, drop);
+    }
+    pushCapped(S.hist, { t, ipr: 0, n: 0 }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
       S.solCount = 0;
@@ -306,7 +339,7 @@ export function phase11Warnings(warn) {
 export function phase11Diag(x1, y0, w, h) {
   if (S.scenario !== 10 || !S.an) return false;
   const a = S.an;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   if (a.setup === 4 && a.unruh && a.unruh.length > 0) {
     drawAxes(dctx, x1, y0, w, h, bi(
       'Unruh: ocupación de los modos del generador frente a Fermi–Dirac (T = 1/2π)',

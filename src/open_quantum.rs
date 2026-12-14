@@ -20,18 +20,13 @@
 //!      Lindblad frente al control unitario reversible de entropía constante.
 
 use crate::linalg::{expm_c64, hermitian_eigvals, jacobi_symmetric};
-use crate::util::clamp_finite;
+use crate::util::{clamp_finite, cx};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
-
-#[inline(always)]
-fn cx(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
 
 pub struct OpenQuantum {
     pub wigner: Vec<f64>,
@@ -1133,6 +1128,123 @@ pub struct WignerOscConfig {
     pub lim: f64,
 }
 
+/// Operadores canónicos del oscilador armónico en base de Fock truncada a `nf` niveles.
+struct FockBasisOps {
+    a_op: Vec<C>,
+    adag_op: Vec<C>,
+    q_op: Vec<C>,
+    p_op: Vec<C>,
+    q2: Vec<C>,
+    p2: Vec<C>,
+    n_op: Vec<C>,
+    a_adag: Vec<C>,
+}
+
+impl FockBasisOps {
+    fn new(nf: usize) -> Self {
+        let nf2 = nf * nf;
+        let inv_s2 = 1.0 / 2.0f64.sqrt();
+        let mut a_op = vec![cx(0.0, 0.0); nf2];
+        for n in 0..(nf - 1) {
+            a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
+        }
+        let adag_op = mat_dag(&a_op, nf);
+        let mut q_op = vec![cx(0.0, 0.0); nf2];
+        let mut p_op = vec![cx(0.0, 0.0); nf2];
+        for (((q, p), &a), &ad) in q_op.iter_mut().zip(&mut p_op).zip(&a_op).zip(&adag_op) {
+            *q = (a + ad) * inv_s2;
+            *p = cx(0.0, inv_s2) * (ad - a);
+        }
+        let q2 = mat_mul(&q_op, &q_op, nf);
+        let p2 = mat_mul(&p_op, &p_op, nf);
+        let n_op = mat_mul(&adag_op, &a_op, nf);
+        let a_adag = mat_mul(&a_op, &adag_op, nf);
+        Self { a_op, adag_op, q_op, p_op, q2, p2, n_op, a_adag }
+    }
+}
+
+/// Construye un estado puro normalizado en base de Fock (`init_kind`: 0 = vacío, 1 = coherente `|α₀⟩`,
+/// 2 = gato par `(|α₀⟩ + |−α₀⟩)/√N`) y su matriz densidad `ρ = |ψ₀⟩⟨ψ₀|`.
+fn build_fock_pure_density(nf: usize, init_kind: u32, alpha0: f64) -> (Vec<C>, Vec<C>) {
+    let mut psi0 = vec![cx(0.0, 0.0); nf];
+    match init_kind {
+        1 => {
+            let mut coef = (-0.5 * alpha0 * alpha0).exp();
+            psi0[0] = cx(coef, 0.0);
+            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
+                coef *= alpha0 / (n as f64).sqrt();
+                *slot = cx(coef, 0.0);
+            }
+        }
+        2 => {
+            let mut coef = (-0.5 * alpha0 * alpha0).exp();
+            psi0[0] = cx(2.0 * coef, 0.0);
+            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
+                coef *= alpha0 / (n as f64).sqrt();
+                if n.is_multiple_of(2) {
+                    *slot = cx(2.0 * coef, 0.0);
+                }
+            }
+        }
+        _ => {
+            psi0[0] = cx(1.0, 0.0);
+        }
+    }
+    let nrm: f64 = psi0.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
+    for z in psi0.iter_mut() {
+        *z /= nrm;
+    }
+    let mut rho = vec![cx(0.0, 0.0); nf * nf];
+    for i in 0..nf {
+        for j in 0..nf {
+            rho[i * nf + j] = psi0[i] * psi0[j].conj();
+        }
+    }
+    (psi0, rho)
+}
+
+/// Ejecuta un intento de subpaso CPTP de 2.º orden y verifica finitud, traza, pureza y diagonal ≥ −1e-6.
+#[allow(clippy::too_many_arguments)]
+fn cptp_try_step(
+    stepper: &mut CptpLindbladStepper,
+    rho: &[C],
+    cand: &mut [C],
+    step_h: f64,
+    h_op: Option<&[C]>,
+    jumps: &[LindbladJump<'_>],
+    nf: usize,
+    sc: &mut LindbladScratch,
+) -> bool {
+    if !stepper.prepare(step_h, h_op, jumps, sc) {
+        return false;
+    }
+    stepper.step(rho, cand, step_h, jumps, sc);
+    if !cand.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        return false;
+    }
+    let mut tr_c = 0.0;
+    let mut min_diag = f64::INFINITY;
+    for i in 0..nf {
+        let d = cand[i * nf + i].re;
+        tr_c += d;
+        min_diag = min_diag.min(d);
+    }
+    let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
+    (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-4 && min_diag >= -1e-6
+}
+
+/// Valor esperado real `Re Tr(op · rho)` de un operador `nf × nf`.
+#[inline]
+fn expect_real_op(op: &[C], rho: &[C], nf: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..nf {
+        for j in 0..nf {
+            s += (op[i * nf + j] * rho[j * nf + i]).re;
+        }
+    }
+    s
+}
+
 /// Evolución Lindblad en base de Fock (N_F = 24) con compresión ξ, no linealidad g₃ q³ + g₄ q⁴,
 /// desfase γ_φ D[q] y baño térmico γ_th [(n_th+1) D[a] + n_th D[a†]].
 /// `init_kind`: 0 = vacío |0⟩, 1 = coherente |α₀⟩, 2 = gato de Schrödinger (|α₀⟩ + |−α₀⟩)/√N.
@@ -1156,26 +1268,11 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     #[cfg(not(target_arch = "wasm32"))]
     let nf: usize = if n_th > 3.0 || alpha0.abs() > 2.5 { 40 } else { 24 };
     let nf2 = nf * nf;
-    let inv_s2 = 1.0 / 2.0f64.sqrt();
-    let mut a_op = vec![cx(0.0, 0.0); nf2];
-    for n in 0..(nf - 1) {
-        a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
-    }
-    let adag_op = mat_dag(&a_op, nf);
-    let mut q_op = vec![cx(0.0, 0.0); nf2];
-    let mut p_op = vec![cx(0.0, 0.0); nf2];
-    for (((q, p), &a), &ad) in q_op.iter_mut().zip(&mut p_op).zip(&a_op).zip(&adag_op) {
-        *q = (a + ad) * inv_s2;
-        *p = cx(0.0, inv_s2) * (ad - a);
-    }
-    let q2 = mat_mul(&q_op, &q_op, nf);
-    let q3 = mat_mul(&q2, &q_op, nf);
-    let q4 = mat_mul(&q2, &q2, nf);
-    let p2 = mat_mul(&p_op, &p_op, nf);
-    let a2 = mat_mul(&a_op, &a_op, nf);
-    let adag2 = mat_mul(&adag_op, &adag_op, nf);
-    let n_op = mat_mul(&adag_op, &a_op, nf);
-    let a_adag = mat_mul(&a_op, &adag_op, nf);
+    let fock = FockBasisOps::new(nf);
+    let q3 = mat_mul(&fock.q2, &fock.q_op, nf);
+    let q4 = mat_mul(&fock.q2, &fock.q2, nf);
+    let a2 = mat_mul(&fock.a_op, &fock.a_op, nf);
+    let adag2 = mat_mul(&fock.adag_op, &fock.adag_op, nf);
 
     // Hamiltoniano hermítico H = ω a†a + (iξ/2)(a†² − a²) + g₃ q³ + g₄ q⁴
     let mut h_op = vec![cx(0.0, 0.0); nf2];
@@ -1186,51 +1283,16 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         *h += cx(0.0, 0.5 * xi) * (ad2 - a2_v) + q3_v * g3 + q4_v * g4;
     }
 
-    // Estado inicial |ψ₀⟩ en base de Fock
-    let mut psi0 = vec![cx(0.0, 0.0); nf];
-    match init_kind {
-        1 => {
-            // Coherente |α₀⟩
-            let mut coef = (-0.5 * alpha0 * alpha0).exp();
-            psi0[0] = cx(coef, 0.0);
-            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
-                coef *= alpha0 / (n as f64).sqrt();
-                *slot = cx(coef, 0.0);
-            }
-        }
-        2 => {
-            // Gato par (|α₀⟩ + |−α₀⟩)/√N: solo Fock pares
-            let mut coef = (-0.5 * alpha0 * alpha0).exp();
-            psi0[0] = cx(2.0 * coef, 0.0);
-            for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
-                coef *= alpha0 / (n as f64).sqrt();
-                if n.is_multiple_of(2) {
-                    *slot = cx(2.0 * coef, 0.0);
-                }
-            }
-        }
-        _ => {
-            psi0[0] = cx(1.0, 0.0);
-        }
-    }
-    let nrm: f64 = psi0.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-    for z in psi0.iter_mut() {
-        *z /= nrm;
-    }
-    let mut rho = vec![cx(0.0, 0.0); nf2];
-    for i in 0..nf {
-        for j in 0..nf {
-            rho[i * nf + j] = psi0[i] * psi0[j].conj();
-        }
-    }
+    // Estado inicial |ψ₀⟩ y matriz densidad ρ₀ = |ψ₀⟩⟨ψ₀| en base de Fock
+    let (psi0, mut rho) = build_fock_pure_density(nf, init_kind, alpha0);
 
     // Cota superior rigurosa de la norma del Liouvilliano completo:
     //   ‖L‖ ≤ 2‖H‖_∞ + 2 γ_φ ‖q²‖_∞ + 2 γ_th (n_th + 1) ‖a†a‖_∞ + 2 γ_th n_th ‖aa†‖_∞
     // incluyendo todos los términos anarmónicos g₃ q³ + g₄ q⁴ y todos los disipadores.
     let h_norm = hermitian_op_norm_bound(&h_op, nf);
-    let d_phi_norm = 2.0 * gamma_phi * hermitian_op_norm_bound(&q2, nf);
-    let d_down_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf);
-    let d_up_norm = 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
+    let d_phi_norm = 2.0 * gamma_phi * hermitian_op_norm_bound(&fock.q2, nf);
+    let d_down_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&fock.n_op, nf);
+    let d_up_norm = 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&fock.a_adag, nf);
     let d_norm = d_phi_norm + d_down_norm + d_up_norm;
 
     let mut evolved_exact = false;
@@ -1289,9 +1351,9 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         }
 
         let jumps = [
-            LindbladJump { kind: JumpKind::PositionQ, ldag_l: &q2, rate: gamma_phi },
-            LindbladJump { kind: JumpKind::Annihilate, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) },
-            LindbladJump { kind: JumpKind::Create, ldag_l: &a_adag, rate: gamma_th * n_th },
+            LindbladJump { kind: JumpKind::PositionQ, ldag_l: &fock.q2, rate: gamma_phi },
+            LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: gamma_th * (n_th + 1.0) },
+            LindbladJump { kind: JumpKind::Create, ldag_l: &fock.a_adag, rate: gamma_th * n_th },
         ];
         let mut sc = LindbladScratch::new(nf);
         let mut stepper = CptpLindbladStepper::new(nf);
@@ -1340,26 +1402,16 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     }
                 }
 
-                let prepared = stepper.prepare(step_h, Some(&h_op), &jumps, &mut sc);
-                let step_ok = if prepared {
-                    stepper.step(&rho, &mut cand, step_h, &jumps, &mut sc);
-                    let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
-                    if all_finite {
-                        let mut tr_c = 0.0;
-                        let mut min_diag = f64::INFINITY;
-                        for i in 0..nf {
-                            let d = cand[i * nf + i].re;
-                            tr_c += d;
-                            min_diag = min_diag.min(d);
-                        }
-                        let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
-                        (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-4 && min_diag >= -1e-6
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+                let step_ok = cptp_try_step(
+                    &mut stepper,
+                    &rho,
+                    &mut cand,
+                    step_h,
+                    Some(&h_op),
+                    &jumps,
+                    nf,
+                    &mut sc,
+                );
                 if step_ok {
                     rho.copy_from_slice(&cand);
                     t_in += step_h;
@@ -1386,23 +1438,14 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     if !s_vn.is_finite() || !min_eig.is_finite() || min_eig < -1e-4 {
         return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
     }
-    let expect_real = |op: &[C]| -> f64 {
-        let mut s = 0.0;
-        for i in 0..nf {
-            for j in 0..nf {
-                s += (op[i * nf + j] * rho[j * nf + i]).re;
-            }
-        }
-        s
-    };
     let tr: f64 = (0..nf).map(|i| rho[i * nf + i].re).sum();
     let purity: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
-    let mean_q = expect_real(&q_op);
-    let mean_p = expect_real(&p_op);
-    let var_q = (expect_real(&q2) - mean_q * mean_q).max(0.0);
-    let var_p = (expect_real(&p2) - mean_p * mean_p).max(0.0);
+    let mean_q = expect_real_op(&fock.q_op, &rho, nf);
+    let mean_p = expect_real_op(&fock.p_op, &rho, nf);
+    let var_q = (expect_real_op(&fock.q2, &rho, nf) - mean_q * mean_q).max(0.0);
+    let var_p = (expect_real_op(&fock.p2, &rho, nf) - mean_p * mean_p).max(0.0);
     let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
-    let mean_n = expect_real(&n_op);
+    let mean_n = expect_real_op(&fock.n_op, &rho, nf);
     let (grid, w_neg, w_min, w_norm, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
     // [0] w_neg, [1] w_min, [2] purity, [3] var_q, [4] var_p, [5] w_norm,
     // [6] trace_err, [7] edge_prob, [8] mean_n, [9] s_vn, [10] s_wig_pos
@@ -1430,22 +1473,7 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
     let grid_n = 60usize;
     let lim = 6.2f64;
 
-    let inv_s2 = 1.0 / 2.0f64.sqrt();
-    let mut a_op = vec![cx(0.0, 0.0); nf2];
-    for n in 0..(nf - 1) {
-        a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
-    }
-    let adag_op = mat_dag(&a_op, nf);
-    let mut q_op = vec![cx(0.0, 0.0); nf2];
-    let mut p_op = vec![cx(0.0, 0.0); nf2];
-    for (((q, p), &a), &ad) in q_op.iter_mut().zip(&mut p_op).zip(&a_op).zip(&adag_op) {
-        *q = (a + ad) * inv_s2;
-        *p = cx(0.0, inv_s2) * (ad - a);
-    }
-    let q2 = mat_mul(&q_op, &q_op, nf);
-    let p2 = mat_mul(&p_op, &p_op, nf);
-    let n_op = mat_mul(&adag_op, &a_op, nf);
-    let a_adag = mat_mul(&a_op, &adag_op, nf);
+    let fock = FockBasisOps::new(nf);
 
     // Control de vacío puro |0⟩: S_vN = 0, S_Wig = 1 − ln 2 ≈ 0,3069
     let mut rho_vac = vec![cx(0.0, 0.0); nf2];
@@ -1455,29 +1483,11 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
     let vac_ent_gap = (s_wig_vac - s_vn_vac).abs();
 
     // Estado inicial: gato par (|α₀⟩ + |−α₀⟩)/√N
-    let mut psi0 = vec![cx(0.0, 0.0); nf];
-    let mut coef = (-0.5 * alpha0 * alpha0).exp();
-    psi0[0] = cx(2.0 * coef, 0.0);
-    for (n, slot) in psi0.iter_mut().enumerate().skip(1) {
-        coef *= alpha0 / (n as f64).sqrt();
-        if n.is_multiple_of(2) {
-            *slot = cx(2.0 * coef, 0.0);
-        }
-    }
-    let nrm: f64 = psi0.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-    for z in psi0.iter_mut() {
-        *z /= nrm;
-    }
-    let mut rho = vec![cx(0.0, 0.0); nf2];
-    for i in 0..nf {
-        for j in 0..nf {
-            rho[i * nf + j] = psi0[i] * psi0[j].conj();
-        }
-    }
+    let (_psi0, mut rho) = build_fock_pure_density(nf, 2, alpha0);
 
     let times = [0.0f64, 0.10, 0.25, 0.50, 1.0, 2.0, 4.0];
-    let gamma_norm = gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf)
-        + gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
+    let gamma_norm = gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&fock.n_op, nf)
+        + gamma_th * n_th * hermitian_op_norm_bound(&fock.a_adag, nf);
     let dt_base = if gamma_norm > 0.0 && gamma_norm.is_finite() {
         (0.4 / gamma_norm).min(0.025)
     } else {
@@ -1485,8 +1495,8 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
     };
 
     let jumps = [
-        LindbladJump { kind: JumpKind::Annihilate, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) },
-        LindbladJump { kind: JumpKind::Create, ldag_l: &a_adag, rate: gamma_th * n_th },
+        LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: gamma_th * (n_th + 1.0) },
+        LindbladJump { kind: JumpKind::Create, ldag_l: &fock.a_adag, rate: gamma_th * n_th },
     ];
     let mut sc = LindbladScratch::new(nf);
     let mut stepper = CptpLindbladStepper::new(nf);
@@ -1511,26 +1521,16 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
                     break;
                 }
                 let step_h = h.min(dt_seg - t_in);
-                let prepared = stepper.prepare(step_h, None, &jumps, &mut sc);
-                let step_ok = if prepared {
-                    stepper.step(&rho, &mut cand, step_h, &jumps, &mut sc);
-                    let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
-                    if all_finite {
-                        let mut tr_c = 0.0;
-                        let mut min_diag = f64::INFINITY;
-                        for i in 0..nf {
-                            let d = cand[i * nf + i].re;
-                            tr_c += d;
-                            min_diag = min_diag.min(d);
-                        }
-                        let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
-                        (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-4 && min_diag >= -1e-6
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+                let step_ok = cptp_try_step(
+                    &mut stepper,
+                    &rho,
+                    &mut cand,
+                    step_h,
+                    None,
+                    &jumps,
+                    nf,
+                    &mut sc,
+                );
                 if step_ok {
                     rho.copy_from_slice(&cand);
                     t_in += step_h;
@@ -1553,24 +1553,15 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
             continue;
         }
 
-        let expect_real = |op: &[C]| -> f64 {
-            let mut s = 0.0;
-            for i in 0..nf {
-                for j in 0..nf {
-                    s += (op[i * nf + j] * rho[j * nf + i]).re;
-                }
-            }
-            s
-        };
         let tr: f64 = (0..nf).map(|i| rho[i * nf + i].re).sum();
         max_trace_err = crate::util::max_propagating_nan(max_trace_err, (tr - 1.0).abs());
         let purity: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
-        let mean_q = expect_real(&q_op);
-        let mean_p = expect_real(&p_op);
-        let var_q = (expect_real(&q2) - mean_q * mean_q).max(0.0);
-        let var_p = (expect_real(&p2) - mean_p * mean_p).max(0.0);
+        let mean_q = expect_real_op(&fock.q_op, &rho, nf);
+        let mean_p = expect_real_op(&fock.p_op, &rho, nf);
+        let var_q = (expect_real_op(&fock.q2, &rho, nf) - mean_q * mean_q).max(0.0);
+        let var_p = (expect_real_op(&fock.p2, &rho, nf) - mean_p * mean_p).max(0.0);
         let dq_dp = (var_q * var_p).sqrt();
-        let mean_n = expect_real(&n_op);
+        let mean_n = expect_real_op(&fock.n_op, &rho, nf);
         let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
         let (s_vn, min_eig) = hermitian_spectrum_stats(&rho, nf);
         if !s_vn.is_finite() || !min_eig.is_finite() || min_eig < -1e-4 {
@@ -1934,13 +1925,17 @@ impl QuantumSpacetimeUniverse {
             steps: st,
         })
     }
+}
 
-    /// Longitud del búfer legado (mantenido por compatibilidad ABI; los métodos por lotes
-    /// ya devuelven `Vec<f64>` directamente y no retienen estado extra).
+impl QuantumSpacetimeUniverse {
+    /// Longitud del búfer legado (solo compatibilidad en pruebas nativas).
     pub fn open_quantum_out_len(&self) -> u32 {
         0
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Fase 14 (Ireland y Vennin, JCAP 2026; Carcassi et al., 2026): oscilador abierto en base de
     /// Fock con compresión ξ, no gaussianidad g₃ q³ + g₄ q⁴, desfase γ_φ y baño térmico (γ_th, n_th).
     /// `init_kind`: 0 = vacío, 1 = coherente |α₀⟩, 2 = gato (|α₀⟩ + |−α₀⟩)/√N.

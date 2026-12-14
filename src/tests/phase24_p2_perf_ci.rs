@@ -152,7 +152,7 @@ fn t225_cached_fft_reuse_and_zero_alloc_em_energy() {
     ua.inject_energy_blob(4, 4, 0, 1.5, 5.0);
     ua.start_autocorrelation(1);
     ua.step_n(12);
-    assert!(ua.autocorrelation_spectrum() > 0 && ua.autocorr.planner.is_some());
+    assert!(ua.autocorrelation_spectrum() > 0 && ua.autocorr.bins > 0);
     let sc = ua.analyze_solitons();
     assert_eq!(ua.soliton_stats_len(), 12 * sc);
 }
@@ -319,7 +319,7 @@ fn t234_p2_render_scratch_phase_cache_and_sm_parity() {
     assert!(uc.max_density_in_sphere(5.0, 7.0, 0.0, 2.0).is_nan());
 
     // 7. FftN::new valida checked_mul(TILE) antes de planificar
-    let bad_fft = crate::fftn::FftN::<f32>::new(1, usize::MAX / 2, 1);
+    let bad_fft = crate::fftn::FftN::<f64>::new(1, usize::MAX / 2, 1);
     assert_eq!(bad_fft.w, 0);
 }
 
@@ -445,6 +445,7 @@ fn t236_p2_audit_sm_scratch_openq_linalg_render_and_io() {
         dr: mps_rc.dr.clone(),
         bond_s: mps_rc.bond_s.clone(),
         right_canonical: false,
+        scratch: Default::default(),
     };
     let sz_gen = mps_gen.expect_sz();
     let (e_gen, ef_gen) = mps_gen.schwinger_energy(1.0, 0.2, 0.5, &q_ext);
@@ -597,13 +598,184 @@ fn t236_p2_audit_sm_scratch_openq_linalg_render_and_io() {
         assert!(u_ren.image.iter().step_by(4).any(|&r| r > 0), "M-12 render_rgba vacío con gamma={g}");
     }
 
-    // 5. M-03: write_research_file rechaza escribir sobre un directorio existente
+    // 5. M-03: write_research_file rechaza escribir sobre un directorio existente (con guarda RAII)
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let dir_path = std::path::Path::new("datos_investigacion").join("_p2_dir_guard_test");
+        let rel_dir = format!("_p2_dir_guard_test_{}", std::process::id());
+        let dir_path = std::path::Path::new("datos_investigacion").join(&rel_dir);
         let _ = std::fs::create_dir_all(&dir_path);
-        let res = crate::research_io::write_research_file("_p2_dir_guard_test", "should_fail");
-        let _ = std::fs::remove_dir(&dir_path);
+        let _guard = crate::tests::common::TempPathGuard(dir_path);
+        let res = crate::research_io::write_research_file(&rel_dir, "should_fail");
         assert!(res.is_err(), "M-03: write_research_file debe rechazar sobrescribir un directorio");
     }
+}
+
+#[test]
+fn t248_p2_audit_round3_fixes() {
+    use crate::fftn::FftN;
+    use crate::linalg::{lanczos_real_ground, lanczos_real_tridiag};
+    use crate::mps::Mps;
+    use crate::twd::{twd_layer, TwdBox, TwdGates};
+    use crate::via_a_qca4::{maxwell_3d_substeps_reference, maxwell_3d_substeps_scratch};
+    use rustfft::num_complex::Complex;
+
+    // 1. P2-4: twd_layer rechaza dimensiones impares o índices fuera de rango sin pánico
+    let unit_twist = [Complex::new(1.0, 0.0); 3];
+    let odd_box = TwdBox { dims: [3, 4, 4], twist: unit_twist };
+    let gates = TwdGates::new(0.1, 1.0, 0.2);
+    let mut psi_odd = vec![Complex::new(1.0, 0.0); 4 * odd_box.n()];
+    let before_odd = psi_odd.clone();
+    twd_layer(&mut psi_odd, &odd_box, 0, 0, &gates.g0[0], &[], None);
+    assert_eq!(psi_odd, before_odd, "P2-4: twd_layer debe ignorar cajas con lados impares sin pánico");
+    let even_box = TwdBox { dims: [4, 4, 4], twist: unit_twist };
+    let mut psi_even = vec![Complex::new(1.0, 0.0); 4 * even_box.n()];
+    let before_even = psi_even.clone();
+    twd_layer(&mut psi_even, &even_box, 3, 0, &gates.g0[0], &[], None);
+    twd_layer(&mut psi_even, &even_box, 0, 2, &gates.g0[0], &[], None);
+    assert_eq!(psi_even, before_even, "P2-4: twd_layer debe rechazar j>=3 y p>=2");
+
+    // 2. P2-5: seed_thomas_fermi rechaza 2D y g>=0; en 3D con g<0 y EM dinámico sincroniza Gauss
+    let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, -0.05, 1.0);
+    u2.set_gravity(1, 0.05);
+    assert!(u2.seed_thomas_fermi(0.5).iter().all(|v| v.is_nan()), "seed_thomas_fermi debe rechazarse en 2D");
+    let mut u3_att = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.05, 1.0);
+    u3_att.set_gravity(1, 0.05);
+    assert!(u3_att.seed_thomas_fermi(0.5).iter().all(|v| v.is_nan()), "seed_thomas_fermi debe rechazar g >= 0");
+    let mut u3_rep = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, -0.05, 1.0);
+    u3_rep.set_gravity(1, 0.05);
+    u3_rep.set_em(2, 0.004, 0.25);
+    let tf_ok = u3_rep.seed_thomas_fermi(0.5);
+    assert!(tf_ok.iter().all(|v| v.is_finite()) && tf_ok[0] > 0.0, "seed_thomas_fermi 3D repulsivo debe tener éxito: {tf_ok:?}");
+    assert!(
+        u3_rep.gauss_residual() < 1e-9,
+        "seed_thomas_fermi debe sincronizar la ley de Gauss U(1): residual={}",
+        u3_rep.gauss_residual()
+    );
+
+    // 3. P2-5: spinor_tube_stats devuelve [0, NaN] vacío y respeta modo partículas distinguibles
+    let mut us = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    us.set_scenario(2);
+    let empty_stats = us.spinor_tube_stats(4.0, 4.0, 2.0, 2);
+    assert_eq!(empty_stats[0], 0.0);
+    assert!(empty_stats[1].is_nan(), "spinor_tube_stats vacío debe devolver z=NaN");
+
+    // 4. P2-5 & P2-8: render_rgba resiste +Inf sin oscurecer celdas finitas y cachea plaquetas SU(N)
+    let mut ur = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.1, 1.0);
+    ur.inject_energy_blob(4, 4, 0, 1.5, 2.0);
+    ur.buffer_read[0] = f32::INFINITY;
+    ur.render_rgba();
+    assert!(
+        ur.image.iter().step_by(4).any(|&r| r > 0),
+        "P2-5: un +Inf aislado no debe oscurecer todas las celdas finitas en render_rgba"
+    );
+    let mut uym = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.1, 1.0);
+    uym.set_gauge_group(2);
+    uym.set_em(2, 0.01, 0.25);
+    uym.inject_gluon_pulse(4, 0, 0.05, 2.0);
+    uym.step();
+    uym.set_render_mode(4);
+    uym.render_rgba();
+    let img_first = uym.image.clone();
+    uym.render_rgba();
+    assert_eq!(uym.image, img_first, "P2-8: caché de plaquetas SU(N) en pausa debe producir frame idéntico");
+
+    // 5. P2-5: Lanczos con escala 1e-18 (umbral beta relativo a la norma del operador)
+    let tiny = 1.0e-18;
+    let diag = [1.0 * tiny, 2.0 * tiny, 3.0 * tiny, 4.0 * tiny];
+    let v0 = [0.5, 0.5, 0.5, 0.5];
+    let (e0, _) = lanczos_real_ground(4, &v0, 8, |x, y| {
+        for i in 0..4 {
+            y[i] = diag[i] * x[i];
+        }
+    });
+    assert!(
+        (e0 - tiny).abs() < 1e-26,
+        "P2-5: lanczos_real_ground debe converger en escala 1e-18, obtenido {e0:e}"
+    );
+    let (al, be, vs) = lanczos_real_tridiag(&v0, 6, |x, y| {
+        for i in 0..4 {
+            y[i] = if i == 0 { f64::NAN } else { diag[i] * x[i] };
+        }
+    });
+    assert!(
+        al.len() == vs.len() && (al.is_empty() || be.len() + 1 == al.len()),
+        "P2-5: invariante Lanczos roto tras NaN: al={}, be={}, vs={}",
+        al.len(),
+        be.len(),
+        vs.len()
+    );
+
+    // 6. P2-6: parse_pt_checkpoint_json valida schema_version si está presente
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ok_sv = r#"{"schema_version":"1.1","n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        let bad_sv = r#"{"schema_version":"9.9","n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(ok_sv, 2, 0, 2).is_some());
+        assert!(
+            crate::via_b_causal_pt::parse_pt_checkpoint_json(bad_sv, 2, 0, 2).is_none(),
+            "P2-6: parse_pt_checkpoint_json debe rechazar schema_version incompatible"
+        );
+    }
+
+    // 7. P2-8: maxwell_3d_substeps_scratch equivale exactamente a la referencia
+    let bx = TwdBox { dims: [4, 6, 4], twist: unit_twist };
+    let n3 = 3 * bx.n();
+    let mut a_fast: Vec<f64> = (0..n3).map(|i| ((i as f64) * 0.37).sin()).collect();
+    let mut e_fast: Vec<f64> = (0..n3).map(|i| ((i as f64) * 0.53).cos()).collect();
+    let mut a_ref = a_fast.clone();
+    let mut e_ref = e_fast.clone();
+    let mut curl_sc = Vec::new();
+    maxwell_3d_substeps_scratch(&bx, &mut a_fast, &mut e_fast, 0.25, 4, &mut curl_sc);
+    maxwell_3d_substeps_reference(&bx, &mut a_ref, &mut e_ref, 0.25, 4);
+    let max_diff = a_fast
+        .iter()
+        .zip(&a_ref)
+        .chain(e_fast.iter().zip(&e_ref))
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_diff < 1e-13, "P2-8: maxwell_3d_substeps_scratch difiere de referencia: {max_diff:e}");
+
+    // 8. P2-8: FftN 1D sin tile_buf y 2D/3D con padding de stride potencia de 2 exactos
+    let mut f1 = FftN::<f64>::new(32, 1, 1);
+    let mut d1: Vec<Complex<f64>> = (0..32).map(|i| Complex::new((i as f64 * 0.2).sin(), (i as f64 * 0.1).cos())).collect();
+    let d1_ref = d1.clone();
+    f1.forward(&mut d1);
+    f1.inverse(&mut d1);
+    let err1 = d1.iter().zip(&d1_ref).map(|(a, b)| (*a - *b).norm()).fold(0.0f64, f64::max);
+    assert!(err1 < 1e-13, "P2-8: FftN 1D roundtrip err={err1:e}");
+    let mut f3 = FftN::<f64>::new(16, 16, 16);
+    let mut d3: Vec<Complex<f64>> = (0..4096)
+        .map(|i| Complex::new(((i % 19) as f64 * 0.3).sin(), ((i % 13) as f64 * 0.2).cos()))
+        .collect();
+    let d3_ref = d3.clone();
+    f3.forward(&mut d3);
+    f3.inverse(&mut d3);
+    let err3 = d3.iter().zip(&d3_ref).map(|(a, b)| (*a - *b).norm()).fold(0.0f64, f64::max);
+    assert!(err3 < 1e-12, "P2-8: FftN 3D padded-stride roundtrip err={err3:e}");
+
+    // 9. P2-8: Mps con MpsScratch reutilizable preserva norma y observables exactos
+    let mut mps = Mps::neel_vacuum(6);
+    let q_ext = [0i32; 6];
+    let u_x = [
+        Complex::new(0.0, 0.0),
+        Complex::new(1.0, 0.0),
+        Complex::new(1.0, 0.0),
+        Complex::new(0.0, 0.0),
+    ];
+    mps.apply_one_site(0, &u_x);
+    mps.apply_one_site(1, &u_x);
+    mps.apply_schwinger_electric_mpo(Complex::new(0.0, 0.15), &q_ext, 16, 1e-12);
+    let nrm = mps.canonicalize_and_normalize();
+    let sz = mps.expect_sz();
+    assert!((nrm - 1.0).abs() < 1e-12 && (sz[0] - 1.0).abs() < 1e-12 && (sz[1] + 1.0).abs() < 1e-12);
+
+    // 10. P2-5: centroides vacíos devuelven NaN en lugar de 0.0
+    let mut ul = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    ul.set_scenario(4);
+    ul.clear();
+    assert!(ul.light_centroid(0).is_nan() && ul.light_centroid(1).is_nan());
+    let mut uc = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    uc.set_gauge_group(2);
+    uc.clear();
+    assert!(uc.colour_centroid(0, 0).is_nan());
 }

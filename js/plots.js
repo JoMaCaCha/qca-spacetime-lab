@@ -1,10 +1,10 @@
 // Canvas plotting utilities with zero-size, empty-array, and non-finite guards.
 
-import { fmt } from './utils.js';
+import { fmt, safeDpr } from './utils.js';
 import { tr } from './i18n.js';
 
 export function drawAxes(ctx, x0, y0, w, h, title) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   ctx.strokeStyle = '#2a3240';
   ctx.lineWidth = Math.max(1, dpr);
   ctx.strokeRect(x0, y0, w, h);
@@ -12,11 +12,29 @@ export function drawAxes(ctx, x0, y0, w, h, title) {
   ctx.fillText(title, x0 + 6 * dpr, y0 + 14 * dpr);
 }
 
+function heatmapRgb(raw, vmax) {
+  const v = Number.isFinite(raw) ? raw / vmax : 0;
+  if (v < 0) {
+    const t = Math.min(1, -v);
+    return [
+      Math.round(18 * (1 - t) + 45 * t),
+      Math.round(22 * (1 - t) + 140 * t),
+      Math.round(30 * (1 - t) + 255 * t),
+    ];
+  }
+  const t = Math.min(1, v);
+  return [
+    Math.round(18 * (1 - t) + 245 * t),
+    Math.round(22 * (1 - t) + 125 * t),
+    Math.round(30 * (1 - t) + 55 * t),
+  ];
+}
+
 export function drawPlot(c, plot) {
   if (!c || !plot) return;
   const r = c.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   const cw = Math.max(100, Math.round(r.width * dpr));
   const ch = Math.max(1, Math.round(r.height * dpr));
   if (c.width !== cw || c.height !== ch) {
@@ -56,43 +74,33 @@ export function drawPlot(c, plot) {
       const off = document.createElement('canvas');
       off.width = N;
       off.height = N;
-      const octx = typeof off.getContext === 'function' ? off.getContext('2d') : null;
-      if (octx && typeof octx.createImageData === 'function' && typeof octx.putImageData === 'function') {
-        const img = octx.createImageData(N, N);
-        const px = img.data;
-        for (let iy = 0; iy < N; iy++) {
-          const dstRow = (N - 1 - iy) * N;
-          const srcRow = iy * N;
-          for (let ix = 0; ix < N; ix++) {
-            const raw = hm.data[srcRow + ix];
-            const v = Number.isFinite(raw) ? raw / vmax : 0;
-            let R;
-            let G;
-            let B;
-            if (v < 0) {
-              const t = Math.min(1, -v);
-              R = Math.round(18 * (1 - t) + 45 * t);
-              G = Math.round(22 * (1 - t) + 140 * t);
-              B = Math.round(30 * (1 - t) + 255 * t);
-            } else {
-              const t = Math.min(1, v);
-              R = Math.round(18 * (1 - t) + 245 * t);
-              G = Math.round(22 * (1 - t) + 125 * t);
-              B = Math.round(30 * (1 - t) + 55 * t);
+      try {
+        const octx = typeof off.getContext === 'function' ? off.getContext('2d') : null;
+        if (octx && typeof octx.createImageData === 'function' && typeof octx.putImageData === 'function') {
+          const img = octx.createImageData(N, N);
+          const px = img.data;
+          for (let iy = 0; iy < N; iy++) {
+            const dstRow = (N - 1 - iy) * N;
+            const srcRow = iy * N;
+            for (let ix = 0; ix < N; ix++) {
+              const [R, G, B] = heatmapRgb(hm.data[srcRow + ix], vmax);
+              const o = (dstRow + ix) * 4;
+              px[o] = R;
+              px[o + 1] = G;
+              px[o + 2] = B;
+              px[o + 3] = 255;
             }
-            const o = (dstRow + ix) * 4;
-            px[o] = R;
-            px[o + 1] = G;
-            px[o + 2] = B;
-            px[o + 3] = 255;
           }
+          octx.putImageData(img, 0, 0);
+          const prevSmooth = ctx.imageSmoothingEnabled;
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(off, ox, oy, S, S);
+          ctx.imageSmoothingEnabled = prevSmooth;
+          blitted = true;
         }
-        octx.putImageData(img, 0, 0);
-        const prevSmooth = ctx.imageSmoothingEnabled;
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(off, ox, oy, S, S);
-        ctx.imageSmoothingEnabled = prevSmooth;
-        blitted = true;
+      } finally {
+        off.width = 0;
+        off.height = 0;
       }
     }
     if (!blitted) {
@@ -100,22 +108,7 @@ export function drawPlot(c, plot) {
       const cellH = S / N;
       for (let iy = 0; iy < N; iy++) {
         for (let ix = 0; ix < N; ix++) {
-          const raw = hm.data[iy * N + ix];
-          const v = Number.isFinite(raw) ? raw / vmax : 0;
-          let R;
-          let G;
-          let B;
-          if (v < 0) {
-            const t = Math.min(1, -v);
-            R = Math.round(18 * (1 - t) + 45 * t);
-            G = Math.round(22 * (1 - t) + 140 * t);
-            B = Math.round(30 * (1 - t) + 255 * t);
-          } else {
-            const t = Math.min(1, v);
-            R = Math.round(18 * (1 - t) + 245 * t);
-            G = Math.round(22 * (1 - t) + 125 * t);
-            B = Math.round(30 * (1 - t) + 55 * t);
-          }
+          const [R, G, B] = heatmapRgb(hm.data[iy * N + ix], vmax);
           ctx.fillStyle = `rgb(${R},${G},${B})`;
           ctx.fillRect(ox + ix * cellW, oy + (N - 1 - iy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
         }
@@ -232,8 +225,9 @@ export function drawPlot(c, plot) {
   const xlW = ctx.measureText(xl).width;
   ctx.fillText(xl, Math.max(padL, padL + W - xlW), c.height - 4 * dpr);
   ctx.fillText(plot.ylabel || '', padL + 4 * dpr, padT + 12 * dpr);
-  ctx.fillText(fmt(ymax, 3), 2 * dpr, padT + 10 * dpr);
-  ctx.fillText(fmt(ymin, 3), 2 * dpr, padT + H);
+  const yMaxW = Math.max(12 * dpr, padL - 4 * dpr);
+  ctx.fillText(fmt(ymax, 3), 2 * dpr, padT + 10 * dpr, yMaxW);
+  ctx.fillText(fmt(ymin, 3), 2 * dpr, padT + H, yMaxW);
   series.forEach((s, i) => {
     if (!s || !s.label) return;
     ctx.fillStyle = s.color || '#6cb6ff';
@@ -245,7 +239,7 @@ export function drawHistogram(c, sol) {
   if (!c) return;
   const r = c.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   const cw = Math.max(100, Math.round(r.width * dpr));
   const ch = Math.max(1, Math.round(r.height * dpr));
   if (c.width !== cw || c.height !== ch) {
@@ -292,7 +286,7 @@ export function drawHistogram(c, sol) {
 
 /** Right diagnostic panel: autocorrelation spectrum S(ω) for Dirac/Weyl. */
 export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   drawAxes(dctx, x1, y0, w, h, tr('diag_autospec_title'));
   if (!sp || sp.length < 2) return;
   let lmin = Infinity;
@@ -334,7 +328,7 @@ export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
     }
   }
   dctx.stroke();
-  dctx.strokeStyle = '#555';
+  dctx.strokeStyle = '#7d8796';
   dctx.beginPath();
   dctx.moveTo(x1 + w / 2, y0 + 18 * dpr);
   dctx.lineTo(x1 + w / 2, y0 + h);

@@ -199,7 +199,9 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         self.em.e[a * n..(a + 1) * n].iter().sum::<f64>() / n as f64
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// El modo de E_a que crece a lo largo de x (Dirac 3D, §3.16), con las instantáneas guardadas:
     /// [k_x, ω, ω_fotón(k_x)]. Toma el k con más potencia en la última instantánea y la frecuencia
     /// de la rotación de fase de Ê_a(k, t).
@@ -259,7 +261,10 @@ impl QuantumSpacetimeUniverse {
         }
         vec![kx.abs(), bw.1.abs(), self.lattice_photon_omega(kx as f32, 0.0, 0.0)]
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Raíz de m + E(k) = ω_fotón(k) a lo largo de x (la resonancia de §3.16), por bisección en
     /// (0, π]; NaN si no hay cruce.
     pub fn dirac_photon_resonance_x(&self) -> f64 {

@@ -2,7 +2,6 @@
 
 import {
   $,
-  withAux,
   withAuxAsync,
   linFit,
   quad3,
@@ -19,7 +18,6 @@ export function registerDirac3dWeylLight(api, helpers) {
     addExperiment,
     sliderSet,
     scenarioUniverse,
-    f32view,
     runInWorker,
     yieldFrame: nextFrame,
   } = api;
@@ -571,7 +569,7 @@ addExperiment({
 addExperiment({
   id: 75, title: 'Kaplan en 4+1D', desc: 'Escenario 5: tira de L_s = 64 en la quinta dirección con m₀ = 0,3 y paredes en 16 y 48 (orden fijo). Para k a lo largo de x, y y z (|k| = 0,1) y de la diagonal (0,06·(1, 1, 1)): el espectro por autocorrelación (2048 pasos) y los autoestados de la tira con su ⟨γ⁵⟩ y su helicidad. Después, un paquete en cada pared (σ = 4, 200 pasos).',
   async run(ctx) {
-    const rows = [], u = scenarioUniverse('2d-128', 5), pk = [];
+    const rows = [], u = scenarioUniverse('2d-128', 5);
     for (const [j, k] of [[0.1, 0, 0], [0, 0.1, 0], [0, 0, 0.1], [0.06, 0.06, 0.06]].entries()) {
       u.set_scenario_kaplan(64, 0.3, k[0], k[1], k[2], true); const kn = Math.hypot(...k), want = Math.cos(0.3) * kn;
       u.kaplan_start_autocorrelation(75 + j);

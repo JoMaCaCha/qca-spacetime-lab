@@ -12,6 +12,7 @@ import {
   $,
   readFinite,
   readInt,
+  safeDpr,
   CancelledError,
   nextFrame,
   fmt,
@@ -19,6 +20,7 @@ import {
 } from './utils.js';
 import {
   tr,
+  translateWasmMessage,
 } from './i18n.js';
 import {
   createWorkerClient,
@@ -26,6 +28,7 @@ import {
 export { Universe };
 
 let wasm = null;
+let wasmModule = null;
 
 export function getWasm() {
   return wasm;
@@ -33,6 +36,14 @@ export function getWasm() {
 
 export function setWasm(instance) {
   wasm = instance;
+}
+
+export function getWasmModule() {
+  return wasmModule;
+}
+
+export function setWasmModule(mod) {
+  wasmModule = mod;
 }
 
 // Pre-flight WebAssembly SIMD (simd128) probe module (16 bytes)
@@ -46,8 +57,9 @@ export const PL = { lP: 1.616e-35, tP: 5.391e-44, EP_J: 1.956e9, EP_GeV: 1.221e1
 export const ALL = 4294967295; // part_centroid(ALL, axis): full-state centroid
 export const SM_SPECIES = ['ν_L', 'e_L', 'e_R', 'u_L', 'd_L', 'u_R', 'd_R'];
 
-// ---------------------------------------------------------------- state
+// ---------------------------------------------------------------- state (grouped by domain; flat keys preserved for module compatibility)
 export const S = {
+  // --- WASM handles & lattice geometry ---
   u: null,
   plU: null,
   W: 256,
@@ -57,6 +69,11 @@ export const S = {
   nc: 4,
   ncol: 1,
   grid: '2d-256',
+  scenario: 0,
+  seed: 0,
+  hasSeed: false,
+
+  // --- Simulation loop, render cache & dirty flags ---
   paused: false,
   spf: 4,
   frame: 0,
@@ -64,6 +81,8 @@ export const S = {
   fpsAcc: 0,
   fpsFrames: 0,
   lastT: performance.now(),
+  rafId: null,
+  crashed: false,
   memBuf: null,
   imgPtr: 0,
   imgW: 0,
@@ -71,41 +90,33 @@ export const S = {
   imageData: null,
   view: 0,
   slice: 24,
+  dirty: true,
+  overlayDirty: true,
+  diagDirty: true,
+  spectrumDirty: true,
+  diagPending: false,
+  spectrumPending: false,
+
+  // --- Interaction, pointer & UI preferences ---
   tool: 'inject',
   units: 'lattice',
+  place: null,
   pointer: null,
   pointerId: null,
   rightDown: false,
   shiftDrag: null,
+  sortKey: 'N',
+  sortDir: -1,
+  inspectId: null,
+  toast: null,
+  toastLevel: 'w-info',
+
+  // --- Analysis, HUD memoization & diagnostics ---
   hist: [],
   solCount: 0,
   sol: [],
   solVersion: 0,
   firstSeen: new Map(),
-  inspectId: null,
-  labRunning: false,
-  busy: false,
-  plBusy: false,
-  plStop: false,
-  plWalk: 1,
-  cancelRequested: false,
-  activeExpId: null,
-  seed: 0,
-  hasSeed: false,
-  sortKey: 'N',
-  sortDir: -1,
-  scenario: 0,
-  vort: [],
-  hvort: [],
-  vortCharge: 0,
-  vortImprinted: 0,
-  rafId: null,
-  crashed: false,
-  dirty: true,
-  overlayDirty: true,
-  diagDirty: true,
-  spectrumDirty: true,
-  anTimer: null,
   lastAnalysedStep: -1,
   lastEmRmsStep: -1,
   lastDiagStep: -1,
@@ -115,30 +126,45 @@ export const S = {
   lastInspKey: '',
   popSig: '',
   popHeadSig: '',
-  toast: null,
-  toastLevel: 'w-info',
-  place: null,
+  diagSeries: null,
+  emRmsHist: [],
+  autoSpec: null,
+  autoCollect: 0,
+
+  // --- Busy / experiment / Pair-Lab lifecycle ---
+  labRunning: false,
+  busy: false,
+  plBusy: false,
+  plStop: false,
+  plWalk: 1,
+  cancelRequested: false,
+  activeExpId: null,
+  lastExpResults: new Map(),
+
+  // --- Scenario-specific transient substate ---
+  vort: [],
+  hvort: [],
+  vortCharge: 0,
+  vortImprinted: 0,
   bath: false,
   relaxLeft: 0,
   wallX: null,
   wallTrack: null,
-  autoSpec: null,
-  autoCollect: 0,
   lightTraj: [],
   nordHist: [],
+  nordKind: 0,
   stringOn: false,
   flavourOn: false,
+  flavourN: 0,
   smCfg: null,
   smYseed: undefined,
   twdCfg: null,
   kapCfg: null,
   skyCentered: false,
-  diagSeries: null,
-  emRmsHist: [],
-  an: null,
-  bandPop: undefined,
   skyB: undefined,
-  lastExpResults: new Map(),
+  bandPop: undefined,
+  an: null,
+  anTimer: null,
 };
 
 export let viewCanvas = typeof document !== 'undefined' ? $('view') : null;
@@ -175,6 +201,17 @@ export function markDirty() {
   S.overlayDirty = true;
   S.diagDirty = true;
   S.spectrumDirty = true;
+  S.diagPending = false;
+  S.spectrumPending = false;
+  requestRenderFrame();
+}
+
+/** Marks canvas/overlay for immediate 60fps redraw while throttling heavy FFT/DOM diagnostics. */
+export function markLiveDirty() {
+  S.dirty = true;
+  S.overlayDirty = true;
+  S.diagPending = true;
+  S.spectrumPending = true;
   requestRenderFrame();
 }
 
@@ -272,6 +309,10 @@ export function showFatalBanner(err) {
 
   banner.replaceChildren(wrap, btn);
   banner.hidden = false;
+  const live = $('fatal-live');
+  if (live) {
+    live.textContent = `${tr('fatal_title')} ${String(err && err.message ? err.message : err)}`;
+  }
 }
 
 export function haltWithFatalError(err) {
@@ -329,7 +370,7 @@ export function renderToast() {
 
 let toastTimer = null;
 export function showToast(t, level = 'w-info') {
-  S.toast = t;
+  S.toast = translateWasmMessage(t);
   S.toastLevel = level === 'w-warn' ? 'w-warn' : 'w-info';
   clearTimeout(toastTimer);
   renderToast();
@@ -347,9 +388,11 @@ export function showToast(t, level = 'w-info') {
 
 export const workerClient = createWorkerClient({
   getWasm: () => wasm,
+  getWasmModule: () => wasmModule,
   getPlLab: plLab,
   resetPlLabBuffers,
   isCancelled: () => S.cancelRequested,
+  isBusy,
   getCancelMessage: () => tr('cancelled_msg'),
   onCancel: () => {
     showToast(tr('cancel_requested'), 'w-info');
@@ -357,7 +400,7 @@ export const workerClient = createWorkerClient({
   onFatal: haltWithFatalError,
 });
 
-export const { runInWorker } = workerClient;
+export const { runInWorker, cancelBackgroundWork } = workerClient;
 
 export function cancelActiveWork() {
   S.cancelRequested = true;
@@ -570,7 +613,7 @@ export function resizeDiag() {
   if (!diag) return;
   const r = diag.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   const w = Math.max(300, Math.round(r.width * dpr));
   const h = Math.max(1, Math.round(r.height * dpr));
   if (diag.width !== w || diag.height !== h) {
@@ -583,7 +626,7 @@ export function resizeOverlay() {
   if (!overlay) return;
   const r = overlay.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = safeDpr();
   const w = Math.max(1, Math.round(r.width * dpr));
   const h = Math.max(1, Math.round(r.height * dpr));
   if (overlay.width !== w || overlay.height !== h) {

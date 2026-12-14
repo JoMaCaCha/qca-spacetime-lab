@@ -44,6 +44,7 @@ addExperiment({
     }
     ctx.progress(0.6, 'paquete con U(1) dinámico'); await nextFrame();
     u.set_scenario_twd(0.1, 1, 0.3, 0.5, true);
+    S.twdCfg = { m: 0.1, dt: 0.3, q: 0.5, dyn: true };
     u.inject_twd_packet(6, 8, 8, 2, 0.4, 0, 0, 1); u.inject_twd_packet(10, 8, 8, 2, -0.4, 0, 0, 1); u.twd_random_field(1, 95);
     const n0 = u.twd_norm(); let g = 0;
     await ctx.run(60, 6, d => { g = Math.max(g, u.twd_gauss_residual()); ctx.progress(0.6 + 0.4 * d / 60); });
@@ -101,12 +102,12 @@ addExperiment({
   id: 98, title: 'El barión de Skyrme', desc: 'Escenario 8: el erizo (B = 1) en una malla de ±5 con h = 0,2 desde un perfil tosco, 400 iteraciones de L-BFGS con la energía de diferencias hacia delante y hacia atrás; el mismo con la derivada centrada (se desenrolla); y el perfil radial con la cuantización de Adkins, Nappi y Witten.',
   async run(ctx) {
     const rows = [], u = scenarioUniverse(S.dim === 3 ? S.grid : '3d-24', 8);
-    u.skyrme_init(1, 0.2, 5); const es = [], its = [];
+    u.skyrme_init(1, 0.2, 5); S.skyCentered = false; const es = [], its = [];
     for (let k = 0; k < 40; k++) { es.push(u.skyrme_relax(10)); its.push(10 * (k + 1)); ctx.progress(0.6 * (k + 1) / 40, 'L-BFGS'); await nextFrame(); }
     const b = u.skyrme_charge(), mo = u.skyrme_moments();
     rows.push({ label: 'el barión en la red (h = 0,2)', pred: 'E/12π² = 1,2068 con h = 0,2 (1,2218 con 0,15 y 1,2318 con 0,1; continuo 1,2315), |B| ≈ 1 (ref. 0,996)', meas: `E/12π² = ${fmt(es[es.length - 1], 5)}, B = ${fmt(b, 4)}`, ok: Math.abs(es[es.length - 1] - 1.2068) < 0.003 && Math.abs(Math.abs(b) - 1) < 0.01 });
     rows.push({ label: 'forma', pred: 'esférica: ⟨x²⟩ = ⟨y²⟩ = ⟨z²⟩', meas: mo.slice(0, 3).map(x => fmt(x, 3)).join(', '), ok: Math.abs(mo[0] / mo[2] - 1) < 0.02 && Math.abs(mo[1] / mo[2] - 1) < 0.02 });
-    u.skyrme_init(1, 0.2, 5); u.skyrme_set_centered(true); const ec = [];
+    u.skyrme_init(1, 0.2, 5); u.skyrme_set_centered(true); S.skyCentered = true; const ec = [];
     for (let k = 0; k < 30; k++) { ec.push(u.skyrme_relax(10)); ctx.progress(0.6 + 0.3 * (k + 1) / 30, 'derivada centrada'); await nextFrame(); }
     const bc = u.skyrme_charge();
     rows.push({ label: 'con la derivada centrada', pred: 'los dameros no cuestan energía: el solitón se desenrolla (E y B caen hacia 0)', meas: `E/12π² ${fmt(ec[0], 3)} → ${fmt(ec[ec.length - 1], 3)}, B = ${fmt(bc, 3)}`, ok: ec[ec.length - 1] < 0.8 * es[es.length - 1] || Math.abs(bc) < 0.8 });
@@ -125,10 +126,10 @@ addExperiment({
   id: 99, title: 'Dos bariones se ligan', desc: 'Escenario 8: dos erizos a ±1,4 en x con una isorrotación relativa de π (el canal atractivo) en una malla de ±5,5 con h = 0,2, 800 iteraciones de L-BFGS, frente al barión solo en la misma malla (400 iteraciones). Tarda ~1 minuto.',
   async run(ctx) {
     const rows = [], u = scenarioUniverse(S.dim === 3 ? S.grid : '3d-24', 8);
-    u.skyrme_init(1, 0.2, 5.5);
+    u.skyrme_init(1, 0.2, 5.5); S.skyCentered = false;
     for (let k = 0; k < 40; k++) { u.skyrme_relax(10); ctx.progress(0.3 * (k + 1) / 40, 'el barión solo'); await nextFrame(); }
     const e1 = u.skyrme_energy();
-    u.skyrme_init(2, 0.2, 5.5); const es = [];
+    u.skyrme_init(2, 0.2, 5.5); S.skyCentered = false; const es = [];
     for (let k = 0; k < 80; k++) { es.push(u.skyrme_relax(10)); ctx.progress(0.3 + 0.7 * (k + 1) / 80, 'dos bariones'); await nextFrame(); }
     const e2 = es[es.length - 1], b = u.skyrme_charge(), mo = u.skyrme_moments();
     rows.push({ label: 'energía por barión (B = 2)', pred: `menor que la del barión solo con la misma malla (${fmt(e1, 5)}): razón ≈ 0,957 (ref.; 1,171/1,232 = 0,950 en el continuo)`, meas: `${fmt(e2, 5)} (razón ${fmt(e2 / e1, 4)})`, ok: e2 < 0.965 * e1 });
@@ -175,7 +176,14 @@ async function hawkingMap(u, eng, ramp, t, stride, ctx, p0, p1) {
   }
   try {
     let f = 0;
-    while (f < 1) { f = u.hawking_advance(2); ctx.progress(p0 + (p1 - p0) * f); await nextFrame(); }
+    while (f < 1) {
+      f = u.hawking_advance(2);
+      if (!Number.isFinite(f)) {
+        throw new Error('hawking_advance returned non-finite progress');
+      }
+      ctx.progress(p0 + (p1 - p0) * f);
+      await nextFrame();
+    }
     const n = u.hawking_map_size();
     return { n, rows: Array.from(u.hawking_rows()), g: Float64Array.from(f64view(u.hawking_map_ptr(), n * n)), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
   } finally {

@@ -38,7 +38,11 @@ async function relaxedFlux(ctx, grid, q, lam, nflux, steps, p0, p1, label, noise
   $('color-mode').value = '6'; u.set_render_mode(6);
   if (free) await ctx.run(free, 50, d => ctx.progress(p0 + (p1 - p0) * d / steps, label));
   u.set_relaxation(0.02);
-  await ctx.run(steps - free, 50, d => ctx.progress(p0 + (p1 - p0) * (free + d) / steps, label));
+  try {
+    await ctx.run(steps - free, 50, d => ctx.progress(p0 + (p1 - p0) * (free + d) / steps, label));
+  } finally {
+    u.set_relaxation(0);
+  }
   return u;
 }
 
@@ -515,7 +519,7 @@ addExperiment({
     }
     const pred = (lam) => -2 * 0.25 / (0.5 * 1 * forgacsF(lam === 0 ? 0 : Math.sqrt(2 * lam) / 0.25) * 400) * (lam === 0 ? 2 : 1);
     const rad = (r) => { const e0 = r.en[0][1]; const after = r.en.find(e => r.ann !== null && e[0] >= r.ann + 60); return { drift: Math.max(...r.en.map(e => Math.abs(e[1] / e0 - 1))), frac: after ? after[4] / after[1] : NaN }; };
-    const r0 = rad(res[0]), r5 = rad(res[0.5]);
+    const r0 = rad(res[0]);
     return {
       id: 65, rows: [
         { label: 'λ = 0 (BPS): aniquilación', pred: 'antes del paso 90 (ref. 68)', meas: `paso ${res[0].ann ?? '—'}`, ok: res[0].ann !== null && res[0].ann < 90 },
@@ -540,8 +544,7 @@ addExperiment({
       const pk = specPeaks(autoSpectrum(u), 0.005, 0.14, 0.2);
       pk.sort((a, b) => a - b);
       const diffs = pk.slice(1).map((v, i) => v - pk[i]).filter(d => d > 0.01).sort((a, b) => a - b), delta = diffs.length ? diffs[Math.floor(diffs.length / 2)] : NaN;
-      const frac = pk.map(o => { const f = o / delta - Math.floor(o / delta); return Math.min(Math.abs(f - 0.5), 1 - Math.abs(f - 0.5)); });
-      const halfInt = frac.length ? Math.max(...pk.map(o => Math.abs((o / delta + 0.5) - Math.round(o / delta + 0.5)))) : NaN;
+      const halfInt = pk.length ? Math.max(...pk.map(o => Math.abs((o / delta + 0.5) - Math.round(o / delta + 0.5)))) : NaN;
       // paquete que da la vuelta: en la pared derecha (fila central)
       const p = mk(kind, size, w); const xw = kind === 0 ? 64 + size : kind === 1 ? 64 + size : 64 + size * 1.2; p.inject_wall_packet(Math.round(xw), 64, 6, 0);
       const f0 = p.near_wall_fraction(4); let ang = 0, last = null; const turns = [];

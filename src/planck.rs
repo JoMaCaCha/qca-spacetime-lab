@@ -501,8 +501,13 @@ impl QuantumSpacetimeUniverse {
     /// seguidos de [Δx/ℓ_P mediana, Δx/ℓ_P en la peor orientación, norma de k_(V)jm^(5) por unidad de Δx]
     /// por birrefringencia del fotón autoconjugado (Kislat y Krawczynski); NaN si n = 2.
     pub fn lorentz_violation_coefficients(&mut self, walk: u32) -> *const f64 {
-        self.an.out = lorentz_coefficients(walk.min(5), 2000);
-        self.an.out.as_ptr()
+        self.batch.lorentz_lv = lorentz_coefficients(walk.min(5), 2000);
+        self.batch.lorentz_lv.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `lorentz_violation_coefficients`.
+    pub fn lorentz_violation_coefficients_len(&self) -> u32 {
+        self.batch.lorentz_lv.len() as u32
     }
 
     /// §2.30: campo real (F = E + iB) del fotón de Mlodinow y Brun en el par k, −k con polarización inicial
@@ -514,8 +519,13 @@ impl QuantumSpacetimeUniverse {
             clamp_finite(ky as f64, -PI, PI, 0.1),
             clamp_finite(kz as f64, -PI, PI, 0.1),
         ];
-        self.an.out = photon_rotation(k, steps.clamp(100, 100_000) as usize).to_vec();
-        self.an.out.as_ptr()
+        self.batch.photon_rot = photon_rotation(k, steps.clamp(100, 100_000) as usize).to_vec();
+        self.batch.photon_rot.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `photon_polarization_rotation`.
+    pub fn photon_polarization_rotation_len(&self) -> u32 {
+        self.batch.photon_rot.len() as u32
     }
 
     /// §2.30: velocidad radial de la banda simétrica de la caminata de Grover con |k| = k_over_m·m en la

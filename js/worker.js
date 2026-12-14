@@ -3,6 +3,7 @@ import { executeAllowedTask } from './worker-tasks.js';
 
 let wasmReady = null;
 let wasmMod = null;
+let precompiledModule = null;
 let labU = null;
 let dead = false;
 let taskQueue = Promise.resolve();
@@ -12,7 +13,8 @@ function ensureWasm() {
     return Promise.reject(new WebAssembly.RuntimeError('Worker WASM instance already terminated'));
   }
   if (!wasmReady) {
-    wasmReady = init().then((mod) => {
+    const initArg = precompiledModule ? { module_or_path: precompiledModule } : undefined;
+    wasmReady = init(initArg).then((mod) => {
       wasmMod = mod;
       labU = new Universe(8, 8, 1, 0.5, 0, 1);
       return mod;
@@ -46,6 +48,12 @@ function safePostMessage(msg, transfer = []) {
 
 self.addEventListener('message', (ev) => {
   const payload = ev.data || {};
+  if (payload.type === 'init') {
+    if (typeof WebAssembly !== 'undefined' && payload.module instanceof WebAssembly.Module) {
+      precompiledModule = payload.module;
+    }
+    return;
+  }
   const { id, method, args = [], opts = {} } = payload;
   taskQueue = taskQueue.then(async () => {
     if (dead) {

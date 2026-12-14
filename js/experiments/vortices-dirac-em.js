@@ -324,7 +324,7 @@ addExperiment({
     const u = scenarioUniverse('2d-48', 2); u.set_mass(0.1); sliderSet('s-m', 0.1); emOn(u, 1, 1, 1, 2); u.set_uniform_magnetic_field(12);
     const qb = u.uniform_field_b(12); u.start_autocorrelation(42);
     await ctx.run(4095, 64, d => ctx.progress(0.5 * d / 4095, 'Dirac'));
-    const peaks = (uu, frac) => { const nb = uu.autocorrelation_spectrum(); const sp = f32view(uu.autocorrelation_spectrum_ptr(), 2 * nb); let mx = 0; for (let j = 0; j < nb; j++) mx = Math.max(mx, sp[2 * j + 1]); const out = []; for (let j = 1; j < nb - 1; j++) { const s = sp[2 * j + 1]; if (s > frac * mx && s >= sp[2 * j - 1] && s > sp[2 * j + 3]) out.push(sp[2 * j]); } return { out, sp, nb }; };
+    const peaks = (uu, frac) => { const nb = uu.autocorrelation_spectrum(); const sp = f32view(uu.autocorrelation_spectrum_ptr(), 2 * nb); let mx = 0; for (let j = 0; j < nb; j++) mx = Math.max(mx, sp[2 * j + 1]); const out = []; for (let j = 1; j < nb - 1; j++) { const s = sp[2 * j + 1]; if (s > frac * mx && s >= sp[2 * j - 1] && s > sp[2 * j + 3]) out.push(sp[2 * j]); } return { out }; };
     const pd = peaks(u, 0.02); const near = (e) => pd.out.reduce((b, p) => Math.abs(p - e) < Math.abs(b - e) ? p : b, Infinity);
     const rows = [];
     for (let n = 1; n <= 3; n++) { const e = Math.sqrt(0.01 + 2 * n * qb); const a = near(e), b = near(-e); rows.push({ label: `Dirac n = ${n}`, pred: `±${fmt(e, 4)} ± 1,5 %`, meas: `${fmt(a, 4)} / ${fmt(b, 4)}`, ok: Math.abs(a / e - 1) < 0.015 && Math.abs(b / -e - 1) < 0.015 }); }
@@ -402,18 +402,18 @@ addExperiment({
     try {
       await withAuxAsync(auxUniverse(64, 64, 64), async (base) => {
         base.copy_field_from(u0);
+        const tInit = tracker(base, 32, 32, 32, 10);
+        tInit.update();
+        const xRef = Math.round(tInit.pos[0]);
         for (let j = 0; j < ds.length; j++) {
-          const d = ds[j]; const acc = []; let field = 0;
+          const d = ds[j]; const acc = [];
+          // Medir E_x de la carga estática sola reutilizando S.u (pico de 2 universos 64³ en vez de 3).
+          const u = S.u;
+          u.clear(); u.clear_em(); u.set_em(2, 0.01, 0.25); u.add_static_charge(32 - d, 32, 32, 13, 2);
+          const field = 0.5 * (u.link_e(xRef - 1, 32, 32, 0) + u.link_e(xRef, 32, 32, 0));
           for (const q of [0.01, 0]) {
-            const u = S.u; u.copy_field_from(base); u.clear_em(); emOn(u, 2, q, 0.25); u.add_static_charge(32 - d, 32, 32, 13, 2);
+            u.copy_field_from(base); u.clear_em(); emOn(u, 2, q, 0.25); u.add_static_charge(32 - d, 32, 32, 13, 2);
             const t = tracker(u, 32, 32, 32, 10); t.update();
-            if (q) {
-              field = withAux(auxUniverse(64, 64, 64), (s) => {
-                s.set_em(2, q, 0.25); s.add_static_charge(32 - d, 32, 32, 13, 2);
-                const x = Math.round(t.pos[0]);
-                return 0.5 * (s.link_e(x - 1, 32, 32, 0) + s.link_e(x, 32, 32, 0));
-              });
-            }
             const ts = [0], xs = [t.un[0]];
             await ctx.run(400, 4, s => { t.update(); if (s % 4 === 0) { ts.push(s); xs.push(t.un[0]); } ctx.progress(0.1 + 0.9 * (j + (q ? 0 : 0.5) + 0.5 * s / 400) / ds.length, `d = ${d}`); });
             acc.push(2 * quadFit(ts, xs).c);

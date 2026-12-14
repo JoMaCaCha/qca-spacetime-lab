@@ -162,7 +162,7 @@ export function phase8HUD(lines) {
   }
   if (S.scenario === 2 && S.dim === 2 && S.flavourOn) {
     const n = u.flavour_norms();
-    const nf = readInt('fl-n', 0, 0, 3);
+    const nf = S.flavourN || (n.length >= 3 && n[2] > 0 ? 3 : 2);
     const flJ = nf === 3 ? fmt(u.flavour_jarlskog(), 4) : '';
     lines.push(bi(
       `sabores: e ${fmt(n[0], 4)}   μ ${fmt(n[1], 4)}${nf === 3 ? `   τ ${fmt(n[2], 4)}` : ''}${nf === 3 ? `   J = ${flJ}` : ''}`,

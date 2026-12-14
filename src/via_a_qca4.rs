@@ -374,8 +374,95 @@ fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 
 }
 
 /// Paso dinámico de Maxwell en 3D (Störmer–Verlet / salto de rana simétrico de 2.º orden con c = 1,
-/// paso `dt` dividido en `sub` subpasos). Exactamente simpléctico y reversible en el tiempo.
-fn maxwell_3d_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt: f64, sub: usize) {
+/// paso `dt` dividido en `sub` subpasos) con bucle `(z, y, x)` sin divisiones enteras y búfer `curl_b`
+/// reutilizable (0 asignaciones por llamada en bucles calientes). Exactamente simpléctico y reversible.
+pub(crate) fn maxwell_3d_substeps_scratch(
+    bx: &TwdBox,
+    a_links: &mut [f64],
+    e_links: &mut [f64],
+    dt: f64,
+    sub: usize,
+    curl_b: &mut Vec<f64>,
+) {
+    if sub == 0 {
+        return;
+    }
+    let n = bx.n();
+    if n == 0 || a_links.len() < 3 * n || e_links.len() < 3 * n {
+        return;
+    }
+    let [lx, ly, lz] = bx.dims;
+    let lxy = lx * ly;
+    let h = dt / sub as f64;
+    if curl_b.len() != 3 * n {
+        curl_b.resize(3 * n, 0.0);
+    }
+    let compute_curl_b = |a_arr: &[f64], out: &mut [f64]| {
+        out[..3 * n].fill(0.0);
+        let ax = &a_arr[0..n];
+        let ay = &a_arr[n..2 * n];
+        let az = &a_arr[2 * n..3 * n];
+        let (ox, rest) = out[..3 * n].split_at_mut(n);
+        let (oy, oz) = rest.split_at_mut(n);
+        for z in 0..lz {
+            let z0 = z * lxy;
+            let zp = if z + 1 == lz { 0 } else { z + 1 } * lxy;
+            for y in 0..ly {
+                let y0 = y * lx;
+                let yp = if y + 1 == ly { 0 } else { y + 1 } * lx;
+                let row = z0 + y0;
+                let row_yp = z0 + yp;
+                let row_zp = zp + y0;
+                for x in 0..lx {
+                    let xp = if x + 1 == lx { 0 } else { x + 1 };
+                    let i = row + x;
+                    let ix = row + xp;
+                    let iy = row_yp + x;
+                    let iz = row_zp + x;
+
+                    // Plaqueta XY: F_{01}(i) = A_x(i) + A_y(i+x) − A_x(i+y) − A_y(i)
+                    let fxy = ax[i] + ay[ix] - ax[iy] - ay[i];
+                    ox[i] += fxy;
+                    ox[iy] -= fxy;
+                    oy[i] -= fxy;
+                    oy[ix] += fxy;
+
+                    // Plaqueta XZ: F_{02}(i) = A_x(i) + A_z(i+x) − A_x(i+z) − A_z(i)
+                    let fxz = ax[i] + az[ix] - ax[iz] - az[i];
+                    ox[i] += fxz;
+                    ox[iz] -= fxz;
+                    oz[i] -= fxz;
+                    oz[ix] += fxz;
+
+                    // Plaqueta YZ: F_{12}(i) = A_y(i) + A_z(i+y) − A_y(i+z) − A_z(i)
+                    let fyz = ay[i] + az[iy] - ay[iz] - az[i];
+                    oy[i] += fyz;
+                    oy[iz] -= fyz;
+                    oz[i] -= fyz;
+                    oz[iy] += fyz;
+                }
+            }
+        }
+    };
+    // Kick inicial de medio paso + sub pasos (drift h + kick combinado h o h/2 final)
+    compute_curl_b(a_links, curl_b);
+    for (ev, &cb) in e_links.iter_mut().zip(curl_b.iter()) {
+        *ev += 0.5 * h * cb;
+    }
+    for s in 0..sub {
+        for (av, &ev) in a_links.iter_mut().zip(e_links.iter()) {
+            *av -= h * ev;
+        }
+        compute_curl_b(a_links, curl_b);
+        let k_step = if s + 1 < sub { h } else { 0.5 * h };
+        for (ev, &cb) in e_links.iter_mut().zip(curl_b.iter()) {
+            *ev += k_step * cb;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn maxwell_3d_substeps_reference(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt: f64, sub: usize) {
     if sub == 0 {
         return;
     }
@@ -400,18 +487,14 @@ fn maxwell_3d_substeps(bx: &TwdBox, a_links: &mut [f64], e_links: &mut [f64], dt
                     let ip_b = box_shift(bx, i, db).0;
                     let im_b = box_shift(bx, i, dmb).0;
                     let im_b_pa = box_shift(bx, im_b, da).0;
-                    // Plaqueta hacia +b: F_{ab}(i) = A_a(i) + A_b(i+a) − A_a(i+b) − A_b(i)
                     let f_pos = a_arr[a * n + i] + a_arr[b * n + ip_a] - a_arr[a * n + ip_b] - a_arr[b * n + i];
-                    // Plaqueta hacia −b: F_{ab}(i−b)
                     let f_neg = a_arr[a * n + im_b] + a_arr[b * n + im_b_pa] - a_arr[a * n + i] - a_arr[b * n + im_b];
-                    // +∂H_B/∂A_a = +(∇×B)_a = +(F_{ab}(i) − F_{ab}(i−b)) (con Ȧ = −E, Ė = +∇×B ⇒ Ä = −∇×∇×A!)
                     sum += f_pos - f_neg;
                 }
                 out[a * n + i] = sum;
             }
         }
     };
-    // Kick inicial de medio paso + sub pasos (drift h + kick combinado h o h/2 final)
     compute_curl_b(a_links, &mut curl_b);
     for (ev, &cb) in e_links.iter_mut().zip(&curl_b) {
         *ev += 0.5 * h * cb;
@@ -692,9 +775,10 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
 
     // --- Parte 1: Espacio real 3D (6³ = 216 celdas) con U(1) dinámico y ley de Gauss exacta ---
     let circ = IsoCircuit { specs: &specs, gates_s2: &gates_s2, gates_w1: &gates_w1, gates_w0: &gates_w0 };
+    let mut curl_sc = vec![0.0; 3 * 6 * 6 * 6];
     let [norm_drift, gauss_res, gauge_dens_err, gauge_e_err] =
         run_iso_u1_6cubed_harness(&circ, dt, 0x18A0_4404, 0.3, |bx, a, e, dt_s| {
-            maxwell_3d_substeps(bx, a, e, dt_s, 4);
+            maxwell_3d_substeps_scratch(bx, a, e, dt_s, 4, &mut curl_sc);
         });
 
     // --- Parte 2: Espectro exacto del circuito local en espacio real (S₂ vs S₄ en supercelda 2×2×2) ---
@@ -1325,6 +1409,7 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             }
         }
         let mut sc_m = if use_yee4 { Some(Yee4Scratch::new(nm)) } else { None };
+        let mut curl_sc = if use_yee4 { Vec::new() } else { vec![0.0; 3 * nm] };
         let e0 = match sc_m.as_mut() {
             Some(sc) => yee4_total_energy_scratch(&bx_m, &a, &e, sc),
             None => 1.0,
@@ -1349,7 +1434,7 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             if let Some(sc) = sc_m.as_mut() {
                 yee4_suzuki_s4_substeps_scratch(&bx_m, &mut a, &mut e, h_step, 2, sc);
             } else {
-                maxwell_3d_substeps(&bx_m, &mut a, &mut e, h_step, 4);
+                maxwell_3d_substeps_scratch(&bx_m, &mut a, &mut e, h_step, 4, &mut curl_sc);
             }
             let c1 = proj(&a, v_init);
             let c2 = proj(&a, v_orth);

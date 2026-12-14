@@ -3,10 +3,10 @@
 //! los picos son las cuasi-energías del paso (niveles de Landau sin diagonalizar ninguna matriz).
 
 use crate::dirac2d::{dirac2d_matrix, su2_band};
+use crate::fftn::plan_fft_inverse_f64;
 use crate::rng::SplitMix64;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
@@ -21,7 +21,6 @@ pub struct AutoCorr {
     pub spec_f64: Vec<f64>,
     pub spec_count: usize,
     pub bins: usize,
-    pub planner: Option<FftPlanner<f64>>,
 }
 
 impl AutoCorr {
@@ -35,7 +34,6 @@ impl AutoCorr {
             spec_f64: Vec::new(),
             spec_count: 0,
             bins: 0,
-            planner: None,
         }
     }
 
@@ -322,9 +320,8 @@ impl QuantumSpacetimeUniverse {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
             *dst = self.autocorr.c[t] * wv;
         }
-        let planner = self.autocorr.planner.get_or_insert_with(FftPlanner::<f64>::new);
-        // e^{+iωt}: la transformada inversa sin normalizar
-        planner.plan_fft_inverse(l).process(&mut buf);
+        // e^{+iωt}: la transformada inversa sin normalizar reutilizando la caché TLS acotada de `fftn`
+        plan_fft_inverse_f64(l).process(&mut buf);
         self.autocorr.spec_f64.resize(l, 0.0);
         let mut smax = 0.0f64;
         for (j, dst) in self.autocorr.spec_f64.iter_mut().enumerate().take(l) {

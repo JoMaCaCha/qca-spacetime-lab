@@ -4,6 +4,7 @@ import {
   $,
   readFinite,
   readInt,
+  pushCapped,
   quad3,
   fmt,
 } from '../utils.js';
@@ -55,6 +56,7 @@ export function applyNordstrom() {
   const k = readInt('nord-kind', 0, 0, 2);
   const a = readFinite('s-nord', -0.05, -0.1, 0.1);
   S.u.set_conformal_potential(k, a, S.W / 2, S.H / 2, S.W / 8);
+  S.nordKind = k;
   S.nordHist = [];
 }
 
@@ -94,16 +96,14 @@ export function phase7Analysis(stepChanged) {
       S.bandPop = u.spinor_band_population();
     }
   }
-  if (sc === 2 && S.dim === 2 && readInt('nord-kind', 0, 0, 2) !== 0) {
+  if (sc === 2 && S.dim === 2 && S.nordKind !== 0) {
     if (stepChanged) {
-      S.nordHist.push([u.time_step(), u.center_of_mass(0)]);
-      if (S.nordHist.length > 60) S.nordHist.shift();
+      pushCapped(S.nordHist, [u.time_step(), u.center_of_mass(0)], 60);
     }
   }
   if (sc >= 3 || (sc === 2 && S.dim === 3)) {
     if (stepChanged) {
-      S.hist.push({ t: u.time_step(), ipr: sc === 2 || sc === 3 ? u.ipr() : 0, n: 0 });
-      if (S.hist.length > 600) S.hist.shift();
+      pushCapped(S.hist, { t: u.time_step(), ipr: sc === 2 || sc === 3 ? u.ipr() : 0, n: 0 }, 600);
       if (S.sol.length !== 0 || S.solCount !== 0) {
         S.sol = [];
         S.solCount = 0;
@@ -210,7 +210,7 @@ export function phase7HUD(lines) {
       'each wall traps a Weyl mode: left-handed on A, right-handed on B (speed cos m₀)',
     );
   }
-  if (sc === 2 && S.dim === 2 && readInt('nord-kind', 0, 0, 2) !== 0 && S.nordHist.length > 10) {
+  if (sc === 2 && S.dim === 2 && S.nordKind !== 0 && S.nordHist.length > 10) {
     const h = S.nordHist;
     const f = quad3(h.map((p) => p[0] - h[0][0]), h.map((p) => p[1]));
     const x = h[h.length - 1][1];

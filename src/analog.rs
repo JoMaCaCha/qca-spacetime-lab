@@ -1006,13 +1006,6 @@ impl QuantumSpacetimeUniverse {
 
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
-    /// §2.7: máximo de ln|λ| por paso del Floquet–Bogoliubov del fondo uniforme (bloques de
-    /// 2n_c × 2n_c en q, nq por eje; dim = 1 es la tira k_y = 0, con nq ≥ 4096; flujo k₀ a lo largo
-    /// de x). La rejilla es q_j = 2π(j + ½)/nq.
-    pub fn parametric_rate(&self, m: f32, g: f32, rho: f32, dim: u32, nq: u32, k0: f32) -> f64 {
-        parametric_rate_impl(m as f64, g as f64, rho as f64, self.e_max as f64, dim, nq as usize, k0 as f64).0
-    }
-
     /// [tasa, q_x, q_y, q_z, tasa/(c_s/ξ)] con c_s/ξ = √2·ρ̄f′ (independiente de m\*).
     pub fn parametric_resonance(&self, m: f32, g: f32, rho: f32, dim: u32, nq: u32, k0: f32) -> Vec<f64> {
         let (r, q) = parametric_rate_impl(m as f64, g as f64, rho as f64, self.e_max as f64, dim, nq as usize, k0 as f64);
@@ -1072,17 +1065,6 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Activa la cascada espacio-tiempo de la tira: `rows` filas, una cada `every` pasos.
-    pub fn strip_history(&mut self, rows: u32, every: u32) {
-        if let Some(st) = self.an.strip.as_mut() {
-            // Tope de 4 MiB (1M f32) preservando el orden por filas que lee `render.rs`.
-            let max_rows = (1_048_576 / st.w.max(1)).min(1024);
-            st.hist_rows = (rows as usize).min(max_rows);
-            st.hist_every = every.max(1);
-            st.hist = vec![0.0; st.hist_rows * st.w];
-        }
-    }
-
     /// ‖ψ − e^{iφ}·e^{−iΩt}·ψ₀‖ con la fase global φ ajustada (tira).
     pub fn background_deviation(&self) -> f64 {
         self.an.strip.as_ref().map(|s| s.deviation()).unwrap_or(f64::NAN)
@@ -1097,11 +1079,6 @@ impl QuantumSpacetimeUniverse {
     /// Densidad de la tira (W f64).
     pub fn strip_density(&self) -> Vec<f64> {
         self.an.strip.as_ref().map(|s| (0..s.w).map(|x| s.density(x)).collect()).unwrap_or_default()
-    }
-
-    /// c_s(x) local de la tira con el perfil completo (W f64).
-    pub fn strip_sound_profile(&self) -> Vec<f64> {
-        self.an.strip.as_ref().map(|s| s.g.iter().map(|&g| s.sound(g)).collect()).unwrap_or_default()
     }
 
     /// [W, v, c_sub, c_super, Mach_sub, Mach_super, ξ_sub, ξ_super, x_h negro, x_h blanco, t, norma,
@@ -1204,6 +1181,11 @@ impl QuantumSpacetimeUniverse {
         self.an.map.as_ptr()
     }
 
+    /// Longitud total en `f64` del búfer `hawking_map_ptr`.
+    pub fn hawking_map_len(&self) -> u32 {
+        self.an.map.len() as u32
+    }
+
     /// Filas x del mapa (u32).
     pub fn hawking_rows(&self) -> Vec<u32> {
         self.an.job.as_ref().map(|j| j.rows.iter().map(|&x| x as u32).collect()).unwrap_or_default()
@@ -1281,6 +1263,31 @@ impl QuantumSpacetimeUniverse {
     pub fn hawking_vacuum_info(&self) -> Vec<f64> {
         self.an.job.as_ref().map(|j| vec![j.tr_sigma, j.n_modes as f64, j.ramp as f64, j.nch as f64]).unwrap_or_default()
     }
+}
+
+impl QuantumSpacetimeUniverse {
+    /// §2.7: máximo de ln|λ| por paso del Floquet–Bogoliubov del fondo uniforme (bloques de
+    /// 2n_c × 2n_c en q, nq por eje; dim = 1 es la tira k_y = 0, con nq ≥ 4096; flujo k₀ a lo largo
+    /// de x). La rejilla es q_j = 2π(j + ½)/nq.
+    pub fn parametric_rate(&self, m: f32, g: f32, rho: f32, dim: u32, nq: u32, k0: f32) -> f64 {
+        parametric_rate_impl(m as f64, g as f64, rho as f64, self.e_max as f64, dim, nq as usize, k0 as f64).0
+    }
+
+    /// Activa la cascada espacio-tiempo de la tira: `rows` filas, una cada `every` pasos.
+    pub fn strip_history(&mut self, rows: u32, every: u32) {
+        if let Some(st) = self.an.strip.as_mut() {
+            // Tope de 4 MiB (1M f32) preservando el orden por filas que lee `render.rs`.
+            let max_rows = (1_048_576 / st.w.max(1)).min(1024);
+            st.hist_rows = (rows as usize).min(max_rows);
+            st.hist_every = every.max(1);
+            st.hist = vec![0.0; st.hist_rows * st.w];
+        }
+    }
+
+    /// c_s(x) local de la tira con el perfil completo (W f64).
+    pub fn strip_sound_profile(&self) -> Vec<f64> {
+        self.an.strip.as_ref().map(|s| s.g.iter().map(|&g| s.sound(g)).collect()).unwrap_or_default()
+    }
 
     /// §2.28, por lotes: W×W f64 de ξ_sub·G/ρ̄ en el paso t (0 = caminata, 1 = continuo), vacío de
     /// Bogoliubov por bloques, rampa smoothstep de `ramp` pasos; propaga hacia atrás las W filas de δn.
@@ -1304,6 +1311,10 @@ impl QuantumSpacetimeUniverse {
             self.hawking_advance(rows);
         }
         self.an.map.as_ptr()
+    }
+
+    pub fn analog_setup(&self) -> u32 {
+        self.an.setup
     }
 }
 
@@ -1370,10 +1381,6 @@ impl QuantumSpacetimeUniverse {
             _ => {}
         }
         self.t = 0;
-    }
-
-    pub fn analog_setup(&self) -> u32 {
-        self.an.setup
     }
 
     /// Para el HUD del disco y de los anillos: [m, m\*, g, ρ̄, ξ, c_s, cuanto de circulación 2π/m\*,

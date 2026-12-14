@@ -59,6 +59,34 @@ mod twd;
 mod unruh;
 mod util;
 pub use util::{max_propagating_nan, par_map, par_map_indexed};
+
+/// Fachada pública de estudios por lotes sin estado (Fases 14–17).
+/// Permite a `qsu_cli` y consumidores nativos ejecutar estudios directamente sin instanciar un
+/// `QuantumSpacetimeUniverse` ficticio, manteniendo la ABI `#[wasm_bindgen]` intacta para el navegador.
+pub mod batch {
+    pub use crate::dmrg::{run_dmrg_xxz_cft_scaling, run_two_species_lorentz_rg};
+    pub use crate::frontier::{
+        compute_collins_one_loop_lv, fermion_cpt_cohen_glashow_bounds, run_discover_discrete_floquet_map,
+        search_3d_lightlike_obstruction,
+    };
+    pub use crate::gaussian_open::run_gaussian_same_purity_comparison;
+    pub use crate::mps::{
+        run_mps_interacting_velocity, run_mps_schwinger_confinement, run_mps_schwinger_string_breaking,
+    };
+    pub use crate::noncubic_pheno::{
+        run_kaplan_sen_and_4comp_qca, run_noncubic_lattice_lv_map, run_real_catalog_lv_likelihood,
+    };
+    pub use crate::open_quantum::{
+        run_reverse_physics_high_entropy_limit, run_reverse_physics_hilbert_topology,
+        run_reverse_physics_lindblad_measurement,
+    };
+    pub use crate::qgravity::{run_causal_set_bd_mc, run_spin2_emergent_gravity_check, run_su2_4d_mc};
+    pub use crate::spacetime::{run_causal_set_analysis, run_dynamic_graph_walk};
+    pub use crate::studies::{
+        run_study1_two_species_lorentz_phases, run_study2_3d_qca_triple_classification,
+        run_study3_causal_set_matter_backreaction,
+    };
+}
 pub mod via_a_qca4;
 pub mod via_b_causal_pt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,9 +235,14 @@ pub(crate) struct BatchLabs {
     pub(crate) pairs: pairs::PairLab,
     /// Fase 14: sistemas cuánticos abiertos de pocos modos (falso vacío y Wigner).
     pub(crate) oq: open_quantum::OpenQuantum,
-    /// Búferes de salida por lotes independientes del escenario activo (TWD homogéneo y Skyrme ANW).
+    /// Búferes de salida por lotes independientes del escenario activo (sin aliasing entre métodos).
     pub(crate) twd_out: Vec<f64>,
     pub(crate) sky_quant: Vec<f64>,
+    pub(crate) tf_radial: Vec<f64>,
+    pub(crate) vortex_bdg: Vec<f64>,
+    pub(crate) lorentz_lv: Vec<f64>,
+    pub(crate) photon_rot: Vec<f64>,
+    pub(crate) unruh_occ: Vec<f64>,
 }
 
 impl BatchLabs {
@@ -219,6 +252,11 @@ impl BatchLabs {
             oq: open_quantum::OpenQuantum::new(),
             twd_out: Vec::new(),
             sky_quant: Vec::new(),
+            tf_radial: Vec::new(),
+            vortex_bdg: Vec::new(),
+            lorentz_lv: Vec::new(),
+            photon_rot: Vec::new(),
+            unruh_occ: Vec::new(),
         }
     }
 
@@ -228,6 +266,11 @@ impl BatchLabs {
         self.oq = open_quantum::OpenQuantum::new();
         self.twd_out = Vec::new();
         self.sky_quant = Vec::new();
+        self.tf_radial = Vec::new();
+        self.vortex_bdg = Vec::new();
+        self.lorentz_lv = Vec::new();
+        self.photon_rot = Vec::new();
+        self.unruh_occ = Vec::new();
     }
 }
 
@@ -285,8 +328,8 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) render_scratch: render::RenderScratch,
     pub(crate) message: String,
     // --- análisis ---
-    pub(crate) fft: Option<fftn::FftN<f32>>,
-    pub(crate) cbuf: Vec<Complex<f32>>,
+    pub(crate) fft: Option<fftn::FftN<f64>>,
+    pub(crate) cbuf: Vec<Complex<f64>>,
     pub(crate) spectrum: Vec<f32>,
     pub(crate) spectrum_count: Vec<u32>,
     pub(crate) spectrum_len: usize,
@@ -432,8 +475,8 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Inicializa perezosamente el planificador FFT 32-bit de la malla (evita coste en `new()`).
-    pub(crate) fn ensure_fft32(&mut self) {
+    /// Inicializa perezosamente el planificador FFT de la malla reutilizando `PLANNER_F64`.
+    pub(crate) fn ensure_fft(&mut self) {
         if self.fft.is_none() {
             self.fft = Some(fftn::FftN::new(self.w, self.h, self.d));
         }
@@ -1043,21 +1086,37 @@ impl QuantumSpacetimeUniverse {
             return n.min(cap);
         }
         const MAX_WASM_SITE_OPS: usize = 64_000_000;
-        let cost_per_site = match self.engine {
-            ActiveEngine::StandardModel | ActiveEngine::Skyrme => 8usize,
-            ActiveEngine::Higgs | ActiveEngine::WilsonDirac3d => 4usize,
-            ActiveEngine::Spinor => 2usize,
-            ActiveEngine::Grover => self.ncol.max(1),
+        let (sites, cost_per_site, max_cap) = match self.engine {
+            ActiveEngine::Skyrme => {
+                let s = self
+                    .scenario_state
+                    .skyrme()
+                    .map(|sk| sk.n.saturating_mul(sk.n).saturating_mul(sk.n))
+                    .unwrap_or(self.n)
+                    .max(1);
+                // Cada paso en Skyrme evalúa gradiente 3D + L-BFGS sobre sky.n³: acotar ≤ 200.
+                (s, 8usize, 200usize)
+            }
+            ActiveEngine::AnalogStrip => {
+                let s = self.an.strip.as_ref().map(|st| st.w).unwrap_or(self.n).max(1);
+                (s, 1usize, 50_000usize)
+            }
+            ActiveEngine::Kaplan => {
+                let s = self.scenario_state.kaplan().map(|k| k.ls).unwrap_or(self.n).max(1);
+                (s, 1usize, 50_000usize)
+            }
+            ActiveEngine::StandardModel => (self.n.max(1), 8usize, 50_000usize),
+            ActiveEngine::Higgs | ActiveEngine::WilsonDirac3d => (self.n.max(1), 4usize, 50_000usize),
+            ActiveEngine::Spinor => (self.n.max(1), 2usize, 50_000usize),
+            ActiveEngine::Grover => (self.n.max(1), self.ncol.max(1), 50_000usize),
             ActiveEngine::Dirac2d
             | ActiveEngine::Flavour
             | ActiveEngine::Light
-            | ActiveEngine::Kaplan
-            | ActiveEngine::AnalogStrip
             | ActiveEngine::AnalogBatch
-            | ActiveEngine::Floquet => 1usize,
+            | ActiveEngine::Floquet => (self.n.max(1), 1usize, 50_000usize),
         };
-        let work_per_step = self.n.max(1).saturating_mul(cost_per_site).max(1);
-        let cap = (MAX_WASM_SITE_OPS / work_per_step).clamp(1, 50_000) as u32;
+        let work_per_step = sites.saturating_mul(cost_per_site).max(1);
+        let cap = (MAX_WASM_SITE_OPS / work_per_step).clamp(1, max_cap) as u32;
         n.min(cap)
     }
 
@@ -1075,7 +1134,8 @@ impl QuantumSpacetimeUniverse {
             n.min(100_000)
         };
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
-        let defer = self.sw.active && !self.autocorr.active;
+        // (salvo si la autocorrelación o la gravedad dinámica necesitan la densidad paso a paso).
+        let defer = self.sw.active && !self.autocorr.active && self.grav.mode == 0;
         self.sw.defer_mirror = defer;
         for _ in 0..n {
             self.step();
@@ -1175,11 +1235,6 @@ impl QuantumSpacetimeUniverse {
         } else {
             self.cap_steps_active as f64 / self.steps_total as f64
         }
-    }
-
-    pub fn reset_capacity_stats(&mut self) {
-        self.cap_steps_active = 0;
-        self.steps_total = 0;
     }
 
     /// Iteraciones de reparto del último paso en que actuó el tope.
@@ -1441,6 +1496,13 @@ impl QuantumSpacetimeUniverse {
     /// Longitud en bytes del búfer RGBA (`4 * width * height`).
     pub fn get_image_len(&self) -> u32 {
         self.image.len() as u32
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    pub fn reset_capacity_stats(&mut self) {
+        self.cap_steps_active = 0;
+        self.steps_total = 0;
     }
 
     pub fn e_eff_ptr(&self) -> *const f32 {

@@ -43,6 +43,7 @@ import {
 } from './state.js';
 import {
   sliderSet,
+  colourOptions,
   applyGroupUI,
   setGravUI,
   updateEmHint,
@@ -332,6 +333,10 @@ export async function runExperiment(id) {
     S.activeExpId = null;
     try {
       if (!S.crashed) {
+        if (S.u && typeof S.u.set_relaxation === 'function') {
+          S.u.set_relaxation(0);
+        }
+        S.relaxLeft = 0;
         resetPlLabBuffers();
         syncControlsFromUniverse();
       }
@@ -408,6 +413,7 @@ export function applyLang(lang) {
   unitsHint();
   updateEmHint();
   weylWarning();
+  colourOptions(S.ncol);
   if ($('an-help') && $('an-setup')) {
     $('an-help').textContent = getAnalogHelp(parseInt($('an-setup').value, 10) || 0);
   }

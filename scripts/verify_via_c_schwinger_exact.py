@@ -26,9 +26,25 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 try:
-    from scripts._common import check, load_csv, load_json, max_propagating_nan
+    from scripts._common import (
+        DATA_DIR,
+        check,
+        load_csv,
+        load_json,
+        max_propagating_nan,
+        parse_int,
+        require_finite,
+    )
 except ImportError:
-    from _common import check, load_csv, load_json, max_propagating_nan
+    from _common import (
+        DATA_DIR,
+        check,
+        load_csv,
+        load_json,
+        max_propagating_nan,
+        parse_int,
+        require_finite,
+    )
 
 
 def exact_peschel_free_entropy(n_rungs: int) -> float:
@@ -193,8 +209,7 @@ def verify_schrieffer_wolff_xxz(v_a: float, v_b: float, j_large: float = 50.0) -
 
 
 def main() -> int:
-    root = pathlib.Path(__file__).resolve().parent.parent
-    data_dir = root / "datos_investigacion"
+    data_dir = DATA_DIR
     v_a, v_b = 1.0, 0.45
     v_geom = math.sqrt(v_a * v_b)
 
@@ -308,6 +323,55 @@ def main() -> int:
         float(sc_meta["mis_3d_coulomb_ir"]) > 0.65 * float(sc_meta["mis_uv"]) and float(sc_meta["mis_1d_schwinger_ir"]) < 1e-3,
         f"3+1D vs 1+1D IR contrast failed in {json_sc}",
     )
+
+    # 5. Cross-check TDVP BKT phase-diagram CSV and bond-dimension chi-convergence CSV
+    csv_bkt = data_dir / "via_c_tdvp_bkt.csv"
+    csv_chi = data_dir / "via_c_chi_convergence.csv"
+    check(csv_bkt.exists(), f"Missing TDVP BKT dataset: {csv_bkt}")
+    check(csv_chi.exists(), f"Missing chi-convergence dataset: {csv_chi}")
+    print("\n[5] Cross-checking TDVP BKT diagram (via_c_tdvp_bkt.csv) & chi convergence (via_c_chi_convergence.csv):")
+    bkt_rows = load_csv(csv_bkt)
+    check(len(bkt_rows) >= 6, f"Expected >= 6 rows in {csv_bkt}, got {len(bkt_rows)}")
+    neel_bkt: dict[tuple[float, float], float] = {}
+    for row in bkt_rows:
+        rv = require_finite(row["vB_over_vA"], "bkt.vB_over_vA")
+        jg = require_finite(row["J"], "bkt.J")
+        d_eff = require_finite(row["Delta_eff"], "bkt.Delta_eff")
+        s16 = require_finite(row["S16"], "bkt.S16")
+        require_finite(row["c_eff_16_24"], "bkt.c_eff_16_24")
+        c_neel = require_finite(row["C_neel_d4"], "bkt.C_neel_d4")
+        d_exact = (1.0 + rv * rv) / (2.0 * rv)
+        check(abs(d_eff - d_exact) < 1e-5, f"Delta_eff mismatch at vB/vA={rv}: {d_eff} vs {d_exact}")
+        check(s16 > 0.0 and c_neel > 0.0, f"Invalid BKT observables at vB/vA={rv}, J={jg}: {row}")
+        neel_bkt[(round(rv, 2), round(jg, 2))] = c_neel
+    check((1.0, 2.5) in neel_bkt and (0.25, 2.5) in neel_bkt, f"Missing key BKT points: {neel_bkt}")
+    check(neel_bkt[(0.25, 2.5)] > 3.0 * neel_bkt[(1.0, 2.5)],
+          f"Expected strong Neel enhancement at vB/vA=0.25, J=2.5 vs isotropic: {neel_bkt}")
+    print(f"  via_c_tdvp_bkt.csv: 6 rows verified; C_neel(0.25, 2.5)={neel_bkt[(0.25, 2.5)]:.4f} > 3x iso {neel_bkt[(1.0, 2.5)]:.4f}")
+
+    chi_rows = load_csv(csv_chi)
+    check(len(chi_rows) >= 8, f"Expected >= 8 rows in {csv_chi}, got {len(chi_rows)}")
+    chi_by_r: dict[float, dict[int, tuple[float, float]]] = {}
+    for row in chi_rows:
+        rv = round(require_finite(row["vB_over_vA"], "chi.vB_over_vA"), 2)
+        require_finite(row["J"], "chi.J")
+        chi = parse_int(row["chi"], "chi.chi")
+        e24 = require_finite(row["E24"], "chi.E24")
+        s16 = require_finite(row["S16"], "chi.S16")
+        require_finite(row["c_eff_16_24"], "chi.c_eff_16_24")
+        c_neel = require_finite(row["C_neel_d4"], "chi.C_neel_d4")
+        check(e24 < 0.0 and s16 > 0.0 and c_neel > 0.0, f"Invalid chi-convergence row: {row}")
+        chi_by_r.setdefault(rv, {})[chi] = (e24, c_neel)
+    for rv in (1.0, 0.25):
+        check(rv in chi_by_r and all(c in chi_by_r[rv] for c in (24, 32, 44, 56)),
+              f"Missing chi ladder for vB/vA={rv}: {chi_by_r.get(rv)}")
+        e32, _ = chi_by_r[rv][32]
+        e56, _ = chi_by_r[rv][56]
+        check(abs(e56 - e32) < 5e-3, f"E24 not converged between chi=32 ({e32}) and chi=56 ({e56}) at vB/vA={rv}")
+    for c in (24, 32, 44, 56):
+        check(chi_by_r[0.25][c][1] > 3.0 * chi_by_r[1.0][c][1],
+              f"Expected Neel contrast > 3x at chi={c}: {chi_by_r[0.25][c][1]} vs {chi_by_r[1.0][c][1]}")
+    print(f"  via_c_chi_convergence.csv: chi=24..56 energy converged (<5e-3) & Neel contrast >3x at all chi")
 
     check(math.isfinite(max_abs_err) and max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
     print(f"\nALL PATHWAY C INDEPENDENT VERIFICATIONS PASSED (max Rust/Python abs diff = {max_abs_err:.2e})!")

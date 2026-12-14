@@ -1018,7 +1018,9 @@ impl QuantumSpacetimeUniverse {
         let kz = if self.dim == 3 { kz as f64 } else { 0.0 };
         self.add_colour_packet([cx as f64, cy as f64, czz as f64], radius as f64 / 2.0, amount as f64, [kx as f64, ky as f64, kz], basis_colour(self.ncol, colour as usize));
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Paquete de color con un vector de color arbitrario (re/im de hasta 3 componentes).
     #[allow(clippy::too_many_arguments)]
     pub fn inject_colour_vector_packet(&mut self, x: f32, y: f32, z: f32, sigma: f32, amount: f32, kx: f32, ky: f32, c0r: f32, c0i: f32, c1r: f32, c1i: f32, c2r: f32, c2i: f32) {
@@ -1028,7 +1030,10 @@ impl QuantumSpacetimeUniverse {
         let col = [Complex::new(c0r as f64, c0i as f64), Complex::new(c1r as f64, c1i as f64), Complex::new(c2r as f64, c2i as f64)];
         self.add_colour_packet([x as f64, y as f64, z as f64], sigma as f64, amount as f64, [kx as f64, ky as f64, 0.0], col);
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Paquete de quark de Dirac 2D (norma 1): espinor de la banda +1 en k ⊗ color de la base.
     pub fn inject_dirac_colour_packet(&mut self, x: f32, y: f32, sigma: f32, kx: f32, ky: f32, colour: u32) {
         if ![x, y, sigma, kx, ky].iter().all(|v| v.is_finite()) || sigma <= 0.0 {
@@ -1071,7 +1076,9 @@ impl QuantumSpacetimeUniverse {
         dir[..ng].copy_from_slice(&w[..ng]);
         self.add_static_colour_vector(x, y, z, amount, sigma, &dir[..ng]);
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// Carga de color externa en una dirección arbitraria del álgebra (componentes sobre T^c).
     #[allow(clippy::too_many_arguments)]
     pub fn add_static_colour_vector(&mut self, x: i32, y: i32, z: i32, amount: f32, sigma: f32, dir: &[f64]) {
@@ -1124,7 +1131,10 @@ impl QuantumSpacetimeUniverse {
             self.em.markers.push(3.0);
         }
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Pulso de gluones: U_y(r) ← U_y(r)·exp(i·amplitude·g(x − x₀)·T^component), g gaussiana de
     /// anchura `width`. Polarizado en y, viaja en ±x.
     pub fn inject_gluon_pulse(&mut self, x0: i32, component: u32, amplitude: f32, width: f32) {
@@ -1388,6 +1398,18 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Ẽ^c_a en un enlace.
+    pub fn colour_link_e(&self, x: i32, y: i32, z: i32, axis: u32, component: u32) -> f64 {
+        if self.ncol <= 1 {
+            return self.link_e(x, y, z, axis);
+        }
+        let a = (axis as usize).min(self.dim - 1);
+        let c = (component as usize).min(self.ym.ng - 1);
+        self.ym.e[(a * self.n + self.wrap_cell(x, y, z)) * self.ym.ng + c]
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// n × (N² − 1) floats: carga de color de cada solitón por unidad de norma (depende del gauge).
     pub fn soliton_colour_ptr(&self) -> *const f32 {
         self.ym.sol_colour.as_ptr()
@@ -1440,16 +1462,6 @@ impl QuantumSpacetimeUniverse {
         self.ym.elec_density.len() as u32
     }
 
-    /// Ẽ^c_a en un enlace.
-    pub fn colour_link_e(&self, x: i32, y: i32, z: i32, axis: u32, component: u32) -> f64 {
-        if self.ncol <= 1 {
-            return self.link_e(x, y, z, axis);
-        }
-        let a = (axis as usize).min(self.dim - 1);
-        let c = (component as usize).min(self.ym.ng - 1);
-        self.ym.e[(a * self.n + self.wrap_cell(x, y, z)) * self.ym.ng + c]
-    }
-
     /// Norma del vector de color proyectada sobre un color de la base (fracción de la norma).
     pub fn colour_fraction(&self, colour: u32) -> f64 {
         if self.ncol <= 1 {
@@ -1484,7 +1496,7 @@ impl QuantumSpacetimeUniverse {
     /// Centroide (eje 0 o 1) de la densidad del color `colour` con media circular (Wong).
     pub fn colour_centroid(&self, axis: u32, colour: u32) -> f64 {
         if !self.has_matter_read() {
-            return 0.0;
+            return f64::NAN;
         }
         let nco = self.ncol.max(1);
         let c = (colour as usize).min(nco - 1);
@@ -1503,11 +1515,9 @@ impl QuantumSpacetimeUniverse {
             sc += e * th.cos();
             ss += e * th.sin();
         }
-        (ss.atan2(sc) / (2.0 * PI) * l).rem_euclid(l)
+        crate::util::circular_mean_trig(ss, sc, l)
     }
-}
 
-impl QuantumSpacetimeUniverse {
     /// Ω(r) = exp(i·amplitude·ξ^c·T^c): ψ → Ω·ψ, U_a → Ω(r+â)·U_a·Ω(r)†, Ẽ_a → Ad(Ω(r))·Ẽ_a y
     /// G_ref → Ad(Ω)·G_ref. Las densidades, |Ẽ|², Re Tr P y el residuo de Gauss no cambian.
     pub(crate) fn ym_random_gauge(&mut self, amplitude: f32, seed: u32) {

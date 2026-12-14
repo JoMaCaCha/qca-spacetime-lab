@@ -5,6 +5,7 @@ import {
   setSafeRichText,
   readFinite,
   readInt,
+  setSegActive,
 } from './utils.js';
 import {
   bi,
@@ -16,6 +17,7 @@ import {
   markDirty,
   isBusy,
   haltWithFatalError,
+  cancelBackgroundWork,
   showToast,
   U,
   setCanvasAspect,
@@ -56,14 +58,20 @@ export function clearPlacement() {
 
 export function setBusy(on, source = null) {
   S.busy = on;
-  if (!on) S.cancelRequested = false;
+  if (on) {
+    clearAnalogTimer();
+    cancelBackgroundWork();
+  } else {
+    S.cancelRequested = false;
+  }
 
+  const locked = Boolean(on || S.crashed);
   document.querySelectorAll('button[data-exp]').forEach((b) => {
-    b.disabled = on;
+    b.disabled = locked;
   });
 
   document.querySelectorAll('#lang-seg button').forEach((b) => {
-    b.disabled = on;
+    b.disabled = locked;
   });
 
   const aside = document.querySelector('aside');
@@ -79,7 +87,7 @@ export function setBusy(on, source = null) {
         }
       } else if (el.dataset.busyDisabled === '1') {
         delete el.dataset.busyDisabled;
-        el.disabled = false;
+        if (!S.crashed) el.disabled = false;
       }
     }
   }
@@ -274,8 +282,14 @@ export function createUniverse(grid, opts = {}) {
   }
   S.memBuf = null;
   S.diagSeries = null;
-  viewCanvas.width = W;
-  viewCanvas.height = H;
+  S.wallX = null;
+  S.wallTrack = null;
+  S.nordKind = 0;
+  S.flavourN = 0;
+  if (viewCanvas) {
+    viewCanvas.width = W;
+    viewCanvas.height = H;
+  }
   setCanvasAspect(W, H);
   if (!opts.keepSliders) {
     sliderSet('s-m', d.m);
@@ -448,7 +462,11 @@ export function emDefaults() {
 export function colourOptions(n) {
   const sel = $('inj-colour');
   if (!sel) return;
-  const names = n === 2 ? ['↑ (arriba)', '↓ (abajo)'] : n === 3 ? ['rojo', 'verde', 'azul'] : ['—'];
+  const names = n === 2
+    ? [bi('↑ (arriba)', '↑ (up)'), bi('↓ (abajo)', '↓ (down)')]
+    : n === 3
+      ? [bi('rojo', 'red'), bi('verde', 'green'), bi('azul', 'blue')]
+      : ['—'];
   const opts = names.map((t, i) => {
     const o = document.createElement('option');
     o.value = String(i);
@@ -550,7 +568,10 @@ export function applyHiggs(mode) {
     return;
   }
   if (mode === 3 && S.dim !== 3) {
-    showToast("El monopolo de 't Hooft–Polyakov es 3D: elige una malla 3D.", 'w-warn');
+    showToast(bi(
+      "El monopolo de 't Hooft–Polyakov es 3D: elige una malla 3D.",
+      "The 't Hooft–Polyakov monopole is 3D: choose a 3D grid.",
+    ), 'w-warn');
     $('higgs-mode').value = String(typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0);
     return;
   }
@@ -667,6 +688,25 @@ export function syncControlsFromUniverse() {
   if ($('dirac-colour')) $('dirac-colour').value = grp;
   const hm = S.scenario === 6 ? 0 : S.u.higgs_mode();
   if ($('higgs-mode')) $('higgs-mode').value = String(hm);
+  if (typeof S.u.compact_magnetic_energy === 'function' && $('chk-compact')) {
+    $('chk-compact').checked = Boolean(S.u.compact_magnetic_energy());
+  }
+  if (typeof S.u.weyl_variant === 'function' && $('weyl-var')) {
+    $('weyl-var').value = String(S.u.weyl_variant());
+  }
+  if (typeof S.u.weyl_kz === 'function' && $('s-kz')) {
+    const kz = S.u.weyl_kz();
+    if (Number.isFinite(kz)) {
+      $('s-kz').value = String(kz);
+      if ($('o-kz')) $('o-kz').textContent = kz.toFixed(2);
+    }
+  }
+  if (typeof S.u.dirac_order_fixed === 'function' && $('order-seg')) {
+    const fixed = Boolean(S.u.dirac_order_fixed());
+    setSegActive($('order-seg').querySelectorAll('button'), (b) => (b.dataset.order === '1') === fixed);
+  }
+  if ($('nord-kind')) $('nord-kind').value = String(S.nordKind || 0);
+  if ($('sky-cen')) $('sky-cen').checked = Boolean(S.skyCentered);
   higgsUI(hm);
   syncPanelsUI(S.scenario);
   syncGroupUI();
@@ -714,6 +754,8 @@ export function scenarioPanels(sc) {
   }
   syncPanelsUI(sc);
   S.flavourOn = false;
+  S.flavourN = 0;
+  S.nordKind = 0;
   S.autoSpec = null;
   S.autoCollect = 0;
   S.lightTraj = [];

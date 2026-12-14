@@ -185,3 +185,18 @@ pub fn spectrum_peaks(u: &mut U, frac: f64) -> Vec<f64> {
     }
     peaks
 }
+
+/// Guarda RAII para archivos o directorios temporales de prueba en `datos_investigacion/`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct TempPathGuard(pub std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}

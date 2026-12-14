@@ -2,6 +2,21 @@
 
 export const $ = (id) => document.getElementById(id);
 
+/** Device pixel ratio capped at 2 to bound GPU canvas backing-store memory under 3x/4x zoom. */
+export const safeDpr = () => {
+  const raw = typeof window !== 'undefined' ? Number(window.devicePixelRatio) : 1;
+  return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 2) : 1;
+};
+
+/** Amortized O(1) push into a bounded history array, compacting only in chunks instead of per-tick shift(). */
+export function pushCapped(arr, item, maxLen) {
+  arr.push(item);
+  const slack = Math.max(32, maxLen >> 2);
+  if (arr.length > maxLen + slack) {
+    arr.splice(0, arr.length - maxLen);
+  }
+}
+
 /**
  * Safely renders prose containing only simple <b>, <i>, and <code> spans into `el`
  * without using innerHTML.
@@ -199,10 +214,19 @@ export function quad3(ts, ys) {
 
 /** Fit y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoid with linear drift). */
 export function sinFitDrift(ts, ys, wlo, whi) {
+  const n = Math.min(ts ? ts.length : 0, ys ? ys.length : 0);
+  if (n < 4 || !Number.isFinite(wlo) || !Number.isFinite(whi) || !(whi > wlo)) {
+    return { w: NaN, amp: NaN, drift: NaN };
+  }
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(ts[i]) || !Number.isFinite(ys[i])) {
+      return { w: NaN, amp: NaN, drift: NaN };
+    }
+  }
   const fit = (w) => {
     const M = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
     const r = [0, 0, 0, 0];
-    for (let i = 0; i < ts.length; i++) {
+    for (let i = 0; i < n; i++) {
       const f = [1, ts[i], Math.cos(w * ts[i]), Math.sin(w * ts[i])];
       for (let a = 0; a < 4; a++) {
         for (let b = 0; b < 4; b++) M[a][b] += f[a] * f[b];
@@ -210,8 +234,9 @@ export function sinFitDrift(ts, ys, wlo, whi) {
       }
     }
     const p = solveN(M, r);
+    if (!p.every(Number.isFinite)) return { s: Infinity, p };
     let s2 = 0;
-    for (let i = 0; i < ts.length; i++) {
+    for (let i = 0; i < n; i++) {
       const e = ys[i] - (p[0] + p[1] * ts[i] + p[2] * Math.cos(w * ts[i]) + p[3] * Math.sin(w * ts[i]));
       s2 += e * e;
     }
@@ -224,6 +249,7 @@ export function sinFitDrift(ts, ys, wlo, whi) {
     const f = fit(w);
     if (f.s < best.s) best = { s: f.s, w };
   }
+  if (!Number.isFinite(best.s)) return { w: NaN, amp: NaN, drift: NaN };
   let a = Math.max(wlo, best.w - (whi - wlo) / N);
   let b = Math.min(whi, best.w + (whi - wlo) / N);
   const g = 0.6180339887;
@@ -239,10 +265,19 @@ export function sinFitDrift(ts, ys, wlo, whi) {
 }
 
 export function sinFit(ts, ys, wlo, whi) {
+  const n = Math.min(ts ? ts.length : 0, ys ? ys.length : 0);
+  if (n < 3 || !Number.isFinite(wlo) || !Number.isFinite(whi) || !(whi > wlo)) {
+    return { w: NaN, amp: NaN };
+  }
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(ts[i]) || !Number.isFinite(ys[i])) {
+      return { w: NaN, amp: NaN };
+    }
+  }
   const resid = (w) => {
     const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     const r = [0, 0, 0];
-    for (let i = 0; i < ts.length; i++) {
+    for (let i = 0; i < n; i++) {
       const f = [1, Math.cos(w * ts[i]), Math.sin(w * ts[i])];
       for (let a = 0; a < 3; a++) {
         for (let b = 0; b < 3; b++) m[a][b] += f[a] * f[b];
@@ -250,8 +285,9 @@ export function sinFit(ts, ys, wlo, whi) {
       }
     }
     const p = solve3(m, r);
+    if (!p.every(Number.isFinite)) return { s: Infinity, amp: NaN };
     let s = 0;
-    for (let i = 0; i < ts.length; i++) {
+    for (let i = 0; i < n; i++) {
       const e = ys[i] - (p[0] + p[1] * Math.cos(w * ts[i]) + p[2] * Math.sin(w * ts[i]));
       s += e * e;
     }
@@ -264,6 +300,7 @@ export function sinFit(ts, ys, wlo, whi) {
     const r = resid(w);
     if (r.s < best.s) best = { s: r.s, w };
   }
+  if (!Number.isFinite(best.s)) return { w: NaN, amp: NaN };
   let a = Math.max(wlo, best.w - (whi - wlo) / N);
   let b = Math.min(whi, best.w + (whi - wlo) / N);
   const g = 0.6180339887;
@@ -332,8 +369,15 @@ export function ampsAt(ys, oms) {
   return oms.map((_, k) => Math.hypot(p[1 + 2 * k], p[2 + 2 * k]));
 }
 
-export const leapOmega = (kappa, k, m, s = 1) =>
-  2 * s * Math.asin(Math.sqrt(4 * kappa * Math.sin(k / 2) ** 2 + m * m) / (2 * s));
+export const leapOmega = (kappa, k, m, s = 1) => {
+  if (!Number.isFinite(kappa) || !Number.isFinite(k) || !Number.isFinite(m) || !Number.isFinite(s) || !(s > 0)) {
+    return NaN;
+  }
+  const rad = 4 * kappa * Math.sin(k / 2) ** 2 + m * m;
+  if (!(rad >= 0)) return NaN;
+  const arg = Math.sqrt(rad) / (2 * s);
+  return 2 * s * Math.asin(Math.min(1, Math.max(-1, arg)));
+};
 
 export function besselK0(x) {
   if (!Number.isFinite(x) || x < 0) return NaN;
@@ -350,6 +394,7 @@ export function besselK0(x) {
 }
 
 export function forgacsF(r) {
+  if (!Number.isFinite(r) || r < 0) return NaN;
   const X = [0, 1, 2, 4];
   const Y = [1, 1.2377, 1.3510, 1.4750];
   if (r >= 4) return Math.min(1.786609, 1.4750 + (1.786609 - 1.4750) * (1 - 4 / r));
@@ -424,6 +469,7 @@ export function gaussRand() {
 }
 
 export function minImage(d, L) {
+  if (!Number.isFinite(d) || !Number.isFinite(L) || !(L > 0)) return NaN;
   d %= L;
   if (d > L / 2) d -= L;
   else if (d < -L / 2) d += L;
@@ -453,14 +499,54 @@ export function circularCentroid(ys, L) {
   return (((c0 + s1 / ys.length) % L) + L) % L;
 }
 
-export const nextFrame = () => new Promise((r) => {
+export const nextFrame = () => new Promise((resolve) => {
   if (typeof document !== 'undefined' && document.hidden) {
-    setTimeout(r, 0);
-  } else if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(r);
-  } else {
-    setTimeout(r, 0);
+    setTimeout(resolve, 0);
+    return;
   }
+  if (typeof requestAnimationFrame !== 'function') {
+    setTimeout(resolve, 0);
+    return;
+  }
+  let settled = false;
+  let rafId = null;
+  let timerId = null;
+  const hasVis = typeof document !== 'undefined'
+    && typeof document.addEventListener === 'function'
+    && typeof document.removeEventListener === 'function';
+  const cleanup = () => {
+    if (hasVis) document.removeEventListener('visibilitychange', onVis);
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    resolve();
+  };
+  const onVis = () => {
+    if (document.hidden && !settled) {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timerId === null) {
+        timerId = setTimeout(finish, 0);
+      }
+    }
+  };
+  if (hasVis) document.addEventListener('visibilitychange', onVis);
+  rafId = requestAnimationFrame(() => {
+    rafId = null;
+    finish();
+  });
 });
 
 export const fmt = (x, d = 4) => {

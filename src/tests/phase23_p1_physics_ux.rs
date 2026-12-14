@@ -240,7 +240,7 @@ fn t218_open_quantum_eps_neg_spinodal_and_wigner_truncation() {
 
 #[test]
 fn t219_unruh_gp_poisson_and_pairs_edge_cases() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.5, 1.0);
+    let mut u = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, -0.5, 1.0);
     // 1. GP-Poisson con parámetros fuertes no desborda exp() ni devuelve NaN
     let prof = u.thomas_fermi_profiles(2.0, 0.05, 0.5, 1.0);
     assert!(!prof.is_empty() && prof.iter().all(|v| v.is_finite()), "thomas_fermi_profiles no finito");
@@ -730,7 +730,7 @@ fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
     }
 
     // 7. M-06 (unruh.rs, em.rs, yangmills.rs): sincronización de gravedad y Gauss tras seed/cargas
-    let mut u_tf = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.5, 1.0);
+    let mut u_tf = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, -0.5, 1.0);
     u_tf.set_gravity(2, 0.05);
     let tf = u_tf.seed_thomas_fermi(0.5);
     assert!(tf.iter().all(|v| v.is_finite()));
@@ -787,4 +787,158 @@ fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
         "M-07: compute_field_energy_density debe usar acción compacta Wilson: {}",
         u_em.em.energy_density[2 * 8 + 2]
     );
+}
+
+#[test]
+fn t247_p1_linalg_cap_and_abi_lengths() {
+    use crate::linalg::{eig, hermitian_eig, sym_tridiag_ql};
+
+    // 1. P1-4a: sym_tridiag_ql en amplio rango dinámico (max_abs = 1e40, bloque desacoplado de escala 1e9)
+    let (mut evals, _) = sym_tridiag_ql(vec![1.0e40, 0.0, 0.0], vec![0.0, 1.0e9, 0.0]);
+    evals.sort_by(f64::total_cmp);
+    assert!(
+        (evals[0] + 1.0e9).abs() <= 1.0 && (evals[1] - 1.0e9).abs() <= 1.0 && (evals[2] - 1.0e40).abs() <= 1.0e26,
+        "P1-4a: sym_tridiag_ql destruyó autovalores en rango dinámico amplio: {evals:?}"
+    );
+
+    // 2. P1-4c: schur_eig en bloque de Jordan defectivo J_30(0) (antes desbordaba +Inf -> 0.0 en m >= 25)
+    let m = 30usize;
+    let mut jordan = vec![Complex::new(0.0, 0.0); m * m];
+    for i in 0..m - 1 {
+        jordan[i * m + (i + 1)] = Complex::new(1.0, 0.0);
+    }
+    let je = eig(jordan.clone(), m);
+    assert_eq!(je.vectors.len(), m);
+    for (k, v) in je.vectors.iter().enumerate() {
+        let norm2: f64 = v.iter().map(|c| c.norm_sqr()).sum();
+        assert!(
+            norm2.is_finite() && (norm2 - 1.0).abs() < 1e-10,
+            "P1-4c: autovector {k} de J_30 no normalizado: norm2={norm2}"
+        );
+        // A v - λ v debe ser pequeño
+        let lam = je.values[k];
+        let mut res2 = 0.0f64;
+        for r in 0..m {
+            let mut av = Complex::new(0.0, 0.0);
+            for c in 0..m {
+                av += jordan[r * m + c] * v[c];
+            }
+            res2 += (av - lam * v[r]).norm_sqr();
+        }
+        assert!(
+            res2.sqrt() < 1e-8,
+            "P1-4c: residuo de autovector {k} de J_30 demasiado alto: {}",
+            res2.sqrt()
+        );
+    }
+
+    // 3. P1-4d: hermitian_eig complejo con autovalores degenerados en escalas 1e-12, 1.0, 1e12
+    // Construir H = U diag(λ) U† con λ = [-1, -1, 2, 2] * scale y U unitaria compleja no trivial
+    let n = 4usize;
+    let mut h_base = vec![Complex::new(0.0, 0.0); n * n];
+    // H = 0.5*I + 1.5*P donde P es hermítica con autovalores ±1 de multiplicidad 2:
+    // bloques de Pauli rotados + acoplamiento complejo -> degeneración exacta 2+2
+    let p_entries: [(usize, usize, Complex<f64>); 8] = [
+        (0, 0, Complex::new(0.6, 0.0)),
+        (1, 1, Complex::new(-0.6, 0.0)),
+        (0, 1, Complex::new(0.0, -0.8)),
+        (1, 0, Complex::new(0.0, 0.8)),
+        (2, 2, Complex::new(-0.6, 0.0)),
+        (3, 3, Complex::new(0.6, 0.0)),
+        (2, 3, Complex::new(0.48, 0.64)),
+        (3, 2, Complex::new(0.48, -0.64)),
+    ];
+    for &(r, c, val) in &p_entries {
+        h_base[r * n + c] = val * 1.5;
+    }
+    for i in 0..n {
+        h_base[i * n + i] += Complex::new(0.5, 0.0);
+    }
+    for &scale in &[1.0e-12, 1.0, 1.0e12] {
+        let a: Vec<Complex<f64>> = h_base.iter().map(|&z| z * scale).collect();
+        let (vals, vmat) = hermitian_eig(a.clone(), n);
+        assert_eq!(vals.len(), n);
+        assert_eq!(vmat.len(), n * n);
+        let expected = [-scale, -scale, 2.0 * scale, 2.0 * scale];
+        for (got, want) in vals.iter().zip(&expected) {
+            assert!(
+                (got - want).abs() <= 1e-11 * scale,
+                "P1-4d: autovalor hermítico a escala {scale:e}: got={got:e}, want={want:e}"
+            );
+        }
+        // Ortogonalidad exacta V† V = I
+        let mut max_orth = 0.0f64;
+        for c1 in 0..n {
+            for c2 in 0..n {
+                let mut dot = Complex::new(0.0, 0.0);
+                for r in 0..n {
+                    dot += vmat[r * n + c1].conj() * vmat[r * n + c2];
+                }
+                let target = if c1 == c2 { Complex::new(1.0, 0.0) } else { Complex::new(0.0, 0.0) };
+                max_orth = max_orth.max((dot - target).norm());
+            }
+        }
+        assert!(max_orth < 1e-12, "P1-4d: V†V != I a escala {scale:e}: max_orth={max_orth:e}");
+        // Residuo A V = V Λ
+        let mut max_res = 0.0f64;
+        for col in 0..n {
+            for r in 0..n {
+                let mut av = Complex::new(0.0, 0.0);
+                for k in 0..n {
+                    av += a[r * n + k] * vmat[k * n + col];
+                }
+                max_res = max_res.max((av - vmat[r * n + col] * vals[col]).norm() / scale);
+            }
+        }
+        assert!(max_res < 1e-11, "P1-4d: ||AV - VΛ||/scale={max_res:e} a escala {scale:e}");
+    }
+
+    // 4. P1-1: wasm_step_n_cap usa la geometría propia de Skyrme (<= 200), AnalogStrip y Kaplan
+    let mut u_sky = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_sky.skyrme_init(1, 0.25, 3.0);
+    let sky_cap = u_sky.wasm_step_n_cap(u32::MAX);
+    assert!(
+        (1..=200).contains(&sky_cap),
+        "P1-1: Skyrme sobre malla base 4x4 debe acotar step_n <= 200, obtuvo {sky_cap}"
+    );
+    let mut u_st = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_st.set_scenario(10);
+    u_st.acoustic_strip_init(16_384, 64, -0.02, -0.0025, 10.0, 1.4);
+    let st_cap = u_st.wasm_step_n_cap(u32::MAX);
+    assert!(
+        st_cap <= 4_000,
+        "P1-1: AnalogStrip de W=16384 sobre base 4x4 debe escalar con strip.w, obtuvo {st_cap}"
+    );
+    let mut u_kap = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_kap.set_scenario_kaplan(256, 0.3, 0.1, 0.0, 0.0, true);
+    if let Some(kap) = u_kap.scenario_state.kaplan_mut() {
+        kap.ls = 4096;
+    }
+    assert!(
+        u_kap.wasm_step_n_cap(u32::MAX) <= 16_000,
+        "P1-1: Kaplan con ls=4096 sobre base 4x4 debe escalar con kap.ls, obtuvo {}",
+        u_kap.wasm_step_n_cap(u32::MAX)
+    );
+
+    // 5. P1-2: getters *_len() autoritativos y eliminación de aliasing en búferes batch
+    let mut ub = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let p_tf = ub.thomas_fermi_radial(-0.0074, 6.5e-6, 42.3043, 0.5);
+    assert_eq!(ub.thomas_fermi_radial_len(), 5);
+    let p_bdg = ub.vortex_radial_bdg(2, 9.5, 2);
+    assert_eq!(ub.vortex_radial_bdg_len(), 2);
+    let p_unr = ub.unruh_occupations(20, 0.0);
+    assert_eq!(ub.unruh_occupations_len(), 20);
+    let p_pr = ub.photon_polarization_rotation(0.21, 0.13, 0.07, 100);
+    assert_eq!(ub.photon_polarization_rotation_len(), 4);
+    assert_ne!(p_tf, p_bdg, "P1-2: thomas_fermi_radial y vortex_radial_bdg no deben compartir búfer");
+    assert_ne!(p_bdg, p_unr, "P1-2: vortex_radial_bdg y unruh_occupations no deben compartir búfer");
+    assert_ne!(p_unr, p_pr, "P1-2: unruh_occupations y photon_polarization_rotation no deben compartir búfer");
+    let _ = ub.homogeneous_sea_run(0.1, 0.3, 0.1, 0.01, false, 8);
+    assert_eq!(ub.homogeneous_sea_len(), 16);
+    let _ = ub.z_branching_ptr(0.2312);
+    assert_eq!(ub.z_branching_len(), 4);
+    ub.string_breaking_start(15, 0.1, 0.3, 0.2, 4);
+    let _ = ub.string_breaking_step(1);
+    assert_eq!(ub.string_breaking_out_len(), 5);
+    assert_eq!(ub.string_breaking_profiles_len(), 28, "N=15 se ajusta a par N=14 => 2*14=28");
 }

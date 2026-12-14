@@ -8,9 +8,11 @@ const IDLE_TERMINATE_MS = 60_000;
 
 export function createWorkerClient({
   getWasm,
+  getWasmModule,
   getPlLab,
   resetPlLabBuffers,
   isCancelled,
+  isBusy,
   getCancelMessage,
   onCancel,
   onFatal,
@@ -19,6 +21,7 @@ export function createWorkerClient({
   let labWorker = null;
   let workerSeq = 0;
   let cancelEpoch = 0;
+  let bgCancelEpoch = 0;
   let idleTimer = null;
   let workerBooted = false;
   let workerDisabled = false;
@@ -26,14 +29,22 @@ export function createWorkerClient({
   const workerPending = new Map();
   const mainPending = new Set();
 
+  const busyNow = () => (typeof isBusy === 'function' ? Boolean(isBusy()) : false);
+
   function enqueueMainThread(fn) {
     const p = mainQueue.then(fn, fn);
     mainQueue = p.then(() => {}, () => {});
     return p;
   }
 
-  function scheduleMainTask(method, args, opts, taskEpoch, resolve, reject) {
+  function scheduleMainTask(method, args, opts, taskEpoch, taskBgEpoch, resolve, reject) {
     const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
+    const isBackground = Boolean(opts && opts.background);
+    const aborted = () => (
+      taskEpoch !== cancelEpoch
+      || isCancelled()
+      || (isBackground && (taskBgEpoch !== bgCancelEpoch || busyNow()))
+    );
     let settled = false;
     const settleResolve = (val) => {
       if (settled) return;
@@ -47,25 +58,25 @@ export function createWorkerClient({
       mainPending.delete(tracker);
       reject(err);
     };
-    const tracker = { reject: settleReject, epoch: taskEpoch };
-    if (taskEpoch !== cancelEpoch || isCancelled()) {
+    const tracker = { reject: settleReject, epoch: taskEpoch, bgEpoch: taskBgEpoch, background: isBackground };
+    if (aborted()) {
       settleReject(new CancelledError(cancelMsg));
       return;
     }
     mainPending.add(tracker);
     enqueueMainThread(async () => {
       try {
-        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+        if (settled || aborted()) {
           settleReject(new CancelledError(cancelMsg));
           return;
         }
         await nextFrame();
-        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+        if (settled || aborted()) {
           settleReject(new CancelledError(cancelMsg));
           return;
         }
         const out = runOnMainThread(method, args, opts);
-        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+        if (settled || aborted()) {
           settleReject(new CancelledError(cancelMsg));
           return;
         }
@@ -127,7 +138,15 @@ export function createWorkerClient({
 
   function fallbackPendingToMainThread(pendingEntries) {
     for (const entry of pendingEntries) {
-      scheduleMainTask(entry.method, entry.args, entry.opts, entry.epoch, entry.resolve, entry.reject);
+      scheduleMainTask(
+        entry.method,
+        entry.args,
+        entry.opts,
+        entry.epoch,
+        entry.bgEpoch,
+        entry.resolve,
+        entry.reject,
+      );
     }
   }
 
@@ -189,6 +208,14 @@ export function createWorkerClient({
         if (labWorker !== w) return;
         teardownWorker(w, new Error('Web Worker message deserialization failed'));
       };
+      if (typeof getWasmModule === 'function') {
+        const compiledMod = getWasmModule();
+        if (typeof WebAssembly !== 'undefined' && compiledMod instanceof WebAssembly.Module) {
+          try {
+            w.postMessage({ type: 'init', module: compiledMod });
+          } catch (_) { /* worker falls back to fetching the .wasm URL */ }
+        }
+      }
       labWorker = w;
       return w;
     } catch (_) {
@@ -199,6 +226,7 @@ export function createWorkerClient({
 
   function cancelActiveWork() {
     cancelEpoch++;
+    bgCancelEpoch++;
     clearIdleTimer();
     if (labWorker) {
       const w = labWorker;
@@ -209,6 +237,44 @@ export function createWorkerClient({
     const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     rejectAllPending(new CancelledError(msg));
     if (typeof onCancel === 'function') onCancel();
+  }
+
+  /** Silently cancels background probe tasks (terminating the Worker if no foreground work is pending). */
+  function cancelBackgroundWork() {
+    bgCancelEpoch++;
+    const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
+    const err = new CancelledError(msg);
+    for (const entry of Array.from(mainPending)) {
+      if (entry.background) {
+        entry.reject(err);
+      }
+    }
+    let hasBgWorker = false;
+    let hasFgWorker = false;
+    for (const entry of workerPending.values()) {
+      if (entry.background) hasBgWorker = true;
+      else hasFgWorker = true;
+    }
+    if (hasBgWorker && !hasFgWorker) {
+      clearIdleTimer();
+      if (labWorker) {
+        const w = labWorker;
+        labWorker = null;
+        workerBooted = false;
+        detachAndTerminate(w);
+      }
+      for (const entry of workerPending.values()) {
+        entry.reject(err);
+      }
+      workerPending.clear();
+    } else if (hasBgWorker) {
+      for (const [id, entry] of Array.from(workerPending.entries())) {
+        if (entry.background) {
+          workerPending.delete(id);
+          entry.reject(err);
+        }
+      }
+    }
   }
 
   function runOnMainThread(method, args = [], opts = {}) {
@@ -231,32 +297,75 @@ export function createWorkerClient({
 
   async function runInWorker(method, args = [], opts = {}) {
     const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
-    if (isCancelled()) throw new CancelledError(cancelMsg);
+    const isBackground = Boolean(opts && opts.background);
+    if (isCancelled() || (isBackground && busyNow())) throw new CancelledError(cancelMsg);
     const taskEpoch = cancelEpoch;
+    const taskBgEpoch = bgCancelEpoch;
     const w = ensureWorker();
     if (!w) {
       return new Promise((resolve, reject) => {
-        scheduleMainTask(method, args, opts, taskEpoch, resolve, reject);
+        scheduleMainTask(method, args, opts, taskEpoch, taskBgEpoch, resolve, reject);
       });
     }
     clearIdleTimer();
     const id = ++workerSeq;
+    const workerOpts = opts && opts.setup !== undefined ? { setup: opts.setup } : {};
     const result = await new Promise((resolve, reject) => {
-      workerPending.set(id, { resolve, reject, method, args, opts, epoch: taskEpoch });
+      workerPending.set(id, {
+        resolve,
+        reject,
+        method,
+        args,
+        opts,
+        epoch: taskEpoch,
+        bgEpoch: taskBgEpoch,
+        background: isBackground,
+      });
       try {
-        w.postMessage({ id, method, args, opts });
+        w.postMessage({ id, method, args, opts: workerOpts });
       } catch (err) {
         workerPending.delete(id);
         scheduleIdleTermination();
         reject(err);
       }
     });
-    if (taskEpoch !== cancelEpoch || isCancelled()) throw new CancelledError(cancelMsg);
+    if (taskEpoch !== cancelEpoch || isCancelled() || (isBackground && (taskBgEpoch !== bgCancelEpoch || busyNow()))) {
+      throw new CancelledError(cancelMsg);
+    }
     return result;
+  }
+
+  const onPageHide = () => {
+    clearIdleTimer();
+    if (labWorker) {
+      const w = labWorker;
+      labWorker = null;
+      workerBooted = false;
+      detachAndTerminate(w);
+    }
+    if (workerPending.size > 0 || mainPending.size > 0) {
+      const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Page unloaded';
+      rejectAllPending(new CancelledError(msg));
+    }
+  };
+  let pageHideBound = false;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', onPageHide);
+    pageHideBound = true;
+  }
+
+  function dispose() {
+    if (pageHideBound && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', onPageHide);
+      pageHideBound = false;
+    }
+    onPageHide();
   }
 
   return {
     runInWorker,
     cancelActiveWork,
+    cancelBackgroundWork,
+    dispose,
   };
 }

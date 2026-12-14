@@ -307,8 +307,11 @@ impl QuantumSpacetimeUniverse {
         }
         let tot: f64 = fl.iter().map(|v| v.iter().map(|z| z.norm_sqr()).sum::<f64>()).sum::<f64>() * h as f64;
         let sc = 1.0 / tot.max(1e-300).sqrt();
-        for row in self.fl.psi.chunks_exact_mut(w * 2 * nf).take(h) {
+        for (y, row) in self.fl.psi.chunks_exact_mut(w * 2 * nf).take(h).enumerate() {
             for (x, cell) in row.chunks_exact_mut(2 * nf).enumerate() {
+                if self.has_walls && self.wall[y * w + x] != 0 {
+                    continue;
+                }
                 for (dst, fl_k) in cell.iter_mut().zip(&fl) {
                     *dst += fl_k[x] * sc;
                 }
@@ -321,11 +324,16 @@ impl QuantumSpacetimeUniverse {
     pub fn flavour_norms(&self) -> Vec<f64> {
         self.fl.norms.clone()
     }
+}
 
+impl QuantumSpacetimeUniverse {
     pub fn flavour_norms_ptr(&self) -> *const f64 {
         self.fl.norms.as_ptr()
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// P(α → β, t) exacta: Σ_k |env(k)|²·Σ_comp |Σ_i U_βi·U*_αi·e^{−iω_i(k)·t}·u_i(k)|², con ω_i la
     /// banda de la red de masa m_i y u_i su autovector (el mismo paquete que `inject_flavour_packet`).
     pub fn flavour_transition_exact(&self, alpha: u32, beta: u32, t: f32, sigma: f32, k0: f32) -> f64 {

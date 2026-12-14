@@ -1186,12 +1186,17 @@ impl QuantumSpacetimeUniverse {
         }
         out
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// |V| (9 valores, fila mayor) y J, de las SVD de Y_u e Y_d.
     pub fn ckm_ptr(&self) -> *const f64 {
         self.sm.ckm.as_ptr()
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     pub fn ckm(&self) -> Vec<f64> {
         self.sm.ckm.clone()
     }
@@ -1358,7 +1363,7 @@ impl QuantumSpacetimeUniverse {
             cs += e * th.cos();
             sn += e * th.sin();
         }
-        (sn.atan2(cs) * l / (2.0 * PI)).rem_euclid(l)
+        crate::util::circular_mean_trig(sn, cs, l)
     }
 
     /// Residuos de Gauss [SU(3), SU(2), U(1)_Y] respecto de la referencia guardada.
@@ -1407,13 +1412,18 @@ impl QuantumSpacetimeUniverse {
             self.sm_store_gauss_ref();
         }
     }
+}
 
+impl QuantumSpacetimeUniverse {
     /// El empuje del Yukawa sobre Π (imprescindible para la ley de Gauss; se puede quitar para
     /// comprobarlo).
     pub fn set_sm_higgs_reaction(&mut self, on: bool) {
         self.sm.reaction = on;
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Campo externo uniforme en los enlaces de un eje: U₂ = exp(−i·angle·T^gen) y A_Y = ay.
     pub fn set_sm_link_field(&mut self, axis: u32, generator: u32, angle: f32, ay: f32) {
         if !self.sm.active || !(angle.is_finite() && ay.is_finite()) {

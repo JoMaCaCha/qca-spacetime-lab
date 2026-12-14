@@ -5,19 +5,19 @@ import { readF64Slice } from './wasm-mem.js';
 
 export const ALLOWED_TASKS = Object.freeze({
   // Interactive tools & Phase 10/11 heavy analyses
-  skyrme_radial_quantization: Object.freeze({ mode: 'fixedPtr', len: 7 }),
+  skyrme_radial_quantization: Object.freeze({ mode: 'fixedPtr', len: 7, lenGetter: 'skyrme_radial_quantization_len' }),
   chiral_mode_counts: Object.freeze({ mode: 'typedArray' }),
-  vortex_radial_bdg: Object.freeze({ mode: 'fixedPtr', len: 2 }),
-  unruh_occupations: Object.freeze({ mode: 'fixedPtr', len: 20 }),
+  vortex_radial_bdg: Object.freeze({ mode: 'fixedPtr', len: 2, lenGetter: 'vortex_radial_bdg_len' }),
+  unruh_occupations: Object.freeze({ mode: 'fixedPtr', len: 20, lenGetter: 'unruh_occupations_len' }),
   unruh_entanglement_spectrum: Object.freeze({ mode: 'typedArray' }),
   bdg_power_rate: Object.freeze({ mode: 'scalar', allowedSetup: Object.freeze(['acoustic_strip_init']) }),
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
   pair_rate_schwinger: Object.freeze({ mode: 'pairSchwinger' }),
   pair_rate_colour_schwinger: Object.freeze({ mode: 'scalar' }),
   sea_inertness: Object.freeze({ mode: 'scalar' }),
-  homogeneous_sea_run: Object.freeze({ mode: 'argMulPtr', argIdx: 5, mul: 2, maxArg: 20_000 }),
-  lorentz_violation_coefficients: Object.freeze({ mode: 'fixedPtr', len: 10 }),
-  photon_polarization_rotation: Object.freeze({ mode: 'fixedPtr', len: 4 }),
+  homogeneous_sea_run: Object.freeze({ mode: 'argMulPtr', argIdx: 5, mul: 2, maxArg: 20_000, lenGetter: 'homogeneous_sea_len' }),
+  lorentz_violation_coefficients: Object.freeze({ mode: 'fixedPtr', len: 10, lenGetter: 'lorentz_violation_coefficients_len' }),
+  photon_polarization_rotation: Object.freeze({ mode: 'fixedPtr', len: 4, lenGetter: 'photon_polarization_rotation_len' }),
   grover_relativistic_speed: Object.freeze({ mode: 'scalar' }),
   dirac_strip_modes: Object.freeze({ mode: 'typedArray' }),
   dirac_strip_spectrum: Object.freeze({ mode: 'typedArray' }),
@@ -31,11 +31,11 @@ export const ALLOWED_TASKS = Object.freeze({
   // Phase 10 (Wilson–Dirac 3D)
   twd_pair_rate_higgs: Object.freeze({ mode: 'scalar' }),
   twd_landau_zener: Object.freeze({ mode: 'scalar' }),
-  twd_homogeneous_run: Object.freeze({ mode: 'prefixPtr', hdr: 1, countIdx: 0, stride: 2 }),
+  twd_homogeneous_run: Object.freeze({ mode: 'prefixPtr', hdr: 1, countIdx: 0, stride: 2, lenGetter: 'twd_homogeneous_len' }),
   twd_anomaly_run: Object.freeze({ mode: 'scalar' }),
 
   // Phase 11–13
-  thomas_fermi_radial: Object.freeze({ mode: 'fixedPtr', len: 5 }),
+  thomas_fermi_radial: Object.freeze({ mode: 'fixedPtr', len: 5, lenGetter: 'thomas_fermi_radial_len' }),
   thomas_fermi_profiles: Object.freeze({ mode: 'typedArray' }),
   discover_envelope_equation: Object.freeze({ mode: 'typedArray' }),
   envelope_eft_complexity: Object.freeze({ mode: 'typedArray' }),
@@ -46,7 +46,7 @@ export const ALLOWED_TASKS = Object.freeze({
   reverse_physics_high_entropy_limit: Object.freeze({ mode: 'typedArray' }),
   reverse_physics_hilbert_topology: Object.freeze({ mode: 'typedArray' }),
   reverse_physics_lindblad_measurement: Object.freeze({ mode: 'typedArray' }),
-  gaussian_desqueezing_run: Object.freeze({ mode: 'prefixPtr', hdr: 7, countIdx: 6, stride: 4 }),
+  gaussian_desqueezing_run: Object.freeze({ mode: 'prefixPtr', hdr: 7, countIdx: 6, stride: 4, lenGetter: 'gaussian_desqueezing_len' }),
   gaussian_same_purity_comparison: Object.freeze({ mode: 'typedArray' }),
   analog_bogoliubov_entanglement: Object.freeze({ mode: 'typedArray' }),
   vacuum_polarization_spectrum: Object.freeze({ mode: 'typedArray' }),
@@ -149,7 +149,25 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     throw new Error(`Missing WASM method: ${method}`);
   }
 
+  let argMulCount = 0;
+  if (task.mode === 'argMulPtr') {
+    const rawCount = safeArgs[task.argIdx];
+    if (typeof rawCount !== 'number' || !Number.isFinite(rawCount) || rawCount < 0) {
+      throw new TypeError(`Invalid length argument for ${method}`);
+    }
+    argMulCount = Math.min(Math.floor(rawCount), task.maxArg);
+    safeArgs[task.argIdx] = argMulCount;
+  }
+
   const res = u[method](...safeArgs);
+  const authoritativeLen = () => {
+    if (!task.lenGetter || typeof u[task.lenGetter] !== 'function') return null;
+    const len = u[task.lenGetter]();
+    if (!Number.isInteger(len) || len < 0) {
+      throw new RangeError(`Invalid authoritative output length from ${task.lenGetter}: ${len}`);
+    }
+    return len;
+  };
   const ownTypedArray = (view) => (
     view.buffer !== mem.buffer && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
       ? view
@@ -174,27 +192,36 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     }
 
     case 'fixedPtr': {
+      const actualLen = authoritativeLen();
+      if (actualLen !== null && actualLen < task.len) {
+        throw new RangeError(`Output buffer too short for ${method}: expected ${task.len}, got ${actualLen}`);
+      }
       const copy = readF64Slice(mem.buffer, res, task.len);
       return { out: copy, transfer: [copy.buffer] };
     }
 
     case 'argMulPtr': {
-      const rawCount = safeArgs[task.argIdx];
-      if (typeof rawCount !== 'number' || !Number.isFinite(rawCount) || rawCount < 0) {
-        throw new TypeError(`Invalid length argument for ${method}`);
-      }
-      const count = Math.min(Math.floor(rawCount), task.maxArg);
-      const copy = readF64Slice(mem.buffer, res, task.mul * count);
+      const expected = task.mul * argMulCount;
+      const actualLen = authoritativeLen();
+      const total = actualLen !== null ? Math.min(expected, actualLen) : expected;
+      const copy = readF64Slice(mem.buffer, res, total);
       return { out: copy, transfer: [copy.buffer] };
     }
 
     case 'prefixPtr': {
+      const actualLen = authoritativeLen();
+      if (actualLen !== null && actualLen < task.hdr) {
+        throw new RangeError(`Prefixed output buffer too short for ${method}: header ${task.hdr}, got ${actualLen}`);
+      }
       const head = readF64Slice(mem.buffer, res, task.hdr);
       const count = Math.floor(head[task.countIdx]);
       if (!Number.isFinite(count) || count < 0 || count > 10_000_000) {
         throw new Error(`Invalid prefixed output length: ${count}`);
       }
       const total = task.hdr + task.stride * count;
+      if (actualLen !== null && total > actualLen) {
+        throw new RangeError(`Prefixed output length ${total} exceeds authoritative buffer length ${actualLen} for ${method}`);
+      }
       const copy = readF64Slice(mem.buffer, res, total);
       return { out: copy, transfer: [copy.buffer] };
     }

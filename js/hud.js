@@ -4,6 +4,7 @@ import {
   $,
   readFinite,
   readInt,
+  pushCapped,
   minImage,
   fmt,
   e3,
@@ -52,8 +53,7 @@ export function refreshAnalysis(force = false) {
   if (phase8Analysis(stepChanged) || phase10Analysis(stepChanged) || phase11Analysis(stepChanged)) return true;
   if (S.u.higgs_mode() !== 0) {
     S.hvort = S.u.higgs_mode() === 1 ? readHiggsVortices() : [];
-    S.hist.push({ t, ipr: 0, n: S.hvort.length });
-    if (S.hist.length > 600) S.hist.shift();
+    pushCapped(S.hist, { t, ipr: 0, n: S.hvort.length }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
       S.solCount = 0;
@@ -71,8 +71,7 @@ export function refreshAnalysis(force = false) {
   }
   if (S.scenario === 1) {
     refreshVortices();
-    S.hist.push({ t, ipr: S.u.ipr(), n: S.vort.length });
-    if (S.hist.length > 600) S.hist.shift();
+    pushCapped(S.hist, { t, ipr: S.u.ipr(), n: S.vort.length }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
       S.solCount = 0;
@@ -81,8 +80,7 @@ export function refreshAnalysis(force = false) {
     return true;
   }
   if (S.scenario === 2) {
-    S.hist.push({ t, ipr: S.u.ipr(), n: 0 });
-    if (S.hist.length > 600) S.hist.shift();
+    pushCapped(S.hist, { t, ipr: S.u.ipr(), n: 0 }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
       S.solCount = 0;
@@ -118,8 +116,7 @@ export function refreshAnalysis(force = false) {
     const keep = new Set(S.sol.map((s) => s.id));
     for (const k of S.firstSeen.keys()) if (!keep.has(k)) S.firstSeen.delete(k);
   }
-  S.hist.push({ t, ipr: S.u.ipr(), n });
-  if (S.hist.length > 600) S.hist.shift();
+  pushCapped(S.hist, { t, ipr: S.u.ipr(), n }, 600);
   S.solVersion++;
   return true;
 }
@@ -236,7 +233,10 @@ export function updateHUD() {
         `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${mFlux} × 4π/g`,
       );
     }
-    const magLbl = $('chk-compact').checked
+    const isCompact = typeof u.compact_magnetic_energy === 'function'
+      ? u.compact_magnetic_energy()
+      : Boolean($('chk-compact') && $('chk-compact').checked);
+    const magLbl = isCompact
       ? bi('energía magnética compacta', 'compact magnetic energy')
       : bi('energía magnética no compacta', 'non-compact magnetic energy');
     const relLbl = S.relaxLeft > 0

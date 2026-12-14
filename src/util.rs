@@ -1,8 +1,25 @@
 //! Utilidades numéricas compartidas: seno/coseno rápidos renormalizados, color HSV,
 //! envolturas toroidales, saturación segura, paralelismo acotado y ajustes usados por el laboratorio y los tests.
 
+use rustfft::num_complex::Complex;
 use std::f32::consts::{FRAC_2_PI, PI as PI32};
 use std::f64::consts::PI;
+
+/// Constructor canónico de `Complex<f64>` compartido por todos los módulos del laboratorio.
+#[inline(always)]
+pub const fn cx(re: f64, im: f64) -> Complex<f64> {
+    Complex::new(re, im)
+}
+
+/// Centroide circular en `[0, period)` a partir de sumas trigonométricas `(Σ w·sin θ, Σ w·cos θ)`.
+/// Devuelve `f64::NAN` si los acumuladores o el período no son finitos o si el vector medio es nulo.
+#[inline]
+pub fn circular_mean_trig(sn: f64, cs: f64, period: f64) -> f64 {
+    if !sn.is_finite() || !cs.is_finite() || !period.is_finite() || period <= 0.0 || (sn == 0.0 && cs == 0.0) {
+        return f64::NAN;
+    }
+    (sn.atan2(cs) * (period / (2.0 * PI))).rem_euclid(period)
+}
 
 /// Máximo de dos `f64` que propaga `NaN`/`±Inf` en lugar de ocultarlos (a diferencia de `0.0_f64.max(NaN) == 0.0`).
 #[inline(always)]
@@ -367,56 +384,82 @@ pub fn fit_quadratic(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     (a, b, c)
 }
 
+/// Regresión lineal ordinaria `y = a + b·x` escalada en `(x, y)` para evitar desbordamiento/subdesbordamiento;
+/// devuelve `(intercepto a, pendiente b, R²)`.
+pub fn fit_linear_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return (0.0, 0.0, 0.0);
+    }
+    if !xs[..n].iter().all(|v| v.is_finite()) || !ys[..n].iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let nf = n as f64;
+    let x_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    let y_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
+    let mx = if x_scale > 0.0 {
+        (xs[..n].iter().map(|&x| x / x_scale).sum::<f64>() / nf) * x_scale
+    } else {
+        0.0
+    };
+    let my = if y_scale > 0.0 {
+        (ys[..n].iter().map(|&y| y / y_scale).sum::<f64>() / nf) * y_scale
+    } else {
+        0.0
+    };
+    if !mx.is_finite() || !my.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
+    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
+    if !sx_scale.is_finite() || !sy_scale.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    if sx_scale <= 1e-14 * x_scale.max(f64::MIN_POSITIVE) {
+        let r2 = if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) { 1.0 } else { 0.0 };
+        return (my, 0.0, r2);
+    }
+    if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) {
+        return (my, 0.0, 1.0);
+    }
+    let inv_sx = 1.0 / sx_scale;
+    let inv_sy = 1.0 / sy_scale;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut syy = 0.0;
+    for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
+        let dx = (x - mx) * inv_sx;
+        let dy = (y - my) * inv_sy;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) || sxx <= 0.0 || syy <= 0.0 {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let b = (sxy / sxx) * (sy_scale * inv_sx);
+    let a = my - b * mx;
+    let r2 = (sxy * sxy) / (sxx * syy);
+    if !(a.is_finite() && b.is_finite() && r2.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    (a, b, r2.clamp(0.0, 1.0))
+}
+
 /// Ajuste lineal y = a + b·x escalado en x para evitar desbordamiento/subdesbordamiento en `sxx`; devuelve (a, b).
 pub fn fit_linear(xs: &[f64], ys: &[f64]) -> (f64, f64) {
     let len = xs.len().min(ys.len());
     if len == 0 {
         return (0.0, 0.0);
     }
-    if !xs[..len].iter().all(|v| v.is_finite()) || !ys[..len].iter().all(|v| v.is_finite()) {
-        return (f64::NAN, f64::NAN);
+    if len == 1 {
+        return if xs[0].is_finite() && ys[0].is_finite() {
+            (ys[0], 0.0)
+        } else {
+            (f64::NAN, f64::NAN)
+        };
     }
-    let n = len as f64;
-    let x_scale = xs[..len].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let y_scale = ys[..len].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
-    let mx = if x_scale > 0.0 {
-        (xs[..len].iter().map(|&x| x / x_scale).sum::<f64>() / n) * x_scale
-    } else {
-        0.0
-    };
-    let my = if y_scale > 0.0 {
-        (ys[..len].iter().map(|&y| y / y_scale).sum::<f64>() / n) * y_scale
-    } else {
-        0.0
-    };
-    if !mx.is_finite() || !my.is_finite() {
-        return (f64::NAN, f64::NAN);
-    }
-    let scale_x = xs[..len].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
-    if !scale_x.is_finite() {
-        return (f64::NAN, f64::NAN);
-    }
-    if scale_x <= 0.0 {
-        return (my, 0.0);
-    }
-    let inv_sx = 1.0 / scale_x;
-    let inv_sy = if y_scale > 0.0 { 1.0 / y_scale } else { 1.0 };
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    for (&x, &y) in xs[..len].iter().zip(&ys[..len]) {
-        let u = (x - mx) * inv_sx;
-        let v = (y - my) * inv_sy;
-        sxx += u * u;
-        sxy += u * v;
-    }
-    if !(sxx.is_finite() && sxy.is_finite()) || sxx <= 0.0 {
-        return (f64::NAN, f64::NAN);
-    }
-    let b = (sxy / sxx) * ((if y_scale > 0.0 { y_scale } else { 1.0 }) * inv_sx);
-    let a = my - b * mx;
-    if !(a.is_finite() && b.is_finite()) {
-        return (f64::NAN, f64::NAN);
-    }
+    let (a, b, _) = fit_linear_r2(xs, ys);
     (a, b)
 }
 

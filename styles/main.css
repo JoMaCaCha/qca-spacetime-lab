@@ -26,6 +26,25 @@
   outline-offset: 2px;
 }
 
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 12px;
+  z-index: 1000;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #1f3b5c;
+  color: #ffffff;
+  border: 1px solid var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 10px;
+}
+
 html,
 body {
   margin: 0;

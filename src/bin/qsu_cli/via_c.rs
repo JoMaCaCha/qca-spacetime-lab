@@ -35,14 +35,23 @@ pub fn run_via_c(ctx: &mut CliCtx) {
         "  Caída carga central U(1)-DMRG (N_r=8→16, cortes pares): J=0: S={:.3}→{:.3} (c_eff={:.3}) | J=1.0: S={:.3}→{:.3} (c_eff={:.3})",
         out[7], out[8], out[9], out[10], out[11], out[12]
     );
+    let mut ok = ctx.check_all_finite("run_via_c_schwinger2f_lorentz(hdr)", &out[..14]);
     let mut csv = String::from("J,vA_IR,vB_IR,mismatch,omega_sym,E0\n");
     for i in 0..nj {
         let r = &out[(14 + 6 * i)..(14 + 6 * (i + 1))];
+        if !ctx.check_all_finite(&format!("run_via_c_schwinger2f_lorentz(row {i})"), r) {
+            ok = false;
+            continue;
+        }
         println!(
             "  J={:.2}: vA_IR={:.4}, vB_IR={:.4}, mismatch={:.4}, ω_sym={:.4}, E0={:.5}",
             r[0], r[1], r[2], r[3], r[4], r[5]
         );
         csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+    }
+    if !ok {
+        eprintln!("Error [via-c]: omitiendo escritura de artefactos para preservar datos previos válidos.");
+        return;
     }
     let prov = build_provenance_json_fields();
     let json = format!(
@@ -55,12 +64,14 @@ pub fn run_via_c(ctx: &mut CliCtx) {
         format_json_f64(out[9], 4),
         format_json_f64(out[12], 4),
     );
-    ctx.save_research("via_c_schwinger2f.csv", &csv);
-    ctx.save_research("via_c_resumen.json", &json);
-    println!(
-        "  Exportado datos_investigacion/via_c_schwinger2f.csv + via_c_resumen.json ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    let ok1 = ctx.save_research("via_c_schwinger2f.csv", &csv);
+    let ok2 = ctx.save_research("via_c_resumen.json", &json);
+    if ok1 && ok2 {
+        println!(
+            "  Exportado datos_investigacion/via_c_schwinger2f.csv + via_c_resumen.json ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 pub fn run_via_c_scaling(ctx: &mut CliCtx) {
@@ -83,10 +94,15 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
         "  Continuo (M_S·L = const, κ = 8,0): √(v_A v_B)={:.4} | v_inf_lin={:.4}, v_inf_quad={:.4} (R²={:.4})",
         out[0], out[1], out[2], out[3]
     );
+    let mut ok = ctx.check_all_finite("run_via_c_continuum_and_scaling(hdr)", &out[..SCALING_HEADER_LEN]);
     let mut csv_cont = String::from("N_r,J,vA_IR,vB_IR,mismatch\n");
     for k in 0..SCALING_CONT_ROWS {
         let base = SCALING_HEADER_LEN + SCALING_ROW_STRIDE * k;
         let r = &out[base..(base + SCALING_ROW_STRIDE)];
+        if !ctx.check_all_finite(&format!("run_via_c_continuum_and_scaling(cont {k})"), r) {
+            ok = false;
+            continue;
+        }
         let nr_u = if r[0].is_finite() && r[0] >= 0.0 && r[0] <= 1.0e6 {
             r[0].round() as usize
         } else {
@@ -103,6 +119,10 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
     for k in 0..n_sz {
         let base = SCALING_CFT_OFFSET + SCALING_ROW_STRIDE * k;
         let r = &out[base..(base + SCALING_ROW_STRIDE)];
+        if !ctx.check_all_finite(&format!("run_via_c_continuum_and_scaling(cft {k})"), r) {
+            ok = false;
+            continue;
+        }
         let nr_u = if r[0].is_finite() && r[0] >= 0.0 && r[0] <= 1.0e6 {
             r[0].round() as usize
         } else {
@@ -116,6 +136,10 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
         csv_cft.push_str(&format!("{:.0},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], 2.0 * r[0], r[1], r[2], r[3], r[4]));
     }
     let mis_1d = out[SCALING_LAST_CONT_MIS_IDX];
+    if !ok || !ctx.check_all_finite("mis_1d", &[mis_1d]) {
+        eprintln!("Error [via-c-scaling]: omitiendo escritura de artefactos para preservar datos previos válidos.");
+        return;
+    }
     println!(
         "  Contraste 3+1D Coulomb vs 1+1D Schwinger: mis_UV={:.4} → 3+1D QED RG (M_P→m_e)={:.4} (phot_fac={:.4}) vs 1+1D Schwinger={:.5}",
         out[10], out[11], out[12], mis_1d
@@ -139,13 +163,15 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
         format_json_f64(out[12], 4),
         format_json_f64(mis_1d, 6),
     );
-    ctx.save_research("via_c_continuum_traj.csv", &csv_cont);
-    ctx.save_research("via_c_cft_scaling.csv", &csv_cft);
-    ctx.save_research("via_c_scaling_resumen.json", &json);
-    println!(
-        "  Exportado datos_investigacion/via_c_continuum_traj.csv + via_c_cft_scaling.csv + via_c_scaling_resumen.json ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    let ok1 = ctx.save_research("via_c_continuum_traj.csv", &csv_cont);
+    let ok2 = ctx.save_research("via_c_cft_scaling.csv", &csv_cft);
+    let ok3 = ctx.save_research("via_c_scaling_resumen.json", &json);
+    if ok1 && ok2 && ok3 {
+        println!(
+            "  Exportado datos_investigacion/via_c_continuum_traj.csv + via_c_cft_scaling.csv + via_c_scaling_resumen.json ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
@@ -162,15 +188,24 @@ pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
         "  2-site U(1)-TDVP (N_r = {:.0}, L = {:.0}, χ = 36): J=0 vA={:.4}, vB={:.4} (mis={:.3}) | J=0,50 vA={:.4}, vB={:.4} (mis={:.3}) | drift_E={:.2e}",
         out[0], 2.0 * out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
     );
+    let mut ok = ctx.check_all_finite("run_via_c_tdvp_and_bkt_diagram(hdr)", &out[..9]);
     let mut csv_bkt = String::from("vB_over_vA,J,Delta_eff,S16,c_eff_16_24,C_neel_d4\n");
     println!("  --- Diagrama de fases BKT (N_r = 16 → 24, χ = 36) ---");
     for i in 0..n_bkt {
         let r = &out[(9 + 6 * i)..(9 + 6 * (i + 1))];
+        if !ctx.check_all_finite(&format!("run_via_c_tdvp_and_bkt_diagram(bkt {i})"), r) {
+            ok = false;
+            continue;
+        }
         println!(
             "  vB/vA={:.2}, J={:.2} (Δ_ef={:.3}): S16={:.4}, c_eff(16→24)={:+.3}, C_Néel(d=4)={:+.4}",
             r[0], r[1], r[2], r[3], r[4], r[5]
         );
         csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+    }
+    if !ok {
+        eprintln!("Error [via-c-tdvp]: omitiendo escritura de artefactos para preservar datos previos válidos.");
+        return;
     }
     let prov = build_provenance_json_fields();
     let json = format!(
@@ -186,12 +221,14 @@ pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
         format_json_f64(out[6], 6),
         format_json_exp(out[7], 6),
     );
-    ctx.save_research("via_c_tdvp_bkt.csv", &csv_bkt);
-    ctx.save_research("via_c_tdvp_resumen.json", &json);
-    println!(
-        "  Exportado datos_investigacion/via_c_tdvp_bkt.csv + via_c_tdvp_resumen.json ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    let ok1 = ctx.save_research("via_c_tdvp_bkt.csv", &csv_bkt);
+    let ok2 = ctx.save_research("via_c_tdvp_resumen.json", &json);
+    if ok1 && ok2 {
+        println!(
+            "  Exportado datos_investigacion/via_c_tdvp_bkt.csv + via_c_tdvp_resumen.json ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
@@ -205,7 +242,9 @@ pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
     }
     let mut csv = String::from("vB_over_vA,J,chi,E24,S16,c_eff_16_24,C_neel_d4\n");
     for r in &rows {
-        if !ctx.check_len("run_via_c_chi_convergence(row)", r, 7) {
+        if !ctx.check_len("run_via_c_chi_convergence(row)", r, 7)
+            || !ctx.check_all_finite("run_via_c_chi_convergence(row)", &r[..7])
+        {
             ok = false;
             continue;
         }
@@ -219,9 +258,10 @@ pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
         eprintln!("Error [via-c-chi-conv]: omitiendo escritura de via_c_chi_convergence.csv para preservar datos previos válidos.");
         return;
     }
-    ctx.save_research("via_c_chi_convergence.csv", &csv);
-    println!(
-        "  Exportado datos_investigacion/via_c_chi_convergence.csv ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    if ctx.save_research("via_c_chi_convergence.csv", &csv) {
+        println!(
+            "  Exportado datos_investigacion/via_c_chi_convergence.csv ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }

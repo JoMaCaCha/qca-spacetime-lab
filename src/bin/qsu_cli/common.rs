@@ -1,7 +1,6 @@
 //! Utilidades compartidas, validación de argumentos y contexto del CLI `qsu_cli`.
 
 use qca_spacetime_lab::research_io::write_research_file;
-use qca_spacetime_lab::QuantumSpacetimeUniverse;
 
 pub const VALID_TASKS: &[&str] = &[
     "all",
@@ -117,34 +116,32 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
 }
 
 pub struct CliCtx {
-    univ_slot: Option<QuantumSpacetimeUniverse>,
     pub had_err: bool,
 }
 
 impl CliCtx {
     pub fn new() -> Self {
-        CliCtx {
-            univ_slot: None,
-            had_err: false,
+        CliCtx { had_err: false }
+    }
+
+    pub fn save_research(&mut self, rel_path: &str, content: &str) -> bool {
+        match write_research_file(rel_path, content) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("ERROR escribiendo datos_investigacion/{rel_path}: {e}");
+                self.had_err = true;
+                false
+            }
         }
     }
 
-    pub fn univ(&mut self) -> &mut QuantumSpacetimeUniverse {
-        self.univ_slot
-            .get_or_insert_with(|| QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0))
-    }
-
-    /// Libera los búferes temporales del universo auxiliar compartido entre fases de `qsu_cli all`.
-    pub fn reset_univ(&mut self) {
-        if let Some(u) = self.univ_slot.as_mut() {
-            u.reset_lab_buffers();
-        }
-    }
-
-    pub fn save_research(&mut self, rel_path: &str, content: &str) {
-        if let Err(e) = write_research_file(rel_path, content) {
-            eprintln!("ERROR escribiendo datos_investigacion/{rel_path}: {e}");
+    pub fn check_all_finite(&mut self, label: &str, vals: &[f64]) -> bool {
+        if let Some((idx, &bad)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            eprintln!("ERROR: valor no finito ({bad}) en {label}[{idx}]; omitiendo escritura de artefacto.");
             self.had_err = true;
+            false
+        } else {
+            true
         }
     }
 

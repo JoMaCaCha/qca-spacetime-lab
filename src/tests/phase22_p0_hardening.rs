@@ -340,12 +340,12 @@ fn t231_p0_dmrg_u1mpo_validation_par_map_and_parallel_io() {
     let sub = format!("_p0_par_io_test_{}", std::process::id());
     let dir_path = std::path::Path::new("datos_investigacion").join(&sub);
     let _ = std::fs::remove_dir_all(&dir_path);
+    let _guard = crate::tests::common::TempPathGuard(dir_path);
     let jobs: Vec<usize> = (0..8).collect();
     let errs: Vec<bool> = crate::util::par_map_indexed(&jobs, |i, _| {
         let rel = format!("{sub}/f_{i}.txt");
         crate::research_io::write_research_file(&rel, "ok\n").is_err()
     });
-    let _ = std::fs::remove_dir_all(&dir_path);
     assert!(errs.iter().all(|&e| !e), "write_research_file falló en carrera paralela: {errs:?}");
 }
 
@@ -395,13 +395,13 @@ fn t215_p0_audit_parser_wasm_cap_monopole_sm_cfl_and_nan() {
     let t_dos = std::time::Instant::now();
     assert!(parse_pt_checkpoint_json(&dos, 2, 0, 2).is_none());
     assert!(t_dos.elapsed().as_millis() < 200, "parser JSON demasiado lento ante 5k claves");
-    // Compatibilidad con checkpoint real del repositorio
-    if let Ok(real_ckpt) = std::fs::read_to_string("datos_investigacion/checkpoints/via_b_N20_m0.json") {
-        assert!(
-            parse_pt_checkpoint_json(&real_ckpt, 20, 0, 20).is_some(),
-            "checkpoint real via_b_N20_m0.json debe parsear correctamente"
-        );
-    }
+    // Compatibilidad con checkpoint real del repositorio (sin omisión silenciosa)
+    let real_ckpt = std::fs::read_to_string("datos_investigacion/checkpoints/via_b_N20_m0.json")
+        .expect("checkpoint real datos_investigacion/checkpoints/via_b_N20_m0.json debe existir");
+    assert!(
+        parse_pt_checkpoint_json(&real_ckpt, 20, 0, 20).is_some(),
+        "checkpoint real via_b_N20_m0.json debe parsear correctamente"
+    );
 
     // 2. H-02 & H-03: Presupuesto `wasm_step_n_cap` acotado por motor y liberación previa en `set_scenario_core`
     let mut u2d = QuantumSpacetimeUniverse::new(256, 256, 1, 0.5, 0.1, 1.0);
@@ -515,5 +515,169 @@ fn t215_p0_audit_parser_wasm_cap_monopole_sm_cfl_and_nan() {
         (out_w[1] - out_w[0]).abs() < 0.06,
         "v_inf_lin en N_r=[4,6,8] debe converger cerca de sqrt(vA*vB)={}: v_inf={}",
         out_w[0], out_w[1]
+    );
+}
+
+#[test]
+fn t246_p0_krylov_invariant_and_spinor_gravity_step_n() {
+    use crate::via_c_schwinger2f::krylov_expm_complex;
+    use rustfft::num_complex::Complex;
+
+    // 1. P0-3: Subespacio invariante exacto (b < 1e-12 o m == n) NO debe disparar subdivisión recursiva 127x
+    let v_eig = vec![
+        Complex::new(1.0, 0.0),
+        Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0),
+    ];
+    let mut mv_eig = 0usize;
+    let tau = 0.75f64;
+    let out_eig = krylov_expm_complex(&v_eig, tau, 10, |x, y| {
+        mv_eig += 1;
+        for (k, (xi, yi)) in x.iter().zip(y.iter_mut()).enumerate() {
+            *yi = *xi * (k as f64 + 1.5);
+        }
+    });
+    assert_eq!(
+        mv_eig, 1,
+        "Un autoestado exacto (b=0) debe requerir exactamente 1 matvec, no 127: mv_eig={mv_eig}"
+    );
+    let expected0 = Complex::new((-1.5 * tau).cos(), (-1.5 * tau).sin());
+    assert!(
+        (out_eig[0] - expected0).norm() < 1e-13,
+        "exp(-i*1.5*tau) inexacto: got={:?}, expected={:?}",
+        out_eig[0],
+        expected0
+    );
+
+    // Subespacio completo m == n = 4 (Hamiltoniano hermítico tridiagonal acoplado)
+    let v4 = vec![
+        Complex::new(0.5, 0.25),
+        Complex::new(-0.3, 0.4),
+        Complex::new(0.1, -0.6),
+        Complex::new(0.2, 0.1),
+    ];
+    let mut mv_fwd = 0usize;
+    let h4 = |x: &[Complex<f64>], y: &mut [Complex<f64>]| {
+        let diag = [0.4, -0.7, 1.1, 0.2];
+        let off = [Complex::new(0.3, 0.2), Complex::new(-0.25, 0.15), Complex::new(0.5, -0.1)];
+        for i in 0..4 {
+            let mut acc = x[i] * diag[i];
+            if i > 0 {
+                acc += x[i - 1] * off[i - 1].conj();
+            }
+            if i + 1 < 4 {
+                acc += x[i + 1] * off[i];
+            }
+            y[i] = acc;
+        }
+    };
+    let fwd = krylov_expm_complex(&v4, 1.3, 10, |x, y| {
+        mv_fwd += 1;
+        h4(x, y);
+    });
+    assert!(
+        mv_fwd <= 4,
+        "Dimensión n=4 (m==n) debe resolver en <= 4 matvecs, no 127*4: mv_fwd={mv_fwd}"
+    );
+    let mut mv_bwd = 0usize;
+    let back = krylov_expm_complex(&fwd, -1.3, 10, |x, y| {
+        mv_bwd += 1;
+        h4(x, y);
+    });
+    assert!(mv_bwd <= 4, "Paso inverso n=4 debe resolver en <= 4 matvecs: mv_bwd={mv_bwd}");
+    let rev_err = v4.iter().zip(&back).map(|(a, b)| (*a - *b).norm()).fold(0.0f64, f64::max);
+    assert!(rev_err < 1e-12, "Reversibilidad unitaria Krylov n=4 rota: err={rev_err}");
+
+    // 2. P0-4 (invariante defensivo): `set_gravity` rechaza `scenario >= 2`, y si `grav.mode != 0`
+    //    se activa internamente con `sw.active`, `step_n(k)` coincide con k × `step()` y usa `sw_density`.
+    let mut u_guard = QuantumSpacetimeUniverse::new(12, 12, 12, 0.2, 0.0, 1.0);
+    u_guard.set_scenario(2);
+    u_guard.set_gravity(1, 0.05);
+    assert_eq!(u_guard.gravity_mode(), 0, "set_gravity debe rechazar scenario >= 2 en API pública");
+    assert!(!u_guard.take_message().is_empty());
+
+    for &grav_mode in &[1u32, 2u32] {
+        let mut u_step = QuantumSpacetimeUniverse::new(16, 16, 16, 0.2, 0.0, 1.0);
+        let mut u_batch = QuantumSpacetimeUniverse::new(16, 16, 16, 0.2, 0.0, 1.0);
+        for u in [&mut u_step, &mut u_batch] {
+            u.set_scenario(2);
+            u.set_mass(0.2);
+            u.inject_dirac_packet_3d(6.0, 8.0, 8.0, 2.0, 0.45, 0.0, 0.0, 1, 0);
+            u.grav.mode = grav_mode;
+            u.grav.gamma = 0.05;
+            u.grav.gamma0 = 0.05;
+            u.poisson_solve(crate::gravity::PoissonSource::Matter, false);
+            if grav_mode == 2 {
+                u.grav.phi_prev.copy_from_slice(&u.grav.phi);
+            }
+        }
+        let phi_t0 = u_batch.grav.phi.clone();
+        for _ in 0..8 {
+            u_step.step();
+        }
+        u_batch.step_n(8);
+        assert_eq!(u_step.grav.phi.len(), u_batch.grav.phi.len());
+        let max_phi_diff = u_step
+            .grav
+            .phi
+            .iter()
+            .zip(&u_batch.grav.phi)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_phi_diff < 1e-6,
+            "step_n(8) difiere de 8×step() en Espinor 3D con grav_mode={grav_mode}: max_phi_diff={max_phi_diff}"
+        );
+        let phi_moved = u_batch
+            .grav
+            .phi
+            .iter()
+            .zip(&phi_t0)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            phi_moved > 1e-4,
+            "Φ gravitatorio debe evolucionar durante step_n(8) con grav_mode={grav_mode}: phi_moved={phi_moved}"
+        );
+    }
+
+    // También en modo partículas distinguibles (`set_packet_parts(true)`): `gravity_after_step` usa `sw_density`
+    let mut ud_step = QuantumSpacetimeUniverse::new(12, 12, 12, 0.2, 0.0, 1.0);
+    let mut ud_batch = QuantumSpacetimeUniverse::new(12, 12, 12, 0.2, 0.0, 1.0);
+    for u in [&mut ud_step, &mut ud_batch] {
+        u.set_scenario(2);
+        u.set_mass(0.2);
+        u.set_packet_parts(true);
+        u.inject_dirac_packet_3d(4.0, 6.0, 6.0, 1.8, 0.4, 0.0, 0.0, 1, 0);
+        u.inject_dirac_packet_3d(8.0, 6.0, 6.0, 1.8, -0.4, 0.0, 0.0, 1, 0);
+        u.grav.mode = 1;
+        u.grav.gamma = 0.05;
+        u.poisson_solve(crate::gravity::PoissonSource::Matter, false);
+    }
+    let phi_d0 = ud_batch.grav.phi.clone();
+    for _ in 0..6 {
+        ud_step.step();
+    }
+    ud_batch.step_n(6);
+    let max_dist_diff = ud_step
+        .grav
+        .phi
+        .iter()
+        .zip(&ud_batch.grav.phi)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let dist_moved = ud_batch
+        .grav
+        .phi
+        .iter()
+        .zip(&phi_d0)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_dist_diff < 1e-6 && dist_moved > 1e-4,
+        "step_n(6) con sw.distinct debe coincidir con 6×step() y evolucionar Φ: diff={max_dist_diff}, moved={dist_moved}"
     );
 }

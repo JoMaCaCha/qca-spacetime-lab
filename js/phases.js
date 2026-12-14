@@ -18,6 +18,7 @@ import {
   higgsUI,
   clearPlacement,
   scenarioPanels,
+  syncControlsFromUniverse,
   createUniverse,
   seedSoup,
 } from './universe.js';
@@ -152,6 +153,11 @@ export function applyScenario(sc, keepGrid = false) {
   higgsUI(0);
   $('mass-mode').value = '0';
   S.wallX = null;
+  S.wallTrack = null;
+  S.nordKind = 0;
+  S.flavourN = 0;
+  if ($('nord-kind')) $('nord-kind').value = '0';
+  if ($('fl-n')) $('fl-n').value = '0';
   emDefaults();
   S.vort = [];
   resetHistory();
@@ -159,6 +165,7 @@ export function applyScenario(sc, keepGrid = false) {
   if (sc === 1) S.u.seed_uniform_background(0.5, 1e-3, (Math.random() * 2 ** 31) >>> 0);
   if (sc === 2 && S.dim === 2) S.u.inject_dirac_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 1);
   scenarioPanels(sc);
+  syncControlsFromUniverse();
   if (d.spf) sliderSet('s-spf', d.spf);
   else if (sc === 2 && S.dim === 3) sliderSet('s-spf', 1);
   scenarioSeed(sc);

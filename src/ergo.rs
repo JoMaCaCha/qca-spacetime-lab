@@ -481,7 +481,6 @@ fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
     x
 }
 
-#[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// §2.28: muro (§2.4) en las celdas con r ≥ radius alrededor de (cx, cy) (2D, o un cilindro en
     /// 3D). Además multiplica el campo por el perfil de la capa de curación junto a la pared (κ = 0,
@@ -524,7 +523,10 @@ impl QuantumSpacetimeUniverse {
         }
         self.an.disk = Some((cx, cy, rad));
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// |Σ (E_ref − E)·e^{−r²/radius²}·e^{ilθ}| alrededor del centro del disco, con E_ref el máximo
     /// de E dentro del disco.
     pub fn vortex_multipole(&self, l: u32, radius: f32) -> f64 {
@@ -556,6 +558,26 @@ impl QuantumSpacetimeUniverse {
         s.norm()
     }
 
+    /// §2.28: [r_e/ξ, Im ω/(ρ̄f′)] con ρ̄ = 0,5: perfil por Newton radial y Crank–Nicolson como
+    /// iteración de potencia (paso 0,25/(ρ̄f′)).
+    pub fn vortex_radial_bdg(&mut self, charge: u32, rd_over_xi: f32, l: u32) -> *const f64 {
+        #[cfg(target_arch = "wasm32")]
+        let max_rd = 18.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_rd = 40.0;
+        let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
+        let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), self.e_max as f64);
+        self.batch.vortex_bdg = vec![re, rate];
+        self.batch.vortex_bdg.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `vortex_radial_bdg`.
+    pub fn vortex_radial_bdg_len(&self) -> u32 {
+        self.batch.vortex_bdg.len() as u32
+    }
+}
+
+impl QuantumSpacetimeUniverse {
     /// Semilla multipolar: ψ ← ψ·(1 + amplitude·cos(lθ)·e^{−r²/(2ξ)²}) alrededor del centro del disco.
     pub fn seed_disk_multipole(&mut self, l: u32, amplitude: f32) {
         if !self.has_matter_read() {
@@ -575,19 +597,6 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[i * stride + k] *= f;
             }
         }
-    }
-
-    /// §2.28: [r_e/ξ, Im ω/(ρ̄f′)] con ρ̄ = 0,5: perfil por Newton radial y Crank–Nicolson como
-    /// iteración de potencia (paso 0,25/(ρ̄f′)).
-    pub fn vortex_radial_bdg(&mut self, charge: u32, rd_over_xi: f32, l: u32) -> *const f64 {
-        #[cfg(target_arch = "wasm32")]
-        let max_rd = 18.0;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_rd = 40.0;
-        let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
-        let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), self.e_max as f64);
-        self.an.out = vec![re, rate];
-        self.an.out.as_ptr()
     }
 
     /// §2.28, 3D: anillo de radio R en el plano z = z₀ centrado en (x₀, y₀); fase
@@ -630,7 +639,10 @@ impl QuantumSpacetimeUniverse {
             }
         }
     }
+}
 
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
     /// Distancia mínima entre las dos componentes mayores de las líneas de vórtice (subcelda): en
     /// cada plaqueta con winding, el cero de la interpolación bilineal de Σ_k ψ_k; las plaquetas de un
     /// mismo cubo se unen, y también los cubos vecinos por una cara que contienen línea (a la
@@ -663,7 +675,7 @@ impl QuantumSpacetimeUniverse {
                             _ => (at(x, y, z), at(x, y, zp), at(xp, y, zp), at(xp, y, z)),
                         };
                         let s = wrap_angle(phase[c10] - phase[c00]) + wrap_angle(phase[c11] - phase[c10]) + wrap_angle(phase[c01] - phase[c11]) + wrap_angle(phase[c00] - phase[c01]);
-                        if (s / (2.0 * PI)).round() == 0.0 {
+                        if !s.is_finite() || (s / (2.0 * PI)).round() == 0.0 {
                             continue;
                         }
                         let (sx, sy) = bilinear_zero(sum[c00], sum[c10], sum[c01], sum[c11]);

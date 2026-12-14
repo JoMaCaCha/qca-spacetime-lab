@@ -17,17 +17,12 @@
 //!    Δ modifica la velocidad efectiva del frente de correlación respecto al límite libre Δ = 0.
 
 use crate::linalg::svd_complex_tall;
-use crate::util::clamp_finite;
+use crate::util::{clamp_finite, cx};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
-
-#[inline(always)]
-fn cx(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
 
 /// Norma euclídea de un slice complejo escalada por `max_abs` para evitar
 /// subdesbordamiento (< 1e-154) y desbordamiento (> 1e154) en `norm_sqr()`.
@@ -84,6 +79,18 @@ pub(crate) fn complex_svd(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec
     svd_complex_tall(a, m, n)
 }
 
+/// Búferes temporales reutilizables del motor MPS para evitar asignaciones de heap por enlace/paso.
+#[derive(Default)]
+pub(crate) struct MpsScratch {
+    th: Vec<C>,
+    mat: Vec<C>,
+    tmat: Vec<C>,
+    tmp: Vec<C>,
+    c_rem: Vec<C>,
+    next_rem: Vec<C>,
+    flux_buf: Vec<i32>,
+}
+
 /// Estado Producto de Matrices (MPS) de L sitios con dimensión física d = 2.
 /// Cada tensor `a[i]` tiene forma `(dl, 2, dr)` almacenado en orden `(l * 2 + s) * dr + r`.
 pub struct Mps {
@@ -95,6 +102,7 @@ pub struct Mps {
     pub bond_s: Vec<Vec<f64>>,
     /// Indica si los tensores `1..L` están en forma canónica derecha exacta (`R[i] = I` para `i >= 1`).
     pub(crate) right_canonical: bool,
+    pub(crate) scratch: MpsScratch,
 }
 
 impl Mps {
@@ -114,6 +122,7 @@ impl Mps {
             dr: vec![1; l],
             bond_s: vec![vec![1.0]; l.saturating_sub(1)],
             right_canonical: true,
+            scratch: MpsScratch::default(),
         }
     }
 
@@ -124,24 +133,24 @@ impl Mps {
         Self::from_product(&bits)
     }
 
-    /// Puerta de un sitio `u` (2 × 2, fila mayor) en el sitio `i`.
+    /// Puerta de un sitio `u` (2 × 2, fila mayor) en el sitio `i` (in-place sin asignación).
     pub fn apply_one_site(&mut self, i: usize, u: &[C; 4]) {
         if i >= self.l {
             return;
         }
         let dl = self.dl[i];
         let dr = self.dr[i];
-        let src = &self.a[i];
-        let mut dst = vec![cx(0.0, 0.0); dl * 2 * dr];
+        let buf = &mut self.a[i];
         for l in 0..dl {
+            let off0 = (l * 2) * dr;
+            let off1 = off0 + dr;
             for r in 0..dr {
-                let x0 = src[(l * 2) * dr + r];
-                let x1 = src[(l * 2 + 1) * dr + r];
-                dst[(l * 2) * dr + r] = u[0] * x0 + u[1] * x1;
-                dst[(l * 2 + 1) * dr + r] = u[2] * x0 + u[3] * x1;
+                let x0 = buf[off0 + r];
+                let x1 = buf[off1 + r];
+                buf[off0 + r] = u[0] * x0 + u[1] * x1;
+                buf[off1 + r] = u[2] * x0 + u[3] * x1;
             }
         }
-        self.a[i] = dst;
         self.right_canonical = false;
     }
 
@@ -157,9 +166,13 @@ impl Mps {
         if k == 0 {
             return;
         }
-        // Absorber S · V† en a[i + 1]
+        // Absorber S · V† en a[i + 1] reutilizando `scratch.tmp`
         let dr_next = self.dr[i + 1];
-        let mut nb = vec![cx(0.0, 0.0); k * 2 * dr_next];
+        let nb_len = k * 2 * dr_next;
+        self.scratch.tmp.clear();
+        self.scratch.tmp.resize(nb_len, cx(0.0, 0.0));
+        let nb = &mut self.scratch.tmp;
+        let a_next = &self.a[i + 1];
         for c in 0..k {
             let sv = s[c];
             for m in 0..cols {
@@ -171,13 +184,13 @@ impl Mps {
                     let src_off = (m * 2 + s_idx) * dr_next;
                     let dst_off = (c * 2 + s_idx) * dr_next;
                     for r in 0..dr_next {
-                        nb[dst_off + r] += f * self.a[i + 1][src_off + r];
+                        nb[dst_off + r] += f * a_next[src_off + r];
                     }
                 }
             }
         }
         self.a[i] = u;
-        self.a[i + 1] = nb;
+        std::mem::swap(&mut self.a[i + 1], &mut self.scratch.tmp);
         self.dr[i] = k;
         self.dl[i + 1] = k;
         self.right_canonical = false;
@@ -197,15 +210,21 @@ impl Mps {
         }
         if record_bond && i - 1 < self.bond_s.len() {
             let s_nrm = slice_real_norm(&s);
-            self.bond_s[i - 1] = if s_nrm > 0.0 && s_nrm.is_finite() {
-                s.iter().map(|v| v / s_nrm).collect()
+            let slot = &mut self.bond_s[i - 1];
+            slot.clear();
+            if s_nrm > 0.0 && s_nrm.is_finite() {
+                slot.extend(s.iter().map(|v| v / s_nrm));
             } else {
-                vec![0.0; k]
-            };
+                slot.resize(k, 0.0);
+            }
         }
-        // Absorber U · S en a[i - 1]
+        // Absorber U · S en a[i - 1] reutilizando `scratch.tmp`
         let dl_prev = self.dl[i - 1];
-        let mut na = vec![cx(0.0, 0.0); dl_prev * 2 * k];
+        let na_len = dl_prev * 2 * k;
+        self.scratch.tmp.clear();
+        self.scratch.tmp.resize(na_len, cx(0.0, 0.0));
+        let na = &mut self.scratch.tmp;
+        let a_prev = &self.a[i - 1];
         for l in 0..dl_prev {
             for s_idx in 0..2 {
                 let src_off = (l * 2 + s_idx) * dl;
@@ -214,14 +233,14 @@ impl Mps {
                     let sv = s[c];
                     let mut sum = cx(0.0, 0.0);
                     for m in 0..dl {
-                        sum += self.a[i - 1][src_off + m] * u[m * k + c];
+                        sum += a_prev[src_off + m] * u[m * k + c];
                     }
                     na[dst_off + c] = sum * sv;
                 }
             }
         }
         self.a[i] = vt;
-        self.a[i - 1] = na;
+        std::mem::swap(&mut self.a[i - 1], &mut self.scratch.tmp);
         self.dl[i] = k;
         self.dr[i - 1] = k;
         self.right_canonical = false;
@@ -262,8 +281,10 @@ impl Mps {
         let dr = self.dr[i + 1];
         let a0 = &self.a[i];
         let a1 = &self.a[i + 1];
-        // Theta[l, s0, s1, r] = Σ_m A0[l, s0, m] A1[m, s1, r]
-        let mut th = vec![cx(0.0, 0.0); dl * 4 * dr];
+        // Theta[l, s0, s1, r] = Σ_m A0[l, s0, m] A1[m, s1, r] reutilizando `scratch.th`
+        self.scratch.th.clear();
+        self.scratch.th.resize(dl * 4 * dr, cx(0.0, 0.0));
+        let th = &mut self.scratch.th;
         for l in 0..dl {
             for s0 in 0..2 {
                 for m in 0..dm {
@@ -284,7 +305,9 @@ impl Mps {
         // Aplicar U (4 × 4) sobre (s0, s1) y reordenar como matriz (dl * 2) × (2 * dr)
         let rows = dl * 2;
         let cols = 2 * dr;
-        let mut mat = vec![cx(0.0, 0.0); rows * cols];
+        self.scratch.mat.clear();
+        self.scratch.mat.resize(rows * cols, cx(0.0, 0.0));
+        let mat = &mut self.scratch.mat;
         for l in 0..dl {
             for r in 0..dr {
                 let mut x = [cx(0.0, 0.0); 4];
@@ -302,7 +325,7 @@ impl Mps {
                 }
             }
         }
-        let (umat, svals, vt) = complex_svd(&mat, rows, cols);
+        let (umat, svals, vt) = complex_svd(mat, rows, cols);
         let k_full = svals.len();
         if k_full == 0 {
             return;
@@ -321,18 +344,22 @@ impl Mps {
         }
         chi = chi.max(1).min(k_full);
         let s_norm = slice_real_norm(&svals[..chi]);
-        self.bond_s[i] = if s_norm > 0.0 && s_norm.is_finite() {
-            svals[..chi].iter().map(|v| v / s_norm).collect()
+        self.bond_s[i].clear();
+        if s_norm > 0.0 && s_norm.is_finite() {
+            self.bond_s[i].extend(svals[..chi].iter().map(|v| v / s_norm));
         } else {
-            vec![0.0; chi]
-        };
+            self.bond_s[i].resize(chi, 0.0);
+        }
         let s_scale = if renormalize && s_norm > 0.0 && s_norm.is_finite() {
             1.0 / s_norm
         } else {
             1.0
         };
-        let mut na0 = vec![cx(0.0, 0.0); dl * 2 * chi];
-        let mut na1 = vec![cx(0.0, 0.0); chi * 2 * dr];
+        self.a[i].resize(dl * 2 * chi, cx(0.0, 0.0));
+        self.a[i + 1].resize(chi * 2 * dr, cx(0.0, 0.0));
+        let (left_slice, right_slice) = self.a.split_at_mut(i + 1);
+        let na0 = &mut left_slice[i];
+        let na1 = &mut right_slice[0];
         if move_right {
             for row in 0..rows {
                 for c in 0..chi {
@@ -357,8 +384,6 @@ impl Mps {
                 }
             }
         }
-        self.a[i] = na0;
-        self.a[i + 1] = na1;
         self.dr[i] = chi;
         self.dl[i + 1] = chi;
         self.right_canonical = false;
@@ -515,11 +540,13 @@ impl Mps {
         let d_flux = (2 * e_lim + 1) as usize;
         let mut clipped_flux = 0usize;
 
-        let mut c_rem = vec![cx(1.0, 0.0)]; // forma (chi_new=1, d_left=1, chi_old=1)
+        self.scratch.c_rem.clear();
+        self.scratch.c_rem.push(cx(1.0, 0.0)); // forma (chi_new=1, d_left=1, chi_old=1)
         let mut chi_new = 1usize;
         let mut d_left = 1usize;
         // En el sitio 0 solo entra el flujo E = 0 (un único estado)
-        let mut left_fluxes: Vec<i32> = vec![0];
+        self.scratch.flux_buf.clear();
+        self.scratch.flux_buf.push(0);
 
         let is_imag = alpha.re != 0.0;
         for (i, &qe) in q_ext.iter().enumerate().take(self.l) {
@@ -529,18 +556,21 @@ impl Mps {
             let d_right = if is_last { 1 } else { d_flux };
             let rows = chi_new * 2;
             let cols = d_right * chi_next;
-            let mut tmat = vec![cx(0.0, 0.0); rows * cols];
+            self.scratch.tmat.clear();
+            self.scratch.tmat.resize(rows * cols, cx(0.0, 0.0));
 
             let stag = if i.is_multiple_of(2) { 1i32 } else { -1i32 };
             let ai = &self.a[i];
-            let rem_tol = (1e-15 * vec_complex_norm(&c_rem)).max(f64::MIN_POSITIVE);
+            let c_rem = &self.scratch.c_rem;
+            let tmat = &mut self.scratch.tmat;
+            let rem_tol = (1e-15 * vec_complex_norm(c_rem)).max(f64::MIN_POSITIVE);
             let ai_tol = (1e-15 * vec_complex_norm(ai)).max(f64::MIN_POSITIVE);
 
             for s in 0..2usize {
                 let sz = if s == 0 { 1i32 } else { -1i32 };
                 // Carga escalonada exacta Q_i = ½(σ^z + (−1)^i) + q_ext,i
                 let qi = (sz + stag) / 2 + qe;
-                for (el_idx, &e_in) in left_fluxes.iter().enumerate() {
+                for (el_idx, &e_in) in self.scratch.flux_buf.iter().enumerate() {
                     let e_out = e_in + qi;
                     if is_last {
                         // Exigimos carga total nula al final de la cadena abierta (E_{L-1} = 0)
@@ -596,23 +626,28 @@ impl Mps {
 
             if is_last {
                 if is_imag {
-                    let t_nrm = vec_complex_norm(&tmat);
+                    let t_nrm = vec_complex_norm(&self.scratch.tmat);
                     if t_nrm > 0.0 && t_nrm.is_finite() {
                         let inv = 1.0 / t_nrm;
-                        for z in &mut tmat {
+                        for z in &mut self.scratch.tmat {
                             *z *= inv;
                         }
                     }
                 }
-                self.a[i] = tmat;
+                self.a[i].clear();
+                self.a[i].extend_from_slice(&self.scratch.tmat);
                 self.dl[i] = chi_new;
                 self.dr[i] = 1;
             } else {
-                let (u, svals, vt) = complex_svd(&tmat, rows, cols);
+                let (u, svals, vt) = complex_svd(&self.scratch.tmat, rows, cols);
                 let k_full = svals.len();
-                let (chi, na, next_rem) = if k_full == 0 {
+                let chi = if k_full == 0 {
                     // Mantener la consistencia dimensional de enlaces (dl/dr) incluso ante tensor nulo
-                    (1usize, vec![cx(0.0, 0.0); rows], vec![cx(0.0, 0.0); cols])
+                    self.a[i].clear();
+                    self.a[i].resize(rows, cx(0.0, 0.0));
+                    self.scratch.next_rem.clear();
+                    self.scratch.next_rem.resize(cols, cx(0.0, 0.0));
+                    1usize
                 } else {
                     let s_max = svals.first().copied().unwrap_or(0.0);
                     let thresh = if s_max > 0.0 && s_max.is_finite() {
@@ -627,7 +662,8 @@ impl Mps {
                         }
                     }
                     chi = chi.max(1).min(k_full);
-                    let mut na = vec![cx(0.0, 0.0); rows * chi];
+                    self.a[i].resize(rows * chi, cx(0.0, 0.0));
+                    let na = &mut self.a[i];
                     for r in 0..rows {
                         for c in 0..chi {
                             na[r * chi + c] = u[r * k_full + c];
@@ -641,22 +677,25 @@ impl Mps {
                     } else {
                         1.0
                     };
-                    let mut next_rem = vec![cx(0.0, 0.0); chi * cols];
+                    self.scratch.next_rem.resize(chi * cols, cx(0.0, 0.0));
+                    let next_rem = &mut self.scratch.next_rem;
                     for c in 0..chi {
                         let sv = svals[c] * s_scale;
                         for col in 0..cols {
                             next_rem[c * cols + col] = vt[c * cols + col] * sv;
                         }
                     }
-                    (chi, na, next_rem)
+                    chi
                 };
-                self.a[i] = na;
                 self.dl[i] = chi_new;
                 self.dr[i] = chi;
                 chi_new = chi;
-                d_left = d_flux;
-                left_fluxes = (e_min..=e_lim).collect();
-                c_rem = next_rem;
+                if d_left != d_flux {
+                    d_left = d_flux;
+                    self.scratch.flux_buf.clear();
+                    self.scratch.flux_buf.extend(e_min..=e_lim);
+                }
+                std::mem::swap(&mut self.scratch.c_rem, &mut self.scratch.next_rem);
             }
         }
         clipped_flux
@@ -685,6 +724,7 @@ impl Mps {
     fn build_right_envs(&self) -> Vec<Vec<C>> {
         let mut r_env: Vec<Vec<C>> = vec![Vec::new(); self.l + 1];
         r_env[self.l] = vec![cx(1.0, 0.0)];
+        let mut tmp: Vec<C> = Vec::new();
         for i in (0..self.l).rev() {
             let dl = self.dl[i];
             let dr = self.dr[i];
@@ -693,7 +733,8 @@ impl Mps {
             let mut cur = vec![cx(0.0, 0.0); dl * dl];
             for s in 0..2 {
                 // tmp[l, r'] = Σ_r A[l, s, r] * R[r', r] (R en orden [bra, ket])
-                let mut tmp = vec![cx(0.0, 0.0); dl * dr];
+                tmp.clear();
+                tmp.resize(dl * dr, cx(0.0, 0.0));
                 for l in 0..dl {
                     for r in 0..dr {
                         let a_val = ai[(l * 2 + s) * dr + r];
@@ -726,18 +767,23 @@ impl Mps {
         }
         let mut sz_out = vec![0.0f64; self.l];
         let mut l_env = vec![cx(1.0, 0.0)]; // dl[0] × dl[0] = 1 × 1
+        let mut next_l: Vec<C> = Vec::new();
+        let mut m1: Vec<C> = Vec::new();
+        let mut nl_s: Vec<C> = Vec::new();
         let norm2 = r_env[0][0].re.max(1e-30);
         for (i, sz_slot) in sz_out.iter_mut().enumerate() {
             let dl = self.dl[i];
             let dr = self.dr[i];
             let ai = &self.a[i];
             let rn = &r_env[i + 1];
-            let mut next_l = vec![cx(0.0, 0.0); dr * dr];
+            next_l.clear();
+            next_l.resize(dr * dr, cx(0.0, 0.0));
             let mut exp_val = 0.0;
             for s in 0..2 {
                 let sign = if s == 0 { 1.0 } else { -1.0 };
                 // M[l', r] = Σ_l L[l', l] A[l, s, r]
-                let mut m1 = vec![cx(0.0, 0.0); dl * dr];
+                m1.clear();
+                m1.resize(dl * dr, cx(0.0, 0.0));
                 for lp in 0..dl {
                     for l in 0..dl {
                         let lv = l_env[lp * dl + l];
@@ -750,7 +796,8 @@ impl Mps {
                     }
                 }
                 // next_l_s[r', r] = Σ_{l'} A*[l', s, r'] M[l', r]
-                let mut nl_s = vec![cx(0.0, 0.0); dr * dr];
+                nl_s.clear();
+                nl_s.resize(dr * dr, cx(0.0, 0.0));
                 for rp in 0..dr {
                     for r in 0..dr {
                         let mut sum = cx(0.0, 0.0);
@@ -771,7 +818,7 @@ impl Mps {
                 exp_val += sign * tr;
             }
             *sz_slot = exp_val / norm2;
-            l_env = next_l;
+            std::mem::swap(&mut l_env, &mut next_l);
         }
         sz_out
     }
@@ -1441,23 +1488,70 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     vec![v_front, v_bethe, s_gs, s_fin, *radii.last().unwrap_or(&0.0)]
 }
 
+/// Núcleo puro (sin estado de universo) para potencial estático quark-antiquark V(d) en MPS Schwinger.
+pub fn run_mps_schwinger_confinement(l: usize, w: f64, m: f64, j_coup: f64, chi_max: usize) -> Vec<f64> {
+    let n = l.clamp(8, 20) & !1;
+    let chi = chi_max.clamp(4, 24);
+    let wf = clamp_finite(w, 0.05, 5.0, 1.0);
+    let mf = clamp_finite(m, -5.0, 5.0, 0.2);
+    let jf = clamp_finite(j_coup, 0.0, 10.0, 0.5);
+    let (e0, _, s0) = schwinger_ground_state(n, wf, mf, jf, 0, chi, 28);
+    let (e2, _, _) = schwinger_ground_state(n, wf, mf, jf, 2, chi, 28);
+    let (e4, ef4, s4) = schwinger_ground_state(n, wf, mf, jf, 4, chi, 28);
+    let d6 = 6.min(n - 2);
+    let (e6, _, _) = schwinger_ground_state(n, wf, mf, jf, d6, chi, 28);
+    vec![e0, e2 - e0, e4 - e0, e6 - e0, s0, s4, ef4]
+}
+
+/// Núcleo puro (sin estado de universo) para rotura cuántica de cuerda en tiempo real (MPS Schwinger).
+#[allow(clippy::too_many_arguments)]
+pub fn run_mps_schwinger_string_breaking(
+    l: usize,
+    w: f64,
+    m: f64,
+    j_coup: f64,
+    dist: usize,
+    chi_max: usize,
+    dt: f64,
+    steps: usize,
+) -> Vec<f64> {
+    let n = l.clamp(8, 20) & !1;
+    let chi = chi_max.clamp(4, 24);
+    let st = steps.clamp(5, 200);
+    let wf = clamp_finite(w, 0.05, 5.0, 1.0);
+    let mf = clamp_finite(m, -5.0, 5.0, 0.2);
+    let jf = clamp_finite(j_coup, 0.0, 10.0, 0.5);
+    let dtf = clamp_finite(dt, 0.01, 0.2, 0.05);
+    schwinger_string_breaking_mps(SchwingerStringConfig {
+        l: n,
+        w: wf,
+        m: mf,
+        j_coup: jf,
+        dist,
+        chi_max: chi,
+        dt: dtf,
+        steps: st,
+    })
+}
+
+/// Núcleo puro (sin estado de universo) para velocidad del cono de luz interactuante XXZ/Thirring en MPS.
+pub fn run_mps_interacting_velocity(l: usize, w: f64, delta: f64, chi_max: usize, dt: f64, steps: usize) -> Vec<f64> {
+    let n = l.clamp(10, 24) & !1;
+    let chi = chi_max.clamp(6, 24);
+    let st = steps.clamp(10, 80);
+    let wf = clamp_finite(w, 0.05, 5.0, 1.0);
+    let df = clamp_finite(delta, -5.0, 5.0, 0.0);
+    let dtf = clamp_finite(dt, 0.02, 0.2, 0.05);
+    mps_interacting_lightcone(n, wf, df, chi, dtf, st)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 15 (QFT de muchos cuerpos en 1+1D con MPS): potencial estático quark-antiquark V(d)
     /// del modelo de Schwinger cuántico (QED 1+1D con campo eléctrico cuantizado y ley de Gauss exacta).
     /// Devuelve [E0(d=0), E0(d=2), E0(d=4), E0(d=6), S_vN(d=0), S_vN(d=4), E_centro(d=4)] en cadena de L sitios.
     pub fn mps_schwinger_confinement(&self, l: u32, w: f32, m: f32, j_coup: f32, chi_max: u32) -> Vec<f64> {
-        let n = (l as usize).clamp(8, 20) & !1;
-        let chi = (chi_max as usize).clamp(4, 24);
-        let wf = clamp_finite(w as f64, 0.05, 5.0, 1.0);
-        let mf = clamp_finite(m as f64, -5.0, 5.0, 0.2);
-        let jf = clamp_finite(j_coup as f64, 0.0, 10.0, 0.5);
-        let (e0, _, s0) = schwinger_ground_state(n, wf, mf, jf, 0, chi, 28);
-        let (e2, _, _) = schwinger_ground_state(n, wf, mf, jf, 2, chi, 28);
-        let (e4, ef4, s4) = schwinger_ground_state(n, wf, mf, jf, 4, chi, 28);
-        let d6 = 6.min(n - 2);
-        let (e6, _, _) = schwinger_ground_state(n, wf, mf, jf, d6, chi, 28);
-        vec![e0, e2 - e0, e4 - e0, e6 - e0, s0, s4, ef4]
+        run_mps_schwinger_confinement(l as usize, w as f64, m as f64, j_coup as f64, chi_max as usize)
     }
 
     /// Fase 15 (QFT de muchos cuerpos en 1+1D con MPS): rotura cuántica de la cuerda en tiempo real
@@ -1465,35 +1559,22 @@ impl QuantumSpacetimeUniverse {
     /// Devuelve `[E_c0, E_c_min, E_c_fin, S_vN_max, S_vN_fin, E_tot_0, E_tot_fin, n_pts, t, E_c, S_vN, E_tot, …]`.
     #[allow(clippy::too_many_arguments)]
     pub fn mps_schwinger_string_breaking(&self, l: u32, w: f32, m: f32, j_coup: f32, dist: u32, chi_max: u32, dt: f32, steps: u32) -> Vec<f64> {
-        let n = (l as usize).clamp(8, 20) & !1;
-        let chi = (chi_max as usize).clamp(4, 24);
-        let st = (steps as usize).clamp(5, 200);
-        let wf = clamp_finite(w as f64, 0.05, 5.0, 1.0);
-        let mf = clamp_finite(m as f64, -5.0, 5.0, 0.2);
-        let jf = clamp_finite(j_coup as f64, 0.0, 10.0, 0.5);
-        let dtf = clamp_finite(dt as f64, 0.01, 0.2, 0.05);
-        schwinger_string_breaking_mps(SchwingerStringConfig {
-            l: n,
-            w: wf,
-            m: mf,
-            j_coup: jf,
-            dist: dist as usize,
-            chi_max: chi,
-            dt: dtf,
-            steps: st,
-        })
+        run_mps_schwinger_string_breaking(
+            l as usize,
+            w as f64,
+            m as f64,
+            j_coup as f64,
+            dist as usize,
+            chi_max as usize,
+            dt as f64,
+            steps as usize,
+        )
     }
 
     /// Fase 15 (MPS interactuante 1+1D): mide la velocidad del cono de luz de una excitación local
     /// sobre el vacío interactuante del modelo XXZ/Thirring con acoplamiento `delta`.
     /// Devuelve [v_frente, v_bethe, S_vacío, S_final, r_final].
     pub fn mps_interacting_velocity(&self, l: u32, w: f32, delta: f32, chi_max: u32, dt: f32, steps: u32) -> Vec<f64> {
-        let n = (l as usize).clamp(10, 24) & !1;
-        let chi = (chi_max as usize).clamp(6, 24);
-        let st = (steps as usize).clamp(10, 80);
-        let wf = clamp_finite(w as f64, 0.05, 5.0, 1.0);
-        let df = clamp_finite(delta as f64, -5.0, 5.0, 0.0);
-        let dtf = clamp_finite(dt as f64, 0.02, 0.2, 0.05);
-        mps_interacting_lightcone(n, wf, df, chi, dtf, st)
+        run_mps_interacting_velocity(l as usize, w as f64, delta as f64, chi_max as usize, dt as f64, steps as usize)
     }
 }

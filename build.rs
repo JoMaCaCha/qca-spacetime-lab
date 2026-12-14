@@ -11,7 +11,12 @@ fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     let s = String::from_utf8(out.stdout).ok()?;
-    let trimmed = s.trim();
+    let sanitized: String = s
+        .trim()
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = sanitized.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -19,9 +24,14 @@ fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Resuelve el directorio `.git` tanto en repositorios estándar como en *worktrees*/submódulos
-/// (donde `.git` es un archivo de texto con `gitdir: <ruta>`).
+/// Resuelve el directorio `.git` tanto en repositorios estándar, subdirectorios como en *worktrees*.
 fn resolve_git_dir() -> Option<PathBuf> {
+    if let Some(dir) = run_trimmed("git", &["rev-parse", "--git-dir"]) {
+        let p = PathBuf::from(dir);
+        if p.exists() {
+            return Some(p);
+        }
+    }
     let dot_git = Path::new(".git");
     if dot_git.is_dir() {
         return Some(dot_git.to_path_buf());
@@ -37,8 +47,8 @@ fn resolve_git_dir() -> Option<PathBuf> {
 }
 
 /// Emite `cargo:rerun-if-changed` sobre `HEAD`, la referencia activa (`refs/heads/...`) y
-/// `packed-refs` (incluyendo `commondir` en *worktrees*), evitando que `QCA_GIT_SHA` quede
-/// congelado tras nuevos commits en la misma rama.
+/// `packed-refs` (incluyendo `commondir` en *worktrees* y `refs/heads` cuando el ref está empaquetado),
+/// evitando que `QCA_GIT_SHA` quede congelado tras nuevos commits en la misma rama.
 fn watch_git_head() {
     let Some(git_dir) = resolve_git_dir() else {
         return;
@@ -57,15 +67,32 @@ fn watch_git_head() {
             if p.is_absolute() { p } else { git_dir.join(p) }
         });
 
+    let mut watched_loose_ref = false;
     if let Ok(head_text) = std::fs::read_to_string(&head_path) {
         if let Some(ref_rel) = head_text.trim().strip_prefix("ref:").map(str::trim) {
             let ref_in_git = git_dir.join(ref_rel);
             if ref_in_git.exists() {
                 println!("cargo:rerun-if-changed={}", ref_in_git.display());
+                watched_loose_ref = true;
             } else if let Some(ref cd) = common_dir {
                 let ref_in_common = cd.join(ref_rel);
                 if ref_in_common.exists() {
                     println!("cargo:rerun-if-changed={}", ref_in_common.display());
+                    watched_loose_ref = true;
+                }
+            }
+            if !watched_loose_ref {
+                // Tras `git gc` o un clon fresco el ref vive solo en `packed-refs`: vigilar
+                // `refs/heads` para reejecutar `build.rs` cuando el próximo commit cree el ref suelto.
+                let heads_dir = git_dir.join("refs").join("heads");
+                if heads_dir.is_dir() {
+                    println!("cargo:rerun-if-changed={}", heads_dir.display());
+                }
+                if let Some(ref cd) = common_dir {
+                    let common_heads = cd.join("refs").join("heads");
+                    if common_heads.is_dir() && common_heads != heads_dir {
+                        println!("cargo:rerun-if-changed={}", common_heads.display());
+                    }
                 }
             }
         }
@@ -87,8 +114,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     watch_git_head();
 
-    let git_sha = run_trimmed("git", &["rev-parse", "--short=12", "HEAD"])
-        .unwrap_or_else(|| "unknown".to_string());
+    let git_sha = match run_trimmed("git", &["rev-parse", "--short=12", "HEAD"]) {
+        Some(sha) => {
+            let is_dirty = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=no"])
+                .output()
+                .ok()
+                .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+            if is_dirty { format!("{sha}-dirty") } else { sha }
+        }
+        None => "unknown".to_string(),
+    };
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rustc_version = run_trimmed(&rustc, &["--version"])
         .unwrap_or_else(|| "unknown".to_string());

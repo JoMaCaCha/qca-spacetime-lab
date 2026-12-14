@@ -2270,7 +2270,7 @@ impl U1Cmps {
 /// Comienza en `k_min` (p. ej. 10), amplía la base hasta `k_max` (hasta 28) si el residuo supera
 /// `tol = 1e-10` y subdivide `τ` en medios pasos (hasta 6 niveles) si el espectro sigue siendo rígido.
 /// Propaga `NaN` explícitamente ante entradas o autovalores no finitos.
-fn krylov_expm_complex<F>(v0: &[C], tau: f64, k_min: usize, mut matvec: F) -> Vec<C>
+pub(crate) fn krylov_expm_complex<F>(v0: &[C], tau: f64, k_min: usize, mut matvec: F) -> Vec<C>
 where
     F: FnMut(&[C], &mut [C]),
 {
@@ -2385,6 +2385,7 @@ where
                     return vec![cx(f64::NAN, f64::NAN); n];
                 };
                 if invariant {
+                    last_err = 0.0;
                     converged_coeffs = Some(coeffs);
                     break;
                 }
@@ -2606,6 +2607,9 @@ pub fn tdvp_2site_step(
                 y[k] = s;
             }
         });
+        if !res.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            return;
+        }
         site_t.fill(cx(0.0, 0.0));
         for (k, &(_, _, _, idx)) in sc1.valid1.iter().enumerate() {
             site_t[idx] = res[k];
@@ -2637,6 +2641,9 @@ pub fn tdvp_2site_step(
             let psi_next = krylov_expm_complex(&v0, half_dt, 10, |x, y| {
                 u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
             });
+            if !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+                return;
+            }
             let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],

@@ -148,6 +148,9 @@ pub fn run_via_a(ctx: &mut CliCtx) {
             nm, r[0], r[1], r[2], r[3], r[4]
         ));
     }
+    if !ctx.check_all_finite("run_via_a_realspace_n4_qca", &out[..39]) {
+        return;
+    }
     let prov = build_provenance_json_fields();
     let json = format!(
         "{{\n{prov}  \"via\": {},\n  \"dt\": {},\n  \"r_wilson\": {},\n  \"grid_realspace\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_density_err\": {},\n  \"gauge_e_err\": {},\n  \"s2_a2_spread\": {},\n  \"s2_a2_mean\": {},\n  \"s4_a2_spread\": {},\n  \"s4_a2_mean\": {},\n  \"s4_corner_gap\": {},\n  \"s4_pass_n4\": {}\n}}\n",
@@ -166,12 +169,14 @@ pub fn run_via_a(ctx: &mut CliCtx) {
         format_json_f64(v.s4_corner_gap, 6),
         s4_pass_n4,
     );
-    ctx.save_research("via_a_qca_n4.csv", &csv);
-    ctx.save_research("via_a_resumen.json", &json);
-    println!(
-        "  Exportado datos_investigacion/via_a_qca_n4.csv + via_a_resumen.json ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    let ok_csv = ctx.save_research("via_a_qca_n4.csv", &csv);
+    let ok_json = ctx.save_research("via_a_resumen.json", &json);
+    if ok_csv && ok_json {
+        println!(
+            "  Exportado datos_investigacion/via_a_qca_n4.csv + via_a_resumen.json ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 pub fn run_via_a_chiral(ctx: &mut CliCtx) {
@@ -194,11 +199,15 @@ pub fn run_via_a_chiral(ctx: &mut CliCtx) {
             nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
         ));
     }
-    ctx.save_research("via_a_chiral_kaplan_sen_n4.csv", &csv);
-    println!(
-        "  Exportado datos_investigacion/via_a_chiral_kaplan_sen_n4.csv ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    if !ctx.check_all_finite("run_via_a_chiral_kaplan_sen_n4", &out[..(7 * names.len())]) {
+        return;
+    }
+    if ctx.save_research("via_a_chiral_kaplan_sen_n4.csv", &csv) {
+        println!(
+            "  Exportado datos_investigacion/via_a_chiral_kaplan_sen_n4.csv ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 pub fn run_via_a_yee4(ctx: &mut CliCtx) {
@@ -225,6 +234,9 @@ pub fn run_via_a_yee4(ctx: &mut CliCtx) {
         "  Birrefringencia 45° k=(2π/16)(2,1,1), T=10: Yee-4 fuga={:.2e} vs Mlodinow–Brun Δθ={:.4} rad ({:.0}× menor), drift_E={:.2e}",
         v.pol_leak_yee4, v.pol_rot_mb, biref_ratio, v.max_energy_drift
     );
+    if !ctx.check_all_finite("run_via_a_coupled_yee4_3d", &out[..13]) || !ctx.check_all_finite("biref_ratio", &[biref_ratio]) {
+        return;
+    }
     let prov = build_provenance_json_fields();
     let json = format!(
         "{{\n{prov}  \"via\": {},\n  \"norm_drift\": {},\n  \"gauss_residual\": {},\n  \"gauge_dens_err\": {},\n  \"gauge_e_err\": {},\n  \"c_ax_yee2\": {},\n  \"c_dg_yee2\": {},\n  \"c_ax_yee4\": {},\n  \"c_dg_yee4\": {},\n  \"c_obl_yee4\": {},\n  \"pol_leak_yee4_45deg\": {},\n  \"pol_rot_mlodinow_brun\": {},\n  \"biref_suppression_ratio\": {},\n  \"max_energy_drift_yee4\": {},\n  \"aniso_improvement_yee2_over_yee4\": {}\n}}\n",
@@ -244,9 +256,10 @@ pub fn run_via_a_yee4(ctx: &mut CliCtx) {
         format_json_exp(v.max_energy_drift, 6),
         format_json_f64(v.aniso_improvement, 2),
     );
-    ctx.save_research("via_a_coupled_yee4.json", &json);
-    println!(
-        "  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)",
-        t0.elapsed().as_secs_f64()
-    );
+    if ctx.save_research("via_a_coupled_yee4.json", &json) {
+        println!(
+            "  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }

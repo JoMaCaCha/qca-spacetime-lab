@@ -28,18 +28,13 @@
 
 use crate::dmrg::{run_dmrg, SparseMpo};
 use crate::rng::SplitMix64;
-use crate::util::{fibonacci_sphere, mm_dim_2d, par_map};
+use crate::util::{cx, fibonacci_sphere, mm_dim_2d, par_map};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
-
-#[inline(always)]
-fn cx(re: f64, im: f64) -> C {
-    Complex::new(re, im)
-}
 
 // ================================================================== ESTUDIO 1: Dos especies acopladas (Exacto U(1) + DMRG)
 

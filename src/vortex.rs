@@ -99,6 +99,9 @@ impl QuantumSpacetimeUniverse {
                 let p01 = self.cell_phase(self.idx(x, yp, 0));
                 let s = wrap_angle(p10 - p00) + wrap_angle(p11 - p10) + wrap_angle(p01 - p11) + wrap_angle(p00 - p01);
                 let wnd = s / (2.0 * PI);
+                if !wnd.is_finite() {
+                    return f64::NAN;
+                }
                 if wnd.round() != 0.0 {
                     worst = worst.max((wnd - wnd.round()).abs());
                 }
@@ -209,6 +212,11 @@ impl QuantumSpacetimeUniverse {
     /// n × 3 floats: [x, y, carga].
     pub fn vortex_data_ptr(&self) -> *const f32 {
         self.vort.data.as_ptr()
+    }
+
+    /// Longitud en `f32` de la porción activa de `vortex_data_ptr` (`3 * vortex_stored_count()`).
+    pub fn vortex_data_len(&self) -> u32 {
+        self.vort.count.saturating_mul(3).min(self.vort.data.len()) as u32
     }
 
     pub fn total_topological_charge(&self) -> i32 {

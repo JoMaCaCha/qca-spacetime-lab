@@ -27,9 +27,25 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 try:
-    from scripts._common import E_PLANCK_GEV, check, load_csv, load_json
+    from scripts._common import (
+        DATA_DIR,
+        E_PLANCK_GEV,
+        check,
+        load_csv,
+        load_json,
+        parse_int,
+        require_finite,
+    )
 except ImportError:
-    from _common import E_PLANCK_GEV, check, load_csv, load_json
+    from _common import (
+        DATA_DIR,
+        E_PLANCK_GEV,
+        check,
+        load_csv,
+        load_json,
+        parse_int,
+        require_finite,
+    )
 
 # Kislat & Krawczynski (PRD 95, 083013, 2017), Table IV, j = 3 entries: (m, is_real, limit_95pct_GeV_inv)
 KK_J3_TABLE_IV = [
@@ -283,6 +299,13 @@ def main() -> int:
 
     # 3. Verify Yee-4 S_4 exact 3x3 dynamical matrix: O(k^6) dispersion, zero doublers, O(k^7) birefringence
     print("[3] Exact 3x3 dynamical matrix of local, gauge-invariant Yee-4 S4 photon:")
+    def checked_omega(ev_val: float, label: str) -> float:
+        check(
+            math.isfinite(ev_val) and ev_val >= -1e-13,
+            f"Non-finite or tachyonic Yee-4 eigenvalue for {label}: {ev_val}",
+        )
+        return math.sqrt(max(0.0, ev_val))
+
     # Check scaling of |omega - |k|| / |k| with |k| along (2,1,1) -> must scale as k^4 (n = 4!)
     # and splitting |omega_1 - omega_2| -> must scale as k^7!
     errs_disp: list[float] = []
@@ -290,9 +313,9 @@ def main() -> int:
     ks_test = [0.05, 0.10, 0.20, 0.40]
     for km in ks_test:
         _, ev = yee4_dynamical_matrix(km * n_hat)
-        check(abs(float(ev[0])) < 1e-14, f"Gauge zero mode broken: {ev[0]}")
-        om1 = math.sqrt(max(0.0, float(ev[1])))
-        om2 = math.sqrt(max(0.0, float(ev[2])))
+        check(math.isfinite(float(ev[0])) and abs(float(ev[0])) < 1e-14, f"Gauge zero mode broken: {ev[0]}")
+        om1 = checked_omega(float(ev[1]), f"|k|={km:.2f} pol1")
+        om2 = checked_omega(float(ev[2]), f"|k|={km:.2f} pol2")
         errs_disp.append(abs(0.5 * (om1 + om2) - km) / km)
         errs_split.append(abs(om2 - om1))
         print(f"  |k|={km:.2f}: |om_bar/|k| - 1| = {errs_disp[-1]:.3e}, |om_2 - om_1| = {errs_split[-1]:.3e}")
@@ -312,8 +335,8 @@ def main() -> int:
 
     # Check coarse oblique mode k = (2pi/16)(2,1,1)
     _, ev_obl = yee4_dynamical_matrix(k_obl)
-    om1_obl = math.sqrt(max(0.0, float(ev_obl[1])))
-    om2_obl = math.sqrt(max(0.0, float(ev_obl[2])))
+    om1_obl = checked_omega(float(ev_obl[1]), "k_obl pol1")
+    om2_obl = checked_omega(float(ev_obl[2]), "k_obl pol2")
     yee4_rot_T10 = 10.0 * 0.5 * abs(om2_obl - om1_obl)
     ratio = rot_T10 / max(yee4_rot_T10, 1e-16)
     print(f"  At k=(2pi/16)(2,1,1), T=10: Yee-4 phase shift = {yee4_rot_T10:.3e} rad vs MB = {rot_T10:.4f} rad ({ratio:.0f}x suppression!)")
@@ -321,31 +344,35 @@ def main() -> int:
 
     # Check full 3D BZ corner gap (no fermion/photon doublers)
     corners = [np.array([a, b, c]) * math.pi for a in (0, 1) for b in (0, 1) for c in (0, 1) if (a, b, c) != (0, 0, 0)]
-    min_corner_om = min(math.sqrt(max(0.0, float(yee4_dynamical_matrix(kc)[1][1]))) for kc in corners)
+    corner_oms = [checked_omega(float(yee4_dynamical_matrix(kc)[1][1]), f"BZ corner {kc.tolist()}") for kc in corners]
+    min_corner_om = min(corner_oms)
     print(f"  Minimum Yee-4 frequency across all 7 BZ corners (doubler check): {min_corner_om:.6f} (exact 7/3 = {7/3:.6f})")
     check(abs(min_corner_om - 7.0 / 3.0) < 1e-12, f"BZ corner gap mismatch: {min_corner_om}")
 
     # 4. Cross-check published Rust datasets in datos_investigacion/via_a_*.{csv,json}
-    data_dir = pathlib.Path(__file__).resolve().parent.parent / "datos_investigacion"
+    data_dir = DATA_DIR
     csv_qca = data_dir / "via_a_qca_n4.csv"
     json_yee4 = data_dir / "via_a_coupled_yee4.json"
+    json_resumen = data_dir / "via_a_resumen.json"
+    csv_chiral = data_dir / "via_a_chiral_kaplan_sen_n4.csv"
     check(csv_qca.exists(), f"Missing Pathway A CSV dataset: {csv_qca}")
     check(json_yee4.exists(), f"Missing Pathway A JSON dataset: {json_yee4}")
-    print("\n[4] Cross-checking Rust datasets (via_a_qca_n4.csv & via_a_coupled_yee4.json):")
+    check(json_resumen.exists(), f"Missing Pathway A summary JSON: {json_resumen}")
+    check(csv_chiral.exists(), f"Missing Pathway A chiral CSV dataset: {csv_chiral}")
+    print("\n[4] Cross-checking Rust datasets (via_a_qca_n4.csv, via_a_coupled_yee4.json, via_a_resumen.json & via_a_chiral_kaplan_sen_n4.csv):")
     qca_rows = {row["modelo"]: row for row in load_csv(csv_qca)}
     check("Mlodinow-Brun-2025" in qca_rows and "Yee4-S4-Nuevo" in qca_rows,
           f"Missing required rows in {csv_qca}: {list(qca_rows.keys())}")
     _, om_ref_p, om_ref_m = mlodinow_brun_matrix_and_omega(k_ref)
     mb_asym_py = abs(om_ref_p - om_ref_m)
-    mb_asym_rust = float(qca_rows["Mlodinow-Brun-2025"]["cpt_asym"])
-    check(math.isfinite(mb_asym_rust) and abs(mb_asym_rust - mb_asym_py) < 1e-5,
+    mb_asym_rust = require_finite(qca_rows["Mlodinow-Brun-2025"]["cpt_asym"], "MB.cpt_asym")
+    check(abs(mb_asym_rust - mb_asym_py) < 1e-5,
           f"MB cpt_asym mismatch (Rust CSV vs Python): {mb_asym_rust} vs {mb_asym_py}")
     y4_row = qca_rows["Yee4-S4-Nuevo"]
-    y4_asym = float(y4_row["cpt_asym"])
-    y4_spr = float(y4_row["a2_spread"])
-    y4_gap = float(y4_row["corner_gap"])
-    y4_pass = round(float(y4_row["pass_n4"]))
-    check(all(math.isfinite(v) for v in (y4_asym, y4_spr, y4_gap)), f"Non-finite Yee-4 CSV values: {y4_row}")
+    y4_asym = require_finite(y4_row["cpt_asym"], "Yee4.cpt_asym")
+    y4_spr = require_finite(y4_row["a2_spread"], "Yee4.a2_spread")
+    y4_gap = require_finite(y4_row["corner_gap"], "Yee4.corner_gap")
+    y4_pass = parse_int(y4_row["pass_n4"], "Yee4.pass_n4")
     check(y4_asym < 1e-12 and y4_spr < 5e-4 and y4_gap > 2.0 and y4_pass == 1,
           f"Yee-4 CSV audit bounds failed: {y4_row}")
     print(f"  via_a_qca_n4.csv: MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}, pass_n4={y4_pass}")
@@ -353,13 +380,49 @@ def main() -> int:
     y4_json = load_json(json_yee4)
     for k_num in ("norm_drift", "gauss_residual", "gauge_dens_err", "gauge_e_err", "pol_rot_mlodinow_brun",
                   "pol_leak_yee4_45deg", "biref_suppression_ratio", "aniso_improvement_yee2_over_yee4", "max_energy_drift_yee4"):
-        check(k_num in y4_json and math.isfinite(float(y4_json[k_num])), f"Missing or non-finite {k_num} in {json_yee4}")
-    mb_rot_rust = float(y4_json["pol_rot_mlodinow_brun"])
+        check(k_num in y4_json, f"Missing {k_num} in {json_yee4}")
+        require_finite(y4_json[k_num], f"via_a_coupled_yee4.{k_num}")
+    mb_rot_rust = require_finite(y4_json["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
     check(abs(mb_rot_rust - rot_T10) < 1e-4, f"MB T=10 oblique rotation mismatch: Rust={mb_rot_rust} vs Py={rot_T10}")
-    check(float(y4_json["gauss_residual"]) < 1e-12 and float(y4_json["biref_suppression_ratio"]) > 200.0
-          and float(y4_json["aniso_improvement_yee2_over_yee4"]) > 40.0,
+    check(require_finite(y4_json["gauss_residual"], "gauss_residual") < 1e-12
+          and require_finite(y4_json["biref_suppression_ratio"], "biref_suppression_ratio") > 200.0
+          and require_finite(y4_json["aniso_improvement_yee2_over_yee4"], "aniso_improvement") > 40.0,
           f"Unexpected Yee-4 real-space bounds in {json_yee4}: {y4_json}")
     print(f"  via_a_coupled_yee4.json: MB rot Rust={mb_rot_rust:.6f} vs Py={rot_T10:.6f}, supp={float(y4_json['biref_suppression_ratio']):.1f}x")
+
+    res_json = load_json(json_resumen)
+    check(res_json.get("via") == "A", f"Unexpected via tag in {json_resumen}: {res_json.get('via')}")
+    for k_num in ("dt", "r_wilson", "norm_drift", "gauss_residual", "gauge_density_err", "gauge_e_err",
+                  "s2_a2_spread", "s2_a2_mean", "s4_a2_spread", "s4_a2_mean", "s4_corner_gap"):
+        check(k_num in res_json, f"Missing {k_num} in {json_resumen}")
+        require_finite(res_json[k_num], f"via_a_resumen.{k_num}")
+    check(float(res_json["norm_drift"]) < 1e-11 and float(res_json["gauss_residual"]) < 1e-12
+          and float(res_json["gauge_density_err"]) < 1e-12 and float(res_json["gauge_e_err"]) < 1e-12,
+          f"Unit/gauge conservation failed in {json_resumen}: {res_json}")
+    check(float(res_json["s4_a2_spread"]) < 1e-3 and abs(float(res_json["s4_a2_mean"])) < 1e-2
+          and float(res_json["s4_corner_gap"]) > 2.0,
+          f"S4 isotropy/gap bounds failed in {json_resumen}: {res_json}")
+    print(f"  via_a_resumen.json: gauss={float(res_json['gauss_residual']):.2e}, s4_spread={float(res_json['s4_a2_spread']):.2e}, s4_gap={float(res_json['s4_corner_gap']):.4f}")
+
+    chiral_rows = {row["modelo"]: row for row in load_csv(csv_chiral)}
+    for req_m in ("SC-Kaplan-Sen", "Iso-SC+FCC-Kaplan-Sen", "Symanzik4-Kaplan-Sen"):
+        check(req_m in chiral_rows, f"Missing chiral model {req_m!r} in {csv_chiral}")
+        cr = chiral_rows[req_m]
+        cl = require_finite(cr["chi_left"], f"{req_m}.chi_left")
+        crg = require_finite(cr["chi_right"], f"{req_m}.chi_right")
+        cnet = require_finite(cr["net_chiral"], f"{req_m}.net_chiral")
+        cgap = require_finite(cr["corner_gap"], f"{req_m}.corner_gap")
+        require_finite(cr["a2_spread"], f"{req_m}.a2_spread")
+        require_finite(cr["a2_mean"], f"{req_m}.a2_mean")
+        parse_int(cr["tier"], f"{req_m}.tier")
+        check(cl > 0.99 and crg < -0.99 and abs(cl + crg) < 1e-10 and abs(cnet) < 1e-10 and cgap > 1.0,
+              f"Kaplan-Sen chirality/gap failed for {req_m}: {cr}")
+    sym4 = chiral_rows["Symanzik4-Kaplan-Sen"]
+    check(parse_int(sym4["tier"], "Symanzik4.tier") == 2
+          and require_finite(sym4["a2_spread"], "Symanzik4.a2_spread") < 1e-3
+          and abs(require_finite(sym4["a2_mean"], "Symanzik4.a2_mean")) < 1e-3,
+          f"Symanzik4-Kaplan-Sen n=4 bounds failed: {sym4}")
+    print(f"  via_a_chiral_kaplan_sen_n4.csv: 3 models verified, Symanzik4 tier=2, a2_spread={float(sym4['a2_spread']):.2e}")
 
     print("\nALL PATHWAY A INDEPENDENT VERIFICATIONS PASSED!")
     return 0

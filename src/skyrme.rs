@@ -696,6 +696,9 @@ impl QuantumSpacetimeUniverse {
         if !sky.active || sky.n < 5 {
             return f64::NAN;
         }
+        #[cfg(target_arch = "wasm32")]
+        let iterations = iterations.min(200);
+        #[cfg(not(target_arch = "wasm32"))]
         let iterations = iterations.min(2000);
         let m_hist = if sky.n > 45 { 5 } else { 10 };
         let mut psi = std::mem::take(&mut sky.psi);
@@ -812,5 +815,10 @@ impl QuantumSpacetimeUniverse {
     pub fn skyrme_radial_quantization(&mut self) -> *const f64 {
         self.batch.sky_quant = anw_quantization(30.0, 6001);
         self.batch.sky_quant.as_ptr()
+    }
+
+    /// Longitud en `f64` del resultado de `skyrme_radial_quantization`.
+    pub fn skyrme_radial_quantization_len(&self) -> u32 {
+        self.batch.sky_quant.len() as u32
     }
 }
