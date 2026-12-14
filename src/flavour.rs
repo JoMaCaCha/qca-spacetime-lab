@@ -93,6 +93,14 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        // Borrar muros absorbentes tras T_x para evitar fugas diagonales al cruzar T_y
+        if self.has_walls {
+            for i in 0..n {
+                if self.wall[i] != 0 {
+                    tmp[i * st..(i + 1) * st].fill(c(0.0, 0.0));
+                }
+            }
+        }
         // salto en y y H
         for y in 0..h {
             let ym = if y == 0 { h - 1 } else { y - 1 };

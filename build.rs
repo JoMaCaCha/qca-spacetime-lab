@@ -2,7 +2,7 @@
 //! reproducible de los artefactos exportados por `qsu_cli` y los checkpoints JSON.
 //! Si el árbol no contiene metadatos Git (p. ej. tarball de Zenodo), usa `"unknown"` sin fallar.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
@@ -19,11 +19,73 @@ fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+/// Resuelve el directorio `.git` tanto en repositorios estándar como en *worktrees*/submódulos
+/// (donde `.git` es un archivo de texto con `gitdir: <ruta>`).
+fn resolve_git_dir() -> Option<PathBuf> {
+    let dot_git = Path::new(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.to_path_buf());
+    }
+    if dot_git.is_file() {
+        let text = std::fs::read_to_string(dot_git).ok()?;
+        let rel = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+        if !rel.is_empty() {
+            return Some(PathBuf::from(rel));
+        }
+    }
+    None
+}
+
+/// Emite `cargo:rerun-if-changed` sobre `HEAD`, la referencia activa (`refs/heads/...`) y
+/// `packed-refs` (incluyendo `commondir` en *worktrees*), evitando que `QCA_GIT_SHA` quede
+/// congelado tras nuevos commits en la misma rama.
+fn watch_git_head() {
+    let Some(git_dir) = resolve_git_dir() else {
+        return;
+    };
+    let head_path = git_dir.join("HEAD");
+    if !head_path.exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", head_path.display());
+
+    // En git worktrees, `refs/` y `packed-refs` viven en `commondir`.
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_absolute() { p } else { git_dir.join(p) }
+        });
+
+    if let Ok(head_text) = std::fs::read_to_string(&head_path) {
+        if let Some(ref_rel) = head_text.trim().strip_prefix("ref:").map(str::trim) {
+            let ref_in_git = git_dir.join(ref_rel);
+            if ref_in_git.exists() {
+                println!("cargo:rerun-if-changed={}", ref_in_git.display());
+            } else if let Some(ref cd) = common_dir {
+                let ref_in_common = cd.join(ref_rel);
+                if ref_in_common.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_in_common.display());
+                }
+            }
+        }
+    }
+
+    let packed = git_dir.join("packed-refs");
+    if packed.exists() {
+        println!("cargo:rerun-if-changed={}", packed.display());
+    }
+    if let Some(ref cd) = common_dir {
+        let common_packed = cd.join("packed-refs");
+        if common_packed.exists() && common_packed != packed {
+            println!("cargo:rerun-if-changed={}", common_packed.display());
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if Path::new(".git/HEAD").exists() {
-        println!("cargo:rerun-if-changed=.git/HEAD");
-    }
+    watch_git_head();
 
     let git_sha = run_trimmed("git", &["rev-parse", "--short=12", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());

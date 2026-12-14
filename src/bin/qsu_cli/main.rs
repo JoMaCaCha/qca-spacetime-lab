@@ -15,7 +15,16 @@ mod via_c;
 use common::{parse_cli_args, print_usage, CliAction, CliCtx};
 
 fn main() {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut raw_args: Vec<String> = Vec::new();
+    for os_arg in std::env::args_os().skip(1) {
+        match os_arg.into_string() {
+            Ok(s) => raw_args.push(s),
+            Err(bad) => {
+                eprintln!("Error: argumento CLI con UTF-8 inválido: {bad:?}");
+                std::process::exit(2);
+            }
+        }
+    }
     let (task, resume) = match parse_cli_args(&raw_args) {
         Ok(CliAction::Help) => {
             print_usage();

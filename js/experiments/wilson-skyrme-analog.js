@@ -55,7 +55,7 @@ addExperiment({
 addExperiment({
   id: 96, title: 'Una especie en 3D', desc: 'Motor sin dobladores con el mar lleno: Higgs → f f̄ (m_f = 0,1, m_H = 0,4, δm = 10⁻³, t = 500, capa de 12 direcciones × 60 radios alrededor de K = 0) con dt = 0,2 y 0,1, frente a la regla de oro del continuo y de la red; y la probabilidad de par por espín de un modo (m = 0,1, q·E = 0,01, k_z de −1,2 a +1,2) frente a dt. Tarda ~1,5 minutos.',
   async run(ctx) {
-    const rows = [], u = plLab(), pred = higgsPred(0.1, 0.4, 1e-3);
+    const rows = [], pred = higgsPred(0.1, 0.4, 1e-3);
     for (const [j, dt] of [0.2, 0.1].entries()) {
       ctx.progress(0.05 + 0.4 * j, `Higgs, dt = ${dt}`);
       const r = (await runInWorker('twd_pair_rate_higgs', [0.1, 0.4, 1e-3, dt, 500])) / pred;
@@ -202,7 +202,7 @@ addExperiment({
     ctx.progress(0.8, 'tira de 4096 celdas con ruido de 10⁻⁹'); await nextFrame();
     u.acoustic_strip_init(4096, 0, -0.03, -0.03, 0, 0.5); u.strip_add_noise(1e-9, 7);
     const ts = [], ls = [], qs = [];
-    for (let t = 50; t <= 4000; t += 50) { u.strip_step(50); if (t >= 1500) { const d = u.strip_dominant_mode(); ts.push(t); ls.push(Math.log(d[1])); qs.push(d[0]); } if (t % 500 === 0) { ctx.progress(0.8 + 0.2 * t / 4000); await nextFrame(); } }
+    for (let t = 50; t <= 4000; t += 50) { u.strip_step(50); if (t >= 1500) { const d = u.strip_dominant_mode(); ts.push(t); ls.push(Math.log(d[1])); qs.push(d[0]); } if (t % 250 === 0) { ctx.progress(0.8 + 0.2 * t / 4000); await nextFrame(); } }
     const end = Math.max(3, ls.findIndex(l => l > Math.log(1e-2)) < 0 ? ls.length : ls.findIndex(l => l > Math.log(1e-2)));
     const fit = linFit(ts.slice(0, end), ls.slice(0, end));
     rows.push({ label: 'simulación de la tira (ruido de 10⁻⁹)', pred: 'crece justo q ≈ 1,167 a 2,84·10⁻³ por paso ± 8 % (referencia 2,72·10⁻³)', meas: `q = ${fmt(qs[end - 1], 4)}, tasa ${e3(fit.b)}`, ok: Math.abs(qs[end - 1] - 1.167) < 0.01 && Math.abs(fit.b / 2.84e-3 - 1) < 0.08 });
@@ -220,7 +220,8 @@ addExperiment({
     u.acoustic_strip_init(512, 16, -0.02, -0.0025, 10, 1.4);
     const info = Array.from(u.strip_info());
     rows.push({ label: 'fondo', pred: 'v = 0,01699, c_s = 0,01958 y 0,00692 (Mach 0,87 y 2,45), ξ_sub = 3,11; sin resonancia paramétrica (< 10⁻¹¹)', meas: `v = ${fmt(info[1], 5)}, c_s = ${fmt(info[2], 5)} y ${fmt(info[3], 5)} (Mach ${fmt(info[4], 3)} y ${fmt(info[5], 3)}), ξ = ${fmt(info[6], 3)}; tasas ${e3(info[15])} y ${e3(info[16])}`, ok: Math.abs(info[1] - 0.01699) < 2e-4 && info[15] < 1e-11 && info[16] < 1e-11 });
-    u.strip_step(1000); const d0 = u.background_deviation();
+    for (let k = 0; k < 4; k++) { u.strip_step(250); await nextFrame(); }
+    const d0 = u.background_deviation();
     rows.push({ label: 'sin ruido, 1000 pasos', pred: '‖ψ − e^{iφ}ψ₀‖ < 10⁻⁴·‖ψ₀‖ (la onda plana es una solución exacta; referencia 10⁻¹⁵ en f64)', meas: `${e3(d0)} (‖ψ₀‖ = ${fmt(Math.sqrt(info[11]), 2)})`, ok: d0 < 1e-4 * Math.sqrt(info[11]) });
     ctx.progress(0.05, 'BdG del continuo (60 000 pasos)'); await nextFrame();
     const bdg = await runInWorker('bdg_power_rate', [60000], {
@@ -229,7 +230,7 @@ addExperiment({
     rows.push({ label: 'BdG del continuo con la banda de la caminata (iteración de potencia)', pred: '2,851·10⁻⁴ ± 2 % (jacobiana de la caminata: 2,844·10⁻⁴)', meas: e3(bdg), ok: Math.abs(bdg / 2.85e-4 - 1) < 0.02 });
     u.acoustic_strip_init(512, 16, -0.02, -0.0025, 10, 1.4); u.strip_add_noise(1e-7, 3);
     const ts = [], ds = [];
-    for (let t = 100; t <= 60000; t += 100) { u.strip_step(100); ts.push(t); ds.push(u.background_deviation()); if (t % 3000 === 0) { ctx.progress(0.15 + 0.85 * t / 60000); await nextFrame(); } }
+    for (let t = 100; t <= 60000; t += 100) { u.strip_step(100); ts.push(t); ds.push(u.background_deviation()); if (t % 1000 === 0) { ctx.progress(0.15 + 0.85 * t / 60000); await nextFrame(); } }
     const sel = ts.map((t, i) => [t, ds[i]]).filter(([, d]) => d >= 1e-4 && d <= 1e-2);
     const fit = sel.length >= 2 ? linFit(sel.map(p => p[0]), sel.map(p => Math.log(p[1]))) : { a: NaN, b: NaN };
     rows.push({ label: 'con ruido de 10⁻⁷: pendiente de ln(desviación) entre 10⁻⁴ y 10⁻²', pred: `la del BdG ± 5 % (referencia 2,861·10⁻⁴)`, meas: `${e3(fit.b)} (${sel.length} puntos)`, ok: sel.length >= 2 && Math.abs(fit.b / bdg - 1) < 0.05 });
@@ -280,9 +281,16 @@ addExperiment({
     rows.push({ label: 'BdG radial, κ = 2, R = 9,5ξ', pred: 'r_e = 3,17ξ ± 0,03 e Im ω = 0,0413·ρ̄f′ (2,79·10⁻⁵ por paso)', meas: `r_e = ${fmt(a[0], 3)}ξ, Im ω = ${fmt(a[1], 4)}·ρ̄f′ = ${e3(pred)} por paso (ξ = ${fmt(fl[4], 3)})`, ok: Math.abs(a[0] - 3.17) < 0.03 && Math.abs(a[1] - 0.0413) < 0.002 });
     const ts = [], q2 = [], q1 = [];
     await ctx.run(200000, 200, d => { if (d % 2000 === 0) { ts.push(d); q2.push(u.vortex_multipole(2, 24)); q1.push(u.vortex_multipole(1, 24)); ctx.progress(0.85 * d / 200000, `paso ${d}`); } });
-    const from = ts.findIndex(t => t >= 140000), fit = linFit(ts.slice(from), q2.slice(from).map(Math.log)), dip = Math.max(...q1.slice(from).map((v, i) => v / q2[from + i]));
-    rows.push({ label: 'caminata: pendiente de ln(cuadrupolo) en el último 30 %', pred: '2,79·10⁻⁵ ± 6 % (referencia 2,67·10⁻⁵; cuadrupolo de 0,011 a 1,63)', meas: `${e3(fit.b)}; cuadrupolo ${e3(q2[0])} (paso 2000) → ${fmt(q2[q2.length - 1], 3)}`, ok: Math.abs(fit.b / 2.79e-5 - 1) < 0.06 });
-    rows.push({ label: 'dipolo', pred: '< 10⁻³ del cuadrupolo (división simétrica)', meas: `máximo ${e3(dip)}`, ok: dip < 1e-3 });
+    const from = ts.findIndex(t => t >= 140000);
+    const fit = from >= 0 ? linFit(ts.slice(from), q2.slice(from).map(v => Math.log(Math.max(v, 1e-300)))) : { b: NaN };
+    const dip = from >= 0 ? q1.slice(from).reduce((m, v, i) => {
+      const denom = q2[from + i];
+      if (!(denom > 0)) return NaN;
+      const ratio = v / denom;
+      return Number.isFinite(m) && Number.isFinite(ratio) ? Math.max(m, ratio) : NaN;
+    }, 0) : NaN;
+    rows.push({ label: 'caminata: pendiente de ln(cuadrupolo) en el último 30 %', pred: '2,79·10⁻⁵ ± 6 % (referencia 2,67·10⁻⁵; cuadrupolo de 0,011 a 1,63)', meas: `${e3(fit.b)}; cuadrupolo ${e3(q2[0])} (paso 2000) → ${fmt(q2[q2.length - 1], 3)}`, ok: Number.isFinite(fit.b) && Math.abs(fit.b / 2.79e-5 - 1) < 0.06 });
+    rows.push({ label: 'dipolo', pred: '< 10⁻³ del cuadrupolo (división simétrica)', meas: `máximo ${e3(dip)}`, ok: Number.isFinite(dip) && dip < 1e-3 });
     const win = [[7.2, 0], [8.4, 0], [8.8, 0.028], [9.2, 0.039], [9.5, 0.041], [9.9, 0.038], [10.3, 0.027], [10.6, 0], [14.5, 0], [19.3, 0.017], [24.1, 0]], got = [];
     for (const [r] of win) { got.push((await runInWorker('vortex_radial_bdg', [2, r, 2]))[1]); ctx.progress(0.85 + 0.15 * got.length / win.length, `ventanas, R/ξ = ${r}`); await nextFrame(); }
     rows.push({ label: 'ventanas, κ = 2 (ℓ = 2): Im ω/(ρ̄f′) frente a R/ξ', pred: win.map(([r, v]) => `${r}: ${v}`).join('; '), meas: got.map(v => fmt(v, 3)).join('; '), ok: got.every((v, i) => Math.abs(v - win[i][1]) < 0.005) });
@@ -293,7 +301,7 @@ addExperiment({
     rows.push({ label: 'κ = 3', pred: 'inestable con R/ξ = 9,7 (ℓ = 3, 0,022) y 14,5 (ℓ = 2, 0,030); estable con 7,2 y 12,1', meas: k3.map(o => `${o.r} (ℓ = ${o.l}): ${fmt(o.v, 3)}`).join('; '), ok: k3.every(o => Math.abs(o.v - o.ref) < 0.004) });
     return {
       id: 104, rows, note: 'Alrededor de un vórtice la velocidad azimutal κ/(m*r) supera a la del sonido local dentro de r_e: es la ergorregión, como la de un agujero negro en rotación (Švančara et al., 2024, con un vórtice gigante en helio-4); la estimación κ/(m*c_s) se queda un 10–13 % corta porque el núcleo deprime la densidad. En la ergorregión hay modos de energía negativa; si el borde los refleja, crecen y el vórtice de carga 2 se divide en dos de carga 1 (Giacomelli y Carusotto, 2020; Patrick et al., 2022). Por eso la división solo aparece en ventanas del tamaño del sistema: sin borde sería superradiancia. El paso conserva exactamente la simetría de inversión de la red (sumas por pares en f32), así que el dipolo no crece.',
-      plot: { xlabel: 'paso', ylabel: 'log₁₀ multipolo', series: [{ x: ts, y: q2.map(Math.log10), label: 'cuadrupolo' }, { x: ts, y: q1.map(v => Math.log10(Math.max(v, 1e-12))), label: 'dipolo', color: '#f0883e' }, { x: [ts[from], ts[ts.length - 1]], y: [Math.log10(q2[from]), Math.log10(q2[from]) + pred * (ts[ts.length - 1] - ts[from]) / Math.LN10], label: 'BdG radial', color: '#8b95a7', dash: true }] }
+      plot: { xlabel: 'paso', ylabel: 'log₁₀ multipolo', series: [{ x: ts, y: q2.map(v => Math.log10(Math.max(v, 1e-300))), label: 'cuadrupolo' }, { x: ts, y: q1.map(v => Math.log10(Math.max(v, 1e-12))), label: 'dipolo', color: '#f0883e' }, ...(from >= 0 ? [{ x: [ts[from], ts[ts.length - 1]], y: [Math.log10(Math.max(q2[from], 1e-300)), Math.log10(Math.max(q2[from], 1e-300)) + pred * (ts[ts.length - 1] - ts[from]) / Math.LN10], label: 'BdG radial', color: '#8b95a7', dash: true }] : [])] }
     };
   }
 });
@@ -345,7 +353,9 @@ addExperiment({
     }
     const es = Array.from(await runInWorker('unruh_entanglement_spectrum', [100, 8])).map(Math.abs), om = h.slice(0, 8).map(p => Math.abs(p.x));
     rows.push({ label: 'espectro de entrelazamiento ε = ln((1 − ν)/ν) frente a 2π·ω', pred: '0,6225, 1,9131, 3,3078 y 4,8125 frente a 0,6225, 1,9130, 3,3077 y 4,8122 (la identidad de las dos cadenas de Ising críticas)', meas: [0, 2, 4, 6].map(k => `${fmt(es[k], 4)} y ${fmt(om[k], 4)}`).join(', '), ok: [0, 2, 4, 6].every(k => Math.abs(es[k] - om[k]) < 2e-3) });
-    S.an = S.an || { setup: 4 }; S.an.unruh = h;
+    if (S.scenario === 10 && S.an && S.an.setup === 4) {
+      S.an.unruh = h;
+    }
     const xs = []; for (let x = -8; x <= 8; x += 0.1) xs.push(x);
     return {
       id: 106, rows, note: 'El vacío de Dirac restringido a un intervalo es térmico respecto al generador de su flujo conforme, con T = 1/2π (Bisognano y Wichmann, 1975; Casini y Huerta, 2009); cerca de cada borde ese generador es el de Rindler, con una velocidad local que crece linealmente desde el borde: es el efecto Unruh, la parte de la radiación de Hawking que vive junto al horizonte. En la red es física conocida (Eisler y Peschel, 2017; Dalmonte, Vermersch y Zoller, 2018); con r = 1 y m = 0 la cadena de Wilson–Dirac son dos cadenas de Ising críticas, para las que este generador ya se estudió (Zhang, Calabrese, Dalmonte y Rajabpour, 2020). Una cadena finita con bordes abiertos estropea los niveles más bajos: por eso se usa la integral en k.',

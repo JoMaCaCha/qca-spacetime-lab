@@ -63,13 +63,17 @@ addExperiment({
   async run(ctx) {
     const u = ctx.universe('2d-128'); const kappa = 1e-4;
     u.set_harmonic_potential(kappa, 64, 64, 0); u.inject_energy_blob(64, 64, 0, 6, 300);
-    await ctx.run(300, 20, d => ctx.progress(0.1 * d / 300, 'relajando'));
-    u.set_harmonic_potential(kappa, 74, 64, 0);
-    const t = tracker(u, 64, 64, 0, 12); t.update(); const ts = [], xs = [];
-    await ctx.run(3000, 20, d => { t.update(); if (d % 5 === 0) { ts.push(d); xs.push(t.un[0]); } ctx.progress(0.1 + 0.9 * d / 3000, 'oscilando'); });
-    const ms = u.effective_mass(), wp = Math.sqrt(kappa / ms);
-    const f = sinFit(ts, xs, 0.5 * wp, 1.5 * wp); const err = f.w / wp - 1;
-    u.set_harmonic_potential(0, 0, 0, 0);
+    let ts, xs, ms, wp, f, err;
+    try {
+      await ctx.run(300, 20, d => ctx.progress(0.1 * d / 300, 'relajando'));
+      u.set_harmonic_potential(kappa, 74, 64, 0);
+      const t = tracker(u, 64, 64, 0, 12); t.update(); ts = []; xs = [];
+      await ctx.run(3000, 20, d => { t.update(); if (d % 5 === 0) { ts.push(d); xs.push(t.un[0]); } ctx.progress(0.1 + 0.9 * d / 3000, 'oscilando'); });
+      ms = u.effective_mass(); wp = Math.sqrt(kappa / ms);
+      f = sinFit(ts, xs, 0.5 * wp, 1.5 * wp); err = f.w / wp - 1;
+    } finally {
+      u.set_harmonic_potential(0, 0, 0, 0);
+    }
     return {
       id: 3, rows: [
         { label: 'Ω', pred: `√(κ/m*) = ${fmt(wp, 5)} ± 6 %`, meas: `${fmt(f.w, 5)} (${(100 * err).toFixed(1)} %)`, ok: Math.abs(err) < 0.06 },
@@ -228,24 +232,27 @@ addExperiment({
     const u = ctx.universe('3d-64'); u.inject_energy_blob(32, 32, 32, 6, 3000);
     await ctx.run(200, 4, d => ctx.progress(0.45 + 0.05 * d / 200, '3D: relajando'));
     const ratios = []; const ds = [12, 16, 20, 24];
-    await withAuxAsync(auxUniverse(64, 64, 64), async (base) => {
-      base.copy_field_from(u);
-      for (let j = 0; j < ds.length; j++) {
-        const acc = [];
-        for (const grav of [true, false]) {
-          u.copy_field_from(base); u.clear_external_gravity(); u.set_gravity(0, 3e-6);
-          if (grav) u.add_frozen_source(32 - ds[j], 32, 32, 6000, 1.5);
-          const t = tracker(u, 32, 32, 32, 10); t.update();
-          const gradient = u.mean_gravity_gradient(0, t.pos[0], t.pos[1], t.pos[2], 10);
-          const ts = [0], xs = [t.un[0]];
-          await ctx.run(300, 6, d => { t.update(); if (d % 3 === 0) { ts.push(d); xs.push(t.un[0]); } ctx.progress(0.5 + 0.5 * (j + (grav ? 0 : 0.5) + 0.5 * d / 300) / ds.length, `3D d = ${ds[j]}`); });
-          acc.push({ a: 2 * quadFit(ts, xs).c, gradient });
+    try {
+      await withAuxAsync(auxUniverse(64, 64, 64), async (base) => {
+        base.copy_field_from(u);
+        for (let j = 0; j < ds.length; j++) {
+          const acc = [];
+          for (const grav of [true, false]) {
+            u.copy_field_from(base); u.clear_external_gravity(); u.set_gravity(0, 3e-6);
+            if (grav) u.add_frozen_source(32 - ds[j], 32, 32, 6000, 1.5);
+            const t = tracker(u, 32, 32, 32, 10); t.update();
+            const gradient = u.mean_gravity_gradient(0, t.pos[0], t.pos[1], t.pos[2], 10);
+            const ts = [0], xs = [t.un[0]];
+            await ctx.run(300, 6, d => { t.update(); if (d % 3 === 0) { ts.push(d); xs.push(t.un[0]); } ctx.progress(0.5 + 0.5 * (j + (grav ? 0 : 0.5) + 0.5 * d / 300) / ds.length, `3D d = ${ds[j]}`); });
+            acc.push({ a: 2 * quadFit(ts, xs).c, gradient });
+          }
+          const ag = acc[0].a - acc[1].a; const predM = 3e-6 * acc[0].gradient / MS3;
+          ratios.push(ag / predM);
         }
-        const ag = acc[0].a - acc[1].a; const predM = 3e-6 * acc[0].gradient / MS3;
-        ratios.push(ag / predM);
-      }
-    });
-    u.clear_external_gravity();
+      });
+    } finally {
+      u.clear_external_gravity();
+    }
     const late = ratios.slice(1), lm = late.reduce((s, v) => s + v, 0) / late.length, lsp = Math.max(...late.map(v => Math.abs(v / lm - 1)));
     rows.push({ label: '3D: a/(γ⟨∇Φ⟩/m*) con d = 12, 16, 20, 24', pred: 'constante desde d = 16 (ref. 1,44, 1,30, 1,25, 1,24)', meas: ratios.map(v => fmt(v, 3)).join(', '), ok: lsp < 0.1 });
     rows.push({ label: '3D: con la masa 1,32 de la especificación', pred: 'a/(γ⟨∇Φ⟩/1,32) ≈ 1 ± 15 %', meas: fmt(lm * 1.32 / MS3, 3), ok: Math.abs(lm * 1.32 / MS3 - 1) < 0.15 });
@@ -264,14 +271,20 @@ addExperiment({
       const g0 = probe(); u.inject_energy_blob(128, 128, 0, 6, 600);
       const ts = [], gs = [];
       await ctx.run(300, 6, d => { ts.push(10 + d); gs.push(probe()); ctx.progress(0.5 * j + 0.5 * d / 300, mode === 2 ? 'onda' : 'estática'); });
-      const fin = gs[gs.length - 1]; const tot = Math.abs(fin - g0);
-      const idx = gs.findIndex(g => Math.abs(g - g0) > 0.05 * tot);
-      out[mode] = { t: idx >= 0 ? ts[idx] : Infinity, ts, gs: gs.map(g => (g - g0) / (fin - g0)) };
+      const fin = gs[gs.length - 1];
+      const diff = fin - g0;
+      const tot = Math.abs(diff);
+      const idx = tot > 0 ? gs.findIndex(g => Math.abs(g - g0) > 0.05 * tot) : -1;
+      out[mode] = {
+        t: idx >= 0 ? ts[idx] : NaN,
+        ts,
+        gs: gs.map(g => (tot > 0 ? (g - g0) / diff : NaN)),
+      };
     }
     return {
       id: 10, rows: [
-        { label: 'onda: llegada de la señal a 40 celdas', pred: '≥ 74 (frente en 10 + 40/c_g = 90, menos el tamaño de la masa; ref. 84)', meas: out[2].t, ok: out[2].t >= 74 },
-        { label: 'estática: llegada', pred: 'inmediata (t ≈ 10–11)', meas: out[1].t, ok: out[1].t <= 12 },
+        { label: 'onda: llegada de la señal a 40 celdas', pred: '≥ 74 (frente en 10 + 40/c_g = 90, menos el tamaño de la masa; ref. 84)', meas: Number.isFinite(out[2].t) ? fmt(out[2].t, 0) : 'no llega', ok: Number.isFinite(out[2].t) && out[2].t >= 74 },
+        { label: 'estática: llegada', pred: 'inmediata (t ≈ 10–11)', meas: Number.isFinite(out[1].t) ? fmt(out[1].t, 0) : 'no llega', ok: Number.isFinite(out[1].t) && out[1].t <= 12 },
       ], note: 'La variante onda es una regla local y causal; la estática es acción instantánea a distancia y solo sirve para comparar.',
       plot: { xlabel: 'paso', ylabel: 'cambio relativo de Φ a 40 celdas', series: [{ x: out[2].ts, y: out[2].gs, label: 'onda', color: '#6cb6ff' }, { x: out[1].ts, y: out[1].gs, label: 'estática', color: '#f0883e' }] }
     };
@@ -346,15 +359,19 @@ addExperiment({
       mKick = 0.01 / linFit(ts, xs).b;
       u.copy_field_from(base);
     });
+    let frac, mSlow, mRef;
     u.set_gravity(0, 3e-6); u.set_gravity_sine(75);
-    const t = tracker(u, 32, 32, 32, 10); t.update();
-    const F = 3e-6 * u.mean_gravity_gradient(0, t.pos[0], t.pos[1], t.pos[2], 10);
-    const frac = u.norm_in_sphere(t.pos[0], t.pos[1], t.pos[2], 10) / u.total_norm();
-    const P0 = u.total_momentum(0), N = u.total_norm();
-    const ts = [0], xs = [t.un[0]];
-    await ctx.run(100, 4, d => { t.update(); ts.push(d); xs.push(t.un[0]); ctx.progress(0.7 + 0.3 * d / 100, 'fuerza lenta'); });
-    const a = 2 * quadFit(ts, xs).c, mSlow = F / a, mRef = (u.total_momentum(0) - P0) / N / (a * 100);
-    u.clear_external_gravity();
+    try {
+      const t = tracker(u, 32, 32, 32, 10); t.update();
+      const F = 3e-6 * u.mean_gravity_gradient(0, t.pos[0], t.pos[1], t.pos[2], 10);
+      frac = u.norm_in_sphere(t.pos[0], t.pos[1], t.pos[2], 10) / u.total_norm();
+      const P0 = u.total_momentum(0), N = u.total_norm();
+      const ts = [0], xs = [t.un[0]];
+      await ctx.run(100, 4, d => { t.update(); ts.push(d); xs.push(t.un[0]); ctx.progress(0.7 + 0.3 * d / 100, 'fuerza lenta'); });
+      const a = 2 * quadFit(ts, xs).c; mSlow = F / a; mRef = (u.total_momentum(0) - P0) / N / (a * 100);
+    } finally {
+      u.clear_external_gravity();
+    }
     return {
       id: 71, rows: [
         { label: 'M = k/v (empujón)', pred: '1,65 ± 0,08 (masa de banda m* = 1,64)', meas: fmt(mKick, 3), ok: Math.abs(mKick - 1.65) < 0.08 },

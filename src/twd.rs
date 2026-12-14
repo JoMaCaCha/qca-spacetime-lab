@@ -86,56 +86,73 @@ impl TwdBox {
     pub fn coords(&self, i: usize) -> [usize; 3] {
         [i % self.dims[0], (i / self.dims[0]) % self.dims[1], i / (self.dims[0] * self.dims[1])]
     }
-    /// Vecino en +ĵ y si cruza el borde.
-    #[inline(always)]
-    pub fn up(&self, i: usize, j: usize) -> (usize, bool) {
-        let mut c = self.coords(i);
-        c[j] += 1;
-        let wrap = c[j] == self.dims[j];
-        if wrap {
-            c[j] = 0;
-        }
-        (self.idx(c[0], c[1], c[2]), wrap)
-    }
 }
 
-/// Una capa de compuertas: enlaces (x, x + ĵ) con x_j ≡ p (mod 2). `ph` da e^{iθ} por enlace
-/// (índice j·n + x; vacío = 1) y, si `cur` existe, acumula la carga que cruza cada enlace.
+/// Una capa de compuertas: enlaces (x, x + ĵ) con x_j ≡ p (mod 2), recorrida por coordenadas
+/// `(z, y, x)` con paso 2 sobre el eje `j` (sin divisiones enteras ni sitios descartados).
 pub fn twd_layer(psi: &mut [C], bx: &TwdBox, j: usize, p: usize, g0: &G8, ph: &[C], cur: Option<&mut [f64]>) {
-    let n = bx.n();
+    let [lx, ly, lz] = bx.dims;
+    let lxy = lx * ly;
+    let n = lxy * lz;
     let mut cur = cur;
-    for i in 0..n {
-        let c = bx.coords(i);
-        if c[j] % 2 != p {
-            continue;
-        }
-        let (k, wrap) = bx.up(i, j);
-        let tw = if wrap { bx.twist[j] } else { cx(1.0, 0.0) };
-        let e = if ph.is_empty() { cx(1.0, 0.0) } else { ph[j * n + i] };
-        // D†·v con D = diag(1, e^{iθ}); la torsión de Bloch lleva ψ_{x+j} al marco de la celda
-        let mut v = [cx(0.0, 0.0); 8];
-        for a in 0..4 {
-            v[a] = psi[4 * i + a];
-            v[4 + a] = psi[4 * k + a] * tw * e.conj();
-        }
-        let before: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
-        let mut w = [cx(0.0, 0.0); 8];
-        for (wa, row) in w.iter_mut().zip(g0.iter()) {
-            let mut s = cx(0.0, 0.0);
-            for (&gab, &vb) in row.iter().zip(v.iter()) {
-                s += gab * vb;
+    let j_off = j * n;
+    let twist_j = bx.twist[j];
+    let (sx, stx) = if j == 0 { (p, 2) } else { (0, 1) };
+    let (sy, sty) = if j == 1 { (p, 2) } else { (0, 1) };
+    let (sz, stz) = if j == 2 { (p, 2) } else { (0, 1) };
+    let mut z = sz;
+    while z < lz {
+        let z0 = z * lxy;
+        let z_wrap = z + 1 == lz;
+        let zp = if z_wrap { 0 } else { z + 1 } * lxy;
+        let mut y = sy;
+        while y < ly {
+            let y0 = y * lx;
+            let row = z0 + y0;
+            let y_wrap = y + 1 == ly;
+            let yp = if y_wrap { 0 } else { y + 1 } * lx;
+            let mut x = sx;
+            while x < lx {
+                let i = row + x;
+                let (k, wrap) = match j {
+                    0 => {
+                        let w = x + 1 == lx;
+                        (row + if w { 0 } else { x + 1 }, w)
+                    }
+                    1 => (z0 + yp + x, y_wrap),
+                    _ => (zp + y0 + x, z_wrap),
+                };
+                let tw = if wrap { twist_j } else { cx(1.0, 0.0) };
+                let e = if ph.is_empty() { cx(1.0, 0.0) } else { ph[j_off + i] };
+                // D†·v con D = diag(1, e^{iθ}); la torsión de Bloch lleva ψ_{x+j} al marco de la celda
+                let mut v = [cx(0.0, 0.0); 8];
+                for a in 0..4 {
+                    v[a] = psi[4 * i + a];
+                    v[4 + a] = psi[4 * k + a] * tw * e.conj();
+                }
+                let before: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
+                let mut w = [cx(0.0, 0.0); 8];
+                for (wa, row_g) in w.iter_mut().zip(g0.iter()) {
+                    let mut s = cx(0.0, 0.0);
+                    for (&gab, &vb) in row_g.iter().zip(v.iter()) {
+                        s += gab * vb;
+                    }
+                    *wa = s;
+                }
+                let back = e * tw.conj();
+                for a in 0..4 {
+                    psi[4 * i + a] = w[a];
+                    psi[4 * k + a] = w[4 + a] * back;
+                }
+                if let Some(cu) = cur.as_deref_mut() {
+                    let after: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
+                    cu[j_off + i] += after - before;
+                }
+                x += stx;
             }
-            *wa = s;
+            y += sty;
         }
-        let back = e * tw.conj();
-        for a in 0..4 {
-            psi[4 * i + a] = w[a];
-            psi[4 * k + a] = w[4 + a] * back;
-        }
-        if let Some(cu) = cur.as_deref_mut() {
-            let after: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
-            cu[j * n + i] += after - before;
-        }
+        z += stz;
     }
 }
 
@@ -341,17 +358,7 @@ impl QuantumSpacetimeUniverse {
         }
         let bx = self.twd_box();
         let (w, h, d, n) = (self.w, self.h, self.d, self.n);
-        let nb3 = |i: usize, axis: usize, dir: i32| -> usize {
-            let x = i % w;
-            let y = (i / w) % h;
-            let z = i / (w * h);
-            let (nx, ny, nz) = match axis {
-                0 => (if dir > 0 { if x + 1 == w { 0 } else { x + 1 } } else if x == 0 { w - 1 } else { x - 1 }, y, z),
-                1 => (x, if dir > 0 { if y + 1 == h { 0 } else { y + 1 } } else if y == 0 { h - 1 } else { y - 1 }, z),
-                _ => (x, y, if dir > 0 { if z + 1 == d { 0 } else { z + 1 } } else if z == 0 { d - 1 } else { z - 1 }),
-            };
-            (nz * h + ny) * w + nx
-        };
+        let wh = w * h;
         let Some(twd) = self.scenario_state.twd_mut() else {
             return;
         };
@@ -396,23 +403,48 @@ impl QuantumSpacetimeUniverse {
                 force.resize(3 * n, 0.0);
             }
             for _ in 0..s {
-                // Una sola pasada de plaquetas: 0 → B_01 (xy), 1 → B_12 (yz), 2 → B_20 (zx)
+                // Una sola pasada de plaquetas por coordenadas (z, y, x) sin divisiones enteras:
+                // 0 → B_01 (xy), 1 → B_12 (yz), 2 → B_20 (zx)
                 let a = &twd.a;
-                for i in 0..n {
-                    let ix = nb3(i, 0, 1);
-                    let iy = nb3(i, 1, 1);
-                    let iz = nb3(i, 2, 1);
-                    plaq[i] = a[i] + a[n + ix] - a[iy] - a[n + i];
-                    plaq[n + i] = a[n + i] + a[2 * n + iy] - a[n + iz] - a[2 * n + i];
-                    plaq[2 * n + i] = a[2 * n + i] + a[iz] - a[2 * n + ix] - a[i];
+                for z in 0..d {
+                    let z0 = z * wh;
+                    let zp = if z + 1 == d { 0 } else { z + 1 } * wh;
+                    for y in 0..h {
+                        let y0 = y * w;
+                        let yp = if y + 1 == h { 0 } else { y + 1 } * w;
+                        let row = z0 + y0;
+                        let row_yp = z0 + yp;
+                        let row_zp = zp + y0;
+                        for x in 0..w {
+                            let i = row + x;
+                            let ix = row + if x + 1 == w { 0 } else { x + 1 };
+                            let iy = row_yp + x;
+                            let iz = row_zp + x;
+                            plaq[i] = a[i] + a[n + ix] - a[iy] - a[n + i];
+                            plaq[n + i] = a[n + i] + a[2 * n + iy] - a[n + iz] - a[2 * n + i];
+                            plaq[2 * n + i] = a[2 * n + i] + a[iz] - a[2 * n + ix] - a[i];
+                        }
+                    }
                 }
-                for i in 0..n {
-                    let imx = nb3(i, 0, -1);
-                    let imy = nb3(i, 1, -1);
-                    let imz = nb3(i, 2, -1);
-                    force[i] = (plaq[i] - plaq[imy]) + (plaq[2 * n + imz] - plaq[2 * n + i]);
-                    force[n + i] = (plaq[imx] - plaq[i]) + (plaq[n + i] - plaq[n + imz]);
-                    force[2 * n + i] = (plaq[2 * n + i] - plaq[2 * n + imx]) + (plaq[n + imy] - plaq[n + i]);
+                for z in 0..d {
+                    let z0 = z * wh;
+                    let zm = if z == 0 { d - 1 } else { z - 1 } * wh;
+                    for y in 0..h {
+                        let y0 = y * w;
+                        let ym = if y == 0 { h - 1 } else { y - 1 } * w;
+                        let row = z0 + y0;
+                        let row_ym = z0 + ym;
+                        let row_zm = zm + y0;
+                        for x in 0..w {
+                            let i = row + x;
+                            let imx = row + if x == 0 { w - 1 } else { x - 1 };
+                            let imy = row_ym + x;
+                            let imz = row_zm + x;
+                            force[i] = (plaq[i] - plaq[imy]) + (plaq[2 * n + imz] - plaq[2 * n + i]);
+                            force[n + i] = (plaq[imx] - plaq[i]) + (plaq[n + i] - plaq[n + imz]);
+                            force[2 * n + i] = (plaq[2 * n + i] - plaq[2 * n + imx]) + (plaq[n + imy] - plaq[n + i]);
+                        }
+                    }
                 }
                 for ((e, a), &f) in twd.e[..3 * n]
                     .iter_mut()

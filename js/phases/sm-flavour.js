@@ -5,6 +5,7 @@ import {
   readFinite,
   readInt,
   fmt,
+  e3,
 } from '../utils.js';
 import {
   bi,
@@ -82,7 +83,7 @@ export function smSeed() {
 export function smInject(x, y, z, kx, ky, kz) {
   const sp = readInt('sm-species', 0, 0, 6);
   if (!S.smCfg || (!S.smCfg.quarks && sp >= 3)) {
-    showToast('Sin quarks: solo ν_L, e_L y e_R.', 'w-warn');
+    showToast(bi('Sin quarks: solo ν_L, e_L y e_R.', 'No quarks: only ν_L, e_L, and e_R.'), 'w-warn');
     return;
   }
   S.u.set_packet_norm(1);
@@ -142,13 +143,13 @@ export function phase8HUD(lines) {
       `Modelo estándar clásico: ${c.ng} ${c.ng > 1 ? 'generaciones' : 'generación'}${c.quarks ? ' con quarks' : ', solo leptones'}   normas: ${spNorms}`,
       `Classical Standard Model: ${c.ng} ${c.ng > 1 ? 'generations' : 'generation'}${c.quarks ? ' with quarks' : ', leptons only'}   norms: ${spNorms}`,
     );
-    const gs = (x, why) => (Number.isNaN(x) ? `— (${why})` : x.toExponential(2));
+    const gs = (x, why) => (!Number.isFinite(x) ? `— (${why})` : e3(x));
     const ms = Array.from(u.sm_masses()).map((x) => fmt(x, 3));
-    lines[2] = Number.isNaN(gr[1])
+    lines[2] = !Number.isFinite(gr[1])
       ? bi('residuos de Gauss: — (bosones fijos: campos externos)', 'Gauss residuals: — (fixed gauge bosons: external fields)')
       : bi(
-        `residuos de Gauss: SU(3) ${gs(gr[0], 'color fijo')}   SU(2) ${gs(gr[1], '')}   U(1)_Y ${gs(gr[2], '')}`,
-        `Gauss residuals: SU(3) ${gs(gr[0], 'fixed color')}   SU(2) ${gs(gr[1], '')}   U(1)_Y ${gs(gr[2], '')}`,
+        `residuos de Gauss: SU(3) ${gs(gr[0], 'color fijo')}   SU(2) ${gs(gr[1], 'no finito')}   U(1)_Y ${gs(gr[2], 'no finito')}`,
+        `Gauss residuals: SU(3) ${gs(gr[0], 'fixed color')}   SU(2) ${gs(gr[1], 'non-finite')}   U(1)_Y ${gs(gr[2], 'non-finite')}`,
       );
     lines[3] = bi(
       `g = ${fmt(c.g, 2)}   g′ = ${fmt(c.gp, 2)} (sin²θ_W = ${fmt(s2, 4)})   g_s = ${fmt(c.gs, 2)}   v = 1   masas y·v: e ${ms.slice(0, c.ng).join(', ')}; d ${ms.slice(c.ng, 2 * c.ng).join(', ')}; u ${ms.slice(2 * c.ng).join(', ')}; ν sin masa`,

@@ -29,6 +29,54 @@ fn cx(re: f64, im: f64) -> C {
     Complex::new(re, im)
 }
 
+/// Norma euclídea de un slice complejo escalada por `max_abs` para evitar
+/// subdesbordamiento (< 1e-154) y desbordamiento (> 1e154) en `norm_sqr()`.
+fn vec_complex_norm(v: &[C]) -> f64 {
+    let mut scale = 0.0f64;
+    for &z in v {
+        let a = z.re.abs().max(z.im.abs());
+        if !a.is_finite() {
+            return f64::NAN;
+        }
+        if a > scale {
+            scale = a;
+        }
+    }
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let inv = 1.0 / scale;
+    let sum: f64 = v
+        .iter()
+        .map(|&z| {
+            let r = z.re * inv;
+            let im = z.im * inv;
+            r * r + im * im
+        })
+        .sum();
+    scale * sum.sqrt()
+}
+
+/// Norma euclídea de un slice real escalada por `max_abs` (sin subdesbordamiento/desbordamiento).
+fn slice_real_norm(v: &[f64]) -> f64 {
+    let mut scale = 0.0f64;
+    for &x in v {
+        let a = x.abs();
+        if !a.is_finite() {
+            return f64::NAN;
+        }
+        if a > scale {
+            scale = a;
+        }
+    }
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let inv = 1.0 / scale;
+    let sum: f64 = v.iter().map(|&x| (x * inv) * (x * inv)).sum();
+    scale * sum.sqrt()
+}
+
 /// SVD complejo exacto de una matriz A de m × n (fila mayor): A = U · diag(s) · V†,
 /// con k = min(m, n), U (m × k), s (k, ordenados decrecientemente), V† (k × n).
 /// Delega al solucionador unificado de Jacobi en búferes planos (`crate::linalg::svd_complex_tall`).
@@ -45,6 +93,8 @@ pub struct Mps {
     pub dr: Vec<usize>,
     /// Valores singulares en el último barrido por cada enlace `0..L-1`.
     pub bond_s: Vec<Vec<f64>>,
+    /// Indica si los tensores `1..L` están en forma canónica derecha exacta (`R[i] = I` para `i >= 1`).
+    pub(crate) right_canonical: bool,
 }
 
 impl Mps {
@@ -63,6 +113,7 @@ impl Mps {
             dl: vec![1; l],
             dr: vec![1; l],
             bond_s: vec![vec![1.0]; l.saturating_sub(1)],
+            right_canonical: true,
         }
     }
 
@@ -91,6 +142,7 @@ impl Mps {
             }
         }
         self.a[i] = dst;
+        self.right_canonical = false;
     }
 
     /// Desplaza el centro de ortogonalidad un sitio hacia la derecha (`i → i + 1`) mediante SVD/QR.
@@ -128,6 +180,7 @@ impl Mps {
         self.a[i + 1] = nb;
         self.dr[i] = k;
         self.dl[i + 1] = k;
+        self.right_canonical = false;
     }
 
     /// Desplaza el centro de ortogonalidad un sitio hacia la izquierda (`i → i - 1`) mediante SVD/LQ.
@@ -143,8 +196,12 @@ impl Mps {
             return;
         }
         if record_bond && i - 1 < self.bond_s.len() {
-            let s_nrm = s.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
-            self.bond_s[i - 1] = s.iter().map(|v| v / s_nrm).collect();
+            let s_nrm = slice_real_norm(&s);
+            self.bond_s[i - 1] = if s_nrm > 0.0 && s_nrm.is_finite() {
+                s.iter().map(|v| v / s_nrm).collect()
+            } else {
+                vec![0.0; k]
+            };
         }
         // Absorber U · S en a[i - 1]
         let dl_prev = self.dl[i - 1];
@@ -167,23 +224,36 @@ impl Mps {
         self.a[i - 1] = na;
         self.dl[i] = k;
         self.dr[i - 1] = k;
+        self.right_canonical = false;
     }
 
     /// Lleva el centro de ortogonalidad al sitio 0 (forma canónica derecha en `1..L`).
     fn right_canonicalize_to_zero(&mut self) {
         if self.l < 2 {
+            self.right_canonical = true;
             return;
         }
         for i in (1..self.l).rev() {
             self.move_center_left(i, false);
         }
+        self.right_canonical = true;
     }
 
     /// Puerta de dos sitios `u` (4 × 4, fila mayor, índice `2*s0 + s1`) en el enlace `(i, i + 1)`,
     /// con compresión SVD hasta `chi_max` y umbral relativo `tol`.
     /// Si `move_right` es `true`, deja el centro de ortogonalidad en `i + 1` (`U` en `i`, `S V†` en `i + 1`);
     /// si es `false`, deja el centro en `i` (`U S` en `i`, `V†` en `i + 1`).
-    fn apply_two_site_dir(&mut self, i: usize, u: &[C; 16], chi_max: usize, tol: f64, move_right: bool) {
+    /// Si `renormalize` es `true` (tiempo imaginario), renormaliza `svals` en el enlace para impedir
+    /// atenuación exponencial acumulada y colapso del rango de Schmidt.
+    fn apply_two_site_dir(
+        &mut self,
+        i: usize,
+        u: &[C; 16],
+        chi_max: usize,
+        tol: f64,
+        move_right: bool,
+        renormalize: bool,
+    ) {
         if i + 1 >= self.l || chi_max == 0 {
             return;
         }
@@ -237,16 +307,30 @@ impl Mps {
         if k_full == 0 {
             return;
         }
-        let s0_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
+        let s0_max = svals.first().copied().unwrap_or(0.0);
+        let thresh = if s0_max > 0.0 && s0_max.is_finite() {
+            tol * s0_max
+        } else {
+            f64::INFINITY
+        };
         let mut chi = 0usize;
         for &sv in svals.iter().take(chi_max.min(k_full)) {
-            if sv > tol * s0_max {
+            if sv > thresh {
                 chi += 1;
             }
         }
         chi = chi.max(1).min(k_full);
-        let s_norm = svals[..chi].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
-        self.bond_s[i] = svals[..chi].iter().map(|v| v / s_norm).collect();
+        let s_norm = slice_real_norm(&svals[..chi]);
+        self.bond_s[i] = if s_norm > 0.0 && s_norm.is_finite() {
+            svals[..chi].iter().map(|v| v / s_norm).collect()
+        } else {
+            vec![0.0; chi]
+        };
+        let s_scale = if renormalize && s_norm > 0.0 && s_norm.is_finite() {
+            1.0 / s_norm
+        } else {
+            1.0
+        };
         let mut na0 = vec![cx(0.0, 0.0); dl * 2 * chi];
         let mut na1 = vec![cx(0.0, 0.0); chi * 2 * dr];
         if move_right {
@@ -256,7 +340,7 @@ impl Mps {
                 }
             }
             for c in 0..chi {
-                let sv = svals[c];
+                let sv = svals[c] * s_scale;
                 for col in 0..cols {
                     na1[c * cols + col] = vt[c * cols + col] * sv;
                 }
@@ -264,7 +348,7 @@ impl Mps {
         } else {
             for row in 0..rows {
                 for c in 0..chi {
-                    na0[row * chi + c] = umat[row * k_full + c] * svals[c];
+                    na0[row * chi + c] = umat[row * k_full + c] * (svals[c] * s_scale);
                 }
             }
             for c in 0..chi {
@@ -277,11 +361,12 @@ impl Mps {
         self.a[i + 1] = na1;
         self.dr[i] = chi;
         self.dl[i + 1] = chi;
+        self.right_canonical = false;
     }
 
     /// Aplica una capa de enlaces (pares si `start == 0`, impares si `start == 1`) barriendo de
     /// izquierda a derecha desde centro `0` hasta centro `L − 1` en gauge canónico mixto óptimo.
-    fn apply_bond_layer_lr(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64) {
+    fn apply_bond_layer_lr(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64, renormalize: bool) {
         if self.l < 2 || chi_max == 0 {
             return;
         }
@@ -291,7 +376,7 @@ impl Mps {
                 self.move_center_right(center);
                 center += 1;
             }
-            self.apply_two_site_dir(i, u, chi_max, tol, true);
+            self.apply_two_site_dir(i, u, chi_max, tol, true, renormalize);
             center = i + 1;
         }
         while center + 1 < self.l {
@@ -302,7 +387,7 @@ impl Mps {
 
     /// Aplica una capa de enlaces (pares si `start == 0`, impares si `start == 1`) barriendo de
     /// derecha a izquierda desde centro `L − 1` hasta centro `0` en gauge canónico mixto óptimo.
-    fn apply_bond_layer_rl(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64) {
+    fn apply_bond_layer_rl(&mut self, start: usize, u: &[C; 16], chi_max: usize, tol: f64, renormalize: bool) {
         if self.l < 2 || chi_max == 0 {
             return;
         }
@@ -313,7 +398,7 @@ impl Mps {
                 self.move_center_left(center, false);
                 center -= 1;
             }
-            self.apply_two_site_dir(i, u, chi_max, tol, false);
+            self.apply_two_site_dir(i, u, chi_max, tol, false, renormalize);
             center = i;
         }
         while center > 0 {
@@ -330,18 +415,24 @@ impl Mps {
             return 0.0;
         }
         let last = self.l - 1;
-        let norm = self.a[last].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        let inv = 1.0 / norm;
-        for z in &mut self.a[last] {
-            *z *= inv;
+        let norm = vec_complex_norm(&self.a[last]);
+        if norm > 0.0 && norm.is_finite() {
+            let inv = 1.0 / norm;
+            for z in &mut self.a[last] {
+                *z *= inv;
+            }
         }
         for i in (1..self.l).rev() {
             self.move_center_left(i, store_bond_s);
         }
-        let n0 = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        for z in &mut self.a[0] {
-            *z /= n0;
+        let n0 = vec_complex_norm(&self.a[0]);
+        if n0 > 0.0 && n0.is_finite() {
+            let inv0 = 1.0 / n0;
+            for z in &mut self.a[0] {
+                *z *= inv0;
+            }
         }
+        self.right_canonical = true;
         norm
     }
 
@@ -352,11 +443,14 @@ impl Mps {
             return 0.0;
         }
         if self.l == 1 {
-            let norm = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-            let inv = 1.0 / norm;
-            for z in &mut self.a[0] {
-                *z *= inv;
+            let norm = vec_complex_norm(&self.a[0]);
+            if norm > 0.0 && norm.is_finite() {
+                let inv = 1.0 / norm;
+                for z in &mut self.a[0] {
+                    *z *= inv;
+                }
             }
+            self.right_canonical = true;
             return norm;
         }
         // Barrido izquierda → derecha (QR vía SVD)
@@ -365,20 +459,26 @@ impl Mps {
         }
         // Norma en el último sitio
         let last = self.l - 1;
-        let norm = self.a[last].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        let inv = 1.0 / norm;
-        for z in &mut self.a[last] {
-            *z *= inv;
+        let norm = vec_complex_norm(&self.a[last]);
+        if norm > 0.0 && norm.is_finite() {
+            let inv = 1.0 / norm;
+            for z in &mut self.a[last] {
+                *z *= inv;
+            }
         }
         // Barrido derecha → izquierda: obtiene los valores singulares exactos de Schmidt en cada enlace
         for i in (1..self.l).rev() {
             self.move_center_left(i, true);
         }
         // Normalizar sitio 0
-        let n0 = self.a[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        for z in &mut self.a[0] {
-            *z /= n0;
+        let n0 = vec_complex_norm(&self.a[0]);
+        if n0 > 0.0 && n0.is_finite() {
+            let inv0 = 1.0 / n0;
+            for z in &mut self.a[0] {
+                *z *= inv0;
+            }
         }
+        self.right_canonical = true;
         norm
     }
 
@@ -403,6 +503,7 @@ impl Mps {
         if self.l == 0 || q_ext.len() < self.l || chi_max == 0 {
             return 0;
         }
+        self.right_canonical = false;
         let mut q_cum = 0i32;
         let mut q_peak = 0i32;
         for &qe in q_ext.iter().take(self.l) {
@@ -420,6 +521,7 @@ impl Mps {
         // En el sitio 0 solo entra el flujo E = 0 (un único estado)
         let mut left_fluxes: Vec<i32> = vec![0];
 
+        let is_imag = alpha.re != 0.0;
         for (i, &qe) in q_ext.iter().enumerate().take(self.l) {
             let chi_old = self.dl[i];
             let chi_next = self.dr[i];
@@ -431,6 +533,8 @@ impl Mps {
 
             let stag = if i.is_multiple_of(2) { 1i32 } else { -1i32 };
             let ai = &self.a[i];
+            let rem_tol = (1e-15 * vec_complex_norm(&c_rem)).max(f64::MIN_POSITIVE);
+            let ai_tol = (1e-15 * vec_complex_norm(ai)).max(f64::MIN_POSITIVE);
 
             for s in 0..2usize {
                 let sz = if s == 0 { 1i32 } else { -1i32 };
@@ -449,9 +553,12 @@ impl Mps {
                         'check_clip: for a_idx in 0..chi_new {
                             for b_idx in 0..chi_old {
                                 let cv = c_rem[(a_idx * d_left + el_idx) * chi_old + b_idx];
-                                if cv.norm_sqr() > 1e-30 {
+                                if cv.re.abs().max(cv.im.abs()) > rem_tol {
                                     let src_off = (b_idx * 2 + s) * chi_next;
-                                    if ai[src_off..src_off + chi_next].iter().any(|z| z.norm_sqr() > 1e-30) {
+                                    if ai[src_off..src_off + chi_next]
+                                        .iter()
+                                        .any(|z| z.re.abs().max(z.im.abs()) > ai_tol)
+                                    {
                                         has_amp = true;
                                         break 'check_clip;
                                     }
@@ -488,6 +595,15 @@ impl Mps {
             }
 
             if is_last {
+                if is_imag {
+                    let t_nrm = vec_complex_norm(&tmat);
+                    if t_nrm > 0.0 && t_nrm.is_finite() {
+                        let inv = 1.0 / t_nrm;
+                        for z in &mut tmat {
+                            *z *= inv;
+                        }
+                    }
+                }
                 self.a[i] = tmat;
                 self.dl[i] = chi_new;
                 self.dr[i] = 1;
@@ -498,10 +614,15 @@ impl Mps {
                     // Mantener la consistencia dimensional de enlaces (dl/dr) incluso ante tensor nulo
                     (1usize, vec![cx(0.0, 0.0); rows], vec![cx(0.0, 0.0); cols])
                 } else {
-                    let s_max = svals.first().copied().unwrap_or(0.0).max(1e-30);
+                    let s_max = svals.first().copied().unwrap_or(0.0);
+                    let thresh = if s_max > 0.0 && s_max.is_finite() {
+                        tol * s_max
+                    } else {
+                        f64::INFINITY
+                    };
                     let mut chi = 0usize;
                     for &sv in svals.iter().take(chi_max.min(k_full)) {
-                        if sv > tol * s_max {
+                        if sv > thresh {
                             chi += 1;
                         }
                     }
@@ -512,9 +633,17 @@ impl Mps {
                             na[r * chi + c] = u[r * k_full + c];
                         }
                     }
+                    // En tiempo imaginario normalizamos el remanente por enlace para evitar subdesbordamiento
+                    // exponencial acumulado e^{-J dτ Σ E²} en cadenas largas con J grande.
+                    let s_scale = if is_imag {
+                        let s_nrm = slice_real_norm(&svals[..chi]);
+                        if s_nrm > 0.0 && s_nrm.is_finite() { 1.0 / s_nrm } else { 1.0 }
+                    } else {
+                        1.0
+                    };
                     let mut next_rem = vec![cx(0.0, 0.0); chi * cols];
                     for c in 0..chi {
-                        let sv = svals[c];
+                        let sv = svals[c] * s_scale;
                         for col in 0..cols {
                             next_rem[c * cols + col] = vt[c * cols + col] * sv;
                         }
@@ -647,23 +776,197 @@ impl Mps {
         sz_out
     }
 
+    /// Vía rápida de ⟨σ^z_i⟩ en forma canónica derecha (`R[i] = I` para `i >= 1`), evitando
+    /// construir `r_env` en O(L χ³) y reutilizando búferes scratch.
+    fn expect_sz_right_canonical(&self) -> Vec<f64> {
+        if self.l == 0 {
+            return Vec::new();
+        }
+        let norm = vec_complex_norm(&self.a[0]);
+        let norm2 = (norm * norm).max(1e-30);
+        let mut sz_out = vec![0.0f64; self.l];
+        let mut l_env = vec![cx(1.0, 0.0)];
+        let mut m1: Vec<C> = Vec::new();
+        let mut next_l: Vec<C> = Vec::new();
+        for (i, sz_slot) in sz_out.iter_mut().enumerate() {
+            let dl = self.dl[i];
+            let dr = self.dr[i];
+            let ai = &self.a[i];
+            let need_next = i + 1 < self.l;
+            if need_next {
+                next_l.resize(dr * dr, cx(0.0, 0.0));
+                next_l[..dr * dr].fill(cx(0.0, 0.0));
+            }
+            m1.resize(dl * dr, cx(0.0, 0.0));
+            let mut exp_val = 0.0;
+            for s in 0..2 {
+                let sign = if s == 0 { 1.0 } else { -1.0 };
+                m1[..dl * dr].fill(cx(0.0, 0.0));
+                for lp in 0..dl {
+                    for l in 0..dl {
+                        let lv = l_env[lp * dl + l];
+                        if lv.re == 0.0 && lv.im == 0.0 {
+                            continue;
+                        }
+                        let a_off = (l * 2 + s) * dr;
+                        let m_off = lp * dr;
+                        for r in 0..dr {
+                            m1[m_off + r] += lv * ai[a_off + r];
+                        }
+                    }
+                }
+                // Con R[i+1] = I, Tr(nl_s) = Σ_{lp, r} Re(A*[lp, s, r] · M[lp, r]) en O(dl·dr).
+                let mut tr = 0.0;
+                for lp in 0..dl {
+                    let a_off = (lp * 2 + s) * dr;
+                    let m_off = lp * dr;
+                    for r in 0..dr {
+                        tr += (ai[a_off + r].conj() * m1[m_off + r]).re;
+                    }
+                }
+                exp_val += sign * tr;
+                if need_next {
+                    for rp in 0..dr {
+                        for r in 0..dr {
+                            let mut sum = cx(0.0, 0.0);
+                            for lp in 0..dl {
+                                sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
+                            }
+                            next_l[rp * dr + r] += sum;
+                        }
+                    }
+                }
+            }
+            *sz_slot = exp_val / norm2;
+            if need_next {
+                std::mem::swap(&mut l_env, &mut next_l);
+            }
+        }
+        sz_out
+    }
+
+    /// Vía rápida de Σ_{i=0}^{L-2} ⟨σ⁺_i σ⁻_{i+1} + h.c.⟩ en forma canónica derecha (`R[i] = I`).
+    fn expect_xy_sum_right_canonical(&self) -> f64 {
+        if self.l < 2 {
+            return 0.0;
+        }
+        let norm = vec_complex_norm(&self.a[0]);
+        let norm2 = (norm * norm).max(1e-30);
+        let mut total = 0.0;
+        let mut l_env = vec![cx(1.0, 0.0)];
+        let mut tk: Vec<C> = Vec::new();
+        let mut tb: Vec<C> = Vec::new();
+        let mut lt: Vec<C> = Vec::new();
+        let mut m1: Vec<C> = Vec::new();
+        let mut next_l: Vec<C> = Vec::new();
+        for i in 0..(self.l - 1) {
+            let dl = self.dl[i];
+            let dm = self.dr[i];
+            let dr = self.dr[i + 1];
+            let a0 = &self.a[i];
+            let a1 = &self.a[i + 1];
+            let ld = dl * dr;
+            tk.resize(ld, cx(0.0, 0.0));
+            tk[..ld].fill(cx(0.0, 0.0));
+            tb.resize(ld, cx(0.0, 0.0));
+            tb[..ld].fill(cx(0.0, 0.0));
+            for l in 0..dl {
+                for m in 0..dm {
+                    let v0k = a0[(l * 2 + 1) * dm + m];
+                    let v0b = a0[(l * 2) * dm + m];
+                    if v0k.re != 0.0 || v0k.im != 0.0 {
+                        for r in 0..dr {
+                            tk[l * dr + r] += v0k * a1[(m * 2) * dr + r];
+                        }
+                    }
+                    if v0b.re != 0.0 || v0b.im != 0.0 {
+                        for r in 0..dr {
+                            tb[l * dr + r] += v0b * a1[(m * 2 + 1) * dr + r];
+                        }
+                    }
+                }
+            }
+            lt.resize(ld, cx(0.0, 0.0));
+            lt[..ld].fill(cx(0.0, 0.0));
+            for lp in 0..dl {
+                for l in 0..dl {
+                    let lv = l_env[lp * dl + l];
+                    if lv.re == 0.0 && lv.im == 0.0 {
+                        continue;
+                    }
+                    for r in 0..dr {
+                        lt[lp * dr + r] += lv * tk[l * dr + r];
+                    }
+                }
+            }
+            // Con R[i+2] = I, Σ_{lp, rp, r} tb*[lp, rp] lt[lp, r] δ_{rp, r} = Σ_{lp, r} tb*[lp, r] lt[lp, r].
+            let mut val = cx(0.0, 0.0);
+            for k in 0..ld {
+                val += tb[k].conj() * lt[k];
+            }
+            total += 2.0 * val.re;
+
+            if i + 2 < self.l {
+                next_l.resize(dm * dm, cx(0.0, 0.0));
+                next_l[..dm * dm].fill(cx(0.0, 0.0));
+                m1.resize(dl * dm, cx(0.0, 0.0));
+                for s in 0..2 {
+                    m1[..dl * dm].fill(cx(0.0, 0.0));
+                    for lp in 0..dl {
+                        for l in 0..dl {
+                            let lv = l_env[lp * dl + l];
+                            if lv.re == 0.0 && lv.im == 0.0 {
+                                continue;
+                            }
+                            for r in 0..dm {
+                                m1[lp * dm + r] += lv * a0[(l * 2 + s) * dm + r];
+                            }
+                        }
+                    }
+                    for rp in 0..dm {
+                        for r in 0..dm {
+                            let mut sum = cx(0.0, 0.0);
+                            for lp in 0..dl {
+                                sum += a0[(lp * 2 + s) * dm + rp].conj() * m1[lp * dm + r];
+                            }
+                            next_l[rp * dm + r] += sum;
+                        }
+                    }
+                }
+                std::mem::swap(&mut l_env, &mut next_l);
+            }
+        }
+        total / norm2
+    }
+
     /// Valores esperados locales ⟨σ^z_i⟩ en todos los sitios (requiere MPS normalizado).
     pub fn expect_sz(&self) -> Vec<f64> {
         if self.l == 0 {
             return Vec::new();
+        }
+        if self.right_canonical {
+            return self.expect_sz_right_canonical();
         }
         let r_env = self.build_right_envs();
         self.expect_sz_with_renv(&r_env)
     }
 
     /// Energía exacta ⟨H_Schwinger⟩ evaluando el término cinético, de masa y eléctrico
-    /// (reutilizando un único barrido de entornos derechos `r_env` y simetría hermítica).
+    /// (evita reconstruir `r_env` cuando el MPS está en forma canónica derecha).
     pub fn schwinger_energy(&self, w: f64, m: f64, j_coup: f64, q_ext: &[i32]) -> (f64, Vec<f64>) {
         if self.l == 0 || q_ext.len() < self.l {
             return (0.0, Vec::new());
         }
-        let r_env = self.build_right_envs();
-        let sz = self.expect_sz_with_renv(&r_env);
+        let (sz, e_kin) = if self.right_canonical {
+            let sz = self.expect_sz_right_canonical();
+            let ek = if self.l < 2 { 0.0 } else { self.expect_xy_sum_right_canonical() * w };
+            (sz, ek)
+        } else {
+            let r_env = self.build_right_envs();
+            let sz = self.expect_sz_with_renv(&r_env);
+            let ek = if self.l < 2 { 0.0 } else { self.expect_xy_sum_with_renv(&r_env) * w };
+            (sz, ek)
+        };
         let mut e_mass = 0.0;
         let mut e_field = vec![0.0f64; self.l.saturating_sub(1)];
         let mut q_cum = 0.0;
@@ -678,7 +981,6 @@ impl Mps {
         if self.l < 2 {
             return (e_mass, e_field);
         }
-        let e_kin = self.expect_xy_sum_with_renv(&r_env) * w;
         let e_elec = self.expect_electric_sq_sum(q_ext) * j_coup;
         (e_kin + e_mass + e_elec, e_field)
     }
@@ -776,7 +1078,7 @@ impl Mps {
     }
 
     /// Suma exacta ⟨Σ_{n=0}^{L-2} E_n²⟩ mediante seguimiento de los momentos (1, E, E²) en el barrido izquierdo,
-    /// factorizando cada transferencia de canal `T_s(env)` una sola vez por sitio y estado físico.
+    /// factorizando cada transferencia de canal `T_s(env)` reutilizando búferes scratch y omitiendo canales nulos.
     fn expect_electric_sq_sum(&self, q_ext: &[i32]) -> f64 {
         if self.l < 2 || q_ext.len() < self.l {
             return 0.0;
@@ -785,20 +1087,37 @@ impl Mps {
         let mut l1 = vec![cx(0.0, 0.0)];
         let mut l2 = vec![cx(0.0, 0.0)];
         let mut lacc = vec![cx(0.0, 0.0)];
-        let transfer_s = |env: &[C], ai: &[C], dl: usize, dr: usize, s: usize| -> Vec<C> {
-            let mut m1 = vec![cx(0.0, 0.0); dl * dr];
+        let mut n0: Vec<C> = Vec::new();
+        let mut n1: Vec<C> = Vec::new();
+        let mut n2: Vec<C> = Vec::new();
+        let mut nacc: Vec<C> = Vec::new();
+        let mut m1: Vec<C> = Vec::new();
+        let mut t0: Vec<C> = Vec::new();
+        let mut t1: Vec<C> = Vec::new();
+        let mut t2: Vec<C> = Vec::new();
+        let mut tacc: Vec<C> = Vec::new();
+        let transfer_s_into = |env: &[C], ai: &[C], dl: usize, dr: usize, s: usize, m1: &mut Vec<C>, out: &mut Vec<C>| {
+            let dr2 = dr * dr;
+            out.resize(dr2, cx(0.0, 0.0));
+            out[..dr2].fill(cx(0.0, 0.0));
+            if !env[..dl * dl].iter().any(|z| z.re != 0.0 || z.im != 0.0) {
+                return;
+            }
+            m1.resize(dl * dr, cx(0.0, 0.0));
+            m1[..dl * dr].fill(cx(0.0, 0.0));
             for lp in 0..dl {
                 for l in 0..dl {
                     let ev = env[lp * dl + l];
                     if ev.re == 0.0 && ev.im == 0.0 {
                         continue;
                     }
+                    let a_off = (l * 2 + s) * dr;
+                    let m_off = lp * dr;
                     for r in 0..dr {
-                        m1[lp * dr + r] += ev * ai[(l * 2 + s) * dr + r];
+                        m1[m_off + r] += ev * ai[a_off + r];
                     }
                 }
             }
-            let mut out = vec![cx(0.0, 0.0); dr * dr];
             for rp in 0..dr {
                 for r in 0..dr {
                     let mut sum = cx(0.0, 0.0);
@@ -808,28 +1127,32 @@ impl Mps {
                     out[rp * dr + r] = sum;
                 }
             }
-            out
         };
         for (i, &qe_i) in q_ext.iter().enumerate().take(self.l) {
             let dl = self.dl[i];
             let dr = self.dr[i];
+            let dr2 = dr * dr;
             let ai = &self.a[i];
             let stag = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
             let qe = qe_i as f64;
-            let mut n0 = vec![cx(0.0, 0.0); dr * dr];
-            let mut n1 = vec![cx(0.0, 0.0); dr * dr];
-            let mut n2 = vec![cx(0.0, 0.0); dr * dr];
-            let mut nacc = vec![cx(0.0, 0.0); dr * dr];
+            n0.resize(dr2, cx(0.0, 0.0));
+            n0[..dr2].fill(cx(0.0, 0.0));
+            n1.resize(dr2, cx(0.0, 0.0));
+            n1[..dr2].fill(cx(0.0, 0.0));
+            n2.resize(dr2, cx(0.0, 0.0));
+            n2[..dr2].fill(cx(0.0, 0.0));
+            nacc.resize(dr2, cx(0.0, 0.0));
+            nacc[..dr2].fill(cx(0.0, 0.0));
             for s in 0..2 {
                 let sz = if s == 0 { 1.0 } else { -1.0 };
                 let q = 0.5 * (sz + stag) + qe;
-                let t0 = transfer_s(&l0, ai, dl, dr, s);
-                let t1 = transfer_s(&l1, ai, dl, dr, s);
-                let t2 = transfer_s(&l2, ai, dl, dr, s);
-                let tacc = transfer_s(&lacc, ai, dl, dr, s);
+                transfer_s_into(&l0, ai, dl, dr, s, &mut m1, &mut t0);
+                transfer_s_into(&l1, ai, dl, dr, s, &mut m1, &mut t1);
+                transfer_s_into(&l2, ai, dl, dr, s, &mut m1, &mut t2);
+                transfer_s_into(&lacc, ai, dl, dr, s, &mut m1, &mut tacc);
                 let q2 = q * q;
                 let two_q = 2.0 * q;
-                for k in 0..(dr * dr) {
+                for k in 0..dr2 {
                     n0[k] += t0[k];
                     n1[k] += t1[k] + t0[k] * q;
                     n2[k] += t2[k] + t1[k] * two_q + t0[k] * q2;
@@ -837,16 +1160,20 @@ impl Mps {
                 }
             }
             if i + 1 < self.l {
-                for (dst, &src) in nacc.iter_mut().zip(&n2) {
+                for (dst, &src) in nacc[..dr2].iter_mut().zip(&n2[..dr2]) {
                     *dst += src;
                 }
             }
-            l0 = n0;
-            l1 = n1;
-            l2 = n2;
-            lacc = nacc;
+            std::mem::swap(&mut l0, &mut n0);
+            std::mem::swap(&mut l1, &mut n1);
+            std::mem::swap(&mut l2, &mut n2);
+            std::mem::swap(&mut lacc, &mut nacc);
         }
-        lacc[0].re / l0[0].re.max(1e-30)
+        if l0[0].re > 0.0 && l0[0].re.is_finite() {
+            lacc[0].re / l0[0].re
+        } else {
+            0.0
+        }
     }
 }
 
@@ -894,24 +1221,25 @@ fn schwinger_step(mps: &mut Mps, alpha: C, w: f64, m: f64, j_coup: f64, q_ext: &
         let g = mass_gate(half, m, i);
         mps.apply_one_site(i, &g);
     }
+    let is_imag = alpha.re != 0.0;
     if j_coup.abs() > 0.0 {
         mps.right_canonicalize_to_zero();
         // Barrido 0 → L − 1 (deja centro en L − 1)
         mps.apply_schwinger_electric_mpo(half * j_coup, q_ext, chi_max, 1e-10);
         // 2. Núcleo palíndromo Strang O(dt²): even/2 (RL: L−1→0), odd (LR: 0→L−1), even/2 (RL: L−1→0)
-        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10);
-        mps.apply_bond_layer_lr(1, &u_odd, chi_max, 1e-10);
-        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10);
+        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10, is_imag);
+        mps.apply_bond_layer_lr(1, &u_odd, chi_max, 1e-10, is_imag);
+        mps.apply_bond_layer_rl(0, &u_even, chi_max, 1e-10, is_imag);
         // 3. Segunda mitad de campo eléctrico (centro ya está en 0 → L − 1)
         mps.apply_schwinger_electric_mpo(half * j_coup, q_ext, chi_max, 1e-10);
     } else {
-        if alpha.re != 0.0 {
+        if is_imag {
             // En tiempo imaginario mass_gate no es unitaria: restauramos gauge canónico derecho antes de truncar
             mps.right_canonicalize_to_zero();
         }
-        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
-        mps.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
-        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10, is_imag);
+        mps.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10, is_imag);
+        mps.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10, is_imag);
     }
     // 4. Segunda mitad de masa
     for i in 0..l {
@@ -1041,9 +1369,9 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         let dtau = if cool < 25 { 0.08 } else { 0.03 };
         let u_even_im = xxz_gate(cx(0.5 * dtau, 0.0), w, delta);
         let u_odd_im = xxz_gate(cx(dtau, 0.0), w, delta);
-        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
-        gs.apply_bond_layer_rl(1, &u_odd_im, chi_max, 1e-10);
-        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10);
+        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10, true);
+        gs.apply_bond_layer_rl(1, &u_odd_im, chi_max, 1e-10, true);
+        gs.apply_bond_layer_lr(0, &u_even_im, chi_max, 1e-10, true);
         gs.normalize_right_and_sweep_left(cool == 49);
     }
     let sz_bg = gs.expect_sz();
@@ -1068,9 +1396,9 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
     let mut radii = Vec::with_capacity(steps);
     let mut s_fin = s_gs;
     for step in 1..=steps {
-        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
-        gs.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10);
-        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10);
+        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10, false);
+        gs.apply_bond_layer_rl(1, &u_odd, chi_max, 1e-10, false);
+        gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10, false);
         gs.normalize_right_and_sweep_left(step == steps);
         let sz = gs.expect_sz();
         let mut num = 0.0;

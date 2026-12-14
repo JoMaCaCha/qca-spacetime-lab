@@ -348,3 +348,172 @@ fn t231_p0_dmrg_u1mpo_validation_par_map_and_parallel_io() {
     let _ = std::fs::remove_dir_all(&dir_path);
     assert!(errs.iter().all(|&e| !e), "write_research_file falló en carrera paralela: {errs:?}");
 }
+
+#[test]
+fn t215_p0_audit_parser_wasm_cap_monopole_sm_cfl_and_nan() {
+    use crate::linalg::lanczos_real_ground;
+    use crate::research_io::{integrated_autocorr_time, lin_fit_r2, susceptibility_cv_binder};
+    use crate::via_b_causal_pt::parse_pt_checkpoint_json;
+    use crate::via_c_schwinger2f::run_via_c_continuum_and_scaling_ex;
+
+    // 1. H-01: Parser JSON RFC 8259 estricto y O(N) en `parse_pt_checkpoint_json`
+    let valid_min = r#"{"n_elem":2,"matter_mode":0,"note":"ok \uD83D\uDE00","betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+    assert!(
+        parse_pt_checkpoint_json(valid_min, 2, 0, 2).is_some(),
+        "JSON válido con par subrogado UTF-16 debe aceptarse"
+    );
+    // Clave duplicada ofuscada mediante \u005f ('_')
+    let dup_escaped = r#"{"n_elem":2,"n\u005felem":99,"matter_mode":0,"betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+    assert!(parse_pt_checkpoint_json(dup_escaped, 2, 0, 2).is_none());
+    // Escape ilegal (\x), surrogate desapareado (\uD800), carácter de control sin escapar (\x01)
+    let bad_esc = r#"{"n_elem":2,"matter_mode":0,"x":"\x41","betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+    assert!(parse_pt_checkpoint_json(bad_esc, 2, 0, 2).is_none());
+    let lone_surr = r#"{"n_elem":2,"matter_mode":0,"x":"\uD800","betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+    assert!(parse_pt_checkpoint_json(lone_surr, 2, 0, 2).is_none());
+    let ctrl_char = "{\"n_elem\":2,\"matter_mode\":0,\"x\":\"a\x01b\",\"betas\":[-0.1,0.2],\"perms\":[[0,1],[1,0]],\"spins\":[[1,-1],[-1,1]]}";
+    assert!(parse_pt_checkpoint_json(ctrl_char, 2, 0, 2).is_none());
+    // Números no-RFC-8259 (002, .5, 1.), falta de coma, NBSP (U+00A0) y 1i64 << 32 en perms
+    for bad in [
+        r#"{"n_elem":002,"matter_mode":0,"betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#,
+        r#"{"n_elem":2,"matter_mode":0,"betas":[-.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#,
+        r#"{"n_elem":2,"matter_mode":0,"betas":[-0.1,1.],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#,
+        r#"{"n_elem":2 "matter_mode":0,"betas":[-0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#,
+        "{\"n_elem\":\u{00A0}2,\"matter_mode\":0,\"betas\":[-0.1,0.2],\"perms\":[[0,1],[1,0]],\"spins\":[[1,-1],[-1,1]]}",
+        r#"{"n_elem":2,"matter_mode":0,"betas":[-0.1,0.2],"perms":[[4294967296,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#,
+    ] {
+        assert!(parse_pt_checkpoint_json(bad, 2, 0, 2).is_none(), "debe rechazar JSON inválido: {bad}");
+    }
+    // Resistencia a DoS O(K^2): 5 000 claves deben rechazarse casi instantáneamente (cuota MAX_JSON_KEYS)
+    let mut dos = String::from("{");
+    for k in 0..5000 {
+        if k > 0 {
+            dos.push(',');
+        }
+        dos.push_str(&format!("\"k{k}\":0"));
+    }
+    dos.push('}');
+    let t_dos = std::time::Instant::now();
+    assert!(parse_pt_checkpoint_json(&dos, 2, 0, 2).is_none());
+    assert!(t_dos.elapsed().as_millis() < 200, "parser JSON demasiado lento ante 5k claves");
+    // Compatibilidad con checkpoint real del repositorio
+    if let Ok(real_ckpt) = std::fs::read_to_string("datos_investigacion/checkpoints/via_b_N20_m0.json") {
+        assert!(
+            parse_pt_checkpoint_json(&real_ckpt, 20, 0, 20).is_some(),
+            "checkpoint real via_b_N20_m0.json debe parsear correctamente"
+        );
+    }
+
+    // 2. H-02 & H-03: Presupuesto `wasm_step_n_cap` acotado por motor y liberación previa en `set_scenario_core`
+    let mut u2d = QuantumSpacetimeUniverse::new(256, 256, 1, 0.5, 0.1, 1.0);
+    assert!(u2d.wasm_step_n_cap(u32::MAX) <= 1024);
+    assert_eq!(u2d.wasm_step_n_cap(64), 64);
+    u2d.set_scenario(4); // Light: libera búferes Grover antes de asignar Light
+    assert!(u2d.buffer_read.is_empty() && u2d.buffer_write.is_empty() && u2d.e_eff.is_empty());
+    u2d.set_scenario(5); // Kaplan
+    assert!(u2d.buffer_read.is_empty() && u2d.buffer_write.is_empty() && u2d.e_eff.is_empty());
+
+    let mut u3d = QuantumSpacetimeUniverse::new(32, 32, 32, 0.5, 0.1, 1.0);
+    u3d.set_scenario(2); // Spinor 3D
+    assert!(u3d.buffer_write.is_empty() && u3d.e_eff.is_empty());
+    assert_eq!(u3d.wasm_step_n_cap(256), 256);
+    assert!(u3d.wasm_step_n_cap(u32::MAX) <= 1024);
+    u3d.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    assert!(u3d.wasm_step_n_cap(u32::MAX) <= 300);
+
+    // 3. H-05: `monopole_flux` en Higgs abeliano NO multiplica dos veces por q
+    for &q in &[0.1f32, 0.25f32] {
+        let mut uh = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.1, 1.0);
+        uh.set_em(2, q, 0.25);
+        uh.set_higgs(1, 1.0, 0.002);
+        uh.add_monopole_pair(8, 8, 5, 6);
+        let f_pos = uh.monopole_flux(8.0, 8.0, 5.0, 2);
+        let f_neg = uh.monopole_flux(8.0, 8.0, 11.0, 2);
+        assert!(
+            (f_pos.abs() - 1.0).abs() < 1e-6 && (f_neg.abs() - 1.0).abs() < 1e-6 && f_pos * f_neg < 0.0,
+            "monopole_flux abeliano con q={q} debe valer ±1.0 (no ±q): f_pos={f_pos}, f_neg={f_neg}"
+        );
+    }
+
+    // 4. H-06: `set_scenario_sm` refuerza CFL ante acoplamientos extremos (g = g' = 10.0)
+    let mut usm = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    usm.set_scenario_sm(1, false, false, 10.0, 10.0, 0.8);
+    assert!(usm.field_substeps() >= 3, "g=g'=10 requiere substeps >= 3 para CFL");
+    usm.perturb_sm_higgs(0.05, 42);
+    usm.sm_store_gauss_reference();
+    usm.step_n(20);
+    let h_en = usm.higgs_energy();
+    let gs = usm.sm_gauss_residuals();
+    assert!(
+        h_en.is_finite()
+            && h_en < 1.0e6
+            && gs.len() == 3
+            && gs[1].is_finite()
+            && gs[1] < 1e-9
+            && gs[2].is_finite()
+            && gs[2] < 1e-9,
+        "SM con g=g'=10 debe mantenerse estable y conservar Gauss SU(2)/U(1): h_en={h_en}, gs={gs:?}"
+    );
+
+    // 5. H-13: Propagación de NaN y resistencia a overflow en Lanczos y research_io/util
+    let v0 = vec![1.0, 0.0, 0.0, 0.0];
+    let (e_nan0, vec_nan0) = lanczos_real_ground(4, &v0, 6, |_, y| y.fill(f64::NAN));
+    assert!(e_nan0.is_nan() && vec_nan0.iter().all(|v| v.is_nan()), "lanczos j=0 NaN no debe devolver 0.0");
+    let mut call_idx = 0usize;
+    let (e_nan1, _) = lanczos_real_ground(4, &v0, 6, |x, y| {
+        call_idx += 1;
+        if call_idx == 1 {
+            y[0] = x[0];
+            y[1] = 0.5 * x[0];
+        } else {
+            y.fill(f64::INFINITY);
+        }
+    });
+    assert!(e_nan1.is_nan(), "lanczos con overflow en j>0 debe devolver NaN");
+
+    // Serie AR(1) escalada por 1e200 (n >= 256 -> ruta FFT): invariante de escala, nunca 0.5 por overflow
+    let mut rng = crate::rng::SplitMix64::new(12345);
+    let mut ar = Vec::with_capacity(512);
+    let mut x = 0.0f64;
+    for _ in 0..512 {
+        x = 0.92 * x + rng.gauss();
+        ar.push(x);
+    }
+    let ar_huge: Vec<f64> = ar.iter().map(|&v| v * 1.0e200).collect();
+    let tau_base = integrated_autocorr_time(&ar);
+    let tau_huge = integrated_autocorr_time(&ar_huge);
+    assert!(
+        tau_base > 3.0 && (tau_huge - tau_base).abs() < 1e-6,
+        "integrated_autocorr_time FFT debe ser invariante de escala: base={tau_base}, huge={tau_huge}"
+    );
+    // Binder en serie bimodal escalada por 1e100 no debe desbordar d^4
+    let bimodal: Vec<f64> = (0..64).map(|i| if i % 2 == 0 { -1.0e100 } else { 1.0e100 }).collect();
+    let (_, _, binder_huge) = susceptibility_cv_binder(&bimodal, 1.0, 20);
+    assert!(
+        (binder_huge - 2.0 / 3.0).abs() < 1e-12,
+        "Binder debe permanecer exacto (2/3) con escala 1e100: {binder_huge}"
+    );
+    let (a_of, b_of, r2_of) = lin_fit_r2(&[1.0e307, 2.0e307, 3.0e307], &[2.0e307, 4.0e307, 6.0e307]);
+    assert!(a_of.is_finite() && (b_of - 2.0).abs() < 1e-9 && (r2_of - 1.0).abs() < 1e-9, "lin_fit_r2 escalado: {a_of}, {b_of}, {r2_of}");
+    let (ua, ub) = crate::util::fit_linear(&[1.0e307, 2.0e307, 3.0e307], &[2.0e307, 4.0e307, 6.0e307]);
+    assert!(ua.is_finite() && (ub - 2.0).abs() < 1e-9, "util::fit_linear escalado: {ua}, {ub}");
+
+    // 6. H-04: Ruta acotada wasm32 (`include_nr10 = false`) usa N_r = [4, 6, 8] manteniendo contrato y física
+    let out_w = run_via_c_continuum_and_scaling_ex(false, false, 32);
+    assert_eq!(out_w.len(), 14 + 15 + 4 * 5);
+    assert_eq!(out_w[14] as usize, 4);
+    assert_eq!(out_w[19] as usize, 6);
+    assert_eq!(out_w[24] as usize, 8);
+    let v4 = 0.5 * (out_w[16] + out_w[17]);
+    let v6 = 0.5 * (out_w[21] + out_w[22]);
+    let v8 = 0.5 * (out_w[26] + out_w[27]);
+    assert!(
+        v8 > v6 && v6 > v4 && out_w[18] < 1e-2 && out_w[23] < 1e-2 && out_w[28] < 1e-3,
+        "trayectoria wasm32 N_r=[4,6,8] debe ser monótona y confinante: v=({v4},{v6},{v8}), mis=({},{},{})",
+        out_w[18], out_w[23], out_w[28]
+    );
+    assert!(
+        (out_w[1] - out_w[0]).abs() < 0.06,
+        "v_inf_lin en N_r=[4,6,8] debe converger cerca de sqrt(vA*vB)={}: v_inf={}",
+        out_w[0], out_w[1]
+    );
+}

@@ -92,8 +92,8 @@ impl QuantumSpacetimeUniverse {
     /// (amplitude = M, x = celda con x* = 0). La masa de Dirac pasa a ser m₀·Ω, con m₀ la masa actual.
     pub fn set_conformal_potential(&mut self, kind: u32, amplitude: f32, x: f32, y: f32, width: f32) {
         self.message.clear();
-        if self.scenario != 2 || self.dim != 2 || self.sw.active {
-            self.set_message("El potencial conforme necesita el escenario Dirac 2D (§2.15).");
+        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active {
+            self.set_message("El potencial conforme necesita el escenario Dirac 2D sin mezcla de sabores (§2.15).");
             return;
         }
         if !(amplitude.is_finite() && x.is_finite() && y.is_finite() && width.is_finite()) {
@@ -192,7 +192,7 @@ impl QuantumSpacetimeUniverse {
     /// Dirac 2D: onda plana en y (k_y) con envolvente gaussiana en x de anchura σ y el espinor de
     /// la banda en (0, k_y) (§3.12: "una partícula rápida pesa menos").
     pub fn inject_dirac_plane_wave_y(&mut self, x: f32, sigma: f32, ky: f32, band: i32) {
-        if self.scenario != 2 || self.dim != 2 || self.sw.active {
+        if self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active {
             return;
         }
         if !(x.is_finite() && sigma.is_finite() && ky.is_finite()) || sigma <= 0.0 {

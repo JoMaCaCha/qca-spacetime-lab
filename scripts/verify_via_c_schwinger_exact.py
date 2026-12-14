@@ -17,9 +17,7 @@ and v_B^IR via independent Lanczos continued-fraction spectral poles, and cross-
 """
 
 from __future__ import annotations
-import csv
 import itertools
-import json
 import math
 import pathlib
 import sys
@@ -28,9 +26,9 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 try:
-    from scripts._common import check, max_propagating_nan
+    from scripts._common import check, load_csv, load_json, max_propagating_nan
 except ImportError:
-    from _common import check, max_propagating_nan
+    from _common import check, load_csv, load_json, max_propagating_nan
 
 
 def exact_peschel_free_entropy(n_rungs: int) -> float:
@@ -206,15 +204,12 @@ def main() -> int:
     # 1. Exact sparse Lanczos on continuum trajectory N_r = 6 (J = 8/36) and N_r = 8 (J = 8/64)
     #    Cross-check directly against datos_investigacion/via_c_continuum_traj.csv
     csv_cont = data_dir / "via_c_continuum_traj.csv"
-    if not csv_cont.exists():
-        raise FileNotFoundError(
-            f"Missing required Rust benchmark CSV: {csv_cont}. "
-            "Run `cargo run --release --bin qsu_cli -- phase19` to regenerate it."
-        )
     rust_cont: dict[int, dict[str, float]] = {}
-    with csv_cont.open("r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            rust_cont[int(float(row["N_r"]))] = {k: float(v) for k, v in row.items()}
+    for row in load_csv(
+        csv_cont,
+        missing_hint="Run `cargo run --release --bin qsu_cli -- phase19` to regenerate it.",
+    ):
+        rust_cont[int(float(row["N_r"]))] = {k: float(v) for k, v in row.items()}
 
     rng = np.random.default_rng(20250620)
     max_abs_err = 0.0
@@ -255,17 +250,16 @@ def main() -> int:
     print("\n[1b] Exact Peschel free-fermion half-chain entropy S(J=0) vs via_c_cft_scaling.csv:")
     max_peschel_err = 0.0
     peschel_rows = 0
-    with csv_cft.open("r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            nr_cft = round(float(row["N_r"]))
-            s_rust = float(row["S_J0_exact"])
-            check(math.isfinite(s_rust), f"Non-finite S_J0_exact at N_r={nr_cft}: {s_rust!r}")
-            s_py = exact_peschel_free_entropy(nr_cft)
-            check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
-            err_s = abs(s_py - s_rust)
-            max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
-            peschel_rows += 1
-            print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
+    for row in load_csv(csv_cft):
+        nr_cft = round(float(row["N_r"]))
+        s_rust = float(row["S_J0_exact"])
+        check(math.isfinite(s_rust), f"Non-finite S_J0_exact at N_r={nr_cft}: {s_rust!r}")
+        s_py = exact_peschel_free_entropy(nr_cft)
+        check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
+        err_s = abs(s_py - s_rust)
+        max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
+        peschel_rows += 1
+        print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
     check(peschel_rows >= 4, f"Expected at least 4 rows in {csv_cft}, got {peschel_rows}")
     check(
         math.isfinite(max_peschel_err) and max_peschel_err < 1e-5,
@@ -302,9 +296,7 @@ def main() -> int:
 
     # 4. Cross-check published scaling summary JSON (v_geom, 3+1D QED RG factor, 1+1D IR sync)
     json_sc = data_dir / "via_c_scaling_resumen.json"
-    check(json_sc.exists(), f"Missing scaling summary JSON: {json_sc}")
-    with json_sc.open("r", encoding="utf-8") as f:
-        sc_meta = json.load(f)
+    sc_meta = load_json(json_sc)
     for key in ("v_geom", "v_inf_lin", "mis_uv", "mis_3d_coulomb_ir", "rg_factor_3d_phot", "mis_1d_schwinger_ir"):
         check(key in sc_meta and math.isfinite(float(sc_meta[key])), f"Invalid or missing {key} in {json_sc}")
     check(abs(float(sc_meta["v_geom"]) - v_geom) < 1e-5, f"v_geom mismatch in {json_sc}: {sc_meta['v_geom']}")

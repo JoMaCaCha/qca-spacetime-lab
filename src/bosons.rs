@@ -191,15 +191,20 @@ impl QuantumSpacetimeUniverse {
 
     fn bos_radial_amplitude(&self, k_index: usize) -> f64 {
         let n = self.n;
-        if n == 0 || self.w == 0 {
+        let w = self.w;
+        if n == 0 || w == 0 {
             return 0.0;
         }
-        let k = 2.0 * PI * k_index as f64 / self.w as f64;
+        let k = 2.0 * PI * k_index as f64 / w as f64;
+        let sc: Vec<(f64, f64)> = (0..w).map(|x| (k * x as f64).sin_cos()).collect();
         let (mut sum_r, mut sum_cos, mut sum_sin, mut c_raw, mut s_raw) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for i in 0..n {
-            let r = self.higgs.phi[4 * i..4 * i + 4].iter().map(|v| v * v).sum::<f64>().sqrt();
-            let (x, _, _) = self.coords(i);
-            let (sn, cs) = (k * x as f64).sin_cos();
+        for (i, phi_chunk) in self.higgs.phi.as_chunks::<4>().0.iter().take(n).enumerate() {
+            let r = (phi_chunk[0] * phi_chunk[0]
+                + phi_chunk[1] * phi_chunk[1]
+                + phi_chunk[2] * phi_chunk[2]
+                + phi_chunk[3] * phi_chunk[3])
+                .sqrt();
+            let (sn, cs) = sc[i % w];
             sum_r += r;
             sum_cos += cs;
             sum_sin += sn;

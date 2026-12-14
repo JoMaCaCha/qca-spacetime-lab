@@ -69,9 +69,19 @@ export function analogEnsureGrid() {
   }
 }
 
+let analogProbeSeq = 0;
+
+/** Invalidates any in-flight analog background probe and clears its pending timer. */
+export function cancelAnalogProbe() {
+  analogProbeSeq++;
+  clearAnalogTimer();
+}
+
 export function analogConfigure() {
+  const probeSeq = ++analogProbeSeq;
   clearAnalogTimer();
   const u = S.u;
+  if (!u) return;
   let st = readInt('an-setup', 0, 0, 4);
   if (st === 3 && S.dim !== 3) st = 0;
   if (st === 2 && S.dim !== 2) st = 3;
@@ -93,7 +103,7 @@ export function analogConfigure() {
   } else {
     $('o-g').textContent = bi('perfil g(x)', 'g(x) profile');
   }
-  S.an = {
+  const anRef = {
     setup: st,
     probeState: (st === 2 || st === 3) && !S.labRunning ? 'pending' : 'idle',
     t: [],
@@ -107,12 +117,15 @@ export function analogConfigure() {
     lobe: null,
     unruh: null,
   };
-  if (st <= 1) S.an.info = Array.from(u.strip_info());
+  S.an = anRef;
+  if (st <= 1) anRef.info = Array.from(u.strip_info());
   if (st === 2 || st === 3) {
-    S.an.fluid = Array.from(u.analog_fluid_info(0));
+    anRef.fluid = Array.from(u.analog_fluid_info(0));
     if (!S.labRunning) {
       let retries = 0;
+      const isCurrent = () => !S.crashed && S.scenario === 10 && S.an === anRef && S.u === u && analogProbeSeq === probeSeq;
       const clearProbeOut = () => {
+        if (!isCurrent()) return;
         const el = $('an-out');
         if (el && (el.textContent.startsWith('calculando la tasa') || el.textContent.startsWith('computing background'))) {
           el.textContent = '';
@@ -120,44 +133,44 @@ export function analogConfigure() {
       };
       const runAnalogProbe = async () => {
         S.anTimer = null;
-        if (S.crashed || S.scenario !== 10 || !S.an || S.an.setup !== st || S.u !== u) return;
+        if (!isCurrent()) return;
         if (isBusy()) {
           if (retries < 4) {
             retries++;
             S.anTimer = setTimeout(runAnalogProbe, 250);
           } else {
-            S.an.probeState = 'failed';
+            anRef.probeState = 'failed';
             clearProbeOut();
             markDirty();
           }
           return;
         }
         try {
-          const f0 = S.an.fluid;
+          const f0 = anRef.fluid;
           if (f0 && f0.length >= 7 && Number.isFinite(f0[3]) && f0[3] > 0) {
             const pr = Array.from(await runInWorker('parametric_resonance', [f0[0], f0[2], f0[3], S.dim === 3 ? 3 : 2, st === 2 ? 1024 : 96, 0]));
-            if (S.crashed || S.scenario !== 10 || !S.an || S.an.setup !== st || S.u !== u) return;
-            S.an.fluid = [...f0.slice(0, 7), pr[0]];
+            if (!isCurrent()) return;
+            anRef.fluid = [...f0.slice(0, 7), pr[0]];
           }
-          if (st === 2 && Number.isFinite(S.an.fluid[4]) && S.an.fluid[4] > 0) {
-            const re = Array.from(await runInWorker('vortex_radial_bdg', [2, Math.min(76, S.W / 2 - 2) / S.an.fluid[4], 2]));
-            if (S.crashed || S.scenario !== 10 || !S.an || S.an.setup !== st || S.u !== u) return;
-            S.an.re = re;
+          if (st === 2 && Number.isFinite(anRef.fluid[4]) && anRef.fluid[4] > 0) {
+            const re = Array.from(await runInWorker('vortex_radial_bdg', [2, Math.min(76, S.W / 2 - 2) / anRef.fluid[4], 2]));
+            if (!isCurrent()) return;
+            anRef.re = re;
           }
-          S.an.probeState = 'done';
+          anRef.probeState = 'done';
           clearProbeOut();
           markDirty();
         } catch (err) {
-          if (S.an && S.an.setup === st) {
-            S.an.probeState = 'failed';
+          if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+            haltWithFatalError(err);
+            return;
           }
+          if (!isCurrent()) return;
+          anRef.probeState = 'failed';
           clearProbeOut();
           markDirty();
           if (err instanceof CancelledError) return;
           console.error('Analog background probe error:', err);
-          if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
-            haltWithFatalError(err);
-          }
         }
       };
       S.anTimer = setTimeout(runAnalogProbe, 80);
@@ -474,18 +487,26 @@ export function phase11Overlay(sx, sy, dpr) {
   if (a.setup === 2) {
     const R = Math.min(76, S.W / 2 - 2);
     const c = [S.W / 2 - 0.5, S.H / 2 - 0.5];
-    octx.lineWidth = 1 * dpr;
-    octx.strokeStyle = '#8b95a7';
-    octx.beginPath();
-    octx.ellipse((c[0] + 0.5) * sx, (c[1] + 0.5) * sy, R * sx, R * sy, 0, 0, 2 * Math.PI);
-    octx.stroke();
-    if (a.re && a.fluid) {
-      octx.strokeStyle = '#f2cc60';
-      octx.setLineDash([4 * dpr, 4 * dpr]);
+    const rx = R * sx;
+    const ry = R * sy;
+    if (Number.isFinite(rx) && rx > 0 && Number.isFinite(ry) && ry > 0) {
+      octx.lineWidth = 1 * dpr;
+      octx.strokeStyle = '#8b95a7';
       octx.beginPath();
-      octx.ellipse((c[0] + 0.5) * sx, (c[1] + 0.5) * sy, a.re[0] * a.fluid[4] * sx, a.re[0] * a.fluid[4] * sy, 0, 0, 2 * Math.PI);
+      octx.ellipse((c[0] + 0.5) * sx, (c[1] + 0.5) * sy, rx, ry, 0, 0, 2 * Math.PI);
       octx.stroke();
-      octx.setLineDash([]);
+    }
+    if (a.re && a.fluid) {
+      const erx = a.re[0] * a.fluid[4] * sx;
+      const ery = a.re[0] * a.fluid[4] * sy;
+      if (Number.isFinite(erx) && erx > 0 && Number.isFinite(ery) && ery > 0) {
+        octx.strokeStyle = '#f2cc60';
+        octx.setLineDash([4 * dpr, 4 * dpr]);
+        octx.beginPath();
+        octx.ellipse((c[0] + 0.5) * sx, (c[1] + 0.5) * sy, erx, ery, 0, 0, 2 * Math.PI);
+        octx.stroke();
+        octx.setLineDash([]);
+      }
     }
     drawVortexRings(octx, S.vort, sx, sy, dpr);
   }

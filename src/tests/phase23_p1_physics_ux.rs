@@ -564,3 +564,227 @@ fn t233_p1_dos_fft_and_teardown() {
     assert_eq!(u_v.vort.count, 0);
     assert_eq!(u_v.vort.charge, 0);
 }
+
+#[test]
+fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
+    use crate::fftn::FftN;
+    use crate::linalg::{orthonormalize_columns, solve_linear_dense};
+    use crate::mps::{schwinger_ground_state, Mps};
+    use crate::open_quantum::{
+        run_wigner_open_oscillator, von_neumann_entropy_hermitian, WignerOscConfig,
+    };
+    use crate::via_b_causal_pt::{
+        run_via_b_fss_suite_ex, run_via_b_large_nf_point, run_via_b_wang_landau_2d,
+    };
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps,
+    };
+    use rustfft::num_complex::Complex;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // 1. H-07 (mps.rs): enfriamiento en tiempo imaginario con L=64, dist=60, J=10 no subdesborda ni colapsa
+    let mut mps_long = Mps::neel_vacuum(64);
+    let mut q_ext = vec![0i32; 64];
+    q_ext[2] = 1;
+    q_ext[62] = -1;
+    let _ = mps_long.apply_schwinger_electric_mpo_with_cutoff(cx(0.12 * 10.0, 0.0), &q_ext, 4, 8, 1e-10);
+    let last_norm = mps_long.a[63].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    assert!(last_norm.is_finite() && last_norm > 0.5, "H-07: MPO imaginario L=64 no debe subdesbordar: norm={last_norm}");
+    let (e_gs, ef_gs, s_gs) = schwinger_ground_state(32, 1.0, 0.2, 10.0, 28, 8, 2);
+    assert!(e_gs.is_finite() && ef_gs.is_finite() && s_gs.is_finite(), "H-07: schwinger_ground_state L=32 J=10 finito");
+    assert!(ef_gs.abs() > 0.2, "H-07: flujo eléctrico central no debe colapsar: ef={ef_gs}");
+
+    // 2. H-08 (open_quantum.rs): rechazo de matriz no-PSD en S_vN + integrador CPTP en régimen térmico y cuártico
+    let non_psd = vec![cx(1.2, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(-0.2, 0.0)];
+    assert!(
+        von_neumann_entropy_hermitian(&non_psd, 2).is_nan(),
+        "H-08: von_neumann_entropy_hermitian debe devolver NaN ante autovalor negativo grande"
+    );
+    let (obs_th, _) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0,
+        xi: 0.0,
+        g3: 0.0,
+        g4: 0.0,
+        gamma_phi: 0.0,
+        gamma_th: 6.0,
+        n_th: 5.0,
+        init_kind: 0,
+        alpha0: 0.0,
+        t_max: 40.0,
+        steps: 200,
+        grid_n: 16,
+        lim: 5.0,
+    });
+    assert!(obs_th.iter().all(|v| v.is_finite()), "H-08: gamma_th=6, n_th=5, t_max=40 debe ser finito: {obs_th:?}");
+    assert!(obs_th[6] < 1e-10 && obs_th[2] <= 1.0 + 1e-8, "H-08: CPTP debe conservar traza y pureza: {obs_th:?}");
+    assert!((obs_th[8] - 5.0).abs() < 0.2, "H-08: ocupación estacionaria térmica debe acercarse a n_th=5: {}", obs_th[8]);
+
+    let (obs_q4, _) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0,
+        xi: 0.0,
+        g3: 0.0,
+        g4: 2.0,
+        gamma_phi: 0.05,
+        gamma_th: 0.05,
+        n_th: 0.2,
+        init_kind: 1,
+        alpha0: 0.6,
+        t_max: 1.0,
+        steps: 20,
+        grid_n: 16,
+        lim: 4.0,
+    });
+    assert!(obs_q4.iter().all(|v| v.is_finite()), "H-08: g4=2.0 con disipación débil debe ser finito: {obs_q4:?}");
+    assert!(obs_q4[6] < 1e-10 && obs_q4[2] <= 1.0 + 1e-8, "H-08: g4=2.0 CPTP traza/pureza: {obs_q4:?}");
+
+    // 3. H-09 & H-10 (via_c_schwinger2f.rs): Krylov adaptativo TDVP con J=2.5, dt=0.5 y right_canonicalize actualiza bond_s
+    let mpo = schwinger_2f_exact_mpo(6, 1.0, 0.5, 2.5);
+    let (e_dmrg, gs_r) = run_u1_dmrg(&mpo, 16, 4);
+    assert!(e_dmrg.is_finite());
+    let mut gs_c = U1Cmps::from_real(&gs_r);
+    // Modificar tensor y verificar que right_canonicalize actualiza bond_s/center_s sin fabricar norma
+    gs_c.bond_s.iter_mut().for_each(|v| v.fill(0.0));
+    gs_c.center_s.fill(0.0);
+    let norm_rc = gs_c.right_canonicalize();
+    assert!((norm_rc - 1.0).abs() < 1e-9, "H-10: right_canonicalize debe preservar norma unitaria: {norm_rc}");
+    let s_after_rc = gs_c.entanglement_at(gs_c.l / 2);
+    assert!(s_after_rc.is_finite() && s_after_rc > 0.0, "H-10: right_canonicalize debe refrescar bond_s/center_s: {s_after_rc}");
+
+    // Paso TDVP con dt = 0.5 en espectro eléctrico rígido (J = 2.5) conserva energía
+    let l_sites = gs_c.l;
+    let mut l_env = vec![Vec::new(); l_sites + 1];
+    let mut r_env = vec![Vec::new(); l_sites + 1];
+    l_env[0] = vec![cx(1.0, 0.0)];
+    r_env[l_sites] = vec![cx(1.0, 0.0)];
+    for i in (0..l_sites).rev() {
+        let dli = gs_c.q_bonds[i].len();
+        let dri = gs_c.q_bonds[i + 1].len();
+        let mut rn = vec![cx(0.0, 0.0); dli * mpo.sites[i].dl * dli];
+        let a = &gs_c.tensors[i];
+        let w = &mpo.sites[i];
+        let rnext = &r_env[i + 1];
+        for t in &w.terms {
+            for s2 in 0..2 {
+                for s1 in 0..2 {
+                    let c = t.c * t.op[s2][s1];
+                    if c == 0.0 {
+                        continue;
+                    }
+                    for al in 0..dli {
+                        for bl in 0..dli {
+                            let mut sum = cx(0.0, 0.0);
+                            for ar in 0..dri {
+                                let av = a[(s2 * dli + al) * dri + ar].conj();
+                                for br in 0..dri {
+                                    sum += av * rnext[(ar * w.dr + t.r) * dri + br] * a[(s1 * dli + bl) * dri + br];
+                                }
+                            }
+                            rn[(al * w.dl + t.l) * dli + bl] += sum * c;
+                        }
+                    }
+                }
+            }
+        }
+        r_env[i] = rn;
+    }
+    let e0_tdvp = r_env[0][0].re;
+    tdvp_2site_step(&mut gs_c, &mpo, &mut l_env, &mut r_env, 0.5, 16);
+    let n_tdvp = gs_c.right_canonicalize();
+    assert!((n_tdvp - 1.0).abs() < 1e-6, "H-09: TDVP debe conservar norma: {n_tdvp}");
+    assert!(e0_tdvp.is_finite());
+
+    // 4. H-11, H-12 & M-09 (via_b_causal_pt.rs): m_scalar NaN / grande, burn-in WL y deduplicación FSS
+    let nf_nan = run_via_b_large_nf_point(20, 1, f64::NAN, 24, 7);
+    assert!(nf_nan[2].is_nan() && nf_nan[3].is_nan() && nf_nan[4].is_nan(), "H-11: large_nf_point con m=NaN -> NaN");
+    let nf_big = run_via_b_large_nf_point(20, 2, 25.0, 24, 9);
+    assert!(nf_big.iter().all(|v| v.is_finite()), "H-11: large_nf_point con m=25 clampeado debe ser finito: {nf_big:?}");
+    let wl_big = run_via_b_wang_landau_2d(16, 1, 25.0, 150, 11);
+    assert!(wl_big.beta_c_wl.is_finite() && wl_big.visited_frac > 0.0, "H-11/H-12: WL con m grande debe converger finito");
+    let (fss_runs, fss_fits) = run_via_b_fss_suite_ex(&[20, 16, 16], &[15, 15, 15], false, false);
+    assert_eq!(fss_runs.len(), 8, "M-09: sizes duplicados [20, 16, 16] deben deduplicarse a 2 tamaños × 4 modos");
+    assert_eq!(fss_fits.len(), 4);
+
+    // 5. M-08 (linalg.rs, util.rs, fftn.rs)
+    assert!(solve_linear_dense(vec![1.0, 0.0, 0.0, 1.0], vec![1.0, 1.0], f64::NAN).is_none());
+    assert!(solve_linear_dense(vec![1.0, 0.0, 0.0, 1.0], vec![1.0, 1.0], -0.1).is_none());
+    let sing = crate::util::solve_n::<2>([[1.0, 1.0], [1.0, 1.0]], [1.0, 2.0]);
+    assert!(sing[0].is_nan() && sing[1].is_nan(), "M-08: solve_n singular debe devolver NaN: {sing:?}");
+    let ortho = orthonormalize_columns(&[vec![cx(1e200, 0.0), cx(0.0, 0.0)], vec![cx(1.0, 0.0)]], 1e-12);
+    assert_eq!(ortho.len(), 1, "M-08: orthonormalize_columns debe escalar 1e200 y descartar longitud dispar");
+    assert!((ortho[0][0].norm() - 1.0).abs() < 1e-12);
+    let fft_zero = FftN::<f64>::new(0, 64, 64);
+    assert_eq!(fft_zero.len(), 0);
+
+    // 6. M-05 (sm.rs): sin modos fantasma de quarks cuando quarks == false
+    let mut u_lep = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_lep.set_scenario(6);
+    u_lep.set_scenario_sm(1, false, false, 0.6, 0.4, 0.8);
+    let spec_lep = u_lep.sm_spectrum(0.0, 0.0, 0.0);
+    assert_eq!(spec_lep.len(), 6, "M-05: SM solo leptones debe tener 6 modos, no 30: {}", spec_lep.len());
+    let sw_lep = u_lep.sm_spectrum_weights(0.1, 0.0, 0.0);
+    assert_eq!(sw_lep.len(), 30, "M-05: sm_spectrum_weights solo leptones debe tener 6×5=30 valores");
+    for row in sw_lep.as_chunks::<5>().0 {
+        assert_eq!(row[3], 0.0);
+        assert_eq!(row[4], 0.0);
+    }
+
+    // 7. M-06 (unruh.rs, em.rs, yangmills.rs): sincronización de gravedad y Gauss tras seed/cargas
+    let mut u_tf = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.5, 1.0);
+    u_tf.set_gravity(2, 0.05);
+    let tf = u_tf.seed_thomas_fermi(0.5);
+    assert!(tf.iter().all(|v| v.is_finite()));
+    assert_eq!(u_tf.grav.phi, u_tf.grav.phi_prev, "M-06: seed_thomas_fermi debe sincronizar phi y phi_prev");
+
+    let mut u_hg = QuantumSpacetimeUniverse::new(12, 12, 1, 0.5, 0.0, 1.0);
+    u_hg.set_em(2, 0.2, 0.25);
+    u_hg.set_higgs(1, 1.0, 0.1);
+    u_hg.add_static_charge(6, 6, 0, 1.0, 1.2);
+    u_hg.step_n(5);
+    let hg_res = u_hg.higgs_gauss_residuals();
+    assert!(hg_res[0] < 1e-11, "M-06: add_static_charge en Higgs debe conservar Gauss: {hg_res:?}");
+
+    // 8. M-07 (flavour.rs, em.rs): muros sin fuga diagonal y energía magnética compacta en compute_field_energy_density
+    let mut u_fl = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_fl.set_scenario(2);
+    u_fl.set_flavour_mixing(&[0.1, 0.2], &[0.4], 0.0);
+    for y in 0..16 {
+        u_fl.add_wall(8, y, 0, 1, 1, 1);
+        u_fl.add_wall(0, y, 0, 1, 1, 1);
+    }
+    u_fl.inject_flavour_packet(6.0, 1.0, 0.5, 0);
+    // Anular cualquier cola gaussiana inicial en el muro y el semiespacio derecho (x == 0 o x >= 8)
+    let st_fl = 2 * u_fl.fl.nf;
+    for y in 0..16 {
+        for x in 0..16 {
+            if x == 0 || x >= 8 {
+                let idx = y * 16 + x;
+                u_fl.fl.psi[idx * st_fl..(idx + 1) * st_fl].fill(cx(0.0, 0.0));
+            }
+        }
+    }
+    u_fl.step_n(12);
+    let mut right_leak = 0.0f64;
+    for y in 0..16 {
+        for x in 9..16 {
+            let idx = y * 16 + x;
+            for k in 0..st_fl {
+                right_leak += u_fl.fl.psi[idx * st_fl + k].norm_sqr();
+            }
+        }
+    }
+    assert!(right_leak < 1e-24, "M-07: muro absorbente en flavour_step no debe fugar diagonalmente: {right_leak}");
+
+    let mut u_em = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_em.set_em(2, 0.5, 0.25);
+    u_em.set_compact_magnetic_energy(true);
+    // Configurar una plaqueta con q * B = 2π (en modo compacto la energía magnética es exactamente 0)
+    u_em.set_link_a(2, 2, 0, 0, 2.0 * std::f64::consts::PI / 0.5);
+    u_em.compute_field_energy_density();
+    // La plaqueta en (2, 2) tiene B = A_x(2,2) = 2π/q ⇒ 1 - cos(qB) = 0
+    assert!(
+        (u_em.em.energy_density[2 * 8 + 2] as f64).abs() < 1e-6,
+        "M-07: compute_field_energy_density debe usar acción compacta Wilson: {}",
+        u_em.em.energy_density[2 * 8 + 2]
+    );
+}

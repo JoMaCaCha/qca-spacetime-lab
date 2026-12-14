@@ -503,6 +503,14 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
     // hasta que el gradiente se anule: la energía converge mucho antes que la cola del perfil
     let n = f.len();
     let mut g = vec![0.0; n];
+    let mut lo = vec![0.0; n];
+    let mut di = vec![0.0; n];
+    let mut up = vec![0.0; n];
+    let mut gp = vec![0.0; n];
+    let mut fp = vec![0.0; n];
+    let mut cp = vec![0.0; n];
+    let mut dp = vec![0.0; n];
+    let mut dx = vec![0.0; n];
     for _ in 0..60 {
         fun(&f, &mut g);
         let gmax = g[1..].iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -510,10 +518,11 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
             break;
         }
         let eps = 1e-7;
-        let (mut lo, mut di, mut up) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-        let mut gp = vec![0.0; n];
+        lo.fill(0.0);
+        di.fill(0.0);
+        up.fill(0.0);
         for c in 0..3 {
-            let mut fp = f.clone();
+            fp.copy_from_slice(&f);
             for i in (1..n).filter(|i| i % 3 == c) {
                 fp[i] += eps;
             }
@@ -529,8 +538,8 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
             }
         }
         // Thomas en los índices 1..n (f₀ = π fijo)
-        let mut cp = vec![0.0; n];
-        let mut dp = vec![0.0; n];
+        cp.fill(0.0);
+        dp.fill(0.0);
         let mut singular = false;
         for i in 1..n {
             let m = di[i] - if i > 1 { lo[i] * cp[i - 1] } else { 0.0 };
@@ -544,7 +553,7 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
         if singular {
             break;
         }
-        let mut dx = vec![0.0; n];
+        dx.fill(0.0);
         for i in (1..n).rev() {
             dx[i] = dp[i] - if i + 1 < n { cp[i] * dx[i + 1] } else { 0.0 };
         }

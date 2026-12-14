@@ -62,11 +62,26 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     if xs.iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
-    let mu = xs.iter().sum::<f64>() / n as f64;
     let scale = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let c0: f64 = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n as f64;
-    let c0_floor = (1e-28 * scale * scale).max(f64::MIN_POSITIVE);
-    if !c0.is_finite() || c0 <= c0_floor {
+    if !scale.is_finite() {
+        return f64::NAN;
+    }
+    if scale == 0.0 {
+        return 0.5;
+    }
+    let inv_scale = 1.0 / scale;
+    let mu_s = xs.iter().map(|&x| x * inv_scale).sum::<f64>() / n as f64;
+    if !mu_s.is_finite() {
+        return f64::NAN;
+    }
+    let c0: f64 = xs.iter().map(|&x| {
+        let d = x * inv_scale - mu_s;
+        d * d
+    }).sum::<f64>() / n as f64;
+    if !c0.is_finite() {
+        return f64::NAN;
+    }
+    if c0 <= 1e-28 {
         return 0.5;
     }
     let max_lag = n / 3;
@@ -77,7 +92,7 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
         };
         let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n_fft];
         for (i, &x) in xs.iter().enumerate() {
-            buf[i].re = x - mu;
+            buf[i].re = x * inv_scale - mu_s;
         }
         let fwd = crate::fftn::plan_fft_forward_f64(n_fft);
         let inv = crate::fftn::plan_fft_inverse_f64(n_fft);
@@ -93,7 +108,10 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
             let cnt = n - lag;
             let num = bin.re * inv_nfft;
             let rho = (num / cnt as f64) / c0;
-            if !rho.is_finite() || rho <= 0.0 {
+            if !rho.is_finite() {
+                return f64::NAN;
+            }
+            if rho <= 0.0 {
                 break;
             }
             tau += rho;
@@ -106,10 +124,13 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
             let mut num = 0.0;
             let cnt = n - lag;
             for i in 0..cnt {
-                num += (xs[i] - mu) * (xs[i + lag] - mu);
+                num += (xs[i] * inv_scale - mu_s) * (xs[i + lag] * inv_scale - mu_s);
             }
             let rho = (num / cnt as f64) / c0;
-            if !rho.is_finite() || rho <= 0.0 {
+            if !rho.is_finite() {
+                return f64::NAN;
+            }
+            if rho <= 0.0 {
                 break;
             }
             tau += rho;
@@ -191,25 +212,35 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     if !beta.is_finite() || !s_total.iter().all(|v| v.is_finite()) {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let mu = s_total.iter().sum::<f64>() / n as f64;
-    let mut m2 = 0.0;
-    let mut m4 = 0.0;
-    for &x in s_total {
-        let d = x - mu;
-        let d2 = d * d;
-        m2 += d2;
-        m4 += d2 * d2;
+    let s_scale = s_total.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    if !s_scale.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
     }
-    m2 /= n as f64;
-    m4 /= n as f64;
+    if s_scale == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv_s = 1.0 / s_scale;
+    let mu_s = s_total.iter().map(|&x| x * inv_s).sum::<f64>() / n as f64;
+    if !mu_s.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let mut m2_s = 0.0;
+    let mut m4_s = 0.0;
+    for &x in s_total {
+        let d = x * inv_s - mu_s;
+        let d2 = d * d;
+        m2_s += d2;
+        m4_s += d2 * d2;
+    }
+    m2_s /= n as f64;
+    m4_s /= n as f64;
+    let m2 = m2_s * s_scale * s_scale;
     let chi = m2 / n_elem.max(1) as f64;
     let cv = beta * beta * chi;
-    let s_scale = s_total.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let m2_floor = (1e-24 * s_scale * s_scale).max(f64::MIN_POSITIVE);
-    let binder = if !m2.is_finite() || !m4.is_finite() {
+    let binder = if !m2_s.is_finite() || !m4_s.is_finite() {
         f64::NAN
-    } else if m2 > m2_floor {
-        1.0 - m4 / (3.0 * m2 * m2)
+    } else if m2_s > 1e-24 {
+        1.0 - m4_s / (3.0 * m2_s * m2_s)
     } else {
         0.0
     };
@@ -226,12 +257,26 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
     let nf = n as f64;
-    let mx = xs[..n].iter().sum::<f64>() / nf;
-    let my = ys[..n].iter().sum::<f64>() / nf;
-    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
-    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
     let x_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
     let y_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
+    let mx = if x_scale > 0.0 {
+        (xs[..n].iter().map(|&x| x / x_scale).sum::<f64>() / nf) * x_scale
+    } else {
+        0.0
+    };
+    let my = if y_scale > 0.0 {
+        (ys[..n].iter().map(|&y| y / y_scale).sum::<f64>() / nf) * y_scale
+    } else {
+        0.0
+    };
+    if !mx.is_finite() || !my.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
+    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
+    if !sx_scale.is_finite() || !sy_scale.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     if sx_scale <= 1e-14 * x_scale.max(f64::MIN_POSITIVE) {
         let r2 = if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) { 1.0 } else { 0.0 };
         return (my, 0.0, r2);
@@ -257,6 +302,9 @@ pub fn lin_fit_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let b = (sxy / sxx) * (sy_scale * inv_sx);
     let a = my - b * mx;
     let r2 = (sxy * sxy) / (sxx * syy);
+    if !(a.is_finite() && b.is_finite() && r2.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     (a, b, r2.clamp(0.0, 1.0))
 }
 
@@ -306,7 +354,7 @@ fn is_windows_reserved_name(seg: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
+        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
             | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
             | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     )
@@ -450,6 +498,12 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid research file name"))?;
     let dst = canon_parent.join(fname);
     reject_if_symlink(&dst)?;
+    if std::fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "research destination path is an existing directory",
+        ));
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
@@ -503,7 +557,9 @@ pub fn read_research_file_result(rel_path: &str) -> std::io::Result<String> {
             "resolved research file escapes datos_investigacion/",
         ));
     }
-    // Verificar tipo de archivo antes de abrir (evita bloquear en FIFOs/pipes o dispositivos Unix).
+    // Verificar tipo de archivo antes y después de abrir sobre el descriptor (sin `libc` externo,
+    // `symlink_metadata` + `file.metadata().is_file()` + re-verificación canónica acota la ventana TOCTOU).
+    reject_if_symlink(&canon_p)?;
     let pre_meta = std::fs::symlink_metadata(&canon_p)?;
     if !pre_meta.file_type().is_file() {
         return Err(std::io::Error::new(

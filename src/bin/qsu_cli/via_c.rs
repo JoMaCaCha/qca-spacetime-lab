@@ -198,9 +198,15 @@ pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
     let t0 = Instant::now();
     println!("=== 25. [Auditoría publicación — Vía C] Convergencia en dimensión de enlace χ ∈ {{24, 32, 44, 56}} (J = 2,50, N_r = 16 → 24) ===");
     let rows = run_via_c_chi_convergence();
+    let mut ok = !rows.is_empty();
+    if rows.is_empty() {
+        eprintln!("Error [via-c-chi-conv]: run_via_c_chi_convergence devolvió 0 filas.");
+        ctx.had_err = true;
+    }
     let mut csv = String::from("vB_over_vA,J,chi,E24,S16,c_eff_16_24,C_neel_d4\n");
     for r in &rows {
         if !ctx.check_len("run_via_c_chi_convergence(row)", r, 7) {
+            ok = false;
             continue;
         }
         println!(
@@ -208,6 +214,10 @@ pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
             r[0], r[1], r[2], r[3], r[4], r[5], r[6]
         );
         csv.push_str(&format!("{:.4},{:.4},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6]));
+    }
+    if !ok {
+        eprintln!("Error [via-c-chi-conv]: omitiendo escritura de via_c_chi_convergence.csv para preservar datos previos válidos.");
+        return;
     }
     ctx.save_research("via_c_chi_convergence.csv", &csv);
     println!(

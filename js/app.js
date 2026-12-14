@@ -12,11 +12,25 @@ import {
 } from './state.js';
 import { createUniverse, seedSoup } from './universe.js';
 import { updateHUD, updatePopulation } from './hud.js';
-import { frame, bindVisibilityHandler } from './render.js';
+import { scheduleFrame, bindVisibilityHandler } from './render.js';
 import { bindPreBootUI, bindSimulationControls } from './controls.js';
 
 bindPreBootUI();
 bindVisibilityHandler();
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  const isWasmTrap = (err) => typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
+  window.addEventListener('error', (ev) => {
+    if (ev && isWasmTrap(ev.error)) {
+      haltWithFatalError(ev.error);
+    }
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    if (ev && isWasmTrap(ev.reason)) {
+      haltWithFatalError(ev.reason);
+    }
+  });
+}
 
 async function boot() {
   if (location.protocol === 'file:') {
@@ -41,10 +55,7 @@ async function boot() {
     seedSoup();
     updateHUD();
     updatePopulation(true);
-    if (!document.hidden) {
-      S.lastT = performance.now();
-      S.rafId = requestAnimationFrame(frame);
-    }
+    scheduleFrame();
   } catch (err) {
     console.error('Boot initialization failed:', err);
     haltWithFatalError(err);

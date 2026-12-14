@@ -19,6 +19,7 @@ mod analog;
 mod analysis;
 mod bosons;
 mod condensate;
+mod dark_matter_tf;
 mod dirac2d;
 mod dmrg;
 mod em;
@@ -28,6 +29,7 @@ mod fftn;
 mod floquet;
 mod flavour;
 mod frontier;
+mod gaussian_open;
 mod gravity;
 mod higgs;
 mod kaplan;
@@ -56,9 +58,11 @@ mod sun;
 mod twd;
 mod unruh;
 mod util;
-pub use util::{par_map, par_map_indexed};
+pub use util::{max_propagating_nan, par_map, par_map_indexed};
 pub mod via_a_qca4;
 pub mod via_b_causal_pt;
+#[cfg(not(target_arch = "wasm32"))]
+mod via_b_checkpoint_json;
 pub mod via_c_schwinger2f;
 mod vortex;
 mod walk;
@@ -474,10 +478,22 @@ impl QuantumSpacetimeUniverse {
 
     /// Asegura o libera los búferes de materia (`buffer_read`, `buffer_write`, `e_eff`) según el
     /// motor activo para evitar memoria ociosa en escenarios autónomos (SM, Higgs, Twd, Skyrme…).
+    /// Libera el búfer previo antes de asignar el nuevo para eliminar picos transitorios en `wasm32`.
     pub(crate) fn ensure_matter_buffers(&mut self, need_read: bool, need_write: bool, need_e_eff: bool) {
-        let len = self.n * 2 * self.nc_max * self.ncol.max(1);
+        let Some(len) = self
+            .n
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.nc_max))
+            .and_then(|v| v.checked_mul(self.ncol.max(1)))
+        else {
+            self.buffer_read = Vec::new();
+            self.buffer_write = Vec::new();
+            self.e_eff = Vec::new();
+            return;
+        };
         if need_read {
             if self.buffer_read.len() != len {
+                self.buffer_read = Vec::new();
                 self.buffer_read = vec![0.0; len];
             }
         } else {
@@ -485,6 +501,7 @@ impl QuantumSpacetimeUniverse {
         }
         if need_write {
             if self.buffer_write.len() != len {
+                self.buffer_write = Vec::new();
                 self.buffer_write = vec![0.0; len];
             }
         } else {
@@ -492,6 +509,7 @@ impl QuantumSpacetimeUniverse {
         }
         if need_e_eff {
             if self.e_eff.len() != self.n {
+                self.e_eff = Vec::new();
                 self.e_eff = vec![0.0; self.n];
             }
         } else {
@@ -605,6 +623,25 @@ impl QuantumSpacetimeUniverse {
         self.vort = vortex::VortexState::new();
         self.release_scratch_caches(matches!(scenario, 0 | 1));
         self.conf_kind = 0;
+        // Liberar búferes Grover/tope ociosos ANTES de reservar motores autónomos (Light, Kaplan,
+        // Spinor 3D/Weyl, SM, Wilson-Dirac 3D, Skyrme, Floquet) para evitar picos OOM en `wasm32`.
+        match scenario {
+            4..=9 => {
+                self.ensure_matter_buffers(false, false, false);
+                self.release_cap_buffers();
+            }
+            2 if self.dim == 3 => {
+                self.buffer_write = Vec::new();
+                self.e_eff = Vec::new();
+                self.release_cap_buffers();
+            }
+            3 => {
+                self.buffer_write = Vec::new();
+                self.e_eff = Vec::new();
+                self.release_cap_buffers();
+            }
+            _ => {}
+        }
         if was_sm || was_higgs || self.ncol > 1 {
             self.em = em::EmField::new(self.w, self.h, self.d);
             self.ym = yangmills::YmField::new(1, self.dim, 0);
@@ -993,20 +1030,47 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Presupuesto síncrono de pasos por llamada a `step_n` en `wasm32`, acotado por
+    /// `n_sitios × factor_coste_motor` para evitar bloqueos DoS en el hilo JS/Worker.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn wasm_step_n_cap(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        if self.engine == ActiveEngine::Floquet {
+            let l = self.scenario_state.floquet().map(|f| f.l).unwrap_or(1).max(1);
+            let cap = (50_000_000usize / l.saturating_mul(l).max(1)).clamp(1, 50_000) as u32;
+            return n.min(cap);
+        }
+        const MAX_WASM_SITE_OPS: usize = 64_000_000;
+        let cost_per_site = match self.engine {
+            ActiveEngine::StandardModel | ActiveEngine::Skyrme => 8usize,
+            ActiveEngine::Higgs | ActiveEngine::WilsonDirac3d => 4usize,
+            ActiveEngine::Spinor => 2usize,
+            ActiveEngine::Grover => self.ncol.max(1),
+            ActiveEngine::Dirac2d
+            | ActiveEngine::Flavour
+            | ActiveEngine::Light
+            | ActiveEngine::Kaplan
+            | ActiveEngine::AnalogStrip
+            | ActiveEngine::AnalogBatch
+            | ActiveEngine::Floquet => 1usize,
+        };
+        let work_per_step = self.n.max(1).saturating_mul(cost_per_site).max(1);
+        let cap = (MAX_WASM_SITE_OPS / work_per_step).clamp(1, 50_000) as u32;
+        n.min(cap)
+    }
+
     /// Varios pasos por frame en una sola llamada JS → wasm.
     pub fn step_n(&mut self, n: u32) {
         if n == 0 {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        let n = self.wasm_step_n_cap(n);
+        #[cfg(not(target_arch = "wasm32"))]
         let n = if self.engine == ActiveEngine::Floquet {
-            #[cfg(target_arch = "wasm32")]
-            let cap = {
-                let l = self.scenario_state.floquet().map(|f| f.l).unwrap_or(1).max(1);
-                (50_000_000usize / l.saturating_mul(l).max(1)).clamp(1, 50_000) as u32
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            let cap = 50_000u32;
-            n.min(cap)
+            n.min(50_000)
         } else {
             n.min(100_000)
         };
@@ -1044,6 +1108,7 @@ impl QuantumSpacetimeUniverse {
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
         self.release_scratch_caches(false);
+        fftn::clear_planner_cache();
         self.grav.gbuf = Vec::new();
         if self.grav.mode == 0 && !self.grav.has_ext {
             self.grav.poisson_kernel = Vec::new();

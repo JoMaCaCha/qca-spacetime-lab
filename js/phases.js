@@ -2,13 +2,11 @@
 
 import {
   $,
-  readFinite,
 } from './utils.js';
 import {
   S,
   markDirty,
   showToast,
-  clearAnalogTimer,
   resetHistory,
 } from './state.js';
 import {
@@ -27,6 +25,7 @@ import {
 import {
   spinorInject,
   applyKaplan,
+  readLightQ,
 } from './phases/spinor-kaplan.js';
 import {
   smConfigure,
@@ -39,6 +38,7 @@ import {
 import {
   analogEnsureGrid,
   analogConfigure,
+  cancelAnalogProbe,
 } from './phases/analog.js';
 
 export {
@@ -89,6 +89,7 @@ export {
   analogUI,
   analogEnsureGrid,
   analogConfigure,
+  cancelAnalogProbe,
   phase11Click,
   phase11Analysis,
   phase11HUD,
@@ -102,7 +103,7 @@ export function scenarioSeed(sc) {
   const u = S.u;
   if (sc === 2 && S.dim === 3) spinorInject(S.W / 2, S.H / 2, S.D / 2, 0.3, 0, 0);
   if (sc === 3) spinorInject(S.W / 2, S.H / 2, S.D / 2, 0.2, 0, 0);
-  if (sc === 4) { u.set_light_index(0, 0, 0, 4); u.inject_light_packet(60, S.H / 2, 10, 20, readFinite('s-lq', 0.3, 0.05, 1.2)); }
+  if (sc === 4) { u.set_light_index(0, 0, 0, 4); u.inject_light_packet(60, S.H / 2, 10, 20, readLightQ()); }
   if (sc === 5) { applyKaplan(); u.inject_kaplan_packet(0, 4); }
   if (sc === 6) smConfigure();
   if (sc === 7) twdConfigure();
@@ -130,7 +131,7 @@ export function applyScenario(sc, keepGrid = false) {
     return false;
   }
   if (sc !== 10) {
-    clearAnalogTimer();
+    cancelAnalogProbe();
     S.an = null;
   }
   clearPlacement();

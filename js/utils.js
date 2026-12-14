@@ -106,16 +106,37 @@ export function linFit(xs, ys) {
 
 export function solveN(M, r) {
   const n = r.length;
+  if (n === 0 || !Array.isArray(M) || M.length < n) return [];
   M = M.map((x) => x.slice());
   r = r.slice();
+  let scale = 0;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(r[i]) || !Array.isArray(M[i]) || M[i].length < n) {
+      return new Array(n).fill(NaN);
+    }
+    for (let j = 0; j < n; j++) {
+      const a = Math.abs(M[i][j]);
+      if (!Number.isFinite(a)) return new Array(n).fill(NaN);
+      if (a > scale) scale = a;
+    }
+  }
+  if (scale <= 0) return new Array(n).fill(NaN);
+  const pivTol = Math.max(scale * 1e-13, 1e-300);
   for (let c = 0; c < n; c++) {
     let p = c;
+    let pAbs = Math.abs(M[c][c]);
     for (let k = c + 1; k < n; k++) {
-      if (Math.abs(M[k][c]) > Math.abs(M[p][c])) p = k;
+      const v = Math.abs(M[k][c]);
+      if (v > pAbs) {
+        pAbs = v;
+        p = k;
+      }
     }
     [M[c], M[p]] = [M[p], M[c]];
     [r[c], r[p]] = [r[p], r[c]];
-    if (Math.abs(M[c][c]) < 1e-30) continue;
+    if (!Number.isFinite(M[c][c]) || Math.abs(M[c][c]) <= pivTol) {
+      return new Array(n).fill(NaN);
+    }
     for (let k = c + 1; k < n; k++) {
       const f = M[k][c] / M[c][c];
       for (let j = c; j < n; j++) M[k][j] -= f * M[c][j];
@@ -124,13 +145,14 @@ export function solveN(M, r) {
   }
   const x = new Array(n).fill(0);
   for (let i = n - 1; i >= 0; i--) {
-    if (Math.abs(M[i][i]) < 1e-30) {
-      x[i] = 0;
-      continue;
+    if (!Number.isFinite(M[i][i]) || Math.abs(M[i][i]) <= pivTol) {
+      return new Array(n).fill(NaN);
     }
     let s = r[i];
     for (let k = i + 1; k < n; k++) s -= M[i][k] * x[k];
-    x[i] = s / M[i][i];
+    const xi = s / M[i][i];
+    if (!Number.isFinite(xi)) return new Array(n).fill(NaN);
+    x[i] = xi;
   }
   return x;
 }
@@ -314,6 +336,8 @@ export const leapOmega = (kappa, k, m, s = 1) =>
   2 * s * Math.asin(Math.sqrt(4 * kappa * Math.sin(k / 2) ** 2 + m * m) / (2 * s));
 
 export function besselK0(x) {
+  if (!Number.isFinite(x) || x < 0) return NaN;
+  if (x === 0) return Infinity;
   if (x <= 2) {
     const t = x / 3.75;
     const t2 = t * t;
@@ -349,6 +373,7 @@ export function erfc(x) {
 }
 
 export function ewaldGreen3(d, L) {
+  if (!Number.isFinite(d) || !Number.isFinite(L) || L <= 0) return NaN;
   const al = 6 / L;
   const V = L ** 3;
   let s = 0;
@@ -356,6 +381,7 @@ export function ewaldGreen3(d, L) {
     for (let j = -1; j <= 1; j++) {
       for (let k = -1; k <= 1; k++) {
         const r = Math.hypot(d + i * L, j * L, k * L);
+        if (r <= 0) return Infinity;
         s += erfc(al * r) / (4 * Math.PI * r);
       }
     }

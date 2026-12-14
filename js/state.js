@@ -141,27 +141,52 @@ export const S = {
   lastExpResults: new Map(),
 };
 
-export const viewCanvas = typeof document !== 'undefined' ? $('view') : null;
-export const vctx = viewCanvas && typeof viewCanvas.getContext === 'function' ? viewCanvas.getContext('2d') : null;
-export const overlay = typeof document !== 'undefined' ? $('overlay') : null;
-export const octx = overlay && typeof overlay.getContext === 'function' ? overlay.getContext('2d') : null;
-export const diag = typeof document !== 'undefined' ? $('diag') : null;
-export const dctx = diag && typeof diag.getContext === 'function' ? diag.getContext('2d') : null;
+export let viewCanvas = typeof document !== 'undefined' ? $('view') : null;
+export let vctx = viewCanvas && typeof viewCanvas.getContext === 'function' ? viewCanvas.getContext('2d') : null;
+export let overlay = typeof document !== 'undefined' ? $('overlay') : null;
+export let octx = overlay && typeof overlay.getContext === 'function' ? overlay.getContext('2d') : null;
+export let diag = typeof document !== 'undefined' ? $('diag') : null;
+export let dctx = diag && typeof diag.getContext === 'function' ? diag.getContext('2d') : null;
+
+/** Re-binds canvas elements and 2D contexts from the active `document` (used by tests and DOM swaps). */
+export function refreshCanvasBindings() {
+  viewCanvas = typeof document !== 'undefined' ? $('view') : null;
+  vctx = viewCanvas && typeof viewCanvas.getContext === 'function' ? viewCanvas.getContext('2d') : null;
+  overlay = typeof document !== 'undefined' ? $('overlay') : null;
+  octx = overlay && typeof overlay.getContext === 'function' ? overlay.getContext('2d') : null;
+  diag = typeof document !== 'undefined' ? $('diag') : null;
+  dctx = diag && typeof diag.getContext === 'function' ? diag.getContext('2d') : null;
+}
+
+let frameWakeHook = null;
+
+/** Registers the animation-loop wake callback (wired by `render.js` without circular imports). */
+export function registerFrameWake(fn) {
+  frameWakeHook = typeof fn === 'function' ? fn : null;
+}
+
+/** Schedules a render/animation frame on demand when the loop is idle. */
+export function requestRenderFrame() {
+  if (frameWakeHook) frameWakeHook();
+}
 
 export function markDirty() {
   S.dirty = true;
   S.overlayDirty = true;
   S.diagDirty = true;
   S.spectrumDirty = true;
+  requestRenderFrame();
 }
 
 export function markRenderDirty() {
   S.dirty = true;
   S.overlayDirty = true;
+  requestRenderFrame();
 }
 
 export function markOverlayDirty() {
   S.overlayDirty = true;
+  requestRenderFrame();
 }
 
 export function isBusy() {

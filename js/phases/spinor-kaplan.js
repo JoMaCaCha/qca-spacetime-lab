@@ -58,11 +58,15 @@ export function applyNordstrom() {
   S.nordHist = [];
 }
 
+export function readLightQ() {
+  return readFinite('s-lq', 0.4, 0.1, 0.5);
+}
+
 export function phase7Click(c) {
   const sc = S.scenario;
   if (sc === 2 && S.dim === 3) { spinorInject(c.fx, c.fy, depthAt(c.x, c.y)); return true; }
   if (sc === 3) { spinorInject(c.fx, c.fy, S.dim === 3 ? depthAt(c.x, c.y) : 0); return true; }
-  if (sc === 4) { S.u.inject_light_packet(c.fx, c.fy, 10, 20, readFinite('s-lq', 0.4, 0.1, 0.5)); S.lightTraj = []; return true; }
+  if (sc === 4) { S.u.inject_light_packet(c.fx, c.fy, 10, 20, readLightQ()); S.lightTraj = []; return true; }
   return sc === 5;
 }
 
@@ -170,7 +174,9 @@ export function phase7HUD(lines) {
     const lRounds = u.light_rounds();
     const lc0 = u.light_centroid(0);
     const lc1 = u.light_centroid(1);
-    const nAt = fmt(u.light_index_at(((Math.round(lc0) % S.W) + S.W) % S.W, ((Math.round(lc1) % S.H) + S.H) % S.H), 4);
+    const nAt = (Number.isFinite(lc0) && Number.isFinite(lc1) && S.W > 0 && S.H > 0)
+      ? fmt(u.light_index_at(((Math.round(lc0) % S.W) + S.W) % S.W, ((Math.round(lc1) % S.H) + S.H) % S.H), 4)
+      : '—';
     lines[1] = bi(
       `Luz: ${lRounds} rondas (4 pasos de caminata cada una)   c₀ = cos θ₀/2 = ${fmt(Math.cos(0.3) / 2, 4)} celdas/paso`,
       `Light: ${lRounds} rounds (4 walk steps each)   c₀ = cos θ₀/2 = ${fmt(Math.cos(0.3) / 2, 4)} cells/step`,

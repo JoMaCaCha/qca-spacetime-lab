@@ -1080,6 +1080,9 @@ impl QuantumSpacetimeUniverse {
         }
         let n = self.n;
         let ng = self.ym.ng;
+        if ng == 0 || self.ym.rho_ext.len() < n * ng {
+            return;
+        }
         let c0 = self.wrap_cell(x, y, z);
         let (cx, cy, cz_) = self.coords(c0);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
@@ -1109,6 +1112,11 @@ impl QuantumSpacetimeUniverse {
         if self.em.mode != 0 {
             self.ym_add_gradient(&src);
             self.ym_store_gauss_ref();
+        }
+        if self.sm.active {
+            self.sm_store_gauss_ref();
+        } else if self.higgs.mode > 0 {
+            self.higgs_store_gauss_ref();
         }
         if self.em.markers.len() + 3 <= 3 * 4096 {
             self.em.markers.push(cx as f32 + 0.5);

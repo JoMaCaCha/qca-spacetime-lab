@@ -262,7 +262,10 @@ export function drawHistogram(c, sol) {
   if (!sol || !sol.length) return;
   const Ns = sol.map((s) => s.N).filter((n) => Number.isFinite(n) && n >= 0);
   if (!Ns.length) return;
-  const rawMax = Math.max(...Ns);
+  let rawMax = 0;
+  for (const n of Ns) {
+    if (n > rawMax) rawMax = n;
+  }
   if (!(rawMax > 0)) return;
   const nmax = rawMax * 1.05;
   const B = 24;
@@ -270,7 +273,10 @@ export function drawHistogram(c, sol) {
   for (const N of Ns) {
     bins[Math.min(B - 1, Math.max(0, Math.floor(N / nmax * B)))]++;
   }
-  const bmax = Math.max(...bins);
+  let bmax = 0;
+  for (const b of bins) {
+    if (b > bmax) bmax = b;
+  }
   if (!(bmax > 0)) return;
   const bw = Math.max(1, (c.width - 2 * padX) / B);
   const hh = Math.max(1, c.height - 30 * dpr);

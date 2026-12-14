@@ -11,6 +11,7 @@ import {
   I18N_EN,
   I18N_RICH_EN,
   I18N_ARIA_EN,
+  I18N_TITLE_EN,
   HEADER_SUB_TEXT,
   EXP_EN,
   getLang,
@@ -79,7 +80,17 @@ import {
 
 // ---------------------------------------------------------------- experiments registry & UI
 export const EXP = [];
+export const MAX_CACHED_EXP_RESULTS = 24;
 let expFilter = 'all';
+
+export function cacheExperimentResult(id, out) {
+  S.lastExpResults.delete(id);
+  S.lastExpResults.set(id, out);
+  while (S.lastExpResults.size > MAX_CACHED_EXP_RESULTS) {
+    const oldest = S.lastExpResults.keys().next().value;
+    S.lastExpResults.delete(oldest);
+  }
+}
 export const EXP_GROUPS = {
   research: new Set([128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140]),
   lorentz: new Set([109, 117, 119, 121, 126, 127, 129, 131, 134, 137]),
@@ -107,16 +118,24 @@ export function applyExperimentFilter() {
     const card = $('exp-' + e.id);
     if (!card) continue;
     const inGroup = expFilter === 'all' || (Object.hasOwn(EXP_GROUPS, expFilter) && EXP_GROUPS[expFilter].has(e.id));
-    const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
-    const hay = `${e.id} ${e.title} ${e.desc} ${en ? en.title + ' ' + en.desc : ''}`.toLowerCase();
-    const inSearch = !q || hay.includes(q);
+    if (typeof e._hay !== 'string') {
+      const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
+      e._hay = `${e.id} ${e.title} ${e.desc} ${en ? en.title + ' ' + en.desc : ''}`.toLowerCase();
+    }
+    const inSearch = !q || e._hay.includes(q);
     const vis = inGroup && inSearch;
+    const wasHidden = card.hidden;
     card.hidden = !vis;
-    if (vis) shown++;
+    if (vis) {
+      shown++;
+      if (wasHidden) {
+        const prev = S.lastExpResults.get(e.id);
+        if (prev && prev.plot) drawPlot($('plot-' + e.id), prev.plot);
+      }
+    }
   }
   const countEl = $('exp-count');
   if (countEl) countEl.textContent = tr('showing', shown, EXP.length);
-  redrawVisibleExperimentPlots();
 }
 
 export function setExperimentFilter(name) {
@@ -270,10 +289,15 @@ export async function runExperiment(id) {
         if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
         const t0 = performance.now();
         const kk = Math.min(k, n - done);
-        for (let i = 0; i < kk; i++) {
-          S.u.step();
-          done++;
-          if (each) each(done);
+        if (each) {
+          for (let i = 0; i < kk; i++) {
+            S.u.step();
+            done++;
+            each(done);
+          }
+        } else {
+          S.u.step_n(kk);
+          done += kk;
         }
         const dt = performance.now() - t0;
         if (dt > 0) k = Math.max(1, Math.min(4 * per + 64, Math.round(kk * 40 / dt)));
@@ -286,7 +310,8 @@ export async function runExperiment(id) {
 
   try {
     const out = await e.run(ctx);
-    S.lastExpResults.set(id, out);
+    if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
+    cacheExperimentResult(id, out);
     renderResult(res, out);
     st.textContent = tr('exp_done');
     pr.value = 100;
@@ -342,7 +367,7 @@ export function applyLang(lang) {
       let raw = '';
       for (const node of el.childNodes) {
         if (node.nodeType === 3) raw += node.textContent || '';
-        else if (node.nodeType === 1 && (node.tagName === 'B' || node.tagName === 'I')) {
+        else if (node.nodeType === 1 && (node.tagName === 'B' || node.tagName === 'I' || node.tagName === 'CODE')) {
           const t = node.tagName.toLowerCase();
           raw += `<${t}>${node.textContent || ''}</${t}>`;
         } else {
@@ -360,6 +385,12 @@ export function applyLang(lang) {
     const k = el.dataset.i18nAria;
     const val = (cur === 'en' && Object.hasOwn(I18N_ARIA_EN, k)) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
     if (val) el.setAttribute('aria-label', val);
+  });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+    if (!el.dataset.titleEs) el.dataset.titleEs = el.getAttribute('title') || '';
+    const k = el.dataset.i18nTitle;
+    const val = (cur === 'en' && Object.hasOwn(I18N_TITLE_EN, k)) ? I18N_TITLE_EN[k] : el.dataset.titleEs;
+    if (val) el.setAttribute('title', val);
   });
   const plNode = $('pl-node');
   if (plNode && plNode.options && plNode.options.length > 0) {

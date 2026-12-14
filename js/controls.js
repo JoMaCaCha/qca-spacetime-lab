@@ -44,10 +44,12 @@ import {
   resetPointerState,
   paintBarrier,
   applyPointer,
+  requestRenderFrame,
 } from './state.js';
 import {
   sliderSet,
   autoGamma,
+  applyAllSliders,
   applyCap,
   applyEM,
   emDefaults,
@@ -188,16 +190,29 @@ export function bindSlider(id, fn, digits = 3, mutates = true, dirtyKind = null)
   const out = $('o' + id.slice(1));
   if (!el || !out) return;
   const mode = dirtyKind ?? (mutates ? 'full' : 'none');
+  const parseClamped = () => {
+    let v = parseFloat(el.value);
+    if (!Number.isFinite(v)) return NaN;
+    const lo = parseFloat(el.min);
+    const hi = parseFloat(el.max);
+    if (Number.isFinite(lo) && v < lo) v = lo;
+    if (Number.isFinite(hi) && v > hi) v = hi;
+    return v;
+  };
   const upd = (e) => {
     if (e && e.isTrusted && (S.crashed || (mutates && isBusy()))) return;
-    const v = parseFloat(el.value);
+    const v = parseClamped();
+    if (!Number.isFinite(v)) return;
     out.textContent = digits === 0 ? v.toFixed(0) : v.toFixed(digits);
     fn(v);
     if (mode === 'full') markDirty();
     else if (mode === 'render') markRenderDirty();
   };
   el.addEventListener('input', upd);
-  upd(null);
+  const v0 = parseClamped();
+  if (Number.isFinite(v0)) {
+    out.textContent = digits === 0 ? v0.toFixed(0) : v0.toFixed(digits);
+  }
 }
 
 // ---------------------------------------------------------------- pre-boot UI bindings (safe before WASM init, H-6)
@@ -628,6 +643,11 @@ function bindGravityAndSimControls() {
   $('btn-pause').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     S.paused = !S.paused;
+    if (S.paused) {
+      S.fps = 0;
+      S.fpsAcc = 0;
+      S.fpsFrames = 0;
+    }
     updatePauseLabel();
     updateHUD();
     markOverlayDirty();
@@ -879,6 +899,7 @@ function bindPhase9To11Controls() {
       S.plBusy = false;
       S.plStop = false;
       if (!S.crashed) resetPlLabBuffers();
+      requestRenderFrame();
     },
   });
   $('btn-hosc').addEventListener('click', () => {
@@ -1029,6 +1050,12 @@ function bindPhase9To11Controls() {
           return;
         }
         f = u.hawking_advance(stride === 1 ? 1 : 2);
+        if (!Number.isFinite(f)) {
+          const msg = bi('Error numérico en el cálculo del mapa de Hawking (NaN).', 'Numerical error in Hawking map computation (NaN).');
+          showToast(msg, 'w-warn');
+          statusEl.textContent = msg;
+          return;
+        }
         statusEl.textContent = bi(
           `propagando hacia atrás las filas de δn: ${(100 * f).toFixed(0)} % (${((performance.now() - t0) / 1000).toFixed(0)} s)`,
           `back-propagating δn rows: ${(100 * f).toFixed(0)}% (${((performance.now() - t0) / 1000).toFixed(0)} s)`,
@@ -1036,7 +1063,7 @@ function bindPhase9To11Controls() {
         markDirty();
         await nextFrame();
       }
-      if (S.u !== u || S.cancelRequested) return;
+      if (S.u !== u || S.cancelRequested || !S.an) return;
       S.an.lobe = Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001));
       S.an.mapT = t;
       S.an.mapRamp = ramp;
@@ -1049,7 +1076,7 @@ function bindPhase9To11Controls() {
       markDirty();
     },
     onFinally: ({ u }) => {
-      if (!S.crashed && u && typeof u.hawking_cancel === 'function') {
+      if (!S.crashed && S.u === u && u && typeof u.hawking_cancel === 'function') {
         try { u.hawking_cancel(); } catch (_) { /* ignore */ }
       }
       if (S.an) S.an.busy = false;
@@ -1201,10 +1228,16 @@ function bindPointerAndResizeControls(setPlacement) {
       if ($('s-slice')) $('s-slice').value = String(S.slice);
       if ($('o-slice')) $('o-slice').textContent = String(S.slice);
       S.u.set_view(S.view, S.slice);
+      if (S.u.higgs_mode() === 1) S.hvort = readHiggsVortices();
       markRenderDirty();
     } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
       S.paused = !S.paused;
+      if (S.paused) {
+        S.fps = 0;
+        S.fpsAcc = 0;
+        S.fpsFrames = 0;
+      }
       updatePauseLabel();
       markDirty();
     }
@@ -1301,6 +1334,10 @@ function bindPointerAndResizeControls(setPlacement) {
 export function bindSimulationControls() {
   for (const [id, fn, digits, mutates, dirtyKind] of SLIDER_SPECS) {
     bindSlider(id, fn, digits, mutates, dirtyKind);
+  }
+  if (S.u) {
+    applyAllSliders();
+    S.u.set_brightness_gamma(readFinite('s-gamma', 0.45, 0.1, 2));
   }
 
   const gravSlider = $('s-gamma-g');

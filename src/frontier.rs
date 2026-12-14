@@ -514,11 +514,11 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
 /// Fase 15 (§8.11): extiende el contraste observacional de la Fase 13 a fermiones (neutrinos de
 /// ultra-alta energía):
 /// - Caminata de Weyl de orden fijo (ω(k) ≠ ω(−k)): genera violación de Lorentz CPT-impar de
-///   dimensión 5 con Δv = ±2·|A₁(n̂)|·E/E_P (signo opuesto para partícula y antipartícula, así que
+///   dimensión 5 con Δv = ±|A₁(n̂)|·E/E_P (signo opuesto para partícula y antipartícula, así que
 ///   siempre hay una rama superlumínica δ_ν > 0!).
 /// - Un neutrino superlumínico con δ_ν = v_ν − 1 > 0 emite pares e⁺e⁻ por radiación Cherenkov en el
-///   vacío (Cohen y Glashow, PRL 107, 181803, 2011) por encima del umbral E_th = 2·m_e / √(2·δ_ν),
-///   o equivalently E_th(Δx) = (2 m_e² · E_P / (|A₁| · (Δx/ℓ_P)))^{1/3}.
+///   vacío (Cohen y Glashow, PRL 107, 181803, 2011) por encima del umbral δ_CG(E) = 4 m_e² / E²,
+///   equivalentemente E_th(Δx) = (4 m_e² · E_P / (|A₁| · (Δx/ℓ_P)))^{1/3}.
 /// - Con el neutrino de mayor energía observado (KM3-230213A ≈ 220 PeV = 2,2·10⁸ GeV; IceCube ~ 6 PeV),
 ///   comprueba la cota sobre Δx/ℓ_P para Weyl de orden fijo frente a la inmunidad de las reglas
 ///   palindrómicas (donde A₁ = 0).

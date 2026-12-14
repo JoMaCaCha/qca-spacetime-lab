@@ -20,8 +20,6 @@ Independent Python / NumPy / SciPy verification of Pathway A:
 """
 
 from __future__ import annotations
-import csv
-import json
 import math
 import pathlib
 import sys
@@ -29,9 +27,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 try:
-    from scripts._common import E_PLANCK_GEV, check
+    from scripts._common import E_PLANCK_GEV, check, load_csv, load_json
 except ImportError:
-    from _common import E_PLANCK_GEV, check
+    from _common import E_PLANCK_GEV, check, load_csv, load_json
 
 # Kislat & Krawczynski (PRD 95, 083013, 2017), Table IV, j = 3 entries: (m, is_real, limit_95pct_GeV_inv)
 KK_J3_TABLE_IV = [
@@ -117,21 +115,43 @@ def compute_so3_profile_chi2(
     nxyz_sq_avg = float(np.mean((dirs[:, 0] * dirs[:, 1] * dirs[:, 2]) ** 2))
 
     rng = np.random.default_rng(seed)
-    rots = Rotation.random(n_rots, random_state=rng).as_matrix()
-    fvals = +0.5 * dirs[:, 0] * dirs[:, 1] * dirs[:, 2] * wq  # (n_dirs,)
-    s_chi2_list: list[float] = []
-    for R in rots:
-        s_dirs = dirs @ R.T
-        Y3 = y3_all(s_dirs)
-        k3 = np.sum(np.conj(Y3) * fvals[:, None], axis=0)  # (4,)
-        s_val = 0.0
-        for m, is_re, lim95 in KK_J3_TABLE_IV:
-            sig = lim95 / 1.959964
-            comp = float(k3[m].real if is_re else k3[m].imag) / E_PLANCK_GEV
-            s_val += (comp / sig) ** 2
-        s_chi2_list.append(s_val)
+    rots = Rotation.random(n_rots, random_state=rng).as_matrix()  # (n_rots, 3, 3)
 
-    s_arr = np.sort(np.array(s_chi2_list, dtype=np.float64))
+    # Exact vectorized analytical j=3 projection of f(R^T u) = 1/2 (r0.u)(r1.u)(r2.u) onto Y_{3,m}^*(u):
+    # since columns r0, r1, r2 of R are orthonormal, trace terms vanish identically and
+    # int_{S^2} Y_{3,m}^*(u) * 1/2 (r0.u)(r1.u)(r2.u) dOmega = (4 pi / 35) C^{(m)}(r0, r1, r2).
+    w0c = rots[:, 0, 0] - 1j * rots[:, 1, 0]
+    w1c = rots[:, 0, 1] - 1j * rots[:, 1, 1]
+    w2c = rots[:, 0, 2] - 1j * rots[:, 1, 2]
+    z0, z1, z2 = rots[:, 2, 0], rots[:, 2, 1], rots[:, 2, 2]
+
+    k3 = np.empty((n_rots, 4), dtype=np.complex128)
+    k3[:, 0] = math.sqrt(math.pi / 7.0) * (z0 * z1 * z2)
+    k3[:, 1] = -math.sqrt(math.pi / 84.0) * (w0c * z1 * z2 + w1c * z0 * z2 + w2c * z0 * z1)
+    k3[:, 2] = math.sqrt(math.pi / 210.0) * (w0c * w1c * z2 + w0c * w2c * z1 + w1c * w2c * z0)
+    k3[:, 3] = -math.sqrt(math.pi / 140.0) * (w0c * w1c * w2c)
+
+    # Exact Parseval check: |k_{3,0}|^2 + 2 sum_{m=1}^3 |k_{3,m}|^2 == pi / 105 for every R in SO(3)
+    parseval = np.abs(k3[:, 0]) ** 2 + 2.0 * np.sum(np.abs(k3[:, 1:]) ** 2, axis=1)
+    check(
+        bool(np.max(np.abs(parseval - math.pi / 105.0)) < 1e-13),
+        f"Analytical j=3 projection Parseval invariant failed: max err={np.max(np.abs(parseval - math.pi / 105.0))}",
+    )
+    # Spot-check analytical projection against spherical quadrature y3_all on the first rotation
+    fvals = +0.5 * dirs[:, 0] * dirs[:, 1] * dirs[:, 2] * wq
+    k3_quad0 = np.sum(np.conj(y3_all(dirs @ rots[0].T)) * fvals[:, None], axis=0)
+    check(
+        bool(np.max(np.abs(k3[0] - k3_quad0)) < 5e-3),
+        f"Analytical j=3 projection disagrees with quadrature: {k3[0]} vs {k3_quad0}",
+    )
+
+    s_arr = np.zeros(n_rots, dtype=np.float64)
+    for m, is_re, lim95 in KK_J3_TABLE_IV:
+        sig = lim95 / 1.959964
+        comp = (k3[:, m].real if is_re else k3[:, m].imag) / E_PLANCK_GEV
+        s_arr += (comp / sig) ** 2
+
+    s_arr.sort()
     s_min = float(s_arr[0])
     s_med = float(s_arr[len(s_arr) // 2])
     if s_min <= 0.0 or s_med <= 0.0:
@@ -312,8 +332,7 @@ def main() -> int:
     check(csv_qca.exists(), f"Missing Pathway A CSV dataset: {csv_qca}")
     check(json_yee4.exists(), f"Missing Pathway A JSON dataset: {json_yee4}")
     print("\n[4] Cross-checking Rust datasets (via_a_qca_n4.csv & via_a_coupled_yee4.json):")
-    with csv_qca.open("r", encoding="utf-8") as f:
-        qca_rows = {row["modelo"]: row for row in csv.DictReader(f)}
+    qca_rows = {row["modelo"]: row for row in load_csv(csv_qca)}
     check("Mlodinow-Brun-2025" in qca_rows and "Yee4-S4-Nuevo" in qca_rows,
           f"Missing required rows in {csv_qca}: {list(qca_rows.keys())}")
     _, om_ref_p, om_ref_m = mlodinow_brun_matrix_and_omega(k_ref)
@@ -331,8 +350,7 @@ def main() -> int:
           f"Yee-4 CSV audit bounds failed: {y4_row}")
     print(f"  via_a_qca_n4.csv: MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}, pass_n4={y4_pass}")
 
-    with json_yee4.open("r", encoding="utf-8") as f:
-        y4_json = json.load(f)
+    y4_json = load_json(json_yee4)
     for k_num in ("norm_drift", "gauss_residual", "gauge_dens_err", "gauge_e_err", "pol_rot_mlodinow_brun",
                   "pol_leak_yee4_45deg", "biref_suppression_ratio", "aniso_improvement_yee2_over_yee4", "max_energy_drift_yee4"):
         check(k_num in y4_json and math.isfinite(float(y4_json[k_num])), f"Missing or non-finite {k_num} in {json_yee4}")

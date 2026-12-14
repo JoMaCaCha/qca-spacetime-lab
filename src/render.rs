@@ -16,6 +16,7 @@ pub struct RenderScratch {
     pub any_wall: Vec<bool>,
     pub gauge_b: Vec<f32>,
     pub kap_dens: Vec<f64>,
+    pub kap_col: Vec<f32>,
 }
 
 impl RenderScratch {
@@ -29,6 +30,7 @@ impl RenderScratch {
             any_wall: Vec::new(),
             gauge_b: Vec::new(),
             kap_dens: Vec::new(),
+            kap_col: Vec::new(),
         }
     }
 
@@ -76,6 +78,28 @@ impl RenderScratch {
         self.any_wall = Vec::new();
         self.gauge_b = Vec::new();
         self.kap_dens = Vec::new();
+        self.kap_col = Vec::new();
+    }
+}
+
+/// Curva de brillo `x^gamma` con atajos exactos sin `powf` para los casos predominantes
+/// (`x <= 0`, `x >= 1`, `gamma = 0.5` vía `sqrt`, `gamma = 1.0`, `gamma = 2.0`).
+#[inline(always)]
+fn apply_gamma(x: f32, gamma: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if (gamma - 0.5).abs() < 1e-6 {
+        x.sqrt()
+    } else if (gamma - 1.0).abs() < 1e-6 {
+        x
+    } else if (gamma - 2.0).abs() < 1e-6 {
+        x * x
+    } else {
+        x.powf(gamma)
     }
 }
 
@@ -115,7 +139,7 @@ impl QuantumSpacetimeUniverse {
         }
         let v = if e > 0.0 {
             let eff = e_eff_sat(e, self.e_max);
-            (eff / self.e_max).clamp(0.0, 1.0).powf(self.brightness_gamma)
+            apply_gamma(eff / self.e_max, self.brightness_gamma)
         } else {
             0.0
         };
@@ -218,16 +242,22 @@ impl QuantumSpacetimeUniverse {
             emax = emax.max(self.density(i));
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
+        let need_spin = self.render_mode == 3;
         for i in 0..n {
             let b = i * stride;
             let (mut e, mut sx, mut sz, mut ur_sum, mut ui_sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
             if nco == 1 {
                 let (ur, ui, dr, di) = (self.buffer_read[b], self.buffer_read[b + 1], self.buffer_read[b + 2], self.buffer_read[b + 3]);
-                e = ur * ur + ui * ui + dr * dr + di * di;
-                sx = 2.0 * (ur * dr + ui * di);
-                sz = ur * ur + ui * ui - dr * dr - di * di;
-                ur_sum = ur;
-                ui_sum = ui;
+                let nu = ur * ur + ui * ui;
+                let nd = dr * dr + di * di;
+                e = nu + nd;
+                if need_spin {
+                    sx = 2.0 * (ur * dr + ui * di);
+                    sz = nu - nd;
+                } else {
+                    ur_sum = ur;
+                    ui_sum = ui;
+                }
             } else {
                 // Con color (SU(N)), las amplitudes se almacenan como [↑_c0..↑_cN-1, ↓_c0..↓_cN-1]
                 for a in 0..nco {
@@ -237,16 +267,23 @@ impl QuantumSpacetimeUniverse {
                     let nu = ur * ur + ui * ui;
                     let nd = dr * dr + di * di;
                     e += nu + nd;
-                    sx += 2.0 * (ur * dr + ui * di);
-                    sz += nu - nd;
-                    ur_sum += ur;
-                    ui_sum += ui;
+                    if need_spin {
+                        sx += 2.0 * (ur * dr + ui * di);
+                        sz += nu - nd;
+                    } else {
+                        ur_sum += ur;
+                        ui_sum += ui;
+                    }
                 }
             }
-            let v = (e * inv).clamp(0.0, 1.0).powf(self.brightness_gamma);
-            let rgb = if self.render_mode == 3 {
-                let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
-                hsv_to_rgb(sx.atan2(sz), sat, v)
+            let v = apply_gamma(e * inv, self.brightness_gamma);
+            let rgb = if need_spin {
+                if v <= 0.0 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
+                    hsv_to_rgb(sx.atan2(sz), sat, v)
+                }
             } else if ym_gauge && i < self.ym.elec_density.len() && i < self.ym.mag_density.len() {
                 let el = self.ym.elec_density[i];
                 let mg = self.ym.mag_density[i];
@@ -260,6 +297,8 @@ impl QuantumSpacetimeUniverse {
                 }
             } else if self.render_mode == 5 && nco > 1 {
                 self.colour_charge_rgb(i, v)
+            } else if v <= 0.0 {
+                (0.0, 0.0, 0.0)
             } else {
                 hsv_to_rgb(ui_sum.atan2(ur_sum), 0.8, v)
             };
@@ -272,6 +311,21 @@ impl QuantumSpacetimeUniverse {
             let rgb = self.blend_barrier(rgb, self.potential[i], self.has_walls && self.wall[i] != 0);
             self.put_pixel(i, rgb);
         }
+    }
+
+    /// Solo densidad total `|ψ|²` de una celda del motor de espinores (evita calcular espín y fases en MIP).
+    #[inline]
+    fn spinor_density_only(&self, i: usize) -> f32 {
+        let st = 2 * self.sw.ns * self.ncol;
+        let off = i.saturating_mul(st);
+        if st == 0 || off.saturating_add(st) > self.sw.psi.len() {
+            return 0.0;
+        }
+        let mut e = 0.0f64;
+        for &v in &self.sw.psi[off..off + st] {
+            e += v * v;
+        }
+        e as f32
     }
 
     /// Densidad y espín (⟨Σ_x⟩, ⟨Σ_z⟩) de una celda del motor de espinores (Dirac 3D o Weyl).
@@ -319,7 +373,7 @@ impl QuantumSpacetimeUniverse {
                 self.e_eff.resize(self.n, 0.0);
             }
             for i in 0..self.n {
-                let e = self.spinor_cell(i).0;
+                let e = self.spinor_density_only(i);
                 self.e_eff[i] = e;
                 if e.is_finite() {
                     emax = emax.max(e);
@@ -339,7 +393,7 @@ impl QuantumSpacetimeUniverse {
                 let plane = z * wh;
                 for px in 0..wh {
                     let c = plane + px;
-                    let e = self.spinor_cell(c).0;
+                    let e = self.spinor_density_only(c);
                     if e.is_finite() {
                         emax = emax.max(e);
                     }
@@ -353,7 +407,7 @@ impl QuantumSpacetimeUniverse {
             let z_fixed = if self.dim == 3 { self.slice.min(d - 1) } else { 0 };
             let plane = z_fixed * wh;
             for px in 0..wh {
-                let e = self.spinor_cell(plane + px).0;
+                let e = self.spinor_density_only(plane + px);
                 if e.is_finite() {
                     emax = emax.max(e);
                 }
@@ -376,7 +430,7 @@ impl QuantumSpacetimeUniverse {
                     self.idx(x, y, z_fixed)
                 };
                 let (e, sx, sz, re, im) = self.spinor_cell(cell);
-                let v = (e * inv).clamp(0.0, 1.0).powf(self.brightness_gamma);
+                let v = apply_gamma(e * inv, self.brightness_gamma);
                 let mut rgb = match self.render_mode {
                     3 => {
                         let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
@@ -479,7 +533,7 @@ impl QuantumSpacetimeUniverse {
                 let px = y * w + x;
                 let cell = self.render_scratch.best_cell[px];
                 let e = self.render_scratch.best_e[px];
-                let v = (e * inv).clamp(0.0, 1.0).powf(self.brightness_gamma);
+                let v = apply_gamma(e * inv, self.brightness_gamma);
                 let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
                 if e > 0.0 {
                     for (s, c) in COLS.iter().enumerate() {
@@ -572,7 +626,7 @@ impl QuantumSpacetimeUniverse {
             for x in 0..w {
                 let px = y * w + x;
                 let cell = self.render_scratch.best_cell[px];
-                let v = (self.render_scratch.best_e[px] * inv).clamp(0.0, 1.0).powf(gamma);
+                let v = apply_gamma(self.render_scratch.best_e[px] * inv, gamma);
                 let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| twd.psi[4 * cell + a]).sum();
                 let mut rgb = hsv_to_rgb(s.im.atan2(s.re) as f32, 0.8, v);
                 if has_dyn_e {
@@ -679,10 +733,32 @@ impl QuantumSpacetimeUniverse {
         } else {
             (0..sw).fold(1e-12f32, |m, x| m.max((st.density(x) / st.rho - 1.0).abs() as f32))
         };
+        if rows == 0 {
+            // Fila única idéntica en todas las filas `y`: calcula `w` píxeles una vez y replica por `copy_within`.
+            let row_bytes = 4 * w;
+            if h > 0 && img.len() >= row_bytes * h {
+                for x in 0..w {
+                    let sx = x * sw / w;
+                    let v = (st.density(sx) / st.rho - 1.0) as f32 / dmax;
+                    let (r, g, b) = diverging(v);
+                    let t = 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32;
+                    let o = 4 * x;
+                    img[o] = ((r + t).clamp(0.0, 1.0) * 255.0) as u8;
+                    img[o + 1] = ((g + t).clamp(0.0, 1.0) * 255.0) as u8;
+                    img[o + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+                    img[o + 3] = 255;
+                }
+                for y in 1..h {
+                    img.copy_within(0..row_bytes, y * row_bytes);
+                }
+            }
+            return;
+        }
         for y in 0..h {
+            let hist_row = (y * rows / h) * sw;
             for x in 0..w {
                 let sx = x * sw / w;
-                let v = if rows > 0 { st.hist[(y * rows / h) * sw + sx] / scale } else { (st.density(sx) / st.rho - 1.0) as f32 / dmax };
+                let v = st.hist[hist_row + sx] / scale;
                 let (r, g, b) = diverging(v);
                 let t = 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32;
                 let o = 4 * (y * w + x);
@@ -738,12 +814,18 @@ impl QuantumSpacetimeUniverse {
         }
         let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let c0 = light.theta0.cos();
+        let uni_cs = if light.metric_kind != 0 {
+            Some(light.metric_thetas(light.rounds as f64).0.cos())
+        } else {
+            None
+        };
         let gamma = self.brightness_gamma;
         let img = &mut self.image;
         for i in 0..n {
             let e = (light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr()) * inv;
-            let v = (e as f32).powf(gamma);
-            let nn = c0 / light.cs[0][i].max(1e-12) - 1.0;
+            let v = apply_gamma(e as f32, gamma);
+            let cs = uni_cs.unwrap_or_else(|| light.cs[0][i]);
+            let nn = c0 / cs.max(1e-12) - 1.0;
             let tint = ((nn.max(0.0) / 0.05).sqrt().min(1.0)) as f32;
             let base = (0.02, 0.03 + 0.10 * tint, 0.05 + 0.35 * tint);
             let rgb = (base.0 + v * 0.95, base.1 + v * 0.85, base.2 + v * 0.55);
@@ -764,45 +846,59 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let mut dens = std::mem::take(&mut self.render_scratch.kap_dens);
+        let mut cols = std::mem::take(&mut self.render_scratch.kap_col);
         if dens.len() != ls {
             dens.resize(ls, 0.0);
         }
-        for (s, dst) in dens.iter_mut().enumerate() {
-            *dst = (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum();
+        if cols.len() != ls {
+            cols.resize(ls, 0.0);
         }
-        let dmax = dens.iter().copied().fold(1e-300, f64::max);
+        let has_psi = kap.psi.len() == 4 * ls;
         let g5 = crate::spinor::dirac_matrix(0, 3);
-        let img = &mut self.image;
-        for x in 0..w {
-            let s = (x * ls / w).min(ls - 1);
-            let col = if kap.psi.len() == 4 * ls {
+        let mut dmax = 1e-300f64;
+        for s in 0..ls {
+            let d_s: f64 = (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum();
+            dens[s] = d_s;
+            if d_s > dmax {
+                dmax = d_s;
+            }
+            cols[s] = if has_psi {
                 let v = [kap.psi[4 * s], kap.psi[4 * s + 1], kap.psi[4 * s + 2], kap.psi[4 * s + 3]];
                 let gv = crate::spinor::m4_apply(&g5, &v);
                 let g: f64 = (0..4).map(|c| (v[c].conj() * gv[c]).re).sum();
-                (g / dens[s].max(1e-300)) as f32
+                (g / d_s.max(1e-300)) as f32
             } else {
                 0.0
             };
-            let height = ((dens[s] / dmax).sqrt() * h as f64 * 0.9) as usize;
-            let m = kap.mass_at(s);
-            let wall = s == ls / 4 || s == 3 * ls / 4;
-            for y in 0..h {
-                let from_bottom = h - 1 - y;
+        }
+        // Recorrido contiguo fila-mayor `(y, x)` tras precalcular `dens`/`cols` una sola vez por sitio `s`.
+        let img = &mut self.image;
+        for y in 0..h {
+            let from_bottom = h - 1 - y;
+            let row = y * w;
+            for x in 0..w {
+                let s = (x * ls / w).min(ls - 1);
+                let wall = s == ls / 4 || s == 3 * ls / 4;
                 let rgb = if wall {
                     (0.85, 0.85, 0.85)
-                } else if from_bottom < height {
-                    let r = 0.5 + 0.5 * col.max(0.0);
-                    let b = 0.5 + 0.5 * (-col).max(0.0);
-                    (r, 0.35, b)
-                } else if m >= 0.0 {
-                    (0.05, 0.07, 0.14)
                 } else {
-                    (0.14, 0.09, 0.03)
+                    let height = ((dens[s] / dmax).sqrt() * h as f64 * 0.9) as usize;
+                    if from_bottom < height {
+                        let col = cols[s];
+                        let r = 0.5 + 0.5 * col.max(0.0);
+                        let b = 0.5 + 0.5 * (-col).max(0.0);
+                        (r, 0.35, b)
+                    } else if kap.mass_at(s) >= 0.0 {
+                        (0.05, 0.07, 0.14)
+                    } else {
+                        (0.14, 0.09, 0.03)
+                    }
                 };
-                put_pixel_in(img, y * w + x, rgb);
+                put_pixel_in(img, row + x, rgb);
             }
         }
         self.render_scratch.kap_dens = dens;
+        self.render_scratch.kap_col = cols;
     }
 
     /// §4.4: con masa de Dirac por celda, tinte azul si m > 0 y ámbar si m < 0, y las paredes (los
@@ -897,7 +993,7 @@ impl QuantumSpacetimeUniverse {
         }
         let gam = self.brightness_gamma.min(1.0);
         for px in 0..wh {
-            let v = bright_buf[px].powf(gam);
+            let v = apply_gamma(bright_buf[px], gam);
             let base = (0.92 * v, 0.92 * v, 0.98 * v);
             let c = self.tint_gauge(base, b_buf[px], bmax);
             self.put_pixel(px, c);

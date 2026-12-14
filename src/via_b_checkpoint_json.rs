@@ -1,0 +1,599 @@
+//! Serialización y validación estricta RFC 8259 de checkpoints JSON de Parallel Tempering (Vía B).
+//!
+//! Solo compilado en objetivo nativo (`#[cfg(not(target_arch = "wasm32"))]`).
+
+use crate::research_io::{format_json_exp, format_json_f64, read_research_file_result, write_research_file};
+use crate::via_b_causal_pt::PtRunResult;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Valida que la etiqueta de checkpoint contenga solo `[A-Za-z0-9_-]`.
+pub(crate) fn sanitize_ckpt_tag(tag: &str) -> Option<&str> {
+    if tag.is_empty() || tag.len() > 64 {
+        return None;
+    }
+    if tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+/// Metadatos de un checkpoint JSON de Parallel Tempering (solo nativo).
+#[derive(Clone, Copy)]
+pub(crate) struct PtCheckpointMeta<'a> {
+    pub(crate) tag: &'a str,
+    pub(crate) n_elem: usize,
+    pub(crate) matter_mode: i32,
+    pub(crate) sweeps: usize,
+    pub(crate) rng_seed: u64,
+}
+
+static PT_CHECKPOINT_IO_ERRORS: AtomicUsize = AtomicUsize::new(0);
+
+/// Registra un error de E/S o corrupción de checkpoint PT (para propagar al código de salida CLI).
+pub(crate) fn record_pt_checkpoint_io_error() {
+    PT_CHECKPOINT_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Número acumulado de errores de E/S en checkpoints de Parallel Tempering (para código de salida CLI).
+pub fn pt_checkpoint_io_error_count() -> usize {
+    PT_CHECKPOINT_IO_ERRORS.load(Ordering::Relaxed)
+}
+
+pub(crate) struct LoadedPtCheckpoint {
+    pub(crate) betas: Vec<f64>,
+    pub(crate) perms: Vec<Vec<usize>>,
+    pub(crate) spins: Vec<Vec<i8>>,
+    pub(crate) rng_seed: Option<u64>,
+}
+
+pub(crate) enum CkptLoadOutcome {
+    Loaded(LoadedPtCheckpoint),
+    NotFound,
+    Corrupt(String),
+}
+
+/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
+/// incluyendo metadatos (`n_elem`, `matter_mode`), `rng_seed` y la escalera adaptada `betas`.
+pub(crate) fn save_pt_checkpoint(
+    meta: PtCheckpointMeta<'_>,
+    betas: &[f64],
+    perms: &[Vec<usize>],
+    spins: &[Vec<i8>],
+    res: &PtRunResult,
+) {
+    let PtCheckpointMeta { tag, n_elem, matter_mode, sweeps, rng_seed } = meta;
+    let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
+        eprintln!("[via_b] etiqueta de checkpoint inválida rechazada: {:?}", tag);
+        return;
+    };
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str(&crate::research_io::build_provenance_json_fields());
+    s.push_str(&format!(
+        "  \"n_elem\": {},\n  \"matter_mode\": {},\n  \"sweeps\": {},\n  \"rng_seed\": {},\n",
+        n_elem, matter_mode, sweeps, rng_seed
+    ));
+    s.push_str(&format!(
+        "  \"swap_acc\": {},\n  \"min_pair_swap\": {},\n  \"beta_c_main\": {},\n  \"chi_peak_main\": {},\n  \"binder_min_main\": {},\n",
+        format_json_f64(res.swap_acceptance, 6),
+        format_json_f64(res.min_pair_swap, 6),
+        format_json_f64(res.beta_c_main, 6),
+        format_json_f64(res.chi_peak_main, 6),
+        format_json_f64(res.binder_min_main, 6)
+    ));
+    s.push_str("  \"betas\": [");
+    for (i, &b) in betas.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format_json_exp(b, 17));
+    }
+    s.push_str("],\n  \"perms\": [\n");
+    for (r, p) in perms.iter().enumerate() {
+        s.push_str("    [");
+        for (i, v) in p.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&v.to_string());
+        }
+        s.push_str(if r + 1 < perms.len() { "],\n" } else { "]\n" });
+    }
+    s.push_str("  ],\n  \"spins\": [\n");
+    for (r, sp) in spins.iter().enumerate() {
+        s.push_str("    [");
+        for (i, v) in sp.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&v.to_string());
+        }
+        s.push_str(if r + 1 < spins.len() { "],\n" } else { "]\n" });
+    }
+    s.push_str("  ]\n}\n");
+    if let Err(e) = write_research_file(&format!("checkpoints/{}.json", clean_tag), &s) {
+        PT_CHECKPOINT_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+        eprintln!("[via_b] error guardando checkpoint {}: {}", clean_tag, e);
+    }
+}
+
+const MAX_JSON_DEPTH: usize = 32;
+const MAX_JSON_KEYS: usize = 128;
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat(&mut self, expected: u8) -> Option<()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let mut val = 0u16;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.eat(b'"')?;
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
+                    let esc = self.peek()?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate: exige inmediatamente `\uXXXX` low surrogate.
+                                self.eat(b'\\')?;
+                                self.eat(b'u')?;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000 + (((code as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
+                                out.push(char::from_u32(cp)?);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                // Low surrogate desapareado: ilegal en UTF-8 / RFC 8259 interoperable.
+                                return None;
+                            } else {
+                                out.push(char::from_u32(code as u32)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    chunk_start = self.pos;
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Escanea un número JSON estrictamente conforme a RFC 8259 §6:
+    /// `number = [ "-" ] int [ frac ] [ exp ]` sin signo `+` inicial, sin ceros a la izquierda
+    /// (`0020`), sin `.5` ni `1.`. Devuelve `(slice, has_frac_or_exp)`.
+    fn scan_number(&mut self) -> Option<(&'a str, bool)> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        let mut has_frac_or_exp = false;
+        if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some((&self.src[start..self.pos], has_frac_or_exp))
+    }
+
+    fn parse_i64(&mut self) -> Option<i64> {
+        let (s, has_frac_or_exp) = self.scan_number()?;
+        if has_frac_or_exp {
+            return None;
+        }
+        s.parse::<i64>().ok()
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        let (s, has_frac_or_exp) = self.scan_number()?;
+        if has_frac_or_exp || s.starts_with('-') {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+
+    fn parse_f64(&mut self) -> Option<f64> {
+        let (s, _) = self.scan_number()?;
+        let v = s.parse::<f64>().ok()?;
+        if v.is_finite() { Some(v) } else { None }
+    }
+
+    fn parse_f64_array(&mut self, max_len: usize) -> Option<Vec<f64>> {
+        self.eat(b'[')?;
+        self.skip_ws();
+        let mut vals = Vec::with_capacity(max_len.min(64));
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(vals);
+        }
+        loop {
+            if vals.len() >= max_len {
+                return None;
+            }
+            self.skip_ws();
+            vals.push(self.parse_f64()?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(vals);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_int_matrix(&mut self, max_rows: usize, max_cols: usize) -> Option<Vec<Vec<i64>>> {
+        self.eat(b'[')?;
+        self.skip_ws();
+        let mut rows = Vec::with_capacity(max_rows.min(64));
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(rows);
+        }
+        loop {
+            if rows.len() >= max_rows {
+                return None;
+            }
+            self.skip_ws();
+            self.eat(b'[')?;
+            self.skip_ws();
+            let mut cur = Vec::with_capacity(max_cols.min(128));
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+            } else {
+                loop {
+                    if cur.len() >= max_cols {
+                        return None;
+                    }
+                    self.skip_ws();
+                    cur.push(self.parse_i64()?);
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => {
+                            self.pos += 1;
+                        }
+                        b']' => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            rows.push(cur);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(rows);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn skip_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => {
+                let _ = self.scan_number()?;
+                Some(())
+            }
+            b't' => self.skip_literal(b"true"),
+            b'f' => self.skip_literal(b"false"),
+            b'n' => self.skip_literal(b"null"),
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => {
+                            self.pos += 1;
+                        }
+                        b']' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                let mut keys = HashSet::new();
+                loop {
+                    self.skip_ws();
+                    let k = self.parse_string()?;
+                    if keys.len() >= MAX_JSON_KEYS || !keys.insert(k) {
+                        return None;
+                    }
+                    self.skip_ws();
+                    self.eat(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => {
+                            self.pos += 1;
+                        }
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parsea y valida estrictamente el JSON de un checkpoint PT en una sola pasada O(N) conforme a
+/// RFC 8259: whitespace JSON estricto, decodificación completa de escapes `\uXXXX` (incluyendo
+/// pares subrogados UTF-16), rechazo de bytes de control `< 0x20`, claves duplicadas en O(1) con
+/// `HashSet`, cotas tempranas de tamaño/profundidad (sin DoS cuadrático ni OOM) y `usize::try_from`.
+pub(crate) fn parse_pt_checkpoint_json(
+    txt: &str,
+    n_elem: usize,
+    matter_mode: i32,
+    m_rep: usize,
+) -> Option<LoadedPtCheckpoint> {
+    let expected_n = i64::try_from(n_elem).ok()?;
+    let expected_mode = i64::from(matter_mode);
+
+    let mut cur = JsonCursor::new(txt);
+    cur.skip_ws();
+    cur.eat(b'{')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        return None;
+    }
+
+    let mut root_keys: HashSet<String> = HashSet::with_capacity(16);
+    let mut parsed_n_elem: Option<i64> = None;
+    let mut parsed_matter_mode: Option<i64> = None;
+    let mut rng_seed: Option<u64> = None;
+    let mut betas: Option<Vec<f64>> = None;
+    let mut p_rows: Option<Vec<Vec<i64>>> = None;
+    let mut s_rows: Option<Vec<Vec<i64>>> = None;
+
+    loop {
+        cur.skip_ws();
+        let key = cur.parse_string()?;
+        if root_keys.len() >= MAX_JSON_KEYS || !root_keys.insert(key.clone()) {
+            return None;
+        }
+        cur.skip_ws();
+        cur.eat(b':')?;
+        cur.skip_ws();
+        match key.as_str() {
+            "n_elem" => parsed_n_elem = Some(cur.parse_i64()?),
+            "matter_mode" => parsed_matter_mode = Some(cur.parse_i64()?),
+            "rng_seed" => rng_seed = Some(cur.parse_u64()?),
+            "betas" => betas = Some(cur.parse_f64_array(m_rep)?),
+            "perms" => p_rows = Some(cur.parse_int_matrix(m_rep, n_elem)?),
+            "spins" => s_rows = Some(cur.parse_int_matrix(m_rep, n_elem)?),
+            _ => cur.skip_value(1)?,
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => {
+                cur.pos += 1;
+            }
+            b'}' => {
+                cur.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    cur.skip_ws();
+    if cur.pos != cur.bytes.len() {
+        return None;
+    }
+
+    if parsed_n_elem? != expected_n || parsed_matter_mode? != expected_mode {
+        return None;
+    }
+
+    let betas = betas?;
+    if betas.len() != m_rep
+        || !betas.iter().all(|b| b.is_finite() && (-10.0..=10.0).contains(b))
+        || !betas.windows(2).all(|w| w[0] <= w[1])
+    {
+        return None;
+    }
+    let p_rows = p_rows?;
+    let s_rows = s_rows?;
+    if p_rows.len() != m_rep || s_rows.len() != m_rep {
+        return None;
+    }
+    let mut perms = Vec::with_capacity(m_rep);
+    let mut spins = Vec::with_capacity(m_rep);
+    let mut seen = vec![false; n_elem];
+    for r in 0..m_rep {
+        if p_rows[r].len() != n_elem || s_rows[r].len() != n_elem {
+            return None;
+        }
+        seen.fill(false);
+        let mut perm_row = Vec::with_capacity(n_elem);
+        for &v in &p_rows[r] {
+            let u = usize::try_from(v).ok()?;
+            if u >= n_elem || seen[u] {
+                return None;
+            }
+            seen[u] = true;
+            perm_row.push(u);
+        }
+        let mut spin_row = Vec::with_capacity(n_elem);
+        for &v in &s_rows[r] {
+            if v != -1 && v != 1 {
+                return None;
+            }
+            spin_row.push(v as i8);
+        }
+        perms.push(perm_row);
+        spins.push(spin_row);
+    }
+    Some(LoadedPtCheckpoint { betas, perms, spins, rng_seed })
+}
+
+/// Intenta cargar estado completo (`betas`, `perms`, `spins`, `rng_seed`) desde un checkpoint existente
+/// (solo nativo), distinguiendo ausencia (`NotFound`) de archivo corrupto/inaccesible (`Corrupt`).
+pub(crate) fn load_pt_checkpoint_states(
+    tag: &str,
+    n_elem: usize,
+    matter_mode: i32,
+    m_rep: usize,
+) -> CkptLoadOutcome {
+    let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
+        return CkptLoadOutcome::Corrupt("etiqueta de checkpoint inválida".to_string());
+    };
+    let rel = format!("checkpoints/{}.json", clean_tag);
+    let txt = match read_research_file_result(&rel) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CkptLoadOutcome::NotFound,
+        Err(e) => return CkptLoadOutcome::Corrupt(format!("error de lectura: {e}")),
+    };
+    match parse_pt_checkpoint_json(&txt, n_elem, matter_mode, m_rep) {
+        Some(ck) => CkptLoadOutcome::Loaded(ck),
+        None => CkptLoadOutcome::Corrupt("JSON de checkpoint corrupto o incompatible".to_string()),
+    }
+}

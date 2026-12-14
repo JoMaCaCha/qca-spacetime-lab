@@ -164,23 +164,27 @@ impl QuantumSpacetimeUniverse {
             let Some(l) = self.scenario_state.light_mut() else {
                 return;
             };
-            if l.metric_kind != 0 {
+            // En métricas uniformes dependientes del tiempo (metric_kind != 0), usar los ángulos
+            // escalares directamente sin rellenar 10 arreglos de tamaño `n` en cada ronda.
+            let uni = if l.metric_kind != 0 {
                 let (tx, ty) = l.metric_thetas(l.rounds as f64 + 0.5);
-                for (half, th) in [(0usize, tx), (1usize, ty)] {
-                    let (sn, cs) = th.sin_cos();
-                    let (sh, ch) = (0.5 * th).sin_cos();
-                    l.th[half].fill(th);
-                    l.cs[half].fill(cs);
-                    l.sn[half].fill(sn);
-                    l.ch[half].fill(ch);
-                    l.sh[half].fill(sh);
-                }
-            }
+                let (snx, csx) = tx.sin_cos();
+                let (shx, chx) = (0.5 * tx).sin_cos();
+                let (sny, csy) = ty.sin_cos();
+                let (shy, chy) = (0.5 * ty).sin_cos();
+                Some(([csx, snx, chx, shx], [csy, sny, chy, shy]))
+            } else {
+                None
+            };
             let mut psi = std::mem::take(&mut l.psi);
             let mut tmp = std::mem::take(&mut l.tmp);
             // --- mitad x: R_x†, (moneda, desplazamiento)², R_x
             let rot_x = |p: &mut [C], i: usize, dagger: bool| {
-                let (c, s) = (l.ch[0][i], if dagger { l.sh[0][i] } else { -l.sh[0][i] });
+                let (c, sh) = match uni {
+                    Some((ux, _)) => (ux[2], ux[3]),
+                    None => (l.ch[0][i], l.sh[0][i]),
+                };
+                let s = if dagger { sh } else { -sh };
                 // cos(θ/2) ∓ i·sin(θ/2)·σ_x
                 let (a, b) = (p[i], p[n + i]);
                 p[i] = a * c + b * cx(0.0, s);
@@ -191,7 +195,10 @@ impl QuantumSpacetimeUniverse {
             }
             for _ in 0..2 {
                 for i in 0..n {
-                    let (c, s) = (l.cs[0][i], l.sn[0][i]);
+                    let (c, s) = match uni {
+                        Some((ux, _)) => (ux[0], ux[1]),
+                        None => (l.cs[0][i], l.sn[0][i]),
+                    };
                     let (a, b) = (psi[i], psi[n + i]);
                     psi[i] = a * c + b * cx(0.0, -s);
                     psi[n + i] = b * c + a * cx(0.0, -s);
@@ -212,7 +219,11 @@ impl QuantumSpacetimeUniverse {
             }
             // --- mitad y: R_y†, (moneda e^{−iθσ_z}, desplazamiento en la base σ_x)², R_y
             let rot_y = |p: &mut [C], i: usize, dagger: bool| {
-                let (c, s) = (l.ch[1][i], if dagger { l.sh[1][i] } else { -l.sh[1][i] });
+                let (c, sh) = match uni {
+                    Some((_, uy)) => (uy[2], uy[3]),
+                    None => (l.ch[1][i], l.sh[1][i]),
+                };
+                let s = if dagger { sh } else { -sh };
                 p[i] *= cx(c, s);
                 p[n + i] *= cx(c, -s);
             };
@@ -222,7 +233,10 @@ impl QuantumSpacetimeUniverse {
             let s = FRAC_1_SQRT_2;
             for _ in 0..2 {
                 for i in 0..n {
-                    let (c, sn) = (l.cs[1][i], l.sn[1][i]);
+                    let (c, sn) = match uni {
+                        Some((_, uy)) => (uy[0], uy[1]),
+                        None => (l.cs[1][i], l.sn[1][i]),
+                    };
                     let (a, b) = (psi[i] * cx(c, -sn), psi[n + i] * cx(c, sn));
                     // a la base σ_x: (+, −) = H·(a, b)
                     psi[i] = (a + b) * s;
@@ -260,27 +274,47 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Centroide circular de |ψ|².
+    /// Centroide circular de |ψ|² mediante marginales 1D (O(W + H) evaluaciones trigonométricas).
     pub(crate) fn light_circular_centroid(&self) -> [f64; 2] {
         let Some(l) = self.scenario_state.light() else {
             return [0.0, 0.0];
         };
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        let (mut cxs, mut sxs, mut cys, mut sys) = (0.0, 0.0, 0.0, 0.0);
-        for i in 0..n {
-            let e = l.psi[i].norm_sqr() + l.psi[n + i].norm_sqr();
-            if e == 0.0 {
-                continue;
-            }
-            let (x, y) = ((i % w) as f64, (i / w) as f64);
-            let (ax, ay) = (2.0 * PI * x / w as f64, 2.0 * PI * y / h as f64);
-            cxs += e * ax.cos();
-            sxs += e * ax.sin();
-            cys += e * ay.cos();
-            sys += e * ay.sin();
+        if w == 0 || h == 0 || l.psi.len() < 2 * n {
+            return [0.0, 0.0];
         }
-        [(sxs.atan2(cxs) * w as f64 / (2.0 * PI)).rem_euclid(w as f64), (sys.atan2(cys) * h as f64 / (2.0 * PI)).rem_euclid(h as f64)]
+        let mut col_sum = vec![0.0f64; w];
+        let (mut cys, mut sys) = (0.0f64, 0.0f64);
+        let inv_h = 2.0 * PI / h as f64;
+        for y in 0..h {
+            let row = y * w;
+            let mut rsum = 0.0f64;
+            for (x, cslot) in col_sum.iter_mut().enumerate().take(w) {
+                let i = row + x;
+                let e = l.psi[i].norm_sqr() + l.psi[n + i].norm_sqr();
+                rsum += e;
+                *cslot += e;
+            }
+            if rsum != 0.0 {
+                let (sy, cy) = (inv_h * y as f64).sin_cos();
+                cys += rsum * cy;
+                sys += rsum * sy;
+            }
+        }
+        let (mut cxs, mut sxs) = (0.0f64, 0.0f64);
+        let inv_w = 2.0 * PI / w as f64;
+        for (x, &csum) in col_sum.iter().enumerate() {
+            if csum != 0.0 {
+                let (sx, cx_v) = (inv_w * x as f64).sin_cos();
+                cxs += csum * cx_v;
+                sxs += csum * sx;
+            }
+        }
+        [
+            (sxs.atan2(cxs) * w as f64 / (2.0 * PI)).rem_euclid(w as f64),
+            (sys.atan2(cys) * h as f64 / (2.0 * PI)).rem_euclid(h as f64),
+        ]
     }
 
     fn light_inject(&mut self, x0: f64, y0: f64, sx: f64, sy: f64, k0: [f64; 2]) {
@@ -395,6 +429,10 @@ impl QuantumSpacetimeUniverse {
         };
         if self.scenario != 4 {
             return 1.0;
+        }
+        if l.metric_kind != 0 {
+            let (tx, _) = l.metric_thetas(l.rounds as f64);
+            return l.theta0.cos() / tx.cos().max(1e-12);
         }
         let i = self.wrap_cell(x, y, 0);
         l.theta0.cos() / l.cs[0][i].max(1e-12)

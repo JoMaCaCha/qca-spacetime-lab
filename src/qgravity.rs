@@ -282,8 +282,7 @@ impl Lattice4D {
                                 let c_n2 = self.shift(c_n1, nu, 1);
                                 let c_m1_n1 = self.shift(c_m1, nu, 1);
                                 let c_m2_n1 = self.shift(c_m2, nu, 1);
-                                let c_m1_n2 = self.shift(c_m1, nu, 1);
-                                let c_m1_n2 = self.shift(c_m1_n2, nu, 1);
+                                let c_m1_n2 = self.shift(c_m1_n1, nu, 1);
                                 // W(1, 1)
                                 let p11 = q_mul(q_mul(u_m1, self.get(c_m1, nu)), q_mul(q_dag(self.get(c_n1, mu)), q_dag(self.get(c, nu))));
                                 w11 += p11[0];

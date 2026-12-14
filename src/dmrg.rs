@@ -172,6 +172,7 @@ pub struct RealMps {
     pub dl: Vec<usize>,
     pub dr: Vec<usize>,
     pub bond_s: Vec<Vec<f64>>,
+    right_canonical: bool,
 }
 
 impl RealMps {
@@ -185,6 +186,7 @@ impl RealMps {
                 dl: Vec::new(),
                 dr: Vec::new(),
                 bond_s: Vec::new(),
+                right_canonical: true,
             };
         }
         let mut rng = crate::rng::SplitMix64::new(seed ^ 0xD009_1616);
@@ -216,6 +218,7 @@ impl RealMps {
             dl,
             dr,
             bond_s: vec![vec![1.0]; l.saturating_sub(1)],
+            right_canonical: false,
         };
         mps.right_canonicalize();
         mps
@@ -259,6 +262,7 @@ impl RealMps {
         for v in &mut self.a[0] {
             *v /= n0;
         }
+        self.right_canonical = true;
     }
 
     pub fn entanglement_entropy(&self, cut: usize) -> f64 {
@@ -279,10 +283,10 @@ impl RealMps {
     }
 }
 
-/// Actualiza el entorno izquierdo L[site+1] (forma `(d_w, dr, dr)`):
+/// Actualiza el entorno izquierdo L[site+1] in-place sobre `out` (reutilizando capacidad):
 /// L_next[wr, r', r] = Σ_{wl, l', l, s', s} L[wl, l', l] · A[l', s', r'] · W[wl, wr, s', s] · A[l, s, r].
 #[allow(clippy::too_many_arguments)]
-fn update_left_env(
+fn update_left_env_into(
     l_env: &[f64],
     dw_l: usize,
     dl: usize,
@@ -291,7 +295,8 @@ fn update_left_env(
     w_entries: &[(usize, usize, usize, usize, f64)],
     dw_r: usize,
     scratch: &mut HeffScratch,
-) -> Vec<f64> {
+    out: &mut Vec<f64>,
+) {
     // T[wl, s, l', r] = Σ_l L[wl, l', l] · A[l, s, r]
     HeffScratch::reset(&mut scratch.t1, dw_l * 2 * dl * dr);
     let t = &mut scratch.t1;
@@ -324,7 +329,7 @@ fn update_left_env(
         }
     }
     // L_next[wr, r', r] = Σ_{l', s'} A[l', s', r'] · U[wr, s', l', r]
-    let mut out = vec![0.0; dw_r * dr * dr];
+    HeffScratch::reset(out, dw_r * dr * dr);
     for wr in 0..dw_r {
         for sp in 0..2 {
             let u_base = (wr * 2 + sp) * dl * dr;
@@ -344,13 +349,12 @@ fn update_left_env(
             }
         }
     }
-    out
 }
 
-/// Actualiza el entorno derecho R[site] (forma `(d_w_l, dl, dl)`):
+/// Actualiza el entorno derecho R[site] in-place sobre `out` (reutilizando capacidad):
 /// R_prev[wl, l', l] = Σ_{wr, r', r, s', s} R[wr, r', r] · A[l', s', r'] · W[wl, wr, s', s] · A[l, s, r].
 #[allow(clippy::too_many_arguments)]
-fn update_right_env(
+fn update_right_env_into(
     r_env: &[f64],
     dw_r: usize,
     dr: usize,
@@ -359,7 +363,8 @@ fn update_right_env(
     w_entries: &[(usize, usize, usize, usize, f64)],
     dw_l: usize,
     scratch: &mut HeffScratch,
-) -> Vec<f64> {
+    out: &mut Vec<f64>,
+) {
     // T[wr, s, l, r'] = Σ_r A[l, s, r] · R[wr, r', r]
     HeffScratch::reset(&mut scratch.t1, dw_r * 2 * dl * dr);
     let t = &mut scratch.t1;
@@ -390,7 +395,7 @@ fn update_right_env(
         }
     }
     // R_prev[wl, l', l] = Σ_{s', r'} A[l', s', r'] · U[wl, s', l, r']
-    let mut out = vec![0.0; dw_l * dl * dl];
+    HeffScratch::reset(out, dw_l * dl * dl);
     for wl in 0..dw_l {
         for sp in 0..2 {
             let u_base = (wl * 2 + sp) * dl * dr;
@@ -408,7 +413,6 @@ fn update_right_env(
             }
         }
     }
-    out
 }
 
 /// Búferes temporales reutilizables para `apply_two_site_heff` y actualizaciones de entornos.
@@ -538,7 +542,18 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     r_envs[l] = vec![1.0];
     let mut heff_scratch = HeffScratch::new();
     for i in (0..l).rev() {
-        r_envs[i] = update_right_env(&r_envs[i + 1], dw_at(i + 1), mps.dr[i], &mps.a[i], mps.dl[i], &mpo.entries[i], dw_at(i), &mut heff_scratch);
+        let (left_part, right_part) = r_envs.split_at_mut(i + 1);
+        update_right_env_into(
+            &right_part[0],
+            dw_at(i + 1),
+            mps.dr[i],
+            &mps.a[i],
+            mps.dl[i],
+            &mpo.entries[i],
+            dw_at(i),
+            &mut heff_scratch,
+            &mut left_part[i],
+        );
     }
 
     let mut e_best = f64::INFINITY;
@@ -625,7 +640,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
-            l_envs[i + 1] = update_left_env(&l_envs[i], dw_l, dl, &mps.a[i], chi, &mpo.entries[i], dw_m, scratch);
+            mps.right_canonical = false;
+            let (left_part, right_part) = l_envs.split_at_mut(i + 1);
+            update_left_env_into(&left_part[i], dw_l, dl, &mps.a[i], chi, &mpo.entries[i], dw_m, scratch, &mut right_part[0]);
         } else {
             for r in 0..rows {
                 for c in 0..chi {
@@ -641,7 +658,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
-            r_envs[i + 1] = update_right_env(&r_envs[i + 2], dw_r, dr, &mps.a[i + 1], chi, &mpo.entries[i + 1], dw_m, scratch);
+            mps.right_canonical = false;
+            let (left_part, right_part) = r_envs.split_at_mut(i + 2);
+            update_right_env_into(&right_part[0], dw_r, dr, &mps.a[i + 1], chi, &mpo.entries[i + 1], dw_m, scratch, &mut left_part[i + 1]);
         }
         e0
     };
@@ -668,60 +687,76 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             }
         }
     }
+    mps.right_canonical = true;
     // Energía variacional exacta ⟨ψ|H|ψ⟩ del MPS truncado final en forma canónica derecha
-    let e_var = update_right_env(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1, &mut heff_scratch)[0];
+    let mut e_var_buf = Vec::with_capacity(1);
+    update_right_env_into(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1, &mut heff_scratch, &mut e_var_buf);
+    let e_var = e_var_buf[0];
     let e_out = if e_var.is_finite() {
         e_var
     } else if e_best.is_finite() {
         e_best
     } else {
-        0.0
+        f64::NAN
     };
     (e_out, mps)
 }
 
-/// Calcula la correlación de peldaño ⟨S^z_{2r} S^z_{2r+1}⟩ y la velocidad/mezcla de especies en el
-/// estado fundamental DMRG de la escalera de dos especies.
+/// Calcula la correlación de peldaño ⟨S^z_{2r} S^z_{2r+1}⟩ en el estado fundamental DMRG de la
+/// escalera de dos especies. Aprovecha la forma canónica derecha (`R[i] = I`) cuando está disponible
+/// para evitar reconstruir `r_env` en O(L χ³) y reutiliza búferes scratch.
 fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
     let l = mps.l;
     if l < 2 {
         return 0.0;
     }
-    let mut r_env: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
-    r_env[l] = vec![1.0];
-    for i in (0..l).rev() {
-        let dl = mps.dl[i];
-        let dr = mps.dr[i];
-        let rn = &r_env[i + 1];
-        let ai = &mps.a[i];
-        let mut cur = vec![0.0; dl * dl];
-        for s in 0..2 {
-            let mut tmp = vec![0.0; dl * dr];
-            for ll in 0..dl {
-                for r in 0..dr {
-                    let av = ai[(ll * 2 + s) * dr + r];
-                    if av == 0.0 {
-                        continue;
-                    }
-                    for rp in 0..dr {
-                        tmp[ll * dr + rp] += av * rn[r * dr + rp];
-                    }
-                }
-            }
-            for lp in 0..dl {
+    let (r_env_opt, norm2) = if mps.right_canonical {
+        let n2 = mps.a[0].iter().map(|v| v * v).sum::<f64>().max(1e-30);
+        (None, n2)
+    } else {
+        let mut r_env: Vec<Vec<f64>> = vec![Vec::new(); l + 1];
+        r_env[l] = vec![1.0];
+        let mut tmp: Vec<f64> = Vec::new();
+        for i in (0..l).rev() {
+            let dl = mps.dl[i];
+            let dr = mps.dr[i];
+            let rn = &r_env[i + 1];
+            let ai = &mps.a[i];
+            let mut cur = vec![0.0; dl * dl];
+            HeffScratch::reset(&mut tmp, dl * dr);
+            for s in 0..2 {
+                tmp[..dl * dr].fill(0.0);
                 for ll in 0..dl {
-                    let mut sum = 0.0;
-                    for rp in 0..dr {
-                        sum += ai[(lp * 2 + s) * dr + rp] * tmp[ll * dr + rp];
+                    for r in 0..dr {
+                        let av = ai[(ll * 2 + s) * dr + r];
+                        if av == 0.0 {
+                            continue;
+                        }
+                        for rp in 0..dr {
+                            tmp[ll * dr + rp] += av * rn[r * dr + rp];
+                        }
                     }
-                    cur[lp * dl + ll] += sum;
+                }
+                for lp in 0..dl {
+                    for ll in 0..dl {
+                        let mut sum = 0.0;
+                        for rp in 0..dr {
+                            sum += ai[(lp * 2 + s) * dr + rp] * tmp[ll * dr + rp];
+                        }
+                        cur[lp * dl + ll] += sum;
+                    }
                 }
             }
+            r_env[i] = cur;
         }
-        r_env[i] = cur;
-    }
-    let norm2 = r_env[0][0].max(1e-30);
+        let n2 = r_env[0][0].max(1e-30);
+        (Some(r_env), n2)
+    };
     let mut l_env = vec![1.0];
+    let mut nl: Vec<f64> = Vec::new();
+    let mut m1: Vec<f64> = Vec::new();
+    let mut t: Vec<f64> = Vec::new();
+    let mut lt: Vec<f64> = Vec::new();
     let mut sum_zz = 0.0;
     let n_rungs = l / 2;
     for i in 0..l {
@@ -732,70 +767,95 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
             let dm = dr;
             let dr1 = mps.dr[i + 1];
             let a1 = &mps.a[i + 1];
-            let rn = &r_env[i + 2];
+            let ld1 = dl * dr1;
+            t.resize(ld1, 0.0);
+            lt.resize(ld1, 0.0);
             let mut val = 0.0;
             for s0 in 0..2 {
                 let z0 = if s0 == 0 { 0.5 } else { -0.5 };
                 for s1 in 0..2 {
                     let z1 = if s1 == 0 { 0.5 } else { -0.5 };
-                    let mut t = vec![0.0; dl * dr1];
+                    t[..ld1].fill(0.0);
                     for ll in 0..dl {
                         for m in 0..dm {
                             let v0 = ai[(ll * 2 + s0) * dm + m];
                             if v0 == 0.0 {
                                 continue;
                             }
+                            let a1_off = (m * 2 + s1) * dr1;
+                            let t_off = ll * dr1;
                             for r in 0..dr1 {
-                                t[ll * dr1 + r] += v0 * a1[(m * 2 + s1) * dr1 + r];
+                                t[t_off + r] += v0 * a1[a1_off + r];
                             }
                         }
                     }
-                    let mut lt = vec![0.0; dl * dr1];
+                    lt[..ld1].fill(0.0);
                     for lp in 0..dl {
                         for ll in 0..dl {
                             let lv = l_env[lp * dl + ll];
+                            if lv == 0.0 {
+                                continue;
+                            }
+                            let lt_off = lp * dr1;
+                            let t_off = ll * dr1;
                             for r in 0..dr1 {
-                                lt[lp * dr1 + r] += lv * t[ll * dr1 + r];
+                                lt[lt_off + r] += lv * t[t_off + r];
                             }
                         }
                     }
-                    let mut tr = 0.0;
-                    for lp in 0..dl {
-                        for rp in 0..dr1 {
-                            let b = t[lp * dr1 + rp];
-                            for r in 0..dr1 {
-                                tr += b * lt[lp * dr1 + r] * rn[r * dr1 + rp];
+                    let tr = if let Some(ref r_env) = r_env_opt {
+                        let rn = &r_env[i + 2];
+                        let mut acc = 0.0;
+                        for lp in 0..dl {
+                            for rp in 0..dr1 {
+                                let b = t[lp * dr1 + rp];
+                                for r in 0..dr1 {
+                                    acc += b * lt[lp * dr1 + r] * rn[r * dr1 + rp];
+                                }
                             }
                         }
-                    }
+                        acc
+                    } else {
+                        // Con R[i+2] = I, Σ_{lp, rp, r} t[lp, rp] lt[lp, r] δ_{r, rp} = Σ t[k] lt[k].
+                        t[..ld1].iter().zip(&lt[..ld1]).map(|(&b, &v)| b * v).sum()
+                    };
                     val += z0 * z1 * tr;
                 }
             }
             sum_zz += val / norm2;
         }
-        // Avanzar l_env
-        let mut nl = vec![0.0; dr * dr];
-        for s in 0..2 {
-            let mut m1 = vec![0.0; dl * dr];
-            for lp in 0..dl {
-                for ll in 0..dl {
-                    let lv = l_env[lp * dl + ll];
+        // Avanzar l_env solo si quedan peldaños por medir
+        if i + 2 < l || (i.is_multiple_of(2) && i + 1 < l) {
+            nl.resize(dr * dr, 0.0);
+            nl[..dr * dr].fill(0.0);
+            m1.resize(dl * dr, 0.0);
+            for s in 0..2 {
+                m1[..dl * dr].fill(0.0);
+                for lp in 0..dl {
+                    for ll in 0..dl {
+                        let lv = l_env[lp * dl + ll];
+                        if lv == 0.0 {
+                            continue;
+                        }
+                        let a_off = (ll * 2 + s) * dr;
+                        let m_off = lp * dr;
+                        for r in 0..dr {
+                            m1[m_off + r] += lv * ai[a_off + r];
+                        }
+                    }
+                }
+                for rp in 0..dr {
                     for r in 0..dr {
-                        m1[lp * dr + r] += lv * ai[(ll * 2 + s) * dr + r];
+                        let mut sum = 0.0;
+                        for lp in 0..dl {
+                            sum += ai[(lp * 2 + s) * dr + rp] * m1[lp * dr + r];
+                        }
+                        nl[rp * dr + r] += sum;
                     }
                 }
             }
-            for rp in 0..dr {
-                for r in 0..dr {
-                    let mut sum = 0.0;
-                    for lp in 0..dl {
-                        sum += ai[(lp * 2 + s) * dr + rp] * m1[lp * dr + r];
-                    }
-                    nl[rp * dr + r] += sum;
-                }
-            }
+            std::mem::swap(&mut l_env, &mut nl);
         }
-        l_env = nl;
     }
     sum_zz / n_rungs.max(1) as f64
 }

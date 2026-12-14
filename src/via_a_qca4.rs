@@ -106,10 +106,9 @@ fn build_iso_bonds(r_wilson: f64) -> Vec<IsoBondSpec> {
     specs
 }
 
-/// Vecino en una caja periódica `bx` al moverse `delta` con torsión de Bloch exacta.
+/// Desplazamiento periódico desde coordenadas explícitas `[x, y, z]` sin divisiones enteras.
 #[inline(always)]
-fn box_shift(bx: &TwdBox, i: usize, delta: [isize; 3]) -> (usize, C) {
-    let c = bx.coords(i);
+fn shift_coords(bx: &TwdBox, c: [usize; 3], delta: [isize; 3]) -> ([usize; 3], usize, C) {
     let mut nc = [0usize; 3];
     let mut tw = cx(1.0, 0.0);
     for a in 0..3 {
@@ -125,13 +124,22 @@ fn box_shift(bx: &TwdBox, i: usize, delta: [isize; 3]) -> (usize, C) {
             nc[a] = v as usize;
         }
     }
-    (bx.idx(nc[0], nc[1], nc[2]), tw)
+    (nc, bx.idx(nc[0], nc[1], nc[2]), tw)
 }
 
-/// Fase de Peierls exacta e índices de enlaces cúbicos recorridos por un camino de 1 o 2 pasos.
+/// Vecino en una caja periódica `bx` al moverse `delta` con torsión de Bloch exacta.
 #[inline(always)]
-fn path_peierls_and_links(
+fn box_shift(bx: &TwdBox, i: usize, delta: [isize; 3]) -> (usize, C) {
+    let (_, idx, tw) = shift_coords(bx, bx.coords(i), delta);
+    (idx, tw)
+}
+
+/// Fase de Peierls exacta e índices de enlaces cúbicos recorridos por un camino de 1 o 2 pasos,
+/// operando sobre coordenadas explícitas `[x, y, z]` sin divisiones enteras.
+#[inline(always)]
+fn path_peierls_and_links_coords(
     bx: &TwdBox,
+    c0: [usize; 3],
     i: usize,
     path: [(usize, isize); 2],
     is_fcc: bool,
@@ -140,6 +148,7 @@ fn path_peierls_and_links(
 ) -> (C, [(usize, f64); 2], usize) {
     let n = bx.n();
     let nsteps = if is_fcc { 2 } else { 1 };
+    let mut cur_c = c0;
     let mut cur_site = i;
     let mut theta = 0.0;
     let mut touched = [(0usize, 0.0f64); 2];
@@ -152,15 +161,18 @@ fn path_peierls_and_links(
                 theta += q * a_links[link_idx];
             }
             touched[s] = (link_idx, 1.0);
-            cur_site = box_shift(bx, cur_site, d).0;
+            let (next_c, next_site, _) = shift_coords(bx, cur_c, d);
+            cur_c = next_c;
+            cur_site = next_site;
         } else {
-            let prev = box_shift(bx, cur_site, d).0;
-            let link_idx = axis * n + prev;
+            let (prev_c, prev_site, _) = shift_coords(bx, cur_c, d);
+            let link_idx = axis * n + prev_site;
             if !a_links.is_empty() {
                 theta -= q * a_links[link_idx];
             }
             touched[s] = (link_idx, -1.0);
-            cur_site = prev;
+            cur_c = prev_c;
+            cur_site = prev_site;
         }
     }
     (C::from_polar(1.0, theta), touched, nsteps)
@@ -195,41 +207,54 @@ fn apply_iso_layer(
 ) {
     let (use_path_b, p) = path_b_par;
     let U1Gauge { a_links, q } = gauge;
-    let n = bx.n();
+    let [lx, ly, lz] = bx.dims;
     let path = if use_path_b { spec.path_b } else { spec.path_a };
-    for i in 0..n {
-        let c = bx.coords(i);
-        if c[spec.par_axis] % 2 != p {
-            continue;
-        }
-        let (k, tw) = box_shift(bx, i, spec.delta);
-        let (e_ph, touched, nsteps) = path_peierls_and_links(bx, i, path, spec.is_fcc, a_links, q);
-        let mut v = [cx(0.0, 0.0); 8];
-        for a in 0..4 {
-            v[a] = psi[4 * i + a];
-            v[4 + a] = psi[4 * k + a] * tw * e_ph.conj();
-        }
-        let before: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
-        let mut w = [cx(0.0, 0.0); 8];
-        for (wa, row) in w.iter_mut().zip(gate.iter()) {
-            let mut s = cx(0.0, 0.0);
-            for (&gab, &vb) in row.iter().zip(&v) {
-                s += gab * vb;
+    let (sx, stx) = if spec.par_axis == 0 { (p, 2) } else { (0, 1) };
+    let (sy, sty) = if spec.par_axis == 1 { (p, 2) } else { (0, 1) };
+    let (sz, stz) = if spec.par_axis == 2 { (p, 2) } else { (0, 1) };
+    let mut z = sz;
+    while z < lz {
+        let mut y = sy;
+        while y < ly {
+            let row = (z * ly + y) * lx;
+            let mut x = sx;
+            while x < lx {
+                let i = row + x;
+                let c = [x, y, z];
+                let (_, k, tw) = shift_coords(bx, c, spec.delta);
+                let (e_ph, touched, nsteps) =
+                    path_peierls_and_links_coords(bx, c, i, path, spec.is_fcc, a_links, q);
+                let mut v = [cx(0.0, 0.0); 8];
+                for a in 0..4 {
+                    v[a] = psi[4 * i + a];
+                    v[4 + a] = psi[4 * k + a] * tw * e_ph.conj();
+                }
+                let before: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
+                let mut w = [cx(0.0, 0.0); 8];
+                for (wa, row_g) in w.iter_mut().zip(gate.iter()) {
+                    let mut s = cx(0.0, 0.0);
+                    for (&gab, &vb) in row_g.iter().zip(&v) {
+                        s += gab * vb;
+                    }
+                    *wa = s;
+                }
+                let back = e_ph * tw.conj();
+                for a in 0..4 {
+                    psi[4 * i + a] = w[a];
+                    psi[4 * k + a] = w[4 + a] * back;
+                }
+                if let Some(cu) = cur.as_deref_mut() {
+                    let after: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
+                    let dq = after - before;
+                    for &(lidx, sgn) in touched.iter().take(nsteps) {
+                        cu[lidx] += sgn * dq;
+                    }
+                }
+                x += stx;
             }
-            *wa = s;
+            y += sty;
         }
-        let back = e_ph * tw.conj();
-        for a in 0..4 {
-            psi[4 * i + a] = w[a];
-            psi[4 * k + a] = w[4 + a] * back;
-        }
-        if let Some(cu) = cur.as_deref_mut() {
-            let after: f64 = (0..4).map(|a| psi[4 * k + a].norm_sqr()).sum();
-            let dq = after - before;
-            for &(lidx, sgn) in touched.iter().take(nsteps) {
-                cu[lidx] += sgn * dq;
-            }
-        }
+        z += stz;
     }
 }
 
@@ -518,6 +543,124 @@ fn iso_unit_dirs() -> [[f64; 3]; 10] {
     ]
 }
 
+/// Arnes común de verificación 3D en espacio real (malla periódica 6³):
+/// acopla el circuito fermiónico local `Iso-SC+FCC S₄` con un evolucionador Maxwell/Yee-4 U(1),
+/// comprobando unitariedad (`norm_drift`), ley de Gauss exacta (`gauss_res`) e invariancia gauge
+/// local `χ(x)` sobre densidades (`gauge_dens_err`) y enlaces eléctricos (`gauge_e_err`).
+fn run_iso_u1_6cubed_harness<F>(
+    circ: &IsoCircuit<'_>,
+    dt: f64,
+    seed: u64,
+    a_amp: f64,
+    mut step_em: F,
+) -> [f64; 4]
+where
+    F: FnMut(&TwdBox, &mut [f64], &mut [f64], f64),
+{
+    let bx = TwdBox { dims: [6, 6, 6], twist: [cx(1.0, 0.0); 3] };
+    let n = bx.n();
+    let q_ch = 0.45f64;
+    let mut rng = SplitMix64::new(seed);
+    let mut psi: Vec<C> = (0..(4 * n))
+        .map(|_| cx(rng.next_f64() - 0.5, rng.next_f64() - 0.5))
+        .collect();
+    let nrm0 = psi.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    for z in &mut psi {
+        *z /= nrm0;
+    }
+    let mut a_links: Vec<f64> = (0..(3 * n)).map(|_| a_amp * (rng.next_f64() - 0.5)).collect();
+    let mut rho0 = vec![0.0; n];
+    let mut rho_mean = 0.0;
+    for i in 0..n {
+        rho0[i] = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
+        rho_mean += rho0[i];
+    }
+    rho_mean /= n as f64;
+    // Relajación de Jacobi amortiguada (ω = 0,75 elimina el modo tablero en 6³): −∇²Φ = q(ρ − ρ̄)
+    let mut phi = vec![0.0; n];
+    let mut phi_new = vec![0.0; n];
+    for _ in 0..420 {
+        for i in 0..n {
+            let mut sum = 0.0;
+            for a in 0..3 {
+                let mut dp = [0isize; 3];
+                dp[a] = 1;
+                let mut dm = [0isize; 3];
+                dm[a] = -1;
+                sum += phi[box_shift(&bx, i, dp).0] + phi[box_shift(&bx, i, dm).0];
+            }
+            phi_new[i] = 0.25 * phi[i] + 0.75 * (sum + q_ch * (rho0[i] - rho_mean)) / 6.0;
+        }
+        std::mem::swap(&mut phi, &mut phi_new);
+    }
+    let mut e_links = vec![0.0; 3 * n];
+    for i in 0..n {
+        for a in 0..3 {
+            let mut dp = [0isize; 3];
+            dp[a] = 1;
+            e_links[a * n + i] = phi[i] - phi[box_shift(&bx, i, dp).0];
+        }
+    }
+
+    // Copia transformada bajo gauge aleatorio local χ(x)
+    let chi: Vec<f64> = (0..n).map(|_| 2.0 * PI * rng.next_f64()).collect();
+    let mut psi_g = psi.clone();
+    for i in 0..n {
+        let ph = C::from_polar(1.0, chi[i]);
+        for sp in 0..4 {
+            psi_g[4 * i + sp] *= ph;
+        }
+    }
+    let mut a_g = a_links.clone();
+    for i in 0..n {
+        for a in 0..3 {
+            let mut dp = [0isize; 3];
+            dp[a] = 1;
+            a_g[a * n + i] += (chi[box_shift(&bx, i, dp).0] - chi[i]) / q_ch;
+        }
+    }
+    let mut e_g = e_links.clone();
+
+    let mut cur = vec![0.0; 3 * n];
+    let mut cur_g = vec![0.0; 3 * n];
+    for _ in 0..6 {
+        cur.fill(0.0);
+        iso_suzuki_s4_step(&mut psi, &bx, circ, (0.1, dt), U1Gauge { a_links: &a_links, q: q_ch }, Some(&mut cur));
+        for (ev, &cv) in e_links.iter_mut().zip(&cur) {
+            *ev -= q_ch * cv;
+        }
+        step_em(&bx, &mut a_links, &mut e_links, dt);
+
+        cur_g.fill(0.0);
+        iso_suzuki_s4_step(&mut psi_g, &bx, circ, (0.1, dt), U1Gauge { a_links: &a_g, q: q_ch }, Some(&mut cur_g));
+        for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
+            *ev -= q_ch * cv;
+        }
+        step_em(&bx, &mut a_g, &mut e_g, dt);
+    }
+
+    let norm_drift = (psi.iter().map(|z| z.norm_sqr()).sum::<f64>() - 1.0).abs();
+    let mut gauss_res = 0.0f64;
+    let mut gauge_dens_err = 0.0f64;
+    for i in 0..n {
+        let mut div = 0.0;
+        for a in 0..3 {
+            let mut dm = [0isize; 3];
+            dm[a] = -1;
+            div += e_links[a * n + i] - e_links[a * n + box_shift(&bx, i, dm).0];
+        }
+        let r1: f64 = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
+        let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
+        gauss_res = crate::util::max_propagating_nan(gauss_res, (div - q_ch * (r1 - rho_mean)).abs());
+        gauge_dens_err = crate::util::max_propagating_nan(gauge_dens_err, (r1 - r2).abs());
+    }
+    let mut gauge_e_err = 0.0f64;
+    for (&el, &eg) in e_links.iter().zip(&e_g) {
+        gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
+    }
+    [norm_drift, gauss_res, gauge_dens_err, gauge_e_err]
+}
+
 /// Ejecuta la verificación completa de la **Vía A**:
 /// 1. Circuito estrictamente local en espacio real 3D (6³) del QCA Iso-SC+FCC Wilson–Dirac (r = 2/√3):
 ///    - Conservación exacta de norma (unitariedad),
@@ -548,126 +691,11 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
         .collect();
 
     // --- Parte 1: Espacio real 3D (6³ = 216 celdas) con U(1) dinámico y ley de Gauss exacta ---
-    let l = 6usize;
-    let bx = TwdBox {
-        dims: [l, l, l],
-        twist: [cx(1.0, 0.0); 3],
-    };
-    let n = bx.n();
-    let q_charge = 0.45f64;
-    let mut rng = SplitMix64::new(0x18A0_4404);
-    let mut psi: Vec<C> = (0..(4 * n))
-        .map(|_| cx(rng.next_f64() - 0.5, rng.next_f64() - 0.5))
-        .collect();
-    let nrm0 = psi.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    for z in psi.iter_mut() {
-        *z /= nrm0;
-    }
-    let mut a_links: Vec<f64> = (0..(3 * n)).map(|_| 0.3 * (rng.next_f64() - 0.5)).collect();
-    let mut e_links = vec![0.0; 3 * n];
-    // Resolvemos Gauss inicial exactamente mediante potencial eléctrico estático (Poisson 3D en 6³)
-    // o bien guardamos el residuo inicial y comprobamos la DERIVA exacta Δ(∇·E − qρ) = 0!
-    // Mejor: resolvemos exactamente ∇·E = q(ρ − ρ̄) en Fourier (FFT/DFT en 6³) para tener ∇·E − qρ = 0 (salvo modo k=0)!
-    let mut rho0 = vec![0.0; n];
-    let mut rho_mean = 0.0;
-    for i in 0..n {
-        rho0[i] = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
-        rho_mean += rho0[i];
-    }
-    rho_mean /= n as f64;
-    // Relajación de Jacobi amortiguada (ω = 0,75 elimina el modo tablero (−1)^{x+y+z} en 6³!):
-    // −∇²Φ = q(ρ − ρ̄) ⇒ E = −∇Φ cumple ∇·E = q(ρ − ρ̄) a < 10⁻¹⁴!
-    let mut phi = vec![0.0; n];
-    let mut phi_new = vec![0.0; n];
-    for _ in 0..420 {
-        for i in 0..n {
-            let mut sum = 0.0;
-            for a in 0..3 {
-                let mut dp = [0isize; 3];
-                dp[a] = 1;
-                let mut dm = [0isize; 3];
-                dm[a] = -1;
-                sum += phi[box_shift(&bx, i, dp).0] + phi[box_shift(&bx, i, dm).0];
-            }
-            phi_new[i] = 0.25 * phi[i] + 0.75 * (sum + q_charge * (rho0[i] - rho_mean)) / 6.0;
-        }
-        std::mem::swap(&mut phi, &mut phi_new);
-    }
-    for i in 0..n {
-        for a in 0..3 {
-            let mut dp = [0isize; 3];
-            dp[a] = 1;
-            let ip = box_shift(&bx, i, dp).0;
-            e_links[a * n + i] = phi[i] - phi[ip];
-        }
-    }
-    // Restamos el fondo neutro uniforme q·ρ̄ del control (la ley de Gauss en el toro es ∇·E = q(ρ − ρ̄))
-    let gauss_ref_check = |p_vec: &[C], e_vec: &[f64]| -> f64 {
-        let mut mx = 0.0f64;
-        for i in 0..n {
-            let mut div = 0.0;
-            for a in 0..3 {
-                let mut dm = [0isize; 3];
-                dm[a] = -1;
-                div += e_vec[a * n + i] - e_vec[a * n + box_shift(&bx, i, dm).0];
-            }
-            let r: f64 = (0..4).map(|sp| p_vec[4 * i + sp].norm_sqr()).sum();
-            mx = crate::util::max_propagating_nan(mx, (div - q_charge * (r - rho_mean)).abs());
-        }
-        mx
-    };
-
-    // Copia con transformación gauge aleatoria local χ(x)
-    let chi: Vec<f64> = (0..n).map(|_| 2.0 * PI * rng.next_f64()).collect();
-    let mut psi_g = psi.clone();
-    for i in 0..n {
-        let ph = C::from_polar(1.0, chi[i]);
-        for sp in 0..4 {
-            psi_g[4 * i + sp] *= ph;
-        }
-    }
-    let mut a_g = a_links.clone();
-    for i in 0..n {
-        for a in 0..3 {
-            let mut dp = [0isize; 3];
-            dp[a] = 1;
-            let ip = box_shift(&bx, i, dp).0;
-            a_g[a * n + i] += (chi[ip] - chi[i]) / q_charge;
-        }
-    }
-    let mut e_g = e_links.clone();
-
     let circ = IsoCircuit { specs: &specs, gates_s2: &gates_s2, gates_w1: &gates_w1, gates_w0: &gates_w0 };
-    // Evolucionamos 6 pasos completos S₄ con campo Maxwell dinámico en ambas copias
-    let mut cur = vec![0.0; 3 * n];
-    let mut cur_g = vec![0.0; 3 * n];
-    for _ in 0..6 {
-        cur.fill(0.0);
-        iso_suzuki_s4_step(&mut psi, &bx, &circ, (0.1, dt), U1Gauge { a_links: &a_links, q: q_charge }, Some(&mut cur));
-        for (ev, &cv) in e_links.iter_mut().zip(&cur) {
-            *ev -= q_charge * cv;
-        }
-        maxwell_3d_substeps(&bx, &mut a_links, &mut e_links, dt, 4);
-
-        cur_g.fill(0.0);
-        iso_suzuki_s4_step(&mut psi_g, &bx, &circ, (0.1, dt), U1Gauge { a_links: &a_g, q: q_charge }, Some(&mut cur_g));
-        for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
-            *ev -= q_charge * cv;
-        }
-        maxwell_3d_substeps(&bx, &mut a_g, &mut e_g, dt, 4);
-    }
-    let norm_drift = (psi.iter().map(|z| z.norm_sqr()).sum::<f64>() - 1.0).abs();
-    let gauss_res = gauss_ref_check(&psi, &e_links);
-    let mut gauge_dens_err = 0.0f64;
-    let mut gauge_e_err = 0.0f64;
-    for i in 0..n {
-        let r1: f64 = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
-        let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
-        gauge_dens_err = crate::util::max_propagating_nan(gauge_dens_err, (r1 - r2).abs());
-    }
-    for (&el, &eg) in e_links.iter().zip(&e_g) {
-        gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
-    }
+    let [norm_drift, gauss_res, gauge_dens_err, gauge_e_err] =
+        run_iso_u1_6cubed_harness(&circ, dt, 0x18A0_4404, 0.3, |bx, a, e, dt_s| {
+            maxwell_3d_substeps(bx, a, e, dt_s, 4);
+        });
 
     // --- Parte 2: Espectro exacto del circuito local en espacio real (S₂ vs S₄ en supercelda 2×2×2) ---
     // Evaluamos en dos momentos (k₁ = 0,03, k₂ = 0,06) para separar de forma exacta:
@@ -724,7 +752,7 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
     let mut s4_corner_min = f64::INFINITY;
     for c in corners {
         let om = brickwall_exact_omega(&circ, true, dt, c);
-        s4_corner_min = s4_corner_min.min(om);
+        s4_corner_min = crate::util::min_propagating_nan(s4_corner_min, om);
     }
 
     // --- Parte 3: Auditoría de los 5 modelos fotónicos 3+1D ---
@@ -741,13 +769,13 @@ pub fn run_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
                 * (published_photon_omega(m, [k_eval * d[0], k_eval * d[1], k_eval * d[2]])
                     + published_photon_omega(m, [-k_eval * d[0], -k_eval * d[1], -k_eval * d[2]]));
             let a2 = (om / k_eval - 1.0) / (k_eval * k_eval);
-            mn = mn.min(a2);
-            mx = mx.max(a2);
+            mn = crate::util::min_propagating_nan(mn, a2);
+            mx = crate::util::max_propagating_nan_ord(mx, a2);
             sum += a2;
         }
         let mut gap = f64::INFINITY;
         for c in corners {
-            gap = gap.min(published_photon_omega(m, c));
+            gap = crate::util::min_propagating_nan(gap, published_photon_omega(m, c));
         }
         let spr = mx - mn;
         let mean = sum / dirs.len() as f64;
@@ -845,10 +873,10 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
         let mut sum = 0.0;
         for &d in &dirs {
             let (ev, _) = build_and_diag(model, [k_eval * d[0], k_eval * d[1], k_eval * d[2]]);
-            let om = ev.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
+            let om = ev.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
             let a2 = (om / k_eval - 1.0) / (k_eval * k_eval);
-            mn = mn.min(a2);
-            mx = mx.max(a2);
+            mn = crate::util::min_propagating_nan(mn, a2);
+            mx = crate::util::max_propagating_nan_ord(mx, a2);
             sum += a2;
         }
         let a2_spr = mx - mn;
@@ -858,8 +886,8 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
         let mut corner_gap = f64::INFINITY;
         for c in corners {
             let (evc, _) = build_and_diag(model, c);
-            let gmin = evc.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
-            corner_gap = corner_gap.min(gmin);
+            let gmin = evc.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
+            corner_gap = crate::util::min_propagating_nan(corner_gap, gmin);
         }
         let tier = if chi_l > 0.99 && net_chi.abs() < 1e-3 && corner_gap > 1.2 && a2_spr < 1e-3 && a2_mean.abs() < 1e-3 {
             2.0 // n = 4 completo (isotropía + cancelación de ⟨A₂⟩)
@@ -900,59 +928,136 @@ impl Yee4Scratch {
     }
 }
 
-/// Operador 1D simétrico K_a = 1 − (1/24) Δ_a = (13/12) I − (1/24)(T_{+a} + T_{-a}) a lo largo del eje `axis`.
+/// Operador 1D simétrico K_a = 1 − (1/24) Δ_a = (13/12) I − (1/24)(T_{+a} + T_{-a}) a lo largo del eje `axis`,
+/// recorrido por coordenadas `(z, y, x)` con zancadas periódicas sin divisiones enteras.
 fn apply_k_1d(bx: &TwdBox, src: &[f64], axis: usize, dst: &mut [f64]) {
-    let n = bx.n();
-    let mut dp = [0isize; 3];
-    let mut dm = [0isize; 3];
-    dp[axis] = 1;
-    dm[axis] = -1;
-    for (i, dst_i) in dst.iter_mut().enumerate().take(n) {
-        let ip = box_shift(bx, i, dp).0;
-        let im = box_shift(bx, i, dm).0;
-        *dst_i = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[ip] + src[im]);
+    let [lx, ly, lz] = bx.dims;
+    let lxy = lx * ly;
+    for z in 0..lz {
+        let zp = if z + 1 == lz { 0 } else { z + 1 } * lxy;
+        let zm = if z == 0 { lz - 1 } else { z - 1 } * lxy;
+        let z0 = z * lxy;
+        for y in 0..ly {
+            let yp = if y + 1 == ly { 0 } else { y + 1 } * lx;
+            let ym = if y == 0 { ly - 1 } else { y - 1 } * lx;
+            let y0 = y * lx;
+            let row = z0 + y0;
+            match axis {
+                0 => {
+                    for x in 0..lx {
+                        let xp = if x + 1 == lx { 0 } else { x + 1 };
+                        let xm = if x == 0 { lx - 1 } else { x - 1 };
+                        let i = row + x;
+                        dst[i] = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[row + xp] + src[row + xm]);
+                    }
+                }
+                1 => {
+                    let row_p = z0 + yp;
+                    let row_m = z0 + ym;
+                    for x in 0..lx {
+                        let i = row + x;
+                        dst[i] = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[row_p + x] + src[row_m + x]);
+                    }
+                }
+                _ => {
+                    let row_p = zp + y0;
+                    let row_m = zm + y0;
+                    for x in 0..lx {
+                        let i = row + x;
+                        dst[i] = (13.0 / 12.0) * src[i] - (1.0 / 24.0) * (src[row_p + x] + src[row_m + x]);
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Operador 1D simétrico y estrictamente local M_a = 1 − 2 u_a + 3 u_a² con u_a = −(1/24) Δ_a,
-/// que satisface K_a² · M_a = (1 + u_a)² (1 − 2 u_a + 3 u_a²) = 1 + O(k_a⁶) y M_a ≥ 2/3 > 0!
+/// recorrido por coordenadas `(z, y, x)` sin divisiones enteras.
 fn apply_m_inv2_1d_scratch(bx: &TwdBox, src: &[f64], axis: usize, u1: &mut [f64], dst: &mut [f64]) {
-    let n = bx.n();
-    let mut dp = [0isize; 3];
-    let mut dm = [0isize; 3];
-    dp[axis] = 1;
-    dm[axis] = -1;
-    for (i, u1_i) in u1.iter_mut().enumerate().take(n) {
-        let ip = box_shift(bx, i, dp).0;
-        let im = box_shift(bx, i, dm).0;
-        *u1_i = -(1.0 / 24.0) * (src[ip] - 2.0 * src[i] + src[im]);
-    }
-    for (i, dst_i) in dst.iter_mut().enumerate().take(n) {
-        let ip = box_shift(bx, i, dp).0;
-        let im = box_shift(bx, i, dm).0;
-        let u2 = -(1.0 / 24.0) * (u1[ip] - 2.0 * u1[i] + u1[im]);
-        *dst_i = src[i] - 2.0 * u1[i] + 3.0 * u2;
-    }
+    let [lx, ly, lz] = bx.dims;
+    let lxy = lx * ly;
+    let diff_pass = |inp: &[f64], out: &mut [f64], is_second: bool, orig: &[f64]| {
+        for z in 0..lz {
+            let zp = if z + 1 == lz { 0 } else { z + 1 } * lxy;
+            let zm = if z == 0 { lz - 1 } else { z - 1 } * lxy;
+            let z0 = z * lxy;
+            for y in 0..ly {
+                let yp = if y + 1 == ly { 0 } else { y + 1 } * lx;
+                let ym = if y == 0 { ly - 1 } else { y - 1 } * lx;
+                let y0 = y * lx;
+                let row = z0 + y0;
+                match axis {
+                    0 => {
+                        for x in 0..lx {
+                            let xp = if x + 1 == lx { 0 } else { x + 1 };
+                            let xm = if x == 0 { lx - 1 } else { x - 1 };
+                            let i = row + x;
+                            let u = -(1.0 / 24.0) * (inp[row + xp] - 2.0 * inp[i] + inp[row + xm]);
+                            out[i] = if is_second { orig[i] - 2.0 * inp[i] + 3.0 * u } else { u };
+                        }
+                    }
+                    1 => {
+                        let row_p = z0 + yp;
+                        let row_m = z0 + ym;
+                        for x in 0..lx {
+                            let i = row + x;
+                            let u = -(1.0 / 24.0) * (inp[row_p + x] - 2.0 * inp[i] + inp[row_m + x]);
+                            out[i] = if is_second { orig[i] - 2.0 * inp[i] + 3.0 * u } else { u };
+                        }
+                    }
+                    _ => {
+                        let row_p = zp + y0;
+                        let row_m = zm + y0;
+                        for x in 0..lx {
+                            let i = row + x;
+                            let u = -(1.0 / 24.0) * (inp[row_p + x] - 2.0 * inp[i] + inp[row_m + x]);
+                            out[i] = if is_second { orig[i] - 2.0 * inp[i] + 3.0 * u } else { u };
+                        }
+                    }
+                }
+            }
+        }
+    };
+    diff_pass(src, u1, false, src);
+    diff_pass(u1, dst, true, src);
 }
 
 /// Fuerza magnética exacta −∂H_B/∂A_a del hamiltoniano gauge-invariante de 4.º orden `Yee-4`:
 ///   H_B = ½ Σ_{a<b} ‖K_a K_b F_{ab}‖²  ⇒  G_{ab} = K_a² K_b² F_{ab},  Ė_a = −Σ_{b≠a} D_b† G_{ab}.
-/// Cumple: (i) invariancia gauge exacta bajo A_a → A_a + D_a χ, (ii) ∇·Ė ≡ 0 a 10⁻¹⁵ (ley de Gauss exacta!),
-/// y (iii) junto a Ȧ_a = −M_a E_a da ω²(k) = |k|² + O(k⁶) para AMBAS polarizaciones y toda dirección 3D!
 fn yee4_magnetic_force_into(bx: &TwdBox, a_links: &[f64], sc: &mut Yee4Scratch) -> f64 {
-    let n = bx.n();
+    let [lx, ly, lz] = bx.dims;
+    let lxy = lx * ly;
+    let n = lxy * lz;
     let pairs = [(0usize, 1usize), (0, 2), (1, 2)];
     let mut e_mag = 0.0;
 
     for (pidx, &(a, b)) in pairs.iter().enumerate() {
-        let mut da = [0isize; 3];
-        let mut db = [0isize; 3];
-        da[a] = 1;
-        db[b] = 1;
-        for i in 0..n {
-            let ip_a = box_shift(bx, i, da).0;
-            let ip_b = box_shift(bx, i, db).0;
-            sc.f_ab[i] = a_links[a * n + i] + a_links[b * n + ip_a] - a_links[a * n + ip_b] - a_links[b * n + i];
+        let a_off = a * n;
+        let b_off = b * n;
+        for z in 0..lz {
+            let zp = if z + 1 == lz { 0 } else { z + 1 } * lxy;
+            let z0 = z * lxy;
+            for y in 0..ly {
+                let yp = if y + 1 == ly { 0 } else { y + 1 } * lx;
+                let y0 = y * lx;
+                let row = z0 + y0;
+                for x in 0..lx {
+                    let i = row + x;
+                    let xp = if x + 1 == lx { 0 } else { x + 1 };
+                    let ip_a = match a {
+                        0 => row + xp,
+                        1 => z0 + yp + x,
+                        _ => zp + y0 + x,
+                    };
+                    let ip_b = match b {
+                        0 => row + xp,
+                        1 => z0 + yp + x,
+                        _ => zp + y0 + x,
+                    };
+                    sc.f_ab[i] = a_links[a_off + i] + a_links[b_off + ip_a] - a_links[a_off + ip_b] - a_links[b_off + i];
+                }
+            }
         }
         apply_k_1d(bx, &sc.f_ab, b, &mut sc.t1);
         apply_k_1d(bx, &sc.t1, a, &mut sc.w_ab);
@@ -963,18 +1068,33 @@ fn yee4_magnetic_force_into(bx: &TwdBox, a_links: &[f64], sc: &mut Yee4Scratch) 
 
     sc.force.fill(0.0);
     for (pidx, &(a, b)) in pairs.iter().enumerate() {
-        let mut da_m = [0isize; 3];
-        let mut db_m = [0isize; 3];
-        da_m[a] = -1;
-        db_m[b] = -1;
+        let a_off = a * n;
+        let b_off = b * n;
         let gp = &sc.g_plaq[pidx];
-        for i in 0..n {
-            // −∂/∂A_a(i) ½ Σ F_{ab}·G_{ab} = −(G_{ab}(i) − G_{ab}(i − b̂))
-            let im_b = box_shift(bx, i, db_m).0;
-            sc.force[a * n + i] -= gp[i] - gp[im_b];
-            // −∂/∂A_b(i) ½ Σ F_{ab}·G_{ab} = +(G_{ab}(i) − G_{ab}(i − â))
-            let im_a = box_shift(bx, i, da_m).0;
-            sc.force[b * n + i] += gp[i] - gp[im_a];
+        for z in 0..lz {
+            let zm = if z == 0 { lz - 1 } else { z - 1 } * lxy;
+            let z0 = z * lxy;
+            for y in 0..ly {
+                let ym = if y == 0 { ly - 1 } else { y - 1 } * lx;
+                let y0 = y * lx;
+                let row = z0 + y0;
+                for x in 0..lx {
+                    let i = row + x;
+                    let xm = if x == 0 { lx - 1 } else { x - 1 };
+                    let im_b = match b {
+                        0 => row + xm,
+                        1 => z0 + ym + x,
+                        _ => zm + y0 + x,
+                    };
+                    sc.force[a_off + i] -= gp[i] - gp[im_b];
+                    let im_a = match a {
+                        0 => row + xm,
+                        1 => z0 + ym + x,
+                        _ => zm + y0 + x,
+                    };
+                    sc.force[b_off + i] += gp[i] - gp[im_a];
+                }
+            }
         }
     }
     e_mag
@@ -1079,109 +1199,12 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         .collect();
 
     // --- Parte 1: Acoplamiento completo 6³ Fermión Iso-SC+FCC S₄ + Fotón Yee-4 S₄ ---
-    let bx6 = TwdBox {
-        dims: [6, 6, 6],
-        twist: [cx(1.0, 0.0); 3],
-    };
-    let n6 = bx6.n();
-    let q_ch = 0.45f64;
-    let mut rng = SplitMix64::new(0x20A0_4444);
-    let mut psi: Vec<C> = (0..(4 * n6))
-        .map(|_| cx(rng.next_f64() - 0.5, rng.next_f64() - 0.5))
-        .collect();
-    let nrm0 = psi.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    for z in psi.iter_mut() {
-        *z /= nrm0;
-    }
-    let mut a_links: Vec<f64> = (0..(3 * n6)).map(|_| 0.25 * (rng.next_f64() - 0.5)).collect();
-    let mut rho0 = vec![0.0; n6];
-    let mut rho_mean = 0.0;
-    for i in 0..n6 {
-        rho0[i] = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
-        rho_mean += rho0[i];
-    }
-    rho_mean /= n6 as f64;
-    let mut phi = vec![0.0; n6];
-    let mut phi_new = vec![0.0; n6];
-    for _ in 0..420 {
-        for i in 0..n6 {
-            let mut sum = 0.0;
-            for a in 0..3 {
-                let mut dp = [0isize; 3];
-                dp[a] = 1;
-                let mut dm = [0isize; 3];
-                dm[a] = -1;
-                sum += phi[box_shift(&bx6, i, dp).0] + phi[box_shift(&bx6, i, dm).0];
-            }
-            phi_new[i] = 0.25 * phi[i] + 0.75 * (sum + q_ch * (rho0[i] - rho_mean)) / 6.0;
-        }
-        std::mem::swap(&mut phi, &mut phi_new);
-    }
-    let mut e_links = vec![0.0; 3 * n6];
-    for i in 0..n6 {
-        for a in 0..3 {
-            let mut dp = [0isize; 3];
-            dp[a] = 1;
-            e_links[a * n6 + i] = phi[i] - phi[box_shift(&bx6, i, dp).0];
-        }
-    }
-
-    let chi: Vec<f64> = (0..n6).map(|_| 2.0 * PI * rng.next_f64()).collect();
-    let mut psi_g = psi.clone();
-    for i in 0..n6 {
-        let ph = C::from_polar(1.0, chi[i]);
-        for sp in 0..4 {
-            psi_g[4 * i + sp] *= ph;
-        }
-    }
-    let mut a_g = a_links.clone();
-    for i in 0..n6 {
-        for a in 0..3 {
-            let mut dp = [0isize; 3];
-            dp[a] = 1;
-            a_g[a * n6 + i] += (chi[box_shift(&bx6, i, dp).0] - chi[i]) / q_ch;
-        }
-    }
-    let mut e_g = e_links.clone();
-
     let circ6 = IsoCircuit { specs: &specs, gates_s2: &[], gates_w1: &gates_w1, gates_w0: &gates_w0 };
-    let mut cur = vec![0.0; 3 * n6];
-    let mut cur_g = vec![0.0; 3 * n6];
-    let mut sc6 = Yee4Scratch::new(n6);
-    for _ in 0..6 {
-        cur.fill(0.0);
-        iso_suzuki_s4_step(&mut psi, &bx6, &circ6, (0.1, dt), U1Gauge { a_links: &a_links, q: q_ch }, Some(&mut cur));
-        for (ev, &cv) in e_links.iter_mut().zip(&cur) {
-            *ev -= q_ch * cv;
-        }
-        yee4_suzuki_s4_substeps_scratch(&bx6, &mut a_links, &mut e_links, dt, 2, &mut sc6);
-
-        cur_g.fill(0.0);
-        iso_suzuki_s4_step(&mut psi_g, &bx6, &circ6, (0.1, dt), U1Gauge { a_links: &a_g, q: q_ch }, Some(&mut cur_g));
-        for (ev, &cv) in e_g.iter_mut().zip(&cur_g) {
-            *ev -= q_ch * cv;
-        }
-        yee4_suzuki_s4_substeps_scratch(&bx6, &mut a_g, &mut e_g, dt, 2, &mut sc6);
-    }
-    let norm_drift = (psi.iter().map(|z| z.norm_sqr()).sum::<f64>() - 1.0).abs();
-    let mut gauss_res = 0.0f64;
-    let mut gauge_dens_err = 0.0f64;
-    for i in 0..n6 {
-        let mut div = 0.0;
-        for a in 0..3 {
-            let mut dm = [0isize; 3];
-            dm[a] = -1;
-            div += e_links[a * n6 + i] - e_links[a * n6 + box_shift(&bx6, i, dm).0];
-        }
-        let r1: f64 = (0..4).map(|sp| psi[4 * i + sp].norm_sqr()).sum();
-        let r2: f64 = (0..4).map(|sp| psi_g[4 * i + sp].norm_sqr()).sum();
-        gauss_res = crate::util::max_propagating_nan(gauss_res, (div - q_ch * (r1 - rho_mean)).abs());
-        gauge_dens_err = crate::util::max_propagating_nan(gauge_dens_err, (r1 - r2).abs());
-    }
-    let mut gauge_e_err = 0.0f64;
-    for (&el, &eg) in e_links.iter().zip(&e_g) {
-        gauge_e_err = crate::util::max_propagating_nan(gauge_e_err, (el - eg).abs());
-    }
+    let mut sc6 = Yee4Scratch::new(6 * 6 * 6);
+    let [norm_drift, gauss_res, gauge_dens_err, gauge_e_err] =
+        run_iso_u1_6cubed_harness(&circ6, dt, 0x20A0_4444, 0.25, |bx, a, e, dt_s| {
+            yee4_suzuki_s4_substeps_scratch(bx, a, e, dt_s, 2, &mut sc6);
+        });
 
     // --- Parte 2: Propagación real en 3D (isotropía a igual |k| = π/8 Yee-2 vs Yee-4 S₄ + birrefringencia 45° en 16³) ---
     let dk16 = 2.0 * PI / 16.0;

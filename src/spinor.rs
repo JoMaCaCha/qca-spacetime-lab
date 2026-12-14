@@ -1034,7 +1034,12 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
                 if tr < 1e-18 {
-                    return m4_identity();
+                    // Nodo degenerado (W ≈ ±I): equipartición ½·I para preservar P_+ + P_- = I
+                    let mut half_id = [[cx(0.0, 0.0); 4]; 4];
+                    for (i, row) in half_id.iter_mut().enumerate().take(ns) {
+                        row[i] = cx(0.5, 0.0);
+                    }
+                    return half_id;
                 }
                 band_projector_eig(&w, ns, band)
             }

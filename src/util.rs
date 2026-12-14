@@ -16,6 +16,30 @@ pub fn max_propagating_nan(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Mínimo de dos `f64` que propaga `NaN` en lugar de ocultarlo (a diferencia de `f64::min`).
+#[inline(always)]
+pub fn min_propagating_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+/// Máximo de dos `f64` que propaga `NaN` permitiendo acumuladores inicializados a `-∞`.
+#[inline(always)]
+pub fn max_propagating_nan_ord(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if b > a {
+        b
+    } else {
+        a
+    }
+}
+
 /// Máximo de dos `f32` que propaga `NaN`/`±Inf` en lugar de ocultarlos.
 #[inline(always)]
 pub fn max_propagating_nan_f32(a: f32, b: f32) -> f32 {
@@ -168,22 +192,36 @@ pub fn min_image(dx: f64, l: f64) -> f64 {
 }
 
 /// Limita un `f64` al intervalo `[lo, hi]`, devolviendo `default` si no es finito (`NaN`/`±Inf`).
+/// Tolera defensivamente cotas invertidas (`lo > hi`) o no finitas sin entrar nunca en pánico.
 #[inline]
 pub fn clamp_finite(x: f64, lo: f64, hi: f64, default: f64) -> f64 {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return if default.is_finite() { default } else { 0.0 };
+    }
+    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
     if x.is_finite() {
-        x.clamp(lo, hi)
+        x.clamp(a, b)
+    } else if default.is_finite() {
+        default.clamp(a, b)
     } else {
-        default.clamp(lo, hi)
+        a
     }
 }
 
 /// Limita un `f32` al intervalo `[lo, hi]`, devolviendo `default` si no es finito (`NaN`/`±Inf`).
+/// Tolera defensivamente cotas invertidas (`lo > hi`) o no finitas sin entrar nunca en pánico.
 #[inline]
 pub fn clamp_finite32(x: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return if default.is_finite() { default } else { 0.0 };
+    }
+    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
     if x.is_finite() {
-        x.clamp(lo, hi)
+        x.clamp(a, b)
+    } else if default.is_finite() {
+        default.clamp(a, b)
     } else {
-        default.clamp(lo, hi)
+        a
     }
 }
 
@@ -339,22 +377,47 @@ pub fn fit_linear(xs: &[f64], ys: &[f64]) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
     let n = len as f64;
-    let mx = xs[..len].iter().sum::<f64>() / n;
-    let my = ys[..len].iter().sum::<f64>() / n;
+    let x_scale = xs[..len].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    let y_scale = ys[..len].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
+    let mx = if x_scale > 0.0 {
+        (xs[..len].iter().map(|&x| x / x_scale).sum::<f64>() / n) * x_scale
+    } else {
+        0.0
+    };
+    let my = if y_scale > 0.0 {
+        (ys[..len].iter().map(|&y| y / y_scale).sum::<f64>() / n) * y_scale
+    } else {
+        0.0
+    };
+    if !mx.is_finite() || !my.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     let scale_x = xs[..len].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
-    if scale_x <= 0.0 || !scale_x.is_finite() {
+    if !scale_x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if scale_x <= 0.0 {
         return (my, 0.0);
     }
     let inv_sx = 1.0 / scale_x;
+    let inv_sy = if y_scale > 0.0 { 1.0 / y_scale } else { 1.0 };
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     for (&x, &y) in xs[..len].iter().zip(&ys[..len]) {
         let u = (x - mx) * inv_sx;
+        let v = (y - my) * inv_sy;
         sxx += u * u;
-        sxy += u * (y - my);
+        sxy += u * v;
     }
-    let b = if sxx > 0.0 { (sxy / sxx) * inv_sx } else { 0.0 };
-    (my - b * mx, b)
+    if !(sxx.is_finite() && sxy.is_finite()) || sxx <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let b = (sxy / sxx) * ((if y_scale > 0.0 { y_scale } else { 1.0 }) * inv_sx);
+    let a = my - b * mx;
+    if !(a.is_finite() && b.is_finite()) {
+        return (f64::NAN, f64::NAN);
+    }
+    (a, b)
 }
 
 /// Ángulo `arccos(q[0])` de un cuaternión unitario sin cancelación cerca de `q[0] → 1`.
@@ -562,18 +625,19 @@ pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64,
 }
 
 /// Eliminación de Gauss con pivoteo parcial para un sistema N×N con comprobación de finitud y pivote relativo.
+/// Devuelve `[f64::NAN; N]` si la matriz es singular, no finita o produce resultados no finitos.
 pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N] {
     let mut scale = 0.0f64;
     for row in &m {
         for &v in row {
             if !v.is_finite() {
-                return [0.0; N];
+                return [f64::NAN; N];
             }
             scale = scale.max(v.abs());
         }
     }
     if !r.iter().all(|v| v.is_finite()) || scale <= 0.0 {
-        return [0.0; N];
+        return [f64::NAN; N];
     }
     let piv_tol = (scale * 1e-13).max(1e-300);
     for col in 0..N {
@@ -590,7 +654,7 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
         r.swap(col, piv);
         let d = m[col][col];
         if !d.is_finite() || d.abs() <= piv_tol {
-            continue;
+            return [f64::NAN; N];
         }
         let (top, bot) = m.split_at_mut(col + 1);
         let piv_row = &top[col];
@@ -609,7 +673,15 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
         for k in i + 1..N {
             s -= m[i][k] * x[k];
         }
-        x[i] = if m[i][i].is_finite() && m[i][i].abs() > piv_tol { s / m[i][i] } else { 0.0 };
+        let d = m[i][i];
+        if !d.is_finite() || d.abs() <= piv_tol {
+            return [f64::NAN; N];
+        }
+        let xi = s / d;
+        if !xi.is_finite() {
+            return [f64::NAN; N];
+        }
+        x[i] = xi;
     }
     x
 }

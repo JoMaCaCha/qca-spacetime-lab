@@ -128,12 +128,21 @@ impl QuantumSpacetimeUniverse {
 
     /// Amplitud del modo de densidad Σ_r ρ(r)·cos(2π·mode·x/W)/Σ_r ρ (oscilación de Langmuir).
     pub fn density_mode_x(&self, mode: u32) -> f64 {
-        let k = 2.0 * PI * mode as f64 / self.w as f64;
+        let w = self.w;
+        if w == 0 || self.n == 0 {
+            return 0.0;
+        }
+        let k = 2.0 * PI * mode as f64 / w as f64;
+        let cos_x: Vec<f64> = (0..w).map(|x| (k * x as f64).cos()).collect();
         let (mut a, mut t) = (0.0, 0.0);
-        for i in 0..self.n {
-            let r = self.matter_density_f64(i);
-            a += r * (k * (i % self.w) as f64).cos();
-            t += r;
+        let rows = self.n / w;
+        for row in 0..rows {
+            let base = row * w;
+            for (x, &cx_v) in cos_x.iter().enumerate() {
+                let r = self.matter_density_f64(base + x);
+                a += r * cx_v;
+                t += r;
+            }
         }
         if t > 0.0 {
             a / t
@@ -145,29 +154,38 @@ impl QuantumSpacetimeUniverse {
     /// Onda transversal: E_axis += amp·cos(2π·mode·x/W) en todos los enlaces de ese eje (axis ≠ 0:
     /// no tiene divergencia, así que la ley de Gauss no cambia).
     pub fn add_transverse_wave(&mut self, axis: u32, mode: u32, amp: f32) {
-        if !amp.is_finite() {
+        if !amp.is_finite() || self.w == 0 {
             return;
         }
         self.ensure_em_buffers();
         let a = (axis as usize).clamp(1, self.dim - 1);
         let n = self.n;
-        let k = 2.0 * PI * mode as f64 / self.w as f64;
-        for i in 0..n {
-            self.em.e[a * n + i] += amp as f64 * (k * (i % self.w) as f64).cos();
+        let w = self.w;
+        let k = 2.0 * PI * mode as f64 / w as f64;
+        let wave_x: Vec<f64> = (0..w).map(|x| amp as f64 * (k * x as f64).cos()).collect();
+        let e_slice = &mut self.em.e[a * n..(a + 1) * n];
+        for row in e_slice.chunks_exact_mut(w) {
+            for (slot, &dv) in row.iter_mut().zip(&wave_x) {
+                *slot += dv;
+            }
         }
     }
 
     /// Componente de Fourier Σ E_axis·cos(2π·mode·x/W)/N del campo (el modo de una onda transversal).
     pub fn field_mode_x(&self, axis: u32, mode: u32) -> f64 {
-        if self.em.e.is_empty() {
+        if self.em.e.is_empty() || self.w == 0 || self.n == 0 {
             return 0.0;
         }
         let a = (axis as usize).min(self.dim - 1);
         let n = self.n;
-        let k = 2.0 * PI * mode as f64 / self.w as f64;
+        let w = self.w;
+        let k = 2.0 * PI * mode as f64 / w as f64;
+        let cos_x: Vec<f64> = (0..w).map(|x| (k * x as f64).cos()).collect();
         let mut s = 0.0;
-        for i in 0..n {
-            s += self.em.e[a * n + i] * (k * (i % self.w) as f64).cos();
+        for row in self.em.e[a * n..(a + 1) * n].chunks_exact(w) {
+            for (&ev, &cx_v) in row.iter().zip(&cos_x) {
+                s += ev * cx_v;
+            }
         }
         s / n as f64
     }

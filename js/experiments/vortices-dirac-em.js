@@ -231,13 +231,24 @@ addExperiment({
   }
 });
 
+const linkPeakX = (u, y, z, ax, x0 = 64, x1 = 192) => {
+  let b = [-Infinity, x0];
+  for (let x = x0; x < x1; x++) {
+    const v = u.link_a(x, y, z, ax);
+    if (v > b[0]) b = [v, x];
+  }
+  const a = u.link_a(b[1] - 1, y, z, ax);
+  const c = u.link_a(b[1] + 1, y, z, ax);
+  const den = a - 2 * b[0] + c;
+  return b[1] + (Math.abs(den) > 1e-300 ? 0.5 * (a - c) / den : 0);
+};
+
 addExperiment({
   id: 23, title: 'Fotón', desc: 'Un pulso gaussiano de A_y (σ = 8) en 256² con q = 0 y κ = 0,25: se parte en dos que viajan a ±√κ.',
   async run(ctx) {
     const u = ctx.universe('2d-256'); emOn(u, 2, 0, 0.25); u.add_photon_pulse(64, 8, 0.01, 1); $('color-mode').value = '4'; u.set_render_mode(4);
     const ts = [], xs = [];
-    const peak = () => { let b = [-Infinity, 64]; for (let x = 64; x < 192; x++) { const v = u.link_a(x, 10, 0, 1); if (v > b[0]) b = [v, x]; } const a = u.link_a(b[1] - 1, 10, 0, 1), c = u.link_a(b[1] + 1, 10, 0, 1); const den = a - 2 * b[0] + c; return b[1] + (Math.abs(den) > 1e-300 ? 0.5 * (a - c) / den : 0); };
-    await ctx.run(200, 4, d => { if (d >= 40) { ts.push(d); xs.push(peak()); } ctx.progress(d / 200); });
+    await ctx.run(200, 4, d => { if (d >= 40) { ts.push(d); xs.push(linkPeakX(u, 10, 0, 1)); } ctx.progress(d / 200); });
     const v = linFit(ts, xs).b;
     return {
       id: 23, rows: [{ label: 'velocidad', pred: '√κ = 0,5 ± 3 % (ref. 0,5000)', meas: fmt(v, 4), ok: Math.abs(v / 0.5 - 1) < 0.03 }],
@@ -371,8 +382,7 @@ addExperiment({
     const rows = [];
     for (const [j, ax] of [[0, 1], [1, 2]]) {
       const u = ctx.universe('3d-256x8x8'); emOn(u, 2, 0, 0.25); u.add_photon_pulse(64, 8, 0.01, ax); const ts = [], xs = [];
-      const peak = () => { let b = [-Infinity, 64]; for (let x = 64; x < 192; x++) { const v = u.link_a(x, 3, 3, ax); if (v > b[0]) b = [v, x]; } const a = u.link_a(b[1] - 1, 3, 3, ax), c = u.link_a(b[1] + 1, 3, 3, ax); const den = a - 2 * b[0] + c; return b[1] + (Math.abs(den) > 1e-300 ? 0.5 * (a - c) / den : 0); };
-      await ctx.run(200, 4, d => { if (d >= 40) { ts.push(d); xs.push(peak()); } ctx.progress((j + d / 200) / 3); });
+      await ctx.run(200, 4, d => { if (d >= 40) { ts.push(d); xs.push(linkPeakX(u, 3, 3, ax)); } ctx.progress((j + d / 200) / 3); });
       const v = linFit(ts, xs).b; rows.push({ label: `polarización ${ax === 1 ? 'y' : 'z'}`, pred: '√κ = 0,5 ± 2 %', meas: fmt(v, 4), ok: Math.abs(v / 0.5 - 1) < 0.02 });
     }
     const u = ctx.universe('3d-256x8x8'); emOn(u, 2, 0, 0.25); u.add_photon_pulse(128, 8, 0.01, 0); const a0 = u.link_a(128, 3, 3, 0);
@@ -389,29 +399,32 @@ addExperiment({
     const u0 = ctx.universe('3d-64'); u0.inject_energy_blob(32, 32, 32, 6, 3000);
     await ctx.run(200, 4, d => ctx.progress(0.1 * d / 200, 'relajando'));
     const rows = [], ad2 = []; const ds = [12, 16, 20];
-    await withAuxAsync(auxUniverse(64, 64, 64), async (base) => {
-      base.copy_field_from(u0);
-      for (let j = 0; j < ds.length; j++) {
-        const d = ds[j]; const acc = []; let field = 0;
-        for (const q of [0.01, 0]) {
-          const u = S.u; u.copy_field_from(base); u.clear_em(); emOn(u, 2, q, 0.25); u.add_static_charge(32 - d, 32, 32, 13, 2);
-          const t = tracker(u, 32, 32, 32, 10); t.update();
-          if (q) {
-            field = withAux(auxUniverse(64, 64, 64), (s) => {
-              s.set_em(2, q, 0.25); s.add_static_charge(32 - d, 32, 32, 13, 2);
-              const x = Math.round(t.pos[0]);
-              return 0.5 * (s.link_e(x - 1, 32, 32, 0) + s.link_e(x, 32, 32, 0));
-            });
+    try {
+      await withAuxAsync(auxUniverse(64, 64, 64), async (base) => {
+        base.copy_field_from(u0);
+        for (let j = 0; j < ds.length; j++) {
+          const d = ds[j]; const acc = []; let field = 0;
+          for (const q of [0.01, 0]) {
+            const u = S.u; u.copy_field_from(base); u.clear_em(); emOn(u, 2, q, 0.25); u.add_static_charge(32 - d, 32, 32, 13, 2);
+            const t = tracker(u, 32, 32, 32, 10); t.update();
+            if (q) {
+              field = withAux(auxUniverse(64, 64, 64), (s) => {
+                s.set_em(2, q, 0.25); s.add_static_charge(32 - d, 32, 32, 13, 2);
+                const x = Math.round(t.pos[0]);
+                return 0.5 * (s.link_e(x - 1, 32, 32, 0) + s.link_e(x, 32, 32, 0));
+              });
+            }
+            const ts = [0], xs = [t.un[0]];
+            await ctx.run(400, 4, s => { t.update(); if (s % 4 === 0) { ts.push(s); xs.push(t.un[0]); } ctx.progress(0.1 + 0.9 * (j + (q ? 0 : 0.5) + 0.5 * s / 400) / ds.length, `d = ${d}`); });
+            acc.push(2 * quadFit(ts, xs).c);
           }
-          const ts = [0], xs = [t.un[0]];
-          await ctx.run(400, 4, s => { t.update(); if (s % 4 === 0) { ts.push(s); xs.push(t.un[0]); } ctx.progress(0.1 + 0.9 * (j + (q ? 0 : 0.5) + 0.5 * s / 400) / ds.length, `d = ${d}`); });
-          acc.push(2 * quadFit(ts, xs).c);
+          const a = acc[0] - acc[1], pred = 0.01 * field / MS3; ad2.push(a * d * d);
+          rows.push({ label: `d = ${d}`, pred: `repulsión, 0,75–1,05 × ${e3(pred)} (ref. 83–93 %)`, meas: `${e3(a)} (${fmt(a / pred, 3)})`, ok: a > 0 && a / pred > 0.75 && a / pred < 1.05 });
         }
-        const a = acc[0] - acc[1], pred = 0.01 * field / MS3; ad2.push(a * d * d);
-        rows.push({ label: `d = ${d}`, pred: `repulsión, 0,75–1,05 × ${e3(pred)} (ref. 83–93 %)`, meas: `${e3(a)} (${fmt(a / pred, 3)})`, ok: a > 0 && a / pred > 0.75 && a / pred < 1.05 });
-      }
-    });
-    S.u.clear_em();
+      });
+    } finally {
+      if (S.u) S.u.clear_em();
+    }
     const m = ad2.reduce((s, v) => s + v, 0) / ad2.length, sp = Math.max(...ad2.map(v => Math.abs(v / m - 1)));
     rows.push({ label: 'a·d²', pred: 'constante ± 10 % (ref. ±4 %)', meas: ad2.map(e3).join(', '), ok: sp < 0.1 });
     return { id: 31, rows, note: 'La carga externa es fija (un núcleo infinitamente pesado), así que no hay fuerzas de contacto entre solitones 3D. La predicción usa el campo de red en el toro y la masa de banda m* = 1,64.' };

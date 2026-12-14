@@ -18,16 +18,62 @@ export function createWorkerClient({
 }) {
   let labWorker = null;
   let workerSeq = 0;
+  let cancelEpoch = 0;
   let idleTimer = null;
   let workerBooted = false;
   let workerDisabled = false;
   let mainQueue = Promise.resolve();
   const workerPending = new Map();
+  const mainPending = new Set();
 
   function enqueueMainThread(fn) {
     const p = mainQueue.then(fn, fn);
     mainQueue = p.then(() => {}, () => {});
     return p;
+  }
+
+  function scheduleMainTask(method, args, opts, taskEpoch, resolve, reject) {
+    const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
+    let settled = false;
+    const settleResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      mainPending.delete(tracker);
+      resolve(val);
+    };
+    const settleReject = (err) => {
+      if (settled) return;
+      settled = true;
+      mainPending.delete(tracker);
+      reject(err);
+    };
+    const tracker = { reject: settleReject, epoch: taskEpoch };
+    if (taskEpoch !== cancelEpoch || isCancelled()) {
+      settleReject(new CancelledError(cancelMsg));
+      return;
+    }
+    mainPending.add(tracker);
+    enqueueMainThread(async () => {
+      try {
+        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+          settleReject(new CancelledError(cancelMsg));
+          return;
+        }
+        await nextFrame();
+        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+          settleReject(new CancelledError(cancelMsg));
+          return;
+        }
+        const out = runOnMainThread(method, args, opts);
+        if (settled || taskEpoch !== cancelEpoch || isCancelled()) {
+          settleReject(new CancelledError(cancelMsg));
+          return;
+        }
+        settleResolve(out);
+      } catch (err) {
+        settleReject(err);
+      }
+    });
   }
 
   function clearIdleTimer() {
@@ -64,6 +110,10 @@ export function createWorkerClient({
       entry.reject(err);
     }
     workerPending.clear();
+    for (const entry of Array.from(mainPending)) {
+      entry.reject(err);
+    }
+    mainPending.clear();
   }
 
   function teardownWorker(w, err) {
@@ -76,29 +126,8 @@ export function createWorkerClient({
   }
 
   function fallbackPendingToMainThread(pendingEntries) {
-    const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     for (const entry of pendingEntries) {
-      enqueueMainThread(async () => {
-        try {
-          if (isCancelled()) {
-            entry.reject(new CancelledError(cancelMsg));
-            return;
-          }
-          await nextFrame();
-          if (isCancelled()) {
-            entry.reject(new CancelledError(cancelMsg));
-            return;
-          }
-          const out = runOnMainThread(entry.method, entry.args, entry.opts);
-          if (isCancelled()) {
-            entry.reject(new CancelledError(cancelMsg));
-            return;
-          }
-          entry.resolve(out);
-        } catch (err) {
-          entry.reject(err);
-        }
-      });
+      scheduleMainTask(entry.method, entry.args, entry.opts, entry.epoch, entry.resolve, entry.reject);
     }
   }
 
@@ -169,6 +198,7 @@ export function createWorkerClient({
   }
 
   function cancelActiveWork() {
+    cancelEpoch++;
     clearIdleTimer();
     if (labWorker) {
       const w = labWorker;
@@ -202,21 +232,17 @@ export function createWorkerClient({
   async function runInWorker(method, args = [], opts = {}) {
     const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     if (isCancelled()) throw new CancelledError(cancelMsg);
+    const taskEpoch = cancelEpoch;
     const w = ensureWorker();
     if (!w) {
-      return enqueueMainThread(async () => {
-        if (isCancelled()) throw new CancelledError(cancelMsg);
-        await nextFrame();
-        if (isCancelled()) throw new CancelledError(cancelMsg);
-        const out = runOnMainThread(method, args, opts);
-        if (isCancelled()) throw new CancelledError(cancelMsg);
-        return out;
+      return new Promise((resolve, reject) => {
+        scheduleMainTask(method, args, opts, taskEpoch, resolve, reject);
       });
     }
     clearIdleTimer();
     const id = ++workerSeq;
     const result = await new Promise((resolve, reject) => {
-      workerPending.set(id, { resolve, reject, method, args, opts });
+      workerPending.set(id, { resolve, reject, method, args, opts, epoch: taskEpoch });
       try {
         w.postMessage({ id, method, args, opts });
       } catch (err) {
@@ -225,7 +251,7 @@ export function createWorkerClient({
         reject(err);
       }
     });
-    if (isCancelled()) throw new CancelledError(cancelMsg);
+    if (taskEpoch !== cancelEpoch || isCancelled()) throw new CancelledError(cancelMsg);
     return result;
   }
 

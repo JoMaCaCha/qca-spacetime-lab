@@ -663,6 +663,9 @@ impl QuantumSpacetimeUniverse {
         }
         let masses = synthetic_profile(width.clamp(4, 256) as usize, m_out as f64, m_in as f64, inner as f64);
         let e = strip_eigen(&masses, ky as f64);
+        if e.values.is_empty() || e.vectors.len() != e.values.len() {
+            return Vec::new();
+        }
         let k = (0..e.values.len())
             .min_by(|&a, &b| (omega_of(e.values[a]) - omega as f64).abs().total_cmp(&(omega_of(e.values[b]) - omega as f64).abs()))
             .unwrap_or(0);

@@ -5,15 +5,13 @@ import {
   withAuxAsync,
   fmt,
   e3,
-  gaussRand,
+  gaussRng,
 } from '../utils.js';
 
 export function registerOpenQuantumMps(api, helpers) {
   const {
     Universe,
     addExperiment,
-    f64view,
-    plLab,
     runInWorker,
     yieldFrame: nextFrame,
   } = api;
@@ -56,11 +54,11 @@ addExperiment({
 addExperiment({
   id: 109, title: 'Contraste con la física real', desc: 'La cinemática de todas las caminatas a escala de Planck (Δx = ℓ_P, c = 1 celda/paso): el orden y los coeficientes de su violación de Lorentz (|v_g| − 1 = A₁·kΔx + A₂·(kΔx)², 2000 direcciones), la simetría ω(k) = ω(−k), las cotas sobre Δx del estallido GRB 221009A (LHAASO), la velocidad de la caminata de Grover con k ≫ m frente a la isotropía de los electrones relativistas, la dependencia de la cota de tiempo de vuelo de la orientación de la red y la birrefringencia obligatoria del fotón autoconjugado de las reglas con ω(k) ≠ ω(−k), con las cotas de polarización de Kislat y Krawczynski (72 fuentes, los 16 coeficientes de dimensión 5 de la SME).',
   async run(ctx) {
-    const rows = [], u = plLab();
+    const rows = [], rng = gaussRng(109);
     const names = ['Weyl de orden fijo (variante 0)', 'Weyl y Dirac alternados (y los fermiones del modelo estándar)', 'bombeos de Higashikawa', 'fotón de red (Maxwell, κ = 1, s = 2)', 'Wilson–Dirac (dt → 0)', 'fotón de Mlodinow y Brun (control)'];
     const ref = [{ n: 1, mx: 0.385, rms: 0.195 }, { n: 2 }, { n: 2 }, { n: 2, mn: -0.094, mx: -0.010 }, { n: 2 }, { n: 1, mx: 0.192, rms: 0.0976 }];
     const c = [];
-    for (let w = 0; w < 6; w++) { c.push(Array.from(f64view(u.lorentz_violation_coefficients(w), 10))); ctx.progress((w + 1) / 10, names[w]); await nextFrame(); }
+    for (let w = 0; w < 6; w++) { c.push(Array.from(await runInWorker('lorentz_violation_coefficients', [w]))); ctx.progress((w + 1) / 10, names[w]); await nextFrame(); }
     for (let w = 0; w < 6; w++) {
       const x = c[w], r = ref[w];
       const pred = r.n === 1 ? `n = 1 (ω(k) ≠ ω(−k)); A₁ máx ${r.mx}, rms ${r.rms}` : `n = 2 (ω par)${r.mn ? `; A₂ entre ${r.mn} y ${r.mx}, subluminal` : ''}`;
@@ -68,12 +66,12 @@ addExperiment({
       rows.push({ label: names[w], pred, meas: `n = ${x[0]}; A entre ${fmt(x[1], 4)} y ${fmt(x[2], 4)}, rms ${fmt(x[3], 4)}; ω(k) − ω(−k) = ${e3(x[4])}; Δx < ${x[5] < 100 ? fmt(x[5], 3) : e3(x[5])}·ℓ_P (rms) y ${x[6] < 100 ? fmt(x[6], 3) : e3(x[6])}·ℓ_P (peor dirección)`, ok });
     }
     rows.push({ label: 'la cota de Mlodinow y Brun', pred: '√⟨(n_x·n_y·n_z)²⟩ = 1/√105 = 0,0976; ellos usan √(4π/105) = 0,346 y dan Δx < 0,36·ℓ_P', meas: `rms ${fmt(c[5][3], 4)}: Δx < ${fmt(c[5][5], 3)}·ℓ_P`, ok: Math.abs(c[5][5] - 1.25) < 0.05 });
-    // orientaciones al azar de la red respecto a la fuente: fracción en que una red de ℓ_P queda excluida
+    // orientaciones al azar de la red respecto a la fuente (semilla determinista): fracción excluida
     ctx.progress(0.65, 'orientaciones'); await nextFrame();
     const EP = 1.22089e19, frac = [0, 0], N = 200000;
     for (let i = 0; i < N; i++) {
       if (i > 0 && i % 20000 === 0) await nextFrame();
-      let a = gaussRand(), b = gaussRand(), d = gaussRand(); const nn = Math.hypot(a, b, d); a /= nn; b /= nn; d /= nn;
+      let a = rng(), b = rng(), d = rng(); const nn = Math.hypot(a, b, d); a /= nn; b /= nn; d /= nn;
       const s = a * b * d, e1 = (v) => (v > 0 ? 1.0e20 : 1.1e20);
       if (EP / (Math.abs(s) * e1(s)) < 1) frac[0]++;
       if (EP / (Math.abs(2 * s) * e1(2 * s)) < 1) frac[1]++;
@@ -81,7 +79,7 @@ addExperiment({
     rows.push({ label: 'orientación de la red (tiempo de vuelo, una sola fuente)', pred: 'una red de ℓ_P excluida en el 29 % (fotón de Mlodinow y Brun) y en el 57 % (orden fijo como fotón) de las orientaciones; con ≤ 3 fuentes hay siempre una orientación sin cota (la birrefringencia, abajo, cierra esta escapatoria)', meas: `${fmt(100 * frac[0] / N, 1)} % y ${fmt(100 * frac[1] / N, 1)} %`, ok: Math.abs(frac[0] / N - 0.29) < 0.01 && Math.abs(frac[1] / N - 0.57) < 0.01 });
     // birrefringencia del fotón autoconjugado: campo real F = E + iB del fotón de Mlodinow y Brun
     ctx.progress(0.7, 'birrefringencia'); await nextFrame();
-    const rr = Array.from(f64view(u.photon_polarization_rotation(0.21, 0.13, 0.07, 4000), 4));
+    const rr = Array.from(await runInWorker('photon_polarization_rotation', [0.21, 0.13, 0.07, 4000]));
     rows.push({ label: 'fotón de Mlodinow y Brun como campo real (F = E + iB), k = (0,21; 0,13; 0,07)', pred: `el espectro en −k debe ser el de k cambiado de signo: las dos helicidades van con ω(k) y ω(−k) y la polarización lineal rota (ω(k) − ω(−k))/2 = ${e3(rr[1])} rad/paso (ellos afirman que las helicidades están degeneradas y no hay birrefringencia, pero su propia matriz de 6×6, ecs. 16–17, es diag(R(k), R(−k)))`, meas: `rotación ${e3(rr[0])} rad/paso; helicidades de los modos ${fmt(rr[2], 4)} y ${fmt(rr[3], 4)}`, ok: Math.abs(rr[0] / rr[1] - 1) < 1e-3 && rr[2] > 0.99 && rr[3] < -0.99 });
     rows.push({ label: 'cota por birrefringencia (Kislat y Krawczynski, 2017)', pred: 'SME: Σ Y_jm·k_(V)jm^(5) = A₁(n̂)·Δx/2 (la separación de helicidades es A₁·k²·Δx = 2k²·Σ Y·k); con las 16 cotas de polarización óptica (72 fuentes) y la red en cualquier orientación, Δx < 1,4·10⁻⁶·ℓ_P (mediana) y < 2,45·10⁻⁶·ℓ_P (supremo) para Mlodinow y Brun; la mitad con el orden fijo como fotón', meas: `Mlodinow y Brun: ${e3(c[5][7])}·ℓ_P (mediana) y ${e3(c[5][8])}·ℓ_P (peor de 800 orientaciones); orden fijo: ${e3(c[0][7])} y ${e3(c[0][8])}; norma de k_(V)^(5): ${fmt(c[5][9], 4)}·Δx y ${fmt(c[0][9], 4)}·Δx (√(4π/105)/2 = 0,1730)`, ok: Math.abs(c[5][7] / 1.38e-6 - 1) < 0.1 && c[5][8] > 2.0e-6 && c[5][8] < 2.45e-6 && Math.abs(c[0][8] / c[5][8] - 0.5) < 0.01 && [1, 2, 3, 4].every(w => Number.isNaN(c[w][7])) });
     // cotas de línea de visión por polarización de GRB (Data Tables 2026, tabla D21; deducidas por razones teóricas)
@@ -89,8 +87,8 @@ addExperiment({
     const gb = [];
     for (let i = 0; i < 100000; i++) {
       if (i > 0 && i % 20000 === 0) await nextFrame();
-      // orientación uniforme: cuaternión normalizado
-      let q = [gaussRand(), gaussRand(), gaussRand(), gaussRand()]; const qn = Math.hypot(...q); q = q.map(v => v / qn);
+      // orientación uniforme: cuaternión normalizado (semilla determinista)
+      let q = [rng(), rng(), rng(), rng()]; const qn = Math.hypot(...q); q = q.map(v => v / qn);
       const [a, b, cq, d] = q;
       const R = [[a * a + b * b - cq * cq - d * d, 2 * (b * cq - a * d), 2 * (b * d + a * cq)], [2 * (b * cq + a * d), a * a - b * b + cq * cq - d * d, 2 * (cq * d - a * b)], [2 * (b * d - a * cq), 2 * (cq * d + a * b), a * a - b * b - cq * cq + d * d]];
       let best = Infinity;
@@ -101,12 +99,12 @@ addExperiment({
     rows.push({ label: 'cota por polarización de GRB (línea de visión, 5 direcciones)', pred: '|Σ Y_jm(θ, φ)·k_(V)jm^(5)| < 0,7–2·10⁻³⁴ GeV⁻¹ (Kostelecký y Mewes, 2013; Stecker, 2011; deducidas por razones teóricas): c·Δx < 1,64·10⁻¹⁴·ℓ_P (mediana) y < 3,44·10⁻¹³·ℓ_P (supremo)', meas: `mediana ${e3(gb[gb.length >> 1])}·ℓ_P; la peor de 10⁵ orientaciones, ${e3(gb[gb.length - 1])}·ℓ_P`, ok: Math.abs(gb[gb.length >> 1] / 1.64e-14 - 1) < 0.1 && gb[gb.length - 1] < 3.45e-13 });
     // la caminata de Grover con k ≫ m
     const dirs = [[1, 0, 0], [1, 1, 0], [1, 1, 1], [2, 1, 0], [3, 2, 1]], vs = [];
-    for (const dd of dirs) { vs.push(u.grover_relativistic_speed(3, 0.001, 100, dd[0], dd[1], dd[2])); await nextFrame(); }
+    for (const dd of dirs) { vs.push(await runInWorker('grover_relativistic_speed', [3, 0.001, 100, dd[0], dd[1], dd[2]])); await nextFrame(); }
     const inf = dirs.map(dd => Math.max(...dd.map(Math.abs)) / Math.hypot(...dd));
     rows.push({ label: 'caminata de Grover 3D con k = 100·m', pred: `v → ‖n̂‖∞ = ${inf.map(v => fmt(v, 4)).join(', ')}: anisotropía de orden 1 que depende de k/m, no de kΔx`, meas: vs.map(v => fmt(v, 4)).join(', '), ok: vs.every((v, i) => Math.abs(v - inf[i]) < 0.001) });
     rows.push({ label: 'frente a los electrones relativistas', pred: 'anisotropía de la velocidad máxima < 7·10⁻¹⁵–2·10⁻¹⁷ (nebulosa del Cangrejo, γ ≈ 3·10⁹; Altschul, 2006)', meas: `la caminata de Grover predice ${fmt(1 - Math.min(...vs), 3)} entre ejes y diagonales: refutada por ≥ 13 órdenes de magnitud, a cualquier escala de red`, ok: true });
     const th = [], vt = [];
-    for (let k = 0; k <= 9; k++) { const t = k * Math.PI / 36; th.push(t * 180 / Math.PI); vt.push(u.grover_relativistic_speed(2, 0.001, 100, Math.cos(t), Math.sin(t), 0)); ctx.progress(0.75 + 0.025 * k); await nextFrame(); }
+    for (let k = 0; k <= 9; k++) { const t = k * Math.PI / 36; th.push(t * 180 / Math.PI); vt.push(await runInWorker('grover_relativistic_speed', [2, 0.001, 100, Math.cos(t), Math.sin(t), 0])); ctx.progress(0.75 + 0.025 * k); await nextFrame(); }
     return {
       id: 109, rows, note: 'Veredicto. Refutado: la materia de la caminata de Grover como materia relativista, a cualquier escala de red (con k ≫ m cada canal viaja por su eje); una red de Planck con un paso de orden fijo, porque un fotón que es su propia antipartícula y tiene ω(k) ≠ ω(−k) es birrefringente (la propia matriz de Mlodinow y Brun no es degenerada) y la polarización óptica de 72 fuentes deja Δx < 2,4·10⁻⁶·ℓ_P en cualquier orientación de la red, o < 3,4·10⁻¹³·ℓ_P con la de GRB; que la gravedad emerja del modelo base (§3.4) y que el modelo estándar emerja de la sopa (§3.5). Compatible e inobservable hoy, pero solo para campos libres: una red de hasta ~10⁷·ℓ_P con caminatas de tipo Dirac de orden palindrómico, cuya primera corrección es cuadrática y no birrefringente porque U(−k) = U(k)†. La prueba decisiva pendiente es la interacción: con un regulador de red, las correcciones de un lazo generan violación de Lorentz de dimensión 4 sin suprimir por E/E_P (Collins et al., 2004), y la app no tiene un autómata de muchos cuerpos con interacción. La afirmación de que el modelo es el espacio-tiempo real no se puede confirmar: un resultado nulo solo empuja Δx hacia abajo. La corrección del factor √(4π) y el argumento de las orientaciones siguen siendo correctos para el tiempo de vuelo, pero la birrefringencia los hace irrelevantes. El principio (dimensión impar ⇒ birrefringencia) es conocido en la teoría efectiva (Myers y Pospelov, 2003; SME); lo propio es su versión de red y su aplicación a los autómatas publicados.',
       plot: { xlabel: 'ángulo con el eje x (°), 2D, k = 100·m', ylabel: 'velocidad', series: [{ x: th, y: th.map(t => Math.max(Math.cos(t * Math.PI / 180), Math.sin(t * Math.PI / 180))), label: '‖n̂‖∞', color: '#8b95a7', dash: true }, { x: th, y: vt, label: 'caminata de Grover', points: true }, { x: th, y: th.map(() => 1), label: 'relatividad (isótropa)', color: '#c3e88d', dash: true }] }

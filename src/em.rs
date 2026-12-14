@@ -1036,6 +1036,11 @@ impl QuantumSpacetimeUniverse {
         }
         self.em.has_ext = true;
         self.em_add_gradient_field(&src);
+        if self.sm.active {
+            self.sm_store_gauss_ref();
+        } else if self.higgs.mode > 0 {
+            self.higgs_store_gauss_ref();
+        }
         if self.em.markers.len() + 3 <= 3 * 4096 {
             self.em.markers.push(cx as f32 + 0.5);
             self.em.markers.push(cy as f32 + 0.5);
@@ -1143,7 +1148,7 @@ impl QuantumSpacetimeUniverse {
         (s / self.em.e.len().max(1) as f64).sqrt()
     }
 
-    /// Densidad de energía del campo por celda (½|E|² de sus enlaces + κB²/2 de sus plaquetas).
+    /// Densidad de energía del campo por celda (½|E|² de sus enlaces + κB²/2 o acción compacta de Wilson).
     pub fn compute_field_energy_density(&mut self) {
         if self.ncol > 1 {
             self.compute_colour_field_densities();
@@ -1151,12 +1156,20 @@ impl QuantumSpacetimeUniverse {
         }
         self.ensure_em_buffers();
         let n = self.n;
+        let q = self.em.q;
+        let compact = self.em.compact && q.abs() >= 1e-15;
+        let q2 = q * q;
         for i in 0..n {
             let mut s = 0.0;
             for a in 0..self.dim {
                 s += 0.5 * self.em.e[a * n + i].powi(2);
                 for b in (a + 1)..self.dim {
-                    s += 0.5 * self.em.kappa * self.plaquette_b(i, a, b).powi(2);
+                    let bb = self.plaquette_b(i, a, b);
+                    s += if compact {
+                        self.em.kappa * (1.0 - (q * bb).cos()) / q2
+                    } else {
+                        0.5 * self.em.kappa * bb * bb
+                    };
                 }
             }
             self.em.energy_density[i] = s as f32;

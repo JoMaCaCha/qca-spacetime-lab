@@ -175,6 +175,7 @@ export function createUniverse(grid, opts = {}) {
     : (w, h, dep, m, g, e) => new Universe(w, h, dep, m, g, e);
   const restoreFallback = () => {
     try {
+      clearAnalogTimer();
       const fb = DEF[2];
       S.u = makeUniverse(128, 128, 1, fb.m, fb.g, fb.emax);
       Object.assign(S, {
@@ -184,6 +185,7 @@ export function createUniverse(grid, opts = {}) {
         dim: S.u.dim(),
         nc: S.u.channels(),
         grid: '2d-128',
+        scenario: 0,
         memBuf: null,
         imageData: null,
         imgPtr: 0,
@@ -194,14 +196,27 @@ export function createUniverse(grid, opts = {}) {
         autoCollect: 0,
         lightTraj: [],
         nordHist: [],
+        flavourOn: false,
+        stringOn: false,
+        smCfg: null,
+        twdCfg: null,
+        kapCfg: null,
         an: null,
       });
+      if ($('scenario')) $('scenario').value = '0';
+      if ($('grid')) $('grid').value = '2d-128';
+      if ($('view3d')) $('view3d').hidden = true;
+      if ($('color-mode')) $('color-mode').value = '0';
+      if (typeof S.u.set_render_mode === 'function') S.u.set_render_mode(0);
       if (viewCanvas) {
         viewCanvas.width = S.W;
         viewCanvas.height = S.H;
       }
       setCanvasAspect(S.W, S.H);
+      scenarioPanels(0);
+      syncControlsFromUniverse();
       resetHistory();
+      markDirty();
     } catch (fallbackErr) {
       haltWithFatalError(fallbackErr);
     }
@@ -295,7 +310,10 @@ export function createUniverse(grid, opts = {}) {
   resizeOverlay();
   scenarioPanels(0);
   if (fellBack) {
-    showToast('No se pudo asignar la malla solicitada (memoria insuficiente); se restauró 128².', 'w-warn');
+    showToast(bi(
+      'No se pudo asignar la malla solicitada (memoria insuficiente); se restauró 128².',
+      'Could not allocate the requested grid (insufficient memory); restored 128².',
+    ), 'w-warn');
   }
   markDirty();
 }

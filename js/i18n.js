@@ -310,6 +310,10 @@ export const I18N_ARIA_EN = {
   aria_sm_qcol: 'Quark color',
 };
 
+export const I18N_TITLE_EN = {
+  title_soup: 'Smoothed noise in the focusing band (§3, item 2)',
+};
+
 export const HEADER_SUB_TEXT = {
   es: 'Laboratorio computacional en <b>Rust + WebAssembly SIMD</b> para autómatas celulares cuánticos (3+1D), fenomenología de Lorentz, conjuntos causales 2D con materia cuántica y QFT en red 1+1D (DMRG/TDVP). El modo base interactivo es una <b>onda clásica de campo medio</b> (caminata cuántica discreta con Kerr saturable, sin entrelazamiento), distinta de los QCA unitarios entrelazados (Arrighi y Grattage, 2010; Bleh et al., 2012).',
   en: 'Computational physics laboratory in <b>Rust + WebAssembly SIMD</b> for 3+1D quantum cellular automata (QCA), Lorentz-violation phenomenology, 2D causal-set quantum gravity, and 1+1D tensor-network lattice QFT (DMRG/TDVP). The default interactive mode is a <b>classical mean-field wave</b> (nonlinear saturable-Kerr quantum walk without entanglement), distinct from entangled unitary QCAs (Arrighi & Grattage, 2010; Bleh et al., 2012).',

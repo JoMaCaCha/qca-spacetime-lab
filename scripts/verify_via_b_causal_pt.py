@@ -135,7 +135,7 @@ def _canonical_moments(
     m4 = float(np.dot(probs, (ss - mu) ** 4))
     chi = var / float(n)
     cv = beta_val * beta_val * chi
-    b4 = 1.0 - m4 / (3.0 * var * var)
+    b4 = 1.0 - m4 / (3.0 * var * var) if var > 1e-30 else float("nan")
     return mu, chi, cv, b4, var
 
 

@@ -244,15 +244,9 @@ fn ylm_index(j: usize, m: usize) -> usize {
     j * (j + 1) / 2 + m
 }
 
-/// Orientación al azar (método de Shoemake) a partir de tres uniformes.
+/// Orientación al azar (método de Shoemake) delegada en `crate::linalg::random_rotation_so3`.
 fn random_rotation(u: [f64; 3]) -> [[f64; 3]; 3] {
-    let (a, b) = ((1.0 - u[0]).sqrt(), u[0].sqrt());
-    let (q0, q1, q2, q3) = (a * (2.0 * PI * u[1]).sin(), a * (2.0 * PI * u[1]).cos(), b * (2.0 * PI * u[2]).sin(), b * (2.0 * PI * u[2]).cos());
-    [
-        [q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2.0 * (q1 * q2 - q0 * q3), 2.0 * (q1 * q3 + q0 * q2)],
-        [2.0 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2.0 * (q2 * q3 - q0 * q1)],
-        [2.0 * (q1 * q3 - q0 * q2), 2.0 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3],
-    ]
+    crate::linalg::random_rotation_so3(u)
 }
 
 /// Birrefringencia de un fotón autoconjugado con término lineal A₁(n̂) (coeficiente de la velocidad de grupo): sus
@@ -356,10 +350,10 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
     let (rk, rm) = (mb_rotation(k), mb_rotation(mk));
     let to_c = |r: &M3| -> Vec<C> { r.iter().flat_map(|row| row.iter().map(|&v| C::new(v, 0.0))).collect() };
     // autovector de R con autovalor más cercano a `target`
-    let pick = |r: &M3, target: C| -> Vec<C> {
+    let pick = |r: &M3, target: C| -> [C; 3] {
         let e = linalg::eig(to_c(r), 3);
-        if e.values.len() < 3 || e.vectors.len() < 3 {
-            return vec![C::new(0.0, 0.0); 3];
+        if e.values.len() < 3 || e.vectors.len() < 3 || e.vectors[0].len() < 3 {
+            return [C::new(0.0, 0.0); 3];
         }
         let mut best = 0;
         let mut best_d = (e.values[0] - target).norm();
@@ -370,25 +364,27 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
                 best = j;
             }
         }
-        e.vectors[best].clone()
+        let v = &e.vectors[best];
+        [v[0], v[1], v[2]]
     };
     // modos de frecuencia positiva de E en k: e^{−iω(k)} de R(k) y el conjugado del e^{+iω(−k)} de R(−k)
     let up = pick(&rk, C::new(wk.cos(), -wk.sin()));
-    let um: Vec<C> = pick(&rm, C::new(wm.cos(), wm.sin())).iter().map(|c| c.conj()).collect();
-    let helicity = |u: &[C]| -> f64 {
+    let um = pick(&rm, C::new(wm.cos(), wm.sin())).map(|c| c.conj());
+    let helicity = |u: &[C; 3]| -> f64 {
         // (k̂·J)u = i·k̂ × u
         let cr = [kh[1] * u[2] - kh[2] * u[1], kh[2] * u[0] - kh[0] * u[2], kh[0] * u[1] - kh[1] * u[0]];
         let num: C = (0..3).map(|i| u[i].conj() * C::new(0.0, 1.0) * cr[i]).sum();
         let den: f64 = u.iter().map(|c| c.norm_sqr()).sum();
         if den > 1e-30 { num.re / den } else { 0.0 }
     };
-    let proj = |u: &[C], v: &[C]| -> Vec<C> {
-        let num: C = u.iter().zip(v).map(|(a, b)| a.conj() * b).sum();
-        let den: f64 = u.iter().map(|c| c.norm_sqr()).sum();
+    let proj = |u: &[C; 3], v: &[C; 3]| -> [C; 3] {
+        let num: C = u[0].conj() * v[0] + u[1].conj() * v[1] + u[2].conj() * v[2];
+        let den: f64 = u[0].norm_sqr() + u[1].norm_sqr() + u[2].norm_sqr();
         if den <= 1e-30 {
-            return vec![C::new(0.0, 0.0); u.len()];
+            return [C::new(0.0, 0.0); 3];
         }
-        u.iter().map(|a| *a * (num / den)).collect()
+        let fac = num / den;
+        [u[0] * fac, u[1] * fac, u[2] * fac]
     };
     // polarización inicial: E(x) = e1·cos(k·x), B = 0
     let zz = if kh[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
@@ -413,11 +409,12 @@ pub(crate) fn photon_rotation(k: [f64; 3], steps: usize) -> [f64; 4] {
     };
     for t in 0..=steps {
         if t.is_multiple_of(sample_stride) {
-            let fmc: Vec<C> = fm.iter().map(|c| c.conj()).collect();
-            let (p1, p2) = (proj(&up, &fk), proj(&um, &fmc));
-            let fpos: Vec<C> = p1.iter().zip(&p2).map(|(a, b)| *a + *b).collect();
-            let a: C = (0..3).map(|i| fpos[i] * e1[i]).sum();
-            let b: C = (0..3).map(|i| fpos[i] * e2[i]).sum();
+            let fmc = [fm[0].conj(), fm[1].conj(), fm[2].conj()];
+            let p1 = proj(&up, &fk);
+            let p2 = proj(&um, &fmc);
+            let fpos = [p1[0] + p2[0], p1[1] + p2[1], p1[2] + p2[2]];
+            let a: C = fpos[0] * e1[0] + fpos[1] * e1[1] + fpos[2] * e1[2];
+            let b: C = fpos[0] * e2[0] + fpos[1] * e2[1] + fpos[2] * e2[2];
             let (s1, s2) = (a.norm_sqr() - b.norm_sqr(), 2.0 * (a.conj() * b).re);
             // ángulo doble del eje mayor, desenrollado
             let raw_th2 = s2.atan2(s1);

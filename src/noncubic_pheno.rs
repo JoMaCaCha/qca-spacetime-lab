@@ -3,7 +3,8 @@
 //! IceCube/KM3NeT) y fermiones quirales de frontera finita (Kaplan y Sen, PRL 132, 141604, 2024;
 //! Golterman y Shamir, 2025) + escáner QCA de 4 componentes.
 
-use crate::linalg::{eig, jacobi_symmetric};
+pub(crate) use crate::linalg::hermitian_eig;
+use crate::linalg::random_rotation_so3;
 use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, fibonacci_sphere, par_map};
 use crate::QuantumSpacetimeUniverse;
@@ -222,21 +223,7 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
     let indices: Vec<usize> = (0..n_or).collect();
     let mut all_s: Vec<f64> = par_map(&indices, |&idx| {
         let mut rng = SplitMix64::new(0xC47A_1060u64 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let u0 = rng.next_f64();
-        let u1 = rng.next_f64();
-        let u2 = rng.next_f64();
-        let (a, b) = ((1.0 - u0).sqrt(), u0.sqrt());
-        let (q0, q1, q2, q3) = (
-            a * (2.0 * PI * u1).sin(),
-            a * (2.0 * PI * u1).cos(),
-            b * (2.0 * PI * u2).sin(),
-            b * (2.0 * PI * u2).cos(),
-        );
-        let rot = [
-            [q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2.0 * (q1 * q2 - q0 * q3), 2.0 * (q1 * q3 + q0 * q2)],
-            [2.0 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2.0 * (q2 * q3 - q0 * q1)],
-            [2.0 * (q1 * q3 - q0 * q2), 2.0 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3],
-        ];
+        let rot = random_rotation_so3([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
         let k3 = exact_k3_from_rot(&rot);
         // χ² por unidad de (Δx / ℓ_P)² = Σ ((|k_{3m}| / E_P) / σ_{3m})²
         let mut s_chi2 = 0.0;
@@ -292,61 +279,6 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
 }
 
 // ------------------------------------------------------------------ 3. Kaplan–Sen (2024) frontera finita 4+1D y QCA de 4 componentes
-
-/// Diagonalización hermítica completa delegando en `crate::linalg::jacobi_symmetric` (si es real
-/// simétrica) o en `crate::linalg::eig` (si tiene entradas imaginarias). Devuelve `(evals, v)` con
-/// los autovectores como columnas en orden fila mayor `v[row * n + col]`.
-pub(crate) fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
-    let Some(n2) = n.checked_mul(n) else {
-        return (Vec::new(), Vec::new());
-    };
-    if n == 0 || a.len() < n2 {
-        return (Vec::new(), Vec::new());
-    }
-    if a[..n2].iter().all(|z| z.im == 0.0) {
-        let real_a: Vec<f64> = a[..n2].iter().map(|z| z.re).collect();
-        let (evals, vecs) = jacobi_symmetric(&real_a, n);
-        let mut v = vec![C::new(0.0, 0.0); n2];
-        for (col, col_vec) in vecs.iter().enumerate() {
-            for (row, &val) in col_vec.iter().enumerate() {
-                v[row * n + col] = C::new(val, 0.0);
-            }
-        }
-        return (evals, v);
-    }
-    let res = eig(a, n);
-    if res.values.len() < n || res.vectors.len() < n {
-        return (Vec::new(), Vec::new());
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| res.values[i].re.total_cmp(&res.values[j].re));
-    let evals: Vec<f64> = order.iter().map(|&i| res.values[i].re).collect();
-    let mut vecs: Vec<Vec<C>> = order.iter().map(|&i| res.vectors[i].clone()).collect();
-    // Ortonormalizar clústeres degenerados para garantizar base unitaria en matrices hermíticas complejas
-    let scale = evals.iter().map(|x| x.abs()).filter(|x| x.is_finite()).fold(1.0f64, f64::max);
-    let deg_tol = 1e-9 * scale;
-    let mut i = 0usize;
-    while i < n {
-        let mut j = i + 1;
-        while j < n && (evals[j] - evals[i]).abs() <= deg_tol {
-            j += 1;
-        }
-        if j - i > 1 {
-            let ortho = crate::linalg::orthonormalize_columns(&vecs[i..j], 1e-12);
-            for (k, col_vec) in ortho.into_iter().enumerate() {
-                vecs[i + k] = col_vec;
-            }
-        }
-        i = j;
-    }
-    let mut v = vec![C::new(0.0, 0.0); n2];
-    for (col, col_vec) in vecs.iter().enumerate().take(n) {
-        for (row, &val) in col_vec.iter().enumerate().take(n) {
-            v[row * n + col] = val;
-        }
-    }
-    (evals, v)
-}
 
 /// Resultado consolidado de los dos modos Weyl de frontera (izquierdo en `s=0`, derecho en `s=L-1`)
 /// en una losa abierta de Kaplan–Sen de grosor `L`.

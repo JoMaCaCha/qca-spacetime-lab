@@ -292,8 +292,8 @@ export function phase9Diag(x1, y0, w, h) {
   const dpr = window.devicePixelRatio || 1;
   drawAxes(dctx, x1, y0, w, h, d.title);
   const ser = d.kind === 'hosc'
-    ? [['#6cb6ff', d.w, 'W±'], ['#f0883e', d.z, 'Z'], ['#f2cc60', d.g, 'fotón (todas las capas)']]
-    : [['#6cb6ff', d.y, d.kind === 'emb' ? 'W cargados' : 'gluones cargados']];
+    ? [['#6cb6ff', d.w, 'W±'], ['#f0883e', d.z, 'Z'], ['#f2cc60', d.g, bi('fotón (todas las capas)', 'photon (all shells)')]]
+    : [['#6cb6ff', d.y, d.kind === 'emb' ? bi('W cargados', 'charged W') : bi('gluones cargados', 'charged gluons')]];
   let lmin = Infinity;
   let lmax = -Infinity;
   for (const [, ys] of ser) {
@@ -351,7 +351,7 @@ export function phase9Diag(x1, y0, w, h) {
   }
   dctx.restore();
   dctx.fillStyle = '#8b95a7';
-  dctx.fillText(`t = ${t0} … ${t1} (discontinuas: Floquet)`, x1 + w - 200 * dpr, y0 + h - 4 * dpr);
+  dctx.fillText(`t = ${t0} … ${t1} (${bi('discontinuas: Floquet', 'dashed: Floquet')})`, x1 + w - 200 * dpr, y0 + h - 4 * dpr);
   return true;
 }
 

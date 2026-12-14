@@ -10,6 +10,7 @@ import {
   minImage,
   wrapAngle,
   fmt,
+  e3,
 } from '../utils.js';
 
 export function registerDirac3dWeylLight(api, helpers) {
@@ -96,8 +97,8 @@ addExperiment({
     const mean = accs.reduce((a, b) => a + b, 0) / 3, d1 = om[1] - om[0], d2 = om[2] - om[1];
     return {
       id: 49, rows: [
-        { label: 'aceleración con m₀ = 0,1, 0,2 y 0,3', pred: 'la misma ± 3 % (principio de equivalencia)', meas: accs.map(a => a.toExponential(3)).join(', '), ok: accs.every(a => Math.abs(a / mean - 1) < 0.03) },
-        { label: 'aceleración frente a −∇Φ', pred: `${(-grad).toExponential(3)} ± 10 % (ref. el 94 %)`, meas: `${fmt(mean / -grad, 3)} de −∇Φ`, ok: Math.abs(mean / -grad - 1) < 0.1 },
+        { label: 'aceleración con m₀ = 0,1, 0,2 y 0,3', pred: 'la misma ± 3 % (principio de equivalencia)', meas: accs.map(e3).join(', '), ok: accs.every(a => Math.abs(a / mean - 1) < 0.03) },
+        { label: 'aceleración frente a −∇Φ', pred: `${e3(-grad)} ± 10 % (ref. el 94 %)`, meas: `${fmt(mean / -grad, 3)} de −∇Φ`, ok: Math.abs(mean / -grad - 1) < 0.1 },
         { label: 'frecuencias de los relojes (Φ = −0,05, 0, +0,05)', pred: 'm₀·(1 + Φ) más la energía cinética del paquete, la misma en los tres', meas: om.map(o => fmt(o, 5)).join(', '), ok: null },
         { label: 'diferencias de frecuencia', pred: 'm₀·ΔΦ = 0,0100 ± 3 % (ref. 0,00994 y 0,00987)', meas: `${fmt(d1, 5)} y ${fmt(d2, 5)}`, ok: [d1, d2].every(d => Math.abs(d / 0.01 - 1) < 0.03) },
       ], note: 'Con g = Ω²·η, la ecuación de Dirac sin masa es invariante conforme: Dirac en esa métrica es Dirac plano con masa m₀·Ω (Arrighi, Facchini y Forets, 2016). Con Ω = 1 + Φ es la gravedad escalar de Nordström (1913): todos los paquetes caen igual y los relojes van más lentos en el pozo. Es una teoría relativista y coherente, pero la descartó la observación: no desvía la luz (experimento 62).'
@@ -119,7 +120,7 @@ addExperiment({
     const r = res[1].a / res[0].a, r2 = res[2].a / res[0].a;
     return {
       id: 50, rows: [
-        { label: 'aceleración transversal', pred: 'disminuye con k_y (en la relatividad general crecería)', meas: res.map(o => o.a.toExponential(3)).join(', '), ok: Math.abs(res[0].a) > Math.abs(res[1].a) && Math.abs(res[1].a) > Math.abs(res[2].a) },
+        { label: 'aceleración transversal', pred: 'disminuye con k_y (en la relatividad general crecería)', meas: res.map(o => e3(o.a)).join(', '), ok: Math.abs(res[0].a) > Math.abs(res[1].a) && Math.abs(res[1].a) > Math.abs(res[2].a) },
         { label: 'razón con k_y = 0,196', pred: `(m/E)² = ${fmt(res[1].f, 3)} ± 15 % (ref. 0,474 frente a 0,509)`, meas: fmt(r, 3), ok: Math.abs(r / res[1].f - 1) < 0.15 },
         { label: 'razón con k_y = 0,393', pred: `(m/E)² = ${fmt(res[2].f, 3)} (la red la reduce más; ref. 0,152 frente a 0,21)`, meas: fmt(r2, 3), ok: null },
       ], note: 'En Nordström la masa de la caminata es m₀·(1 + Φ), así que la fuerza es −(m/E)²·∇Φ: una partícula rápida "pesa" menos y la luz (m₀ = 0) no siente nada. En la relatividad general es al revés: la aceleración transversal es (1 + v²)·∇Φ, la luz se desvía el doble que una partícula lenta, y eso es lo que midió el eclipse de 1919. Por eso esta teoría está descartada.'
@@ -173,7 +174,10 @@ addExperiment({
     u0.set_dirac_order(true); const lf = u0.spinor_band_levels(0.1 * s3, 0.1 * s3, 0.1 * s3), split = (lf[1] - lf[0]) / ((lf[0] + lf[1]) / 2);
     // con el orden fijo los dos niveles de espín son distintos: velocidad de cada uno
     let vfix = 0; const lvl = (k) => u0.spinor_band_levels(k[0], k[1], k[2]);
-    for (let i = 0; i < 2000; i++) { const k = [0, 1, 2].map(() => Math.PI * (2 * Math.random() - 1)); const base = lvl(k); if (base.length !== 2 || Math.abs(base[0] - base[1]) < 1e-3) continue; const g = [[0, 0, 0], [0, 0, 0]]; let ok = true; for (let a = 0; a < 3; a++) { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; const p = lvl(kp), m = lvl(km); if (p.length !== 2 || m.length !== 2) { ok = false; break; } for (let b = 0; b < 2; b++) g[b][a] = (p[b] - m[b]) / (2 * h); } if (ok) vfix = Math.max(vfix, Math.hypot(...g[0]), Math.hypot(...g[1])); }
+    for (let i = 0; i < 2000; i++) {
+      if (i > 0 && i % 250 === 0) { ctx.progress(0.05 + 0.03 * i / 2000); await nextFrame(); }
+      const k = [0, 1, 2].map(() => Math.PI * (2 * Math.random() - 1)); const base = lvl(k); if (base.length !== 2 || Math.abs(base[0] - base[1]) < 1e-3) continue; const g = [[0, 0, 0], [0, 0, 0]]; let ok = true; for (let a = 0; a < 3; a++) { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; const p = lvl(kp), m = lvl(km); if (p.length !== 2 || m.length !== 2) { ok = false; break; } for (let b = 0; b < 2; b++) g[b][a] = (p[b] - m[b]) / (2 * h); } if (ok) vfix = Math.max(vfix, Math.hypot(...g[0]), Math.hypot(...g[1]));
+    }
     // niveles de Landau
     const u = scenarioUniverse('3d-32x32x4', 2); sliderSet('s-m', 0.1); u.set_em(1, 1, 0.3); u.set_uniform_magnetic_field(8);
     const qb = u.uniform_field_b(8); u.start_spinor_autocorrelation(53, 0, 0, 0, 0, true);
@@ -193,7 +197,7 @@ addExperiment({
     const wv = linFit(ts, av).b, ws = linFit(ts, as).b;
     return {
       id: 53, rows: [
-        { label: 'orden alternado: cada nivel doble', pred: 'degeneración de espín exacta (< 10⁻⁹)', meas: degMax.toExponential(1), ok: degMax < 1e-9 },
+        { label: 'orden alternado: cada nivel doble', pred: 'degeneración de espín exacta (< 10⁻⁹)', meas: e3(degMax), ok: degMax < 1e-9 },
         { label: 'ω en el eje y en la diagonal (|k| = 0,1–0,3)', pred: '√(m² + k²) ± 3 % (ref. 0,1413/0,1412, 0,2233/0,2217, 0,3158/0,3100)', meas: tab.join('; '), ok: errMax < 0.03 },
         { label: 'velocidad de grupo máxima', pred: 'alternado ≤ 1 (ref. 0,995); fijo > 1 (ref. 1,22)', meas: `${fmt(vmax, 4)} y ${fmt(vfix, 4)}`, ok: vmax <= 1 + 1e-6 && vfix > 1 },
         { label: 'orden fijo: diagonal |k| = 0,1', pred: 'los dos niveles de espín se separan > 3 % (ref. 0,1369/0,1455)', meas: `${fmt(lf[0], 4)} / ${fmt(lf[1], 4)} (${fmt(100 * split, 1)} %)`, ok: split > 0.03 },
@@ -219,9 +223,9 @@ addExperiment({
       const a = await fluxAccel(ctx, u, 40, null, 1, f => ctx.progress((j + f) / 6, `d = ${d}${q ? '' : ' (control)'}${proj ? '' : ' (sin proyectar)'}`));
       res[`${d}-${q}-${proj}`] = { a, pred: q * e * curv, e }; if (q && proj) ad2.push([d, a * d * d]); j++;
     }
-    for (const d of [16, 24, 32]) { const r = res[`${d}-1-true`], tol = d === 16 ? 0.1 : 0.06; rows.push({ label: `d = ${d}: aceleración`, pred: `q·⟨E⟩·⟨∂²ω/∂k_x²⟩ = ${r.pred.toExponential(3)} (Poisson en el toro) ± ${d === 16 ? '10 % (la carga y el paquete se solapan más)' : '6 %'} (ref. 0,927, 0,972 y 0,977)`, meas: `${r.a.toExponential(3)} (${fmt(r.a / r.pred, 3)})`, ok: Math.abs(r.a / r.pred - 1) < tol }); }
+    for (const d of [16, 24, 32]) { const r = res[`${d}-1-true`], tol = d === 16 ? 0.1 : 0.06; rows.push({ label: `d = ${d}: aceleración`, pred: `q·⟨E⟩·⟨∂²ω/∂k_x²⟩ = ${e3(r.pred)} (Poisson en el toro) ± ${d === 16 ? '10 % (la carga y el paquete se solapan más)' : '6 %'} (ref. 0,927, 0,972 y 0,977)`, meas: `${e3(r.a)} (${fmt(r.a / r.pred, 3)})`, ok: Math.abs(r.a / r.pred - 1) < tol }); }
     rows.push({ label: 'a·d² en d = 16, 24 y 32', pred: 'casi constante (1/d²; el toro la baja en d = 32; ref. 0,292, 0,272 y 0,189)', meas: ad2.map(p => fmt(p[1], 3)).join(', '), ok: null });
-    rows.push({ label: 'control con q = 0', pred: '|a| < 10⁻⁶', meas: res['24-0-true'].a.toExponential(2), ok: Math.abs(res['24-0-true'].a) < 1e-6 });
+    rows.push({ label: 'control con q = 0', pred: '|a| < 10⁻⁶', meas: e3(res['24-0-true'].a), ok: Math.abs(res['24-0-true'].a) < 1e-6 });
     const un = res['24-1-false'], pr = res['24-1-true'];
     rows.push({ label: 'sin proyectar (d = 24)', pred: 'responde menos: la parte de banda −1 acelera al revés (ref. 0,920 frente a 0,987 con E uniforme)', meas: `${fmt(un.a / pr.a, 3)} del proyectado`, ok: un.a < pr.a });
     // tercera ley
@@ -232,7 +236,7 @@ addExperiment({
     const xa = [0], xb = [0]; let a0 = 0, b0 = 0;
     await ctx.run(40, 4, d => { a0 += u.part_axis_flux(0, 0) / 0.7; b0 += u.part_axis_flux(1, 0) / 0.3; xa.push(a0); xb.push(b0); ctx.progress((5 + d / 40) / 6, 'tercera ley'); });
     const a1 = 2 * quad3(xa.map((_, i) => i), xa).c2, a2 = 2 * quad3(xb.map((_, i) => i), xb).c2, third = Math.abs(0.7 * a1 + 0.3 * a2) / Math.abs(0.7 * a1);
-    rows.push({ label: 'dos paquetes (0,7 y 0,3): aceleraciones', pred: `∓q²·n_otro·G·⟨∂²ω/∂k²⟩ = ${p1.toExponential(3)} y ${p2.toExponential(3)} ± 10 % (ref. 0,930 y 0,966)`, meas: `${a1.toExponential(3)} y ${a2.toExponential(3)} (${fmt(a1 / p1, 3)} y ${fmt(a2 / p2, 3)})`, ok: Math.abs(a1 / p1 - 1) < 0.1 && Math.abs(a2 / p2 - 1) < 0.1 });
+    rows.push({ label: 'dos paquetes (0,7 y 0,3): aceleraciones', pred: `∓q²·n_otro·G·⟨∂²ω/∂k²⟩ = ${e3(p1)} y ${e3(p2)} ± 10 % (ref. 0,930 y 0,966)`, meas: `${e3(a1)} y ${e3(a2)} (${fmt(a1 / p1, 3)} y ${fmt(a2 / p2, 3)})`, ok: Math.abs(a1 / p1 - 1) < 0.1 && Math.abs(a2 / p2 - 1) < 0.1 });
     rows.push({ label: 'tercera ley: |0,7·a₁ + 0,3·a₂|/|0,7·a₁|', pred: '< 0,1 (ref. 0,038)', meas: fmt(third, 3), ok: third < 0.1 });
     return { id: 54, rows, note: 'La inercia de un paquete no es m: acelera con a = q·E·⟨∂²ω/∂k_x²⟩, promediada sobre su espectro (con m = 0,8 y σ = 4, 0,820 en vez de 1/m* = 0,971). Un espinor constante deja una parte en la banda −1, que acelera al revés; proyectar sobre la banda lo arregla. Cada paquete del par evoluciona como parte propia con el mismo campo (las corrientes salen de la suma), así que tiene su propio centroide, y la tercera ley se cumple con las masas de prueba. Las aceleraciones salen del flujo exacto de cada subpaso.' };
   }
@@ -248,11 +252,11 @@ addExperiment({
       const n0 = a.spinor_norm(); let gmax = 0; const ts = [], em = [], ef = [];
       await withAuxAsync(auxScenario(16, 16, 16, 2, 0.2), async (b) => {
         build(b); b.apply_random_gauge_transform(3, 55);
-        await ctx.run(400, 8, d => { b.step(); if (d <= 200) gmax = Math.max(gmax, a.gauss_residual()); if (d % 10 === 0) { ts.push(d); em.push(a.spinor_matter_energy()); ef.push(a.em_energy() / 0.49); } if (d === 200) { rows.push({ label: `SU(${nc}): copia con transformación gauge (200 pasos)`, pred: 'misma densidad y mismas plaquetas (ref. 5·10⁻¹⁶ y 2·10⁻¹³)', meas: `densidad ${a.spinor_density_distance(b).toExponential(1)}, ⟨|Tr P − Tr P′|⟩ ${a.plaquette_distance(b).toExponential(1)}`, ok: a.spinor_density_distance(b) < 1e-10 && a.plaquette_distance(b) < 1e-10 }); } ctx.progress((j + d / 400) / 4, `SU(${nc})`); });
+        await ctx.run(400, 8, d => { b.step(); if (d <= 200) gmax = Math.max(gmax, a.gauss_residual()); if (d % 10 === 0) { ts.push(d); em.push(a.spinor_matter_energy()); ef.push(a.em_energy() / 0.49); } if (d === 200) { rows.push({ label: `SU(${nc}): copia con transformación gauge (200 pasos)`, pred: 'misma densidad y mismas plaquetas (ref. 5·10⁻¹⁶ y 2·10⁻¹³)', meas: `densidad ${e3(a.spinor_density_distance(b))}, ⟨|Tr P − Tr P′|⟩ ${e3(a.plaquette_distance(b))}`, ok: a.spinor_density_distance(b) < 1e-10 && a.plaquette_distance(b) < 1e-10 }); } ctx.progress((j + d / 400) / 4, `SU(${nc})`); });
       });
       const tot = em.map((x, i) => x + ef[i]), dev = Math.max(...tot.map(t => Math.abs(t / tot[0] - 1))), fmax = Math.max(...ef.map((f, i) => f / tot[i]));
-      rows.push({ label: `SU(${nc}): ley de Gauss no abeliana`, pred: 'deriva < 10⁻¹² (ref. ≤ 2,5·10⁻¹⁵)', meas: gmax.toExponential(1), ok: gmax < 1e-12 });
-      rows.push({ label: `SU(${nc}): norma`, pred: 'se conserva a < 10⁻¹⁰', meas: Math.abs(a.spinor_norm() - n0).toExponential(1), ok: Math.abs(a.spinor_norm() - n0) < 1e-10 });
+      rows.push({ label: `SU(${nc}): ley de Gauss no abeliana`, pred: 'deriva < 10⁻¹² (ref. ≤ 2,5·10⁻¹⁵)', meas: e3(gmax), ok: gmax < 1e-12 });
+      rows.push({ label: `SU(${nc}): norma`, pred: 'se conserva a < 10⁻¹⁰', meas: e3(Math.abs(a.spinor_norm() - n0)), ok: Math.abs(a.spinor_norm() - n0) < 1e-10 });
       rows.push({ label: `SU(${nc}): materia + campo`, pred: 'se conserva (ref. al 2–5 % con −Im⟨ψ|F|ψ⟩)', meas: `± ${fmt(100 * dev, 2)} %; el campo llega al ${fmt(100 * fmax, 0)} % (ref. 16 y 21 %)`, ok: dev < 0.05 });
       plots.push({ ts, em, ef, tot, nc }); j++;
     }
@@ -265,7 +269,7 @@ addExperiment({
       await ctx.run(40, 2, d => { a0 += u.part_axis_flux(0, 0) / 0.5; b0 += u.part_axis_flux(1, 0) / 0.5; xa.push(a0); xb.push(b0); ctx.progress((2 + c2 + d / 40) / 4, c2 ? 'rojo-verde' : 'rojo-rojo'); });
       rel.push(2 * quad3(xb.map((_, i) => i), xb).c2 - 2 * quad3(xa.map((_, i) => i), xa).c2);
     }
-    rows.push({ label: 'rojo-rojo y rojo-verde (aceleración relativa)', pred: 'se repelen y se atraen (ref. +2,08·10⁻⁴ y −1,04·10⁻⁴)', meas: `${rel[0].toExponential(3)} y ${rel[1].toExponential(3)}`, ok: rel[0] > 0 && rel[1] < 0 });
+    rows.push({ label: 'rojo-rojo y rojo-verde (aceleración relativa)', pred: 'se repelen y se atraen (ref. +2,08·10⁻⁴ y −1,04·10⁻⁴)', meas: `${e3(rel[0])} y ${e3(rel[1])}`, ok: rel[0] > 0 && rel[1] < 0 });
     rows.push({ label: 'razón rojo-verde / rojo-rojo', pred: 'factores de color clásicos t₁·t₂: −½ ± 0,03 (ref. −0,501)', meas: fmt(rel[1] / rel[0], 4), ok: Math.abs(rel[1] / rel[0] + 0.5) < 0.03 });
     const p = plots[0];
     return {
@@ -402,7 +406,8 @@ addExperiment({
       return w;
     };
     const w1 = await weight(1, 0.32, 0.36), w2 = await weight(2, 0.36, 0.40), e = await slice(2, 0.1, 0, true, 0.40, 0.44);
-    rows.push({ label: 'devanado 2 (índice de Jackiw–Rossi)', pred: 'dos ramas por núcleo: más peso que con devanado 1 (ref. dos picos, +0,0804 y +0,0871)', meas: `pico${e.length > 1 ? 's' : ''} ${e.map(x => fmt(x, 4)).join(', ')}; peso ${fmt(w2 / w1, 2)} veces el de devanado 1`, ok: w2 / w1 > 1.5 && e.some(x => x > 0.06 && x < 0.11) });
+    const wRatio = w1 > 0 ? w2 / w1 : NaN;
+    rows.push({ label: 'devanado 2 (índice de Jackiw–Rossi)', pred: 'dos ramas por núcleo: más peso que con devanado 1 (ref. dos picos, +0,0804 y +0,0871)', meas: `pico${e.length > 1 ? 's' : ''} ${e.map(x => fmt(x, 4)).join(', ')}; peso ${fmt(wRatio, 2)} veces el de devanado 1`, ok: Number.isFinite(wRatio) && wRatio > 1.5 && e.some(x => x > 0.06 && x < 0.11) });
     const f = await slice(1, 0, 0, false, 0.44, 0.48);
     rows.push({ label: 'orden alternado, k_z = 0', pred: 'estados de los dos signos dentro del hueco: la quiralidad desaparece (ref. ±0,021 y ±0,032)', meas: `[${f.map(x => fmt(x, 4)).join(', ')}]`, ok: f.some(x => x > 0) && f.some(x => x < 0) });
     const vs = [];
@@ -432,7 +437,7 @@ addExperiment({
     const u2 = mk('3d-12', 0.1, 1, 1e-7); u2.step(); const e2 = u2.em_energy(); let emx = e2;
     await ctx.run(3000, 64, d => { emx = Math.max(emx, u2.em_energy()); ctx.progress(0.1 + 0.4 * d / 3000, 'κ = 0,1'); });
     rows.push({ label: 'κ = 1 (12³): el campo explota', pred: '×10⁴ antes del paso 200 (ref. 107 en 12³ con ω_p = 0,1; 59 en 16³)', meas: tx ? `paso ${tx}` : 'no', ok: tx > 0 && tx < 200 });
-    rows.push({ label: 'κ = 0,1 (12³): estable', pred: 'la energía del campo no crece más de 10 veces en 3000 pasos (ref. 3,4·10⁻¹³ → 2,7·10⁻¹³)', meas: `${e2.toExponential(2)} → máx. ${emx.toExponential(2)}`, ok: emx < 10 * e2 });
+    rows.push({ label: 'κ = 0,1 (12³): estable', pred: 'la energía del campo no crece más de 10 veces en 3000 pasos (ref. 3,4·10⁻¹³ → 2,7·10⁻¹³)', meas: `${e3(e2)} → máx. ${e3(emx)}`, ok: emx < 10 * e2 });
     const peaksOf = async (q, f0) => {
       const u = mk('3d-64x4x4', 0.1, q, 0); u.add_transverse_wave(1, 1, 1e-4);
       const ys = []; await ctx.run(2048, 64, d => { ys.push(u.field_mode_x(1, 1)); ctx.progress(f0 + 0.25 * d / 2048, q ? 'onda sobre el condensado' : 'onda sin carga'); });

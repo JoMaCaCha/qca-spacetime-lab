@@ -14,6 +14,11 @@ export const ALLOWED_TASKS = Object.freeze({
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
   pair_rate_schwinger: Object.freeze({ mode: 'pairSchwinger' }),
   pair_rate_colour_schwinger: Object.freeze({ mode: 'scalar' }),
+  sea_inertness: Object.freeze({ mode: 'scalar' }),
+  homogeneous_sea_run: Object.freeze({ mode: 'argMulPtr', argIdx: 5, mul: 2, maxArg: 20_000 }),
+  lorentz_violation_coefficients: Object.freeze({ mode: 'fixedPtr', len: 10 }),
+  photon_polarization_rotation: Object.freeze({ mode: 'fixedPtr', len: 4 }),
+  grover_relativistic_speed: Object.freeze({ mode: 'scalar' }),
   dirac_strip_modes: Object.freeze({ mode: 'typedArray' }),
   dirac_strip_spectrum: Object.freeze({ mode: 'typedArray' }),
   parametric_resonance: Object.freeze({ mode: 'typedArray' }),
@@ -95,7 +100,11 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       throw new TypeError(`Worker task arguments for ${method} cannot be sparse`);
     }
     const v = args[i];
-    if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+    if (
+      typeof v === 'boolean'
+      || (typeof v === 'number' && Number.isFinite(v))
+      || (typeof v === 'bigint' && v >= 0n && v <= 0xffff_ffff_ffff_ffffn)
+    ) {
       safeArgs[i] = v;
     } else if (v instanceof Float32Array && v.length > 0 && v.length <= 64) {
       const copy = new Float32Array(v.length);
@@ -166,6 +175,16 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
 
     case 'fixedPtr': {
       const copy = readF64Slice(mem.buffer, res, task.len);
+      return { out: copy, transfer: [copy.buffer] };
+    }
+
+    case 'argMulPtr': {
+      const rawCount = safeArgs[task.argIdx];
+      if (typeof rawCount !== 'number' || !Number.isFinite(rawCount) || rawCount < 0) {
+        throw new TypeError(`Invalid length argument for ${method}`);
+      }
+      const count = Math.min(Math.floor(rawCount), task.maxArg);
+      const copy = readF64Slice(mem.buffer, res, task.mul * count);
       return { out: copy, transfer: [copy.buffer] };
     }
 

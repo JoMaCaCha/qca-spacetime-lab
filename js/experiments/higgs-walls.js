@@ -48,7 +48,7 @@ addExperiment({
     const rows = [], rho = 0.5, ms = MS2;
     // 1) frecuencia de plasma con una onda de densidad (k = 2π/256)
     const plasma = async (q, steps, f0, f1) => {
-      const u = ctx.universe('2d-256x4'); u.set_scenario(1); S.scenario = 1; u.seed_density_mode(rho, 1e-3, 1, 0); u.set_em(q > 0 ? 2 : 0, q, 0.25);
+      const u = scenarioUniverse('2d-256x4', 1); u.seed_density_mode(rho, 1e-3, 1, 0); u.set_em(q > 0 ? 2 : 0, q, 0.25);
       const ys = []; await ctx.run(steps, 50, d => { ys.push(u.density_mode_cos(1)); ctx.progress(f0 + (f1 - f0) * d / steps); });
       return { ys, cs: u.sound_speed() };
     };
@@ -62,7 +62,7 @@ addExperiment({
     rows.push({ label: 'sin carga: la misma onda', pred: `sonido, c_s·k = ${fmt(b.cs * k, 5)} ± 15 % (ref. 0,0015)`, meas: fmt(w0, 5), ok: Math.abs(w0 / (b.cs * k) - 1) < 0.15 });
     // 2) la inestabilidad
     const grow = async (q, kappa, steps, f0, f1, snap) => {
-      const u = ctx.universe('2d-64'); u.set_scenario(1); S.scenario = 1; u.seed_uniform_background(rho, 1e-3, 56); u.set_em(2, q, kappa);
+      const u = scenarioUniverse('2d-64', 1); u.seed_uniform_background(rho, 1e-3, 56); u.set_em(2, q, kappa);
       const ls = []; await ctx.run(steps, 20, d => { ls.push(Math.log(Math.max(1e-300, u.em_e_rms()))); if (snap && d > snap[0] && d <= snap[1]) u.capture_field_snapshot(); ctx.progress(f0 + (f1 - f0) * d / steps); });
       return { u, ls };
     };

@@ -22,6 +22,13 @@ pub(crate) fn plan_fft_inverse_f64(len: usize) -> Arc<dyn Fft<f64>> {
     PLANNER_F64.with(|p| p.borrow_mut().plan_fft_inverse(len.max(1)))
 }
 
+/// Libera los planes 1D cacheados en `PLANNER_F64` del hilo actual para evitar retención indefinida.
+pub(crate) fn clear_planner_cache() {
+    PLANNER_F64.with(|p| {
+        *p.borrow_mut() = FftPlanner::new();
+    });
+}
+
 const TILE: usize = 16;
 
 pub struct FftN<T: FftNum> {
@@ -41,27 +48,43 @@ pub struct FftN<T: FftNum> {
 impl<T: FftNum> FftN<T> {
     pub fn new(w: usize, h: usize, d: usize) -> Self {
         let mut p = FftPlanner::<T>::new();
-        let w_plan = w.max(1);
-        let h_plan = h.max(1);
-        let d_plan = d.max(1);
-        let max_line = h_plan.max(d_plan);
-        let tile_len = max_line.checked_mul(TILE).unwrap_or(0);
-        let (wp, hp, dp) = if tile_len == 0 { (1, 1, 1) } else { (w_plan, h_plan, d_plan) };
-        let fx = p.plan_fft_forward(wp);
-        let ix = p.plan_fft_inverse(wp);
-        let fy = p.plan_fft_forward(hp);
-        let iy = p.plan_fft_inverse(hp);
-        let fz = p.plan_fft_forward(dp);
-        let iz = p.plan_fft_inverse(dp);
+        let valid_total = w
+            .checked_mul(h)
+            .and_then(|wh| wh.checked_mul(d))
+            .filter(|&t| t > 0);
+        let tile_len = valid_total.and_then(|_| h.max(d).max(1).checked_mul(TILE));
+        let zero = Complex::new(T::zero(), T::zero());
+        let Some(tile_len) = tile_len else {
+            let f1 = p.plan_fft_forward(1);
+            let i1 = p.plan_fft_inverse(1);
+            return FftN {
+                w: 0,
+                h: 0,
+                d: 0,
+                fx: Arc::clone(&f1),
+                ix: Arc::clone(&i1),
+                fy: Arc::clone(&f1),
+                iy: Arc::clone(&i1),
+                fz: f1,
+                iz: i1,
+                scratch: vec![zero; 1],
+                tile_buf: Vec::new(),
+            };
+        };
+        let fx = p.plan_fft_forward(w);
+        let ix = p.plan_fft_inverse(w);
+        let fy = p.plan_fft_forward(h);
+        let iy = p.plan_fft_inverse(h);
+        let fz = p.plan_fft_forward(d);
+        let iz = p.plan_fft_inverse(d);
         let mut s = 0;
         for f in [&fx, &ix, &fy, &iy, &fz, &iz] {
             s = s.max(f.get_inplace_scratch_len());
         }
-        let zero = Complex::new(T::zero(), T::zero());
         FftN {
-            w: if tile_len == 0 { 0 } else { w },
-            h: if tile_len == 0 { 0 } else { h },
-            d: if tile_len == 0 { 0 } else { d },
+            w,
+            h,
+            d,
             fx,
             ix,
             fy,

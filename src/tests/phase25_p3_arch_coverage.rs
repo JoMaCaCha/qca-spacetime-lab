@@ -839,6 +839,7 @@ fn t240_p0_audit_fixes() {
             vec![cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 1.0), cx(0.0, 0.0)],
         ],
         bond_s: vec![vec![1.0]],
+        right_canonical: false,
     };
     let sz = mps.expect_sz();
     assert!(
@@ -858,6 +859,7 @@ fn t240_p0_audit_fixes() {
             vec![cx(0.0, 0.0), cx(1.0, 0.0), cx(0.0, -1.0), cx(0.0, 0.0)],
         ],
         bond_s: vec![vec![1.0]],
+        right_canonical: false,
     };
     let (e_xy, _) = mps_xy.schwinger_energy(1.0, 0.0, 0.0, &[0, 0]);
     assert!(
@@ -1629,4 +1631,108 @@ fn t244_p3_consolidation_ffi_clean_code() {
     let lc_nan = crate::mps::mps_interacting_lightcone(6, f64::NAN, f64::NAN, 4, f64::NAN, 2);
     assert_eq!(lc_nan.len(), 5);
     assert!(lc_nan.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn t245_p3_audit_round2_modularity_guards_and_microperf() {
+    use crate::linalg::{hermitian_eig, random_rotation_so3};
+    use crate::rng::SplitMix64;
+    use crate::util::{clamp_finite, clamp_finite32};
+    use rustfft::num_complex::Complex;
+
+    // 1. clamp_finite / clamp_finite32 ante cotas invertidas y NaN (sin panic)
+    assert_eq!(clamp_finite(5.0, 10.0, 2.0, 3.0), 5.0);
+    assert_eq!(clamp_finite(0.0, 10.0, 2.0, 3.0), 2.0);
+    assert_eq!(clamp_finite(f64::NAN, 10.0, 2.0, f64::NAN), 2.0);
+    assert_eq!(clamp_finite(1.0, f64::NAN, 2.0, 4.5), 4.5);
+    assert_eq!(clamp_finite(1.0, f64::NAN, 2.0, f64::NAN), 0.0);
+    assert_eq!(clamp_finite32(5.0, 10.0, 2.0, 3.0), 5.0);
+    assert_eq!(clamp_finite32(f32::NAN, 10.0, 2.0, f32::NAN), 2.0);
+
+    // 2. SplitMix64::snapshot / from_snapshot preserva reserva Box-Muller bit a bit
+    let mut r1 = SplitMix64::new(0x93_2026);
+    let _g0 = r1.gauss();
+    let (st, sp) = r1.snapshot();
+    assert!(sp.is_some(), "primer gauss() debe poblar reserva Box-Muller");
+    let mut r2 = SplitMix64::from_snapshot(st, sp);
+    for _ in 0..8 {
+        assert_eq!(r1.gauss().to_bits(), r2.gauss().to_bits());
+    }
+
+    // 3. linalg::random_rotation_so3 (ortogonal + det = +1) y linalg::hermitian_eig
+    let rot = random_rotation_so3([0.37, 0.81, 0.19]);
+    for i in 0..3 {
+        for j in 0..3 {
+            let dot: f64 = (0..3).map(|k| rot[k][i] * rot[k][j]).sum();
+            let tgt = if i == j { 1.0 } else { 0.0 };
+            assert!((dot - tgt).abs() < 1e-14, "random_rotation_so3 no ortogonal");
+        }
+    }
+    let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
+        - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
+        + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
+    assert!((det - 1.0).abs() < 1e-14, "det(R) != +1: {det}");
+    let h2 = vec![
+        Complex::new(1.0, 0.0), Complex::new(0.0, -2.0),
+        Complex::new(0.0, 2.0), Complex::new(1.0, 0.0),
+    ];
+    let (ev_h, _) = hermitian_eig(h2, 2);
+    assert!((ev_h[0] + 1.0).abs() < 1e-12 && (ev_h[1] - 3.0).abs() < 1e-12);
+
+    // 4. sw_projector en nodo degenerado (m = 0, k = 0) satisface P_+ + P_- = I
+    let mut usw = QuantumSpacetimeUniverse::new(4, 4, 4, 0.0, 0.0, 1.0);
+    usw.set_scenario(3); // Weyl 3D sin masa
+    let pp = usw.sw_projector(0, [0.0, 0.0, 0.0], 1);
+    let pm = usw.sw_projector(0, [0.0, 0.0, 0.0], -1);
+    let ns = usw.sw.ns;
+    for i in 0..ns {
+        for j in 0..ns {
+            let sum = pp[i][j] + pm[i][j];
+            let tgt = if i == j { Complex::new(1.0, 0.0) } else { Complex::new(0.0, 0.0) };
+            assert!((sum - tgt).norm() < 1e-12, "P_+ + P_- != I en nodo ({i},{j}): {sum:?}");
+        }
+    }
+
+    // 5. metric.rs bloquea set_conformal_potential / inject_dirac_plane_wave_y si fl.active
+    let mut ufl = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    ufl.set_scenario(2);
+    ufl.set_flavour_mixing(&[0.1, 0.3], &[0.4], 0.0);
+    assert!(ufl.fl.active);
+    ufl.set_conformal_potential(1, 0.2, 8.0, 8.0, 3.0);
+    assert_eq!(ufl.conf_kind, 0, "set_conformal_potential debe bloquearse con mezcla de sabores activa");
+    let before = ufl.buffer_read.clone();
+    ufl.inject_dirac_plane_wave_y(8.0, 2.0, 0.2, 1);
+    assert_eq!(ufl.buffer_read, before, "inject_dirac_plane_wave_y debe bloquearse si fl.active");
+
+    // 6. light_step con métrica uniforme (metric_kind = 1) conserva norma y expone light_index_at + render_rgba
+    let mut ul = QuantumSpacetimeUniverse::new(16, 16, 1, 0.0, 0.0, 1.0);
+    ul.set_scenario(4);
+    ul.set_light_metric_t(1, 2.0, 10.0);
+    ul.inject_light_packet(8.0, 8.0, 2.0, 2.0, 0.3);
+    let n0 = ul.total_norm();
+    ul.step_n(4);
+    let n1 = ul.total_norm();
+    assert!((n1 - n0).abs() < 1e-10, "light_step métrica uniforme perdió norma: {n0} -> {n1}");
+    let idx_val = ul.light_index_at(0, 0);
+    assert!(idx_val.is_finite() && idx_val > 1.05, "light_index_at en expansión debe crecer: {idx_val}");
+    ul.render_rgba();
+    assert!(ul.image.iter().step_by(4).any(|&r| r > 0));
+
+    // 7. Módulos separados (gaussian_open + dark_matter_tf) y reset_lab_buffers limpia caché PLANNER_F64
+    let mut ug = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let _ = ug.gaussian_desqueezing_run(0.0, 0.5, 0.2, 0.1, 0.0, 1.0, 40);
+    let _ = ug.thomas_fermi_radial(0.1, 0.02, 0.5, 0.5);
+    ug.reset_lab_buffers();
+    let p_after = crate::fftn::plan_fft_forward_f64(16);
+    assert_eq!(p_after.len(), 16);
+
+    // 8. research_io rechaza CONIN$ y CONOUT$, y parser modularizado via_b_checkpoint_json funciona
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert!(crate::research_io::write_research_file("CONIN$", "x").is_err());
+        assert!(crate::research_io::write_research_file("CONOUT$.txt", "x").is_err());
+        let ck_json = r#"{"n_elem":4,"matter_mode":0,"rng_seed":42,"betas":[0.0,0.5],"perms":[[0,1,2,3],[3,2,1,0]],"spins":[[1,-1,1,-1],[-1,1,-1,1]]}"#;
+        let parsed = crate::via_b_causal_pt::parse_pt_checkpoint_json(ck_json, 4, 0, 2);
+        assert!(parsed.is_some(), "parse_pt_checkpoint_json modularizado debe validar JSON válido");
+    }
 }

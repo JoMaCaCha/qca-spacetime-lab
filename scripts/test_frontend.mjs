@@ -119,9 +119,9 @@ test('worker-tasks allowlist, argument validation, and pointer bounds checks', (
 test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, and ImageData heatmap', () => {
   const prevWindow = globalThis.window;
   const prevDocument = globalThis.document;
+  const prevLang = setLangState('en');
   try {
     globalThis.window = { devicePixelRatio: 2 };
-    setLangState('en');
 
     const ops = [];
     const makeCtx = () => ({
@@ -188,6 +188,7 @@ test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, 
     assert.equal(ops.filter((o) => o[0] === 'fillRect').length, 0, 'ImageData heatmap should emit 0 fillRect calls');
     assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('min ')), 'EN localization expected');
   } finally {
+    setLangState(prevLang);
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
   }
@@ -708,6 +709,7 @@ test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-
   try {
     const langBtns = [{ disabled: false, dataset: { lang: 'es' } }, { disabled: false, dataset: { lang: 'en' } }];
     let diagStrokeCount = 0;
+    const diagCoords = [];
     const makeMockCtx = () => ({
       fillStyle: '',
       strokeStyle: '',
@@ -719,8 +721,8 @@ test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-
       fillText() {},
       measureText: (s) => ({ width: String(s).length * 6 }),
       beginPath() {},
-      moveTo() {},
-      lineTo() {},
+      moveTo(x, y) { diagCoords.push([x, y]); },
+      lineTo(x, y) { diagCoords.push([x, y]); },
       stroke() { diagStrokeCount++; },
       setLineDash() {},
       save() {},
@@ -768,6 +770,7 @@ test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-
     const renderMod = await import('../js/render.js');
     const univMod = await import('../js/universe.js');
     const phasesMod = await import('../js/phases.js');
+    stateMod.refreshCanvasBindings();
 
     const prevS = { ...stateMod.S };
     try {
@@ -817,9 +820,9 @@ test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-
       const strokesBeforeAuto = diagStrokeCount;
       renderMod.drawDiag();
       assert.equal(fftCalls, 0, 'drawDiag must not run FFT when S.autoSpec draws the right panel');
-      if (stateMod.dctx) {
-        assert.ok(diagStrokeCount >= strokesBeforeAuto, 'drawAutoSpec should execute cleanly on flat S.autoSpec array');
-      }
+      assert.ok(stateMod.dctx, 'refreshCanvasBindings must bind mock dctx');
+      assert.ok(diagStrokeCount > strokesBeforeAuto, `drawAutoSpec must actually stroke on mock dctx (got ${diagStrokeCount} vs ${strokesBeforeAuto})`);
+      assert.ok(diagCoords.length > 0 && diagCoords.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y)), 'all stroke coordinates must be finite');
 
       stateMod.S.autoSpec = null;
       renderMod.drawDiag();
@@ -857,6 +860,8 @@ test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
   }
 
   // 5. Verify index.html wires classic file-guard.js, #btn-higgs-apply, #row-inj-colour, and #pl-cdir
@@ -1252,6 +1257,8 @@ test('P1 audit regressions: Exp 140 research group, pure syncControlsFromUnivers
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
   }
 });
 
@@ -1463,6 +1470,8 @@ test('P2 audit regressions: setSafeRichText XSS strip, quadFit conditioning, sin
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
   }
 });
 
@@ -1977,4 +1986,564 @@ test('P3 audit regressions: complete aside i18n, #toast/#warnings a11y split, ha
       u.free();
     }
   }
+});
+
+test('P0 audit regressions (round 2): drawHistogram large-N no stack overflow, Exp 10 no Infinity PASS, build_wasm CLI', async () => {
+  const { drawHistogram } = await import('../js/plots.js');
+  const { registerSolitonsGravity } = await import('../js/experiments/solitons-gravity.js');
+  const { spawnSync } = await import('node:child_process');
+
+  // 1. H-17: drawHistogram handles 150,000 solitons without RangeError (Maximum call stack size exceeded)
+  const prevWin = globalThis.window;
+  globalThis.window = { devicePixelRatio: 1 };
+  try {
+    let rectCalls = 0;
+    const fakeCtx = {
+      font: '', fillStyle: '',
+      clearRect() {}, fillText() {},
+      fillRect() { rectCalls += 1; },
+    };
+    const fakeCanvas = {
+      width: 300, height: 140,
+      getBoundingClientRect: () => ({ width: 300, height: 140 }),
+      getContext: () => fakeCtx,
+    };
+    const hugeSol = new Array(150_000);
+    for (let i = 0; i < hugeSol.length; i++) hugeSol[i] = { N: (i % 100) + 1 };
+    assert.doesNotThrow(() => drawHistogram(fakeCanvas, hugeSol));
+    assert.equal(rectCalls, 24, 'drawHistogram must draw all 24 bins for 150,000 solitons');
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // 2. H-14: Exp 10 must return ok=false (never Infinity >= 74 === true) when gravitational signal never arrives
+  const exps = [];
+  registerSolitonsGravity(
+    {
+      Universe: null,
+      S: { dim: 2 },
+      addExperiment: (e) => exps.push(e),
+      setGravUI: () => {},
+      sliderSet: () => {},
+    },
+    { tracker: () => ({}), auxUniverse: () => ({}), MS2: 1, MS3: 1 },
+  );
+  const exp10 = exps.find((e) => e.id === 10);
+  assert.ok(exp10, 'Exp 10 must be registered');
+  const flatU = {
+    set_gravity_speed() {},
+    set_gravity() {},
+    gravity_potential_at: () => 0.0,
+    inject_energy_blob() {},
+  };
+  const res10 = await exp10.run({
+    universe: () => flatU,
+    progress: () => {},
+    run: async (n, _per, each) => {
+      if (each) for (let d = 1; d <= n; d++) each(d);
+    },
+  });
+  assert.equal(res10.rows[0].ok, false, 'Exp 10 wave arrival must fail when signal never arrives');
+  assert.equal(res10.rows[1].ok, false, 'Exp 10 static arrival must fail when signal never arrives');
+  assert.equal(res10.rows[0].meas, 'no llega');
+  assert.ok(res10.plot.series[0].y.every((v) => Number.isNaN(v)), 'Exp 10 zero-delta series must be NaN (no 0/0 Infinity)');
+
+  // 3. M-02: scripts/build_wasm.mjs rejects missing/invalid --mode with exit code 2
+  const scriptPath = path.join(ROOT, 'scripts', 'build_wasm.mjs');
+  for (const args of [['--mode'], ['--mode', 'bogus'], ['--mode=bogus']]) {
+    const r = spawnSync(process.execPath, [scriptPath, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, `build_wasm.mjs ${args.join(' ')} must exit with code 2`);
+  }
+});
+
+test('P1 audit regressions (round 2): worker cancelEpoch, restoreFallback, bindSlider, M-15 guards, and grabar_demos selector', async () => {
+  const { solveN, besselK0, ewaldGreen3, CancelledError } = await import('../js/utils.js');
+  const { createWorkerClient } = await import('../js/worker-client.js');
+
+  // 1. M-15 (utils.js): solveN singular -> NaN, besselK0 domain, ewaldGreen3 r=0 / L<=0
+  const sing = solveN([[1, 1], [1, 1]], [1, 2]);
+  assert.ok(sing.every((v) => Number.isNaN(v)), `singular solveN must return NaN: ${sing}`);
+  const okSol = solveN([[2, 1], [1, 3]], [5, 10]);
+  assert.ok(Math.abs(okSol[0] - 1) < 1e-12 && Math.abs(okSol[1] - 3) < 1e-12);
+  assert.ok(Number.isNaN(besselK0(-1)));
+  assert.equal(besselK0(0), Infinity);
+  assert.ok(Number.isFinite(besselK0(1.0)));
+  assert.equal(ewaldGreen3(0, 16), Infinity);
+  assert.ok(Number.isNaN(ewaldGreen3(4, 0)));
+  assert.ok(Number.isFinite(ewaldGreen3(4, 16)));
+
+  // 2. H-16 (worker-client.js): cancelEpoch prevents canceled main-thread fallback task from running after reset
+  let cancelled = false;
+  let execCount = 0;
+  const fakeLab = {
+    unruh_entanglement_spectrum() {
+      execCount++;
+      return new Float64Array([1, 2]);
+    },
+  };
+  const client = createWorkerClient({
+    getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+    getPlLab: () => fakeLab,
+    resetPlLabBuffers: () => {},
+    isCancelled: () => cancelled,
+    getCancelMessage: () => 'cancelled',
+    WorkerCtor: null,
+  });
+  const pOld = client.runInWorker('unruh_entanglement_spectrum', [10, 0]);
+  cancelled = true;
+  client.cancelActiveWork();
+  cancelled = false; // Simulate a new run resetting S.cancelRequested immediately before nextFrame()
+  await assert.rejects(pOld, CancelledError, 'canceled main-thread task must reject immediately');
+  const pNew = client.runInWorker('unruh_entanglement_spectrum', [10, 0]);
+  const resNew = await pNew;
+  assert.equal(execCount, 1, 'only the new task (not the canceled one) may execute on main thread');
+  assert.equal(resNew.length, 2);
+
+  // 3. H-16 / M-14 / M-15 (DOM-backed checks: restoreFallback, bindSlider, applyLang <code>, ellipse guard, phase7/8 HUD, runExperiment cancel)
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevErr = console.error;
+  try {
+    console.error = () => {};
+    let ellipseCalls = 0;
+    const makeMockCtx = () => ({
+      fillStyle: '', strokeStyle: '', lineWidth: 1, font: '',
+      clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {},
+      moveTo() {}, lineTo() {}, stroke() {}, fillText() {}, setLineDash() {},
+      measureText: () => ({ width: 20 }), save() {}, restore() {}, rect() {}, clip() {}, arc() {},
+      ellipse(_x, _y, rx, ry) {
+        assert.ok(Number.isFinite(rx) && rx > 0 && Number.isFinite(ry) && ry > 0, `invalid ellipse radii (${rx}, ${ry})`);
+        ellipseCalls++;
+      },
+      putImageData() {}, drawImage() {},
+    });
+    const elements = new Map();
+    const makeEl = (id) => {
+      const ctx2d = makeMockCtx();
+      const listeners = new Map();
+      const el = {
+        id, width: 300, height: 150, hidden: false, disabled: false, value: '0',
+        min: '', max: '', textContent: '', className: '', dataset: {}, style: {},
+        children: [], childNodes: [], options: [],
+        classList: { add() {}, remove() {} },
+        getContext: () => ctx2d,
+        getBoundingClientRect: () => ({ width: 300, height: 150, left: 0, top: 0 }),
+        dispatchEvent(ev) {
+          for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+        },
+        setAttribute() {},
+        getAttribute: () => '',
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        replaceChildren(...nodes) {
+          this.children = [];
+          this.childNodes = [];
+          for (const n of nodes) {
+            if (n && n.id === 'frag' && Array.isArray(n.children)) {
+              this.children.push(...n.children);
+              this.childNodes.push(...n.children);
+            } else {
+              this.children.push(n);
+              this.childNodes.push(n);
+            }
+          }
+        },
+        append(...nodes) {
+          this.children.push(...nodes);
+          this.childNodes.push(...nodes);
+        },
+        querySelectorAll: () => [],
+        querySelector: () => null,
+        closest: () => null,
+      };
+      return el;
+    };
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    };
+    const richNode = makeEl('rich-code-test');
+    richNode.dataset.i18nRich = 'missing_key_keeps_es';
+    richNode.childNodes = [
+      { nodeType: 3, textContent: 'Usar ' },
+      { nodeType: 1, tagName: 'CODE', textContent: 'qsu_cli' },
+      { nodeType: 3, textContent: ' ahora' },
+    ];
+    globalThis.document = {
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === '[data-i18n-rich]' ? [richNode] : []),
+      createElement: (tag) => {
+        const node = makeEl(tag);
+        node.nodeType = 1;
+        node.tagName = String(tag).toUpperCase();
+        return node;
+      },
+      createDocumentFragment: () => makeEl('frag'),
+      createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+      documentElement: { lang: 'es' },
+    };
+    globalThis.window = { devicePixelRatio: 1 };
+
+    const stateMod = await import('../js/state.js');
+    const univMod = await import('../js/universe.js');
+    const controlsMod = await import('../js/controls.js');
+    const labUi = await import('../js/lab-ui.js');
+    const analogMod = await import('../js/phases/analog.js');
+    const spinorMod = await import('../js/phases/spinor-kaplan.js');
+    const smMod = await import('../js/phases/sm-flavour.js');
+    stateMod.refreshCanvasBindings();
+    const prevS = { ...stateMod.S };
+    const prevLang = setLangState('es');
+    const prevExpLen = labUi.EXP.length;
+    try {
+      // 3a. M-15: applyLang preserves <code> inside [data-i18n-rich]
+      labUi.applyLang('en');
+      assert.ok(richNode.dataset.richEs.includes('<code>qsu_cli</code>'), `CODE tag lost: ${richNode.dataset.richEs}`);
+      assert.ok(richNode.children.some((n) => n.tagName === 'CODE' && n.textContent === 'qsu_cli'));
+
+      // 3b. M-14: bindSlider clamps to [min, max], ignores NaN, and does NOT invoke fn during registration
+      const sEl = getEl('s-test-p1');
+      const oEl = getEl('o-test-p1');
+      sEl.min = '0.1';
+      sEl.max = '0.5';
+      sEl.value = '0.4';
+      const seen = [];
+      controlsMod.bindSlider('s-test-p1', (v) => seen.push(v), 2, false);
+      assert.equal(seen.length, 0, 'bindSlider must not fire mutating callback on initial bind');
+      assert.equal(oEl.textContent, '0.40');
+      sEl.value = 'NaN';
+      sEl.dispatchEvent({ type: 'input', isTrusted: false });
+      assert.equal(seen.length, 0, 'bindSlider must ignore NaN input');
+      sEl.value = '9.9';
+      sEl.dispatchEvent({ type: 'input', isTrusted: false });
+      assert.deepEqual(seen, [0.5], 'bindSlider must clamp above max');
+
+      // 3c. M-15: phase11Overlay guards negative ellipse radii when S.W < 4
+      stateMod.S.scenario = 10;
+      stateMod.S.W = 2;
+      stateMod.S.H = 2;
+      stateMod.S.vort = [];
+      stateMod.S.an = { setup: 2, re: [-1], fluid: [0, 0, 0, 0, 1] };
+      assert.doesNotThrow(() => analogMod.phase11Overlay(1, 1, 1));
+      assert.equal(ellipseCalls, 0, 'phase11Overlay must skip ellipse with non-positive radii');
+
+      // 3d. M-15: phase7HUD guards NaN light_centroid & readLightQ unifies [0.1, 0.5]
+      getEl('s-lq').value = '99';
+      assert.equal(spinorMod.readLightQ(), 0.5);
+      let idxCalled = false;
+      stateMod.S.scenario = 4;
+      stateMod.S.W = 32;
+      stateMod.S.H = 32;
+      stateMod.S.u = {
+        light_rounds: () => 5,
+        light_centroid: () => NaN,
+        light_index_at: () => { idxCalled = true; return 1.0; },
+      };
+      const lines7 = ['', '', '', ''];
+      spinorMod.phase7HUD(lines7);
+      assert.equal(idxCalled, false, 'phase7HUD must not call light_index_at with NaN centroid');
+
+      // 3e. M-15: phase8HUD guards non-finite (Infinity) Gauss residuals without throwing
+      stateMod.S.scenario = 6;
+      stateMod.S.smCfg = { ng: 1, quarks: false, colour: false, g: 0.6, gp: 0.4, gs: 0.8 };
+      stateMod.S.u = {
+        sm_gauss_residuals: () => [NaN, Infinity, 0],
+        species_norm: () => 0,
+        sm_masses: () => [0.4, 0, 0],
+      };
+      const lines8 = ['', '', '', ''];
+      assert.doesNotThrow(() => smMod.phase8HUD(lines8));
+      assert.ok(lines8[2].includes('—'), `Infinity Gauss residual must degrade gracefully: ${lines8[2]}`);
+
+      // 3f. H-16: restoreFallback resets S.scenario to 0 and syncs DOM after strict createUniverse failure
+      stateMod.S.scenario = 10;
+      getEl('scenario').value = '10';
+      getEl('view3d').hidden = false;
+      let calls = 0;
+      const fakeU = (w, h, dep) => ({
+        width: () => w, height: () => h, depth: () => dep, dim: () => (dep > 1 ? 3 : 2), channels: () => 4,
+        mass: () => 0.5, g: () => 0.1, e_max: () => 1.0, neighbor_coupling: () => 0.5, capacity: () => 0,
+        gravity_mode: () => 0, gravity_gamma: () => 0, em_mode: () => 0, em_q: () => 0, em_kappa: () => 0.25,
+        field_substeps: () => 1, gauge_group: () => 1, higgs_mode: () => 0, scenario: () => 0,
+        set_render_mode() {}, free() {},
+      });
+      assert.throws(() => univMod.createUniverse('3d-96', {
+        strict: true,
+        factory: (w, h, dep) => {
+          calls++;
+          if (calls === 1) throw new Error('simulated allocation failure');
+          return fakeU(w, h, dep);
+        },
+      }));
+      assert.equal(stateMod.S.scenario, 0, 'restoreFallback must reset S.scenario to 0');
+      assert.equal(getEl('scenario').value, '0', 'restoreFallback must reset #scenario select');
+      assert.equal(getEl('grid').value, '2d-128', 'restoreFallback must reset #grid select');
+      assert.equal(getEl('view3d').hidden, true, 'restoreFallback must hide #view3d');
+
+      // 3g. M-14: runExperiment respects S.cancelRequested set during e.run(ctx) without marking done
+      stateMod.S.crashed = false;
+      stateMod.S.busy = false;
+      stateMod.S.labRunning = false;
+      stateMod.S.plBusy = false;
+      const cancelExpId = 9998;
+      labUi.addExperiment({
+        id: cancelExpId,
+        title: 'Cancel race test',
+        desc: '',
+        async run() {
+          stateMod.S.cancelRequested = true;
+          return { id: cancelExpId, rows: [], note: '' };
+        },
+      });
+      await labUi.runExperiment(cancelExpId);
+      assert.equal(stateMod.S.lastExpResults.has(cancelExpId), false, 'cancelled experiment must not store result');
+      assert.equal(getEl(`exp-pr-${cancelExpId}`).value, 0, 'cancelled experiment progress must reset to 0');
+    } finally {
+      labUi.EXP.length = prevExpLen;
+      stateMod.S.lastExpResults.delete(9998);
+      setLangState(prevLang);
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    console.error = prevErr;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+
+  // 4. H-18: grabar_demos.py uses #exp-130 instead of broken h4 selector
+  const pySrc = fs.readFileSync(
+    path.join(ROOT, 'videos_divulgacion', 'video2_tres_vias_investigacion', 'grabar_demos.py'),
+    'utf8',
+  );
+  assert.ok(pySrc.includes("getElementById('exp-130')"), 'grabar_demos.py must target #exp-130');
+  assert.ok(!pySrc.includes("querySelector('h4')"), 'grabar_demos.py must not use broken h4 selector');
+});
+
+test('P2 audit regressions (round 2): on-demand rAF loop, worker argMulPtr/bigint tasks, and deterministic Exp 109', { skip: !fs.existsSync(WASM_PATH) }, async () => {
+  const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
+  const mod = await import('../pkg/qca_spacetime_lab.js');
+  const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
+  const { QuantumSpacetimeUniverse: Universe } = mod;
+
+  // 1. M-13 (worker-tasks.js): new allowlisted tasks, BigInt validation, and argMulPtr bounds
+  for (const name of [
+    'sea_inertness',
+    'homogeneous_sea_run',
+    'lorentz_violation_coefficients',
+    'photon_polarization_rotation',
+    'grover_relativistic_speed',
+  ]) {
+    assert.ok(Object.hasOwn(ALLOWED_TASKS, name), `${name} must be in ALLOWED_TASKS`);
+  }
+  const u = new Universe(8, 8, 1, 0.5, 0.0, 1);
+  try {
+    const inert = executeAllowedTask(u, wasm.memory, 'sea_inertness', [16, 10, 86n]);
+    assert.ok(typeof inert.out === 'number' && Number.isFinite(inert.out) && inert.out < 1e-11);
+    assert.throws(
+      () => executeAllowedTask(u, wasm.memory, 'sea_inertness', [16, 10, -1n]),
+      TypeError,
+      'negative BigInt must be rejected by worker-tasks',
+    );
+    const hsea = executeAllowedTask(u, wasm.memory, 'homogeneous_sea_run', [0, 0.3, 1, 0.002, false, 16]);
+    assert.equal(hsea.out.length, 32, 'homogeneous_sea_run must return 2 * steps f64 values');
+    assert.ok(hsea.out.every((v) => Number.isFinite(v)));
+    const lv = executeAllowedTask(u, wasm.memory, 'lorentz_violation_coefficients', [5]);
+    assert.equal(lv.out.length, 10);
+    const pr = executeAllowedTask(u, wasm.memory, 'photon_polarization_rotation', [0.21, 0.13, 0.07, 40]);
+    assert.equal(pr.out.length, 4);
+    const gs = executeAllowedTask(u, wasm.memory, 'grover_relativistic_speed', [2, 0.01, 20, 1, 0, 0]);
+    assert.ok(typeof gs.out === 'number' && Number.isFinite(gs.out) && gs.out > 0.5);
+  } finally {
+    u.free();
+  }
+
+  // 2. M-13 (render.js / state.js): on-demand rAF stops when paused/busy and wakes on markDirty()
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevImageData = globalThis.ImageData;
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    globalThis.ImageData = class MockImageData {
+      constructor(data, width, height) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    };
+    let nextRafId = 1;
+    const rafQueue = [];
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      const idx = rafQueue.findIndex((r) => r.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    };
+    const makeCtx = () => ({
+      fillStyle: '', strokeStyle: '', lineWidth: 1, font: '',
+      clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {},
+      moveTo() {}, lineTo() {}, stroke() {}, fillText() {}, setLineDash() {},
+      measureText: () => ({ width: 20 }), save() {}, restore() {}, rect() {}, clip() {}, arc() {},
+      putImageData() {}, drawImage() {},
+      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    });
+    const elMap = new Map();
+    const getEl = (id) => {
+      if (!elMap.has(id)) {
+        const ctx = makeCtx();
+        elMap.set(id, {
+          id, width: 16, height: 16, hidden: false, disabled: false, value: '0',
+          textContent: '', className: '', dataset: {}, style: {}, children: [],
+          classList: { add() {}, remove() {} },
+          getContext: () => ctx,
+          getBoundingClientRect: () => ({ width: 16, height: 16, left: 0, top: 0 }),
+          querySelectorAll: () => [],
+          querySelector: (sel) => getEl(`${id}:${sel}`),
+          closest: () => null,
+          addEventListener() {},
+          setAttribute() {},
+          replaceChildren() {},
+          append() {},
+        });
+      }
+      return elMap.get(id);
+    };
+    globalThis.document = {
+      hidden: false,
+      getElementById: getEl,
+      querySelector: (sel) => getEl(sel),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: () => getEl(`dyn-${Math.random()}`),
+      createDocumentFragment: () => ({ append() {}, replaceChildren() {} }),
+      body: { replaceChildren() {} },
+    };
+
+    const stateMod = await import('../js/state.js');
+    const renderMod = await import('../js/render.js');
+    stateMod.refreshCanvasBindings();
+    const prevS = { ...stateMod.S };
+    const uMock = new Universe(8, 8, 1, 0.5, 0.1, 1);
+    try {
+      stateMod.setWasm(wasm);
+      Object.assign(stateMod.S, {
+        u: uMock, W: 8, H: 8, D: 1, dim: 2, nc: 4, ncol: 1, scenario: 0,
+        crashed: false, busy: false, labRunning: false, plBusy: false,
+        paused: true, pointer: null, rafId: null,
+        dirty: false, overlayDirty: false, diagDirty: false, spectrumDirty: false,
+        imageData: null, memBuf: null, imgPtr: 0, imgW: 0, imgH: 0,
+        fps: 0, fpsAcc: 0, fpsFrames: 0, lastT: 0,
+      });
+
+      // Idle paused state must NOT schedule rAF
+      assert.equal(renderMod.shouldKeepLoopRunning(), false);
+      renderMod.frame(100);
+      assert.equal(rafQueue.length, 0, 'paused idle frame() must not schedule requestAnimationFrame');
+      assert.equal(stateMod.S.rafId, null);
+
+      // markDirty() while paused schedules 1 wake frame; after rendering it, rAF stops again
+      stateMod.markDirty();
+      assert.equal(rafQueue.length, 1, 'markDirty() while paused must schedule a single wake rAF');
+      const wake = rafQueue.shift();
+      wake.cb(116);
+      assert.equal(rafQueue.length, 0, 'after painting dirty paused frame, rAF must stop again');
+      assert.equal(stateMod.S.dirty, false);
+
+      // Busy state without dirty flags must NOT spin rAF
+      stateMod.S.paused = false;
+      stateMod.S.labRunning = true;
+      renderMod.frame(132);
+      assert.equal(rafQueue.length, 0, 'busy experiment frame() must not spin rAF');
+
+      // Resuming unpaused & idle schedules rAF continuously
+      stateMod.S.labRunning = false;
+      renderMod.scheduleFrame();
+      assert.equal(rafQueue.length, 1, 'unpaused scheduleFrame() must start rAF');
+      const runTick = rafQueue.shift();
+      runTick.cb(148);
+      assert.equal(rafQueue.length, 1, 'running simulation must keep scheduling rAF');
+      assert.ok(uMock.time_step() > 0, 'unpaused frame() must advance simulation');
+    } finally {
+      if (stateMod.S.u === uMock) uMock.free();
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.ImageData = prevImageData;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+
+  // 3. M-13 (open-quantum-mps.js): Exp 109 uses deterministic gaussRng(109) and worker offload
+  const oqSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'open-quantum-mps.js'), 'utf8');
+  assert.ok(oqSrc.includes('gaussRng(109)'), 'Exp 109 must use deterministic gaussRng(109)');
+  assert.ok(!oqSrc.includes('gaussRand'), 'Exp 109 must not use non-deterministic gaussRand');
+  assert.ok(oqSrc.includes("runInWorker('lorentz_violation_coefficients'"));
+  assert.ok(oqSrc.includes("runInWorker('photon_polarization_rotation'"));
+  assert.ok(oqSrc.includes("runInWorker('grover_relativistic_speed'"));
+});
+
+test('P3 audit regressions (round 2): LRU cache, cached filter, step_n in ctx.run, i18n title & dead-code cleanup', async () => {
+  const { I18N_TITLE_EN } = await import('../js/i18n.js');
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const titleKeys = [...html.matchAll(/data-i18n-title="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(titleKeys.length >= 1, 'index.html must expose at least one data-i18n-title attribute');
+  for (const k of titleKeys) {
+    assert.ok(Object.hasOwn(I18N_TITLE_EN, k), `Missing I18N_TITLE_EN entry for ${k}`);
+  }
+
+  // Verify LRU eviction on S.lastExpResults via cacheExperimentResult
+  const stateMod = await import('../js/state.js');
+  const labUiMod = await import('../js/lab-ui.js');
+  const prevCache = new Map(stateMod.S.lastExpResults);
+  try {
+    stateMod.S.lastExpResults.clear();
+    const lim = labUiMod.MAX_CACHED_EXP_RESULTS;
+    assert.ok(lim >= 8 && lim <= 64);
+    for (let i = 1; i <= lim + 5; i++) {
+      labUiMod.cacheExperimentResult(i, { id: i, rows: [] });
+    }
+    assert.equal(stateMod.S.lastExpResults.size, lim, 'LRU cache must cap S.lastExpResults size');
+    assert.equal(stateMod.S.lastExpResults.has(1), false, 'oldest entries must be evicted');
+    assert.equal(stateMod.S.lastExpResults.has(lim + 5), true, 'newest entries must remain');
+    // Touching an existing key promotes it so it survives the next eviction
+    labUiMod.cacheExperimentResult(6, { id: 6, rows: [] });
+    labUiMod.cacheExperimentResult(999, { id: 999, rows: [] });
+    assert.equal(stateMod.S.lastExpResults.has(6), true, 'refreshed key must be promoted in LRU order');
+    assert.equal(stateMod.S.lastExpResults.has(7), false, 'unreferenced oldest key must be evicted');
+  } finally {
+    stateMod.S.lastExpResults.clear();
+    for (const [k, v] of prevCache.entries()) stateMod.S.lastExpResults.set(k, v);
+  }
+
+  // Verify lab-ui uses step_n when !each and caches haystack e._hay
+  const labSrc = fs.readFileSync(path.join(ROOT, 'js', 'lab-ui.js'), 'utf8');
+  assert.ok(labSrc.includes('S.u.step_n(kk)'), 'ctx.run() must batch steps via step_n(kk) when !each');
+  assert.ok(labSrc.includes('e._hay'), 'applyExperimentFilter() must cache search haystack on experiment objects');
+  assert.ok(labSrc.includes('[data-i18n-title]'), 'applyLang() must translate [data-i18n-title] attributes');
+
+  // Verify dead plLab() / lazy_walk_c_eff cleanup and i18n bi() coverage
+  const wsaSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'wilson-skyrme-analog.js'), 'utf8');
+  const exp96Slice = wsaSrc.slice(wsaSrc.indexOf('id: 96,'), wsaSrc.indexOf('id: 97,'));
+  assert.ok(!exp96Slice.includes('plLab()'), 'Exp 96 must not allocate dead plLab() Universe');
+  const smPairsSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'sm-pairs.js'), 'utf8');
+  assert.ok(!smPairsSrc.includes('c0 = u.lazy_walk_c_eff'), 'Exp 86 must not keep unused c0');
+  const pairLabSrc = fs.readFileSync(path.join(ROOT, 'js', 'pair-lab.js'), 'utf8');
+  assert.ok(pairLabSrc.includes("bi('fotón (todas las capas)'"), 'pair-lab.js legend must use bi()');
+  const uniSrc = fs.readFileSync(path.join(ROOT, 'js', 'universe.js'), 'utf8');
+  assert.ok(uniSrc.includes("showToast(bi("), 'universe.js fallback toast must use bi()');
+  const smFlSrc = fs.readFileSync(path.join(ROOT, 'js', 'phases', 'sm-flavour.js'), 'utf8');
+  assert.ok(smFlSrc.includes("bi('Sin quarks:"), 'sm-flavour.js toast must use bi()');
 });

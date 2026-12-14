@@ -82,14 +82,24 @@ pub struct Sm {
     pub zp_theta_mu: f64,
     pub zp_u_d: [C; 9],
     pub zp_u_l: [C; 9],
+    /// Búferes scratch reutilizables para `sm_hop_axis` (evitan asignaciones por paso).
+    pub(crate) hop_scratch: SmHopScratch,
 }
 
 /// Enlace de un salto: U₂, U₃ (con color dinámico) y las fases de U(1)_Y de los cinco campos.
 #[derive(Clone, Copy)]
-struct HopLink {
+pub(crate) struct HopLink {
     u2: Mat,
     u3: Option<Mat>,
     ph: [C; 5],
+}
+
+#[derive(Default)]
+pub(crate) struct SmHopScratch {
+    pub(crate) row_a: Vec<HopLink>,
+    pub(crate) row_b: Vec<HopLink>,
+    pub(crate) plane: Vec<HopLink>,
+    pub(crate) plane_last: Vec<HopLink>,
 }
 
 impl HopLink {
@@ -142,6 +152,7 @@ impl Sm {
             zp_theta_mu: 0.0,
             zp_u_d: [cx(0.0, 0.0); 9],
             zp_u_l: [cx(0.0, 0.0); 9],
+            hop_scratch: SmHopScratch::default(),
         }
     }
 
@@ -247,8 +258,24 @@ impl QuantumSpacetimeUniverse {
         NGF * self.sm.ng
     }
 
+    /// Zancada espectral por generación: 30 con quarks, 6 solo leptones (evita modos fantasma).
+    #[inline(always)]
+    fn sm_spec_ngf(&self) -> usize {
+        if self.sm.quarks { NGF } else { 6 }
+    }
+
+    #[inline(always)]
+    fn sm_spec_fields(&self) -> &'static [FieldDef] {
+        if self.sm.quarks { &FIELDS } else { &FIELDS[..2] }
+    }
+
     /// Paso de Yukawa de una celda (amplitudes `z`, NGF·ng complejos) con Φ fijo; empuja `dpi`.
     pub(crate) fn sm_yukawa_cell(&self, z: &mut [C], phi: [C; 2], dpi: &mut [C; 2], push: bool) {
+        self.sm_yukawa_cell_stride(z, phi, dpi, push, NGF);
+    }
+
+    /// Paso de Yukawa con zancada por generación `ngf` (`NGF` en malla, `6` en espectro solo leptones).
+    fn sm_yukawa_cell_stride(&self, z: &mut [C], phi: [C; 2], dpi: &mut [C; 2], push: bool, ngf: usize) {
         let ng = self.sm.ng;
         // (sector, campo doblete, campo singlete, tilde)
         let sectors: &[(usize, usize, usize, bool)] = if self.sm.quarks { &[(0, 0, 1, false), (1, 2, 4, false), (2, 2, 3, true)] } else { &[(0, 0, 1, false)] };
@@ -263,9 +290,9 @@ impl QuantumSpacetimeUniverse {
                     let mut sg = [cx(0.0, 0.0); 3];
                     for g in 0..ng {
                         for iso in 0..2 {
-                            dg[g][iso] = z[g * NGF + dd.off + s * (2 * ncol) + iso * ncol + c];
+                            dg[g][iso] = z[g * ngf + dd.off + s * (2 * ncol) + iso * ncol + c];
                         }
-                        sg[g] = z[g * NGF + ss.off + s * ss.nc + c];
+                        sg[g] = z[g * ngf + ss.off + s * ss.nc + c];
                     }
                     let mut dp = [[cx(0.0, 0.0); 2]; 3];
                     let mut sp = [cx(0.0, 0.0); 3];
@@ -292,9 +319,9 @@ impl QuantumSpacetimeUniverse {
                             ssum += v[g * ng + k] * sp[k];
                         }
                         for iso in 0..2 {
-                            z[g * NGF + dd.off + s * (2 * ncol) + iso * ncol + c] = dsum[iso];
+                            z[g * ngf + dd.off + s * (2 * ncol) + iso * ncol + c] = dsum[iso];
                         }
-                        z[g * NGF + ss.off + s * ss.nc + c] = ssum;
+                        z[g * ngf + ss.off + s * ss.nc + c] = ssum;
                     }
                 }
             }
@@ -352,7 +379,14 @@ impl QuantumSpacetimeUniverse {
     /// Salto de un eje con las corrientes, enlace por enlace. Para la celda r: lo que avanza llega de
     /// r − â con U(r − â) y lo que retrocede, de r + â con U(r)†. Las corrientes del enlace (a, r) se
     /// toman antes del salto y se restan directamente sobre `em_e`, `ym_e` y `ym3_e`.
-    fn sm_hop_axis(&self, src: &[f64], dst: &mut [f64], a: usize, mut currents: Option<&mut SmCurrents<'_>>) {
+    fn sm_hop_axis(
+        &self,
+        src: &[f64],
+        dst: &mut [f64],
+        a: usize,
+        mut currents: Option<&mut SmCurrents<'_>>,
+        scratch: &mut SmHopScratch,
+    ) {
         let n = self.n;
         let nt = self.sm_nt();
         let colour = self.sm.quarks && self.sm.colour_dynamic;
@@ -484,8 +518,12 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             1 => {
-                let mut prev_row = Vec::with_capacity(w);
-                let mut last_row = Vec::with_capacity(w);
+                let prev_row = &mut scratch.row_a;
+                let last_row = &mut scratch.row_b;
+                prev_row.clear();
+                prev_row.reserve(w);
+                last_row.clear();
+                last_row.reserve(w);
                 for z in 0..d {
                     prev_row.clear();
                     let last_y_row = (z * h + (h - 1)) * w;
@@ -494,7 +532,7 @@ impl QuantumSpacetimeUniverse {
                         prev_row.push(self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour));
                     }
                     last_row.clear();
-                    last_row.extend_from_slice(&prev_row);
+                    last_row.extend_from_slice(prev_row);
                     for y in 0..h {
                         let ym = if y == 0 { h - 1 } else { y - 1 };
                         let yp = if y + 1 == h { 0 } else { y + 1 };
@@ -518,11 +556,19 @@ impl QuantumSpacetimeUniverse {
             }
             _ => {
                 let wh = w * h;
-                let mut prev_plane = Vec::with_capacity(wh);
+                let prev_plane = &mut scratch.plane;
+                let last_plane = &mut scratch.plane_last;
+                prev_plane.clear();
+                prev_plane.reserve(wh);
                 let last_z_plane = (d - 1) * wh;
                 for px in 0..wh {
                     let l = 2 * n + last_z_plane + px;
                     prev_plane.push(self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour));
+                }
+                if d > 1 {
+                    last_plane.clear();
+                    last_plane.reserve(wh);
+                    last_plane.extend_from_slice(prev_plane);
                 }
                 for z in 0..d {
                     let zm = if z == 0 { d - 1 } else { z - 1 };
@@ -536,6 +582,8 @@ impl QuantumSpacetimeUniverse {
                         let fwd = *prev_slot;
                         let cur = if d == 1 {
                             fwd
+                        } else if z + 1 == d {
+                            last_plane[px]
                         } else {
                             self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour)
                         };
@@ -556,6 +604,7 @@ impl QuantumSpacetimeUniverse {
         let mut psi = std::mem::take(&mut self.sm.psi);
         let mut tmp = std::mem::take(&mut self.sm.tmp);
         let mut z = std::mem::take(&mut self.sm.zcell);
+        let mut hop_scratch = std::mem::take(&mut self.sm.hop_scratch);
         let nt = self.sm_nt();
         let dynamic = self.sm.bosons_dynamic;
         let colour = self.sm.quarks && self.sm.colour_dynamic;
@@ -569,15 +618,16 @@ impl QuantumSpacetimeUniverse {
             self.sm_apply_spin(&mut psi, &m);
             if dynamic {
                 let mut cur = SmCurrents { em_e: &mut em_e, ym_e: &mut ym_e, ym3_e: &mut ym3_e };
-                self.sm_hop_axis(&psi, &mut tmp, a, Some(&mut cur));
+                self.sm_hop_axis(&psi, &mut tmp, a, Some(&mut cur), &mut hop_scratch);
             } else {
-                self.sm_hop_axis(&psi, &mut tmp, a, None);
+                self.sm_hop_axis(&psi, &mut tmp, a, None, &mut hop_scratch);
             }
             if self.sm.zp_active && a == self.sm.zp_axis && self.sm.ng == 3 {
                 self.sm_apply_zprime_hop(&mut tmp);
             }
             std::mem::swap(&mut psi, &mut tmp);
         }
+        self.sm.hop_scratch = hop_scratch;
         if dynamic {
             self.em.e = em_e;
             self.ym.e = ym_e;
@@ -698,33 +748,36 @@ impl QuantumSpacetimeUniverse {
 
     // ------------------------------------------------------------------ operador en Fourier
 
-    /// Operador de un paso en k (enlaces triviales, Φ uniforme, sin empuje): N × N con N = 30·ng.
+    /// Operador de un paso en k (enlaces triviales, Φ uniforme, sin empuje): N × N
+    /// con N = 30·ng si `quarks == true`, o N = 6·ng (solo leptones) si `quarks == false`.
     pub(crate) fn sm_step_matrix(&self, parity: usize, k: [f64; 3], phi: [C; 2]) -> Vec<C> {
-        let nt = self.sm_nt();
+        let ngf = self.sm_spec_ngf();
+        let fields = self.sm_spec_fields();
+        let nt = ngf * self.sm.ng;
         let mut m = vec![cx(0.0, 0.0); nt * nt];
         for col in 0..nt {
             let mut z = vec![cx(0.0, 0.0); nt];
             z[col] = cx(1.0, 0.0);
             for (s, &a) in self.sm.seq[parity].iter().enumerate() {
                 let mi = self.sm.mat_in[parity][s];
-                sm_spin_vec(&mut z, &mi, self.sm.ng);
+                sm_spin_vec(&mut z, &mi, self.sm.ng, ngf, fields);
                 for g in 0..self.sm.ng {
-                    for f in FIELDS.iter() {
+                    for f in fields.iter() {
                         let blk = f.ni * f.nc;
                         for sp in 0..2 {
                             let dir = Self::sm_dir(f, sp);
                             let ph = C::from_polar(1.0, -(dir as f64) * k[a]);
                             for j in 0..blk {
-                                z[g * NGF + f.off + sp * blk + j] *= ph;
+                                z[g * ngf + f.off + sp * blk + j] *= ph;
                             }
                         }
                     }
                 }
             }
             let mo = self.sm.mat_out[parity];
-            sm_spin_vec(&mut z, &mo, self.sm.ng);
+            sm_spin_vec(&mut z, &mo, self.sm.ng, ngf, fields);
             let mut dpi = [cx(0.0, 0.0); 2];
-            self.sm_yukawa_cell(&mut z, phi, &mut dpi, false);
+            self.sm_yukawa_cell_stride(&mut z, phi, &mut dpi, false, ngf);
             for row in 0..nt {
                 m[row * nt + col] = z[row];
             }
@@ -734,7 +787,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Autovalores y autovectores del operador de dos pasos en k (vacío Φ = (0, v)).
     pub(crate) fn sm_two_step_eigen(&self, k: [f64; 3]) -> crate::linalg::Eigen {
-        let nt = self.sm_nt();
+        let nt = self.sm_spec_ngf() * self.sm.ng;
         let phi = [cx(0.0, 0.0), cx(self.higgs.v, 0.0)];
         let a = self.sm_step_matrix(0, k, phi);
         let b = self.sm_step_matrix(1, k, phi);
@@ -893,13 +946,13 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
-/// Aplica una matriz de espín 2×2 a todas las parejas de un vector de amplitudes de una celda.
-fn sm_spin_vec(z: &mut [C], m: &M2, ng: usize) {
+/// Aplica una matriz de espín 2×2 a todas las parejas activas de un vector de amplitudes de una celda.
+fn sm_spin_vec(z: &mut [C], m: &M2, ng: usize, ngf: usize, fields: &[FieldDef]) {
     for g in 0..ng {
-        for f in FIELDS.iter() {
+        for f in fields.iter() {
             let blk = f.ni * f.nc;
             for j in 0..blk {
-                let (p0, p1) = (g * NGF + f.off + j, g * NGF + f.off + blk + j);
+                let (p0, p1) = (g * ngf + f.off + j, g * ngf + f.off + blk + j);
                 let [na, nb] = m2_apply(m, [z[p0], z[p1]]);
                 z[p0] = na;
                 z[p1] = nb;
@@ -926,6 +979,43 @@ pub fn random_unitary(n: usize, rng: &mut SplitMix64) -> Vec<C> {
         complete_complex_isometry(&mut u, n, n, rank);
     }
     u
+}
+
+/// Autovector de helicidad de `σ · k̂` con autovalor `+1` (quiralidad R) o `−1` (L); espín arriba si `k = 0`.
+fn sm_helicity_spinor(k: [f64; 3], right: bool) -> [C; 2] {
+    let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
+    if kn < 1e-12 {
+        return [cx(1.0, 0.0), cx(0.0, 0.0)];
+    }
+    let (th, ph) = ((k[2] / kn).clamp(-1.0, 1.0).acos(), k[1].atan2(k[0]));
+    if right {
+        [cx((0.5 * th).cos(), 0.0), C::from_polar((0.5 * th).sin(), ph)]
+    } else {
+        [cx(-(0.5 * th).sin(), 0.0), C::from_polar((0.5 * th).cos(), ph)]
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    /// Envolvente gaussiana normalizada a `self.packet_norm` centrada en `(x, y, z)` con portadora `k`.
+    fn sm_gaussian_packet_amps(&self, pos: [f64; 3], sigma: f64, k: [f64; 3]) -> (Vec<C>, f64) {
+        let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
+        let s = sigma.max(0.5);
+        let inv_2s2 = 1.0 / (2.0 * s * s);
+        let mut amps = vec![cx(0.0, 0.0); self.n];
+        let mut norm = 0.0;
+        for (i, amp) in amps.iter_mut().enumerate().take(self.n) {
+            let (px, py, pz) = self.coords(i);
+            let (dx, dy, dz) = (min_image(px as f64 - pos[0], w), min_image(py as f64 - pos[1], h), min_image(pz as f64 - pos[2], d));
+            let arg = (dx * dx + dy * dy + dz * dz) * inv_2s2;
+            if arg > 40.0 {
+                continue;
+            }
+            *amp = C::from_polar((-arg).exp(), k[0] * dx + k[1] * dy + k[2] * dz);
+            norm += amp.norm_sqr();
+        }
+        let sc = self.packet_norm.sqrt() / norm.max(1e-300).sqrt();
+        (amps, sc)
+    }
 }
 
 #[wasm_bindgen]
@@ -984,7 +1074,6 @@ impl QuantumSpacetimeUniverse {
         self.em = crate::em::EmField::new(self.w, self.h, self.d);
         self.ensure_em_buffers();
         self.em.mode = 2;
-        self.em.substeps = 2;
         self.em.kappa = 0.25;
         self.higgs.g = g;
         self.higgs.gp = g_prime;
@@ -993,6 +1082,12 @@ impl QuantumSpacetimeUniverse {
         self.higgs.v = 1.0;
         self.higgs.lambda = 0.02;
         self.higgs.mode = 2;
+        // Asegura estabilidad CFL para cualquier (g, g') ∈ [-10, 10] manteniendo s = 2 y κ = 0.25
+        // en todo el régimen estándar (g² + g'² ≤ 97.6) y subiendo `substeps` si el acoplamiento es extremo.
+        let mass_coeff = 0.125 * (g * g + g_prime * g_prime) * self.higgs.v * self.higgs.v;
+        let req_s2 = (self.em.kappa * (self.dim as f64 + mass_coeff)) / 0.95;
+        self.em.substeps = req_s2.sqrt().ceil().clamp(2.0, 16.0) as u32;
+        self.higgs_enforce_cfl();
         self.higgs_alloc(4);
         for i in 0..n {
             self.higgs.phi[4 * i + 2] = 1.0;
@@ -1136,10 +1231,12 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         let e = self.sm_two_step_eigen([kx as f64, ky as f64, kz as f64]);
+        let ngf = self.sm_spec_ngf();
+        let fields = self.sm_spec_fields();
         // especie de cada amplitud de la celda: 0 = ν, 1 = e, 2 = u, 3 = d
-        let mut kind = vec![0usize; self.sm_nt()];
+        let mut kind = vec![0usize; ngf * self.sm.ng];
         for g in 0..self.sm.ng {
-            for (fi, f) in FIELDS.iter().enumerate() {
+            for (fi, f) in fields.iter().enumerate() {
                 for s in 0..2 {
                     for iso in 0..f.ni {
                         for c in 0..f.nc {
@@ -1149,7 +1246,7 @@ impl QuantumSpacetimeUniverse {
                                 (2, 0) | (3, _) => 2,
                                 _ => 3,
                             };
-                            kind[g * NGF + f.off + s * f.ni * f.nc + iso * f.nc + c] = k;
+                            kind[g * ngf + f.off + s * f.ni * f.nc + iso * f.nc + c] = k;
                         }
                     }
                 }
@@ -1188,35 +1285,9 @@ impl QuantumSpacetimeUniverse {
         let f = FIELDS[fi];
         let col = if f.nc == 3 { (colour as usize).min(2) } else { 0 };
         let k = [kx as f64, ky as f64, kz as f64];
-        let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
-        // autovector de σ·k̂ con autovalor h (h = +1 para R, −1 para L)
-        let hsign = if f.right { 1.0 } else { -1.0 };
-        let spinor = if kn < 1e-12 {
-            [cx(1.0, 0.0), cx(0.0, 0.0)]
-        } else {
-            let (th, ph) = ((k[2] / kn).clamp(-1.0, 1.0).acos(), k[1].atan2(k[0]));
-            if hsign > 0.0 {
-                [cx((0.5 * th).cos(), 0.0), C::from_polar((0.5 * th).sin(), ph)]
-            } else {
-                [cx(-(0.5 * th).sin(), 0.0), C::from_polar((0.5 * th).cos(), ph)]
-            }
-        };
-        let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
-        let s = (sigma as f64).max(0.5);
+        let spinor = sm_helicity_spinor(k, f.right);
         let nt = self.sm_nt();
-        let mut amps = vec![cx(0.0, 0.0); self.n];
-        let mut norm = 0.0;
-        for (i, amp) in amps.iter_mut().enumerate().take(self.n) {
-            let (px, py, pz) = self.coords(i);
-            let (dx, dy, dz) = (min_image(px as f64 - x as f64, w), min_image(py as f64 - y as f64, h), min_image(pz as f64 - z as f64, d));
-            let arg = (dx * dx + dy * dy + dz * dz) / (2.0 * s * s);
-            if arg > 40.0 {
-                continue;
-            }
-            *amp = C::from_polar((-arg).exp(), k[0] * dx + k[1] * dy + k[2] * dz);
-            norm += amp.norm_sqr();
-        }
-        let sc = self.packet_norm.sqrt() / norm.max(1e-300).sqrt();
+        let (amps, sc) = self.sm_gaussian_packet_amps([x as f64, y as f64, z as f64], sigma as f64, k);
         for (i, &amp) in amps.iter().enumerate().take(self.n) {
             if amp.norm_sqr() == 0.0 {
                 continue;
@@ -1705,34 +1776,9 @@ impl QuantumSpacetimeUniverse {
         let f = FIELDS[fi];
         let col = if f.nc == 3 { (colour as usize).min(2) } else { 0 };
         let k = [kx as f64, ky as f64, kz as f64];
-        let kn = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
-        let hsign = if f.right { 1.0 } else { -1.0 };
-        let spinor = if kn < 1e-12 {
-            [cx(1.0, 0.0), cx(0.0, 0.0)]
-        } else {
-            let (th, ph) = ((k[2] / kn).clamp(-1.0, 1.0).acos(), k[1].atan2(k[0]));
-            if hsign > 0.0 {
-                [cx((0.5 * th).cos(), 0.0), C::from_polar((0.5 * th).sin(), ph)]
-            } else {
-                [cx(-(0.5 * th).sin(), 0.0), C::from_polar((0.5 * th).cos(), ph)]
-            }
-        };
-        let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
-        let s = (sigma as f64).max(0.5);
+        let spinor = sm_helicity_spinor(k, f.right);
         let nt = self.sm_nt();
-        let mut amps = vec![cx(0.0, 0.0); self.n];
-        let mut norm = 0.0;
-        for (i, amp) in amps.iter_mut().enumerate().take(self.n) {
-            let (px, py, pz) = self.coords(i);
-            let (dx, dy, dz) = (min_image(px as f64 - x as f64, w), min_image(py as f64 - y as f64, h), min_image(pz as f64 - z as f64, d));
-            let arg = (dx * dx + dy * dy + dz * dz) / (2.0 * s * s);
-            if arg > 40.0 {
-                continue;
-            }
-            *amp = C::from_polar((-arg).exp(), k[0] * dx + k[1] * dy + k[2] * dz);
-            norm += amp.norm_sqr();
-        }
-        let sc = self.packet_norm.sqrt() / norm.max(1e-300).sqrt();
+        let (amps, sc) = self.sm_gaussian_packet_amps([x as f64, y as f64, z as f64], sigma as f64, k);
         let blk = f.ni * f.nc;
         let rot = if f.right { &self.sm.vm[sec] } else { &self.sm.wm[sec] };
         for (i, &amp) in amps.iter().enumerate().take(self.n) {

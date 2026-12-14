@@ -252,11 +252,11 @@ pub fn run_dynamic_graph_walk(l: usize, theta0: f64, lam_geom: f64, gamma_geom: 
     let mass_amp = clamp_finite(mass_amp, 0.0, 5.0, 1.0);
     let steps = steps.clamp(1, 2000);
     let nf = n as f64;
+    let sc_tbl: Vec<(f64, f64)> = (0..n).map(|x| (2.0 * PI * x as f64 / nf).sin_cos()).collect();
     let circ_centroid = |psi: &[[C; 2]]| -> f64 {
         let (mut cs, mut sn) = (0.0, 0.0);
-        for (x, p) in psi.iter().enumerate() {
+        for (p, &(s, c)) in psi.iter().zip(&sc_tbl) {
             let e = p[0].norm_sqr() + p[1].norm_sqr();
-            let (s, c) = (2.0 * PI * x as f64 / nf).sin_cos();
             cs += e * c;
             sn += e * s;
         }

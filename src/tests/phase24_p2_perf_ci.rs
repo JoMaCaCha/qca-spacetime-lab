@@ -392,3 +392,218 @@ fn t235_p2_bootstrap_u1_contraction_and_provenance() {
     assert!(prov.contains("\"git_sha\": \""));
     assert!(prov.contains("\"rustc_version\": \""));
 }
+
+#[test]
+fn t236_p2_audit_sm_scratch_openq_linalg_render_and_io() {
+    use crate::linalg::{expm_c64, jacobi_symmetric, svd_complex_tall, svd_real_tall};
+    use crate::mps::Mps;
+    use crate::open_quantum::{
+        run_reverse_physics_lindblad_measurement, run_wigner_open_oscillator, WignerOscConfig,
+    };
+    use crate::via_b_causal_pt::{eval_2order_bd_and_sj, OrderEvalScratch};
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo, U1Cmps};
+    use rustfft::num_complex::Complex;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // 1. H-15: SmHopScratch reutiliza capacidad entre pasos y se libera al salir del escenario SM
+    let mut usm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    usm.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    usm.inject_sm_packet(0, 2.0, 2.0, 2.0, 1.0, 0.2, 0.0, 0.0, 0);
+    usm.step();
+    let cap_plane_1 = usm.sm.hop_scratch.plane.capacity();
+    let cap_last_1 = usm.sm.hop_scratch.plane_last.capacity();
+    let cap_row_1 = usm.sm.hop_scratch.row_a.capacity();
+    assert!(cap_plane_1 >= 16 && cap_last_1 >= 16 && cap_row_1 >= 4, "H-15: scratch SM debe reservarse");
+    usm.step_n(4);
+    assert_eq!(usm.sm.hop_scratch.plane.capacity(), cap_plane_1, "H-15: sin realojamientos en plane");
+    assert_eq!(usm.sm.hop_scratch.plane_last.capacity(), cap_last_1, "H-15: sin realojamientos en plane_last");
+    assert_eq!(usm.sm.hop_scratch.row_a.capacity(), cap_row_1, "H-15: sin realojamientos en row_a");
+    usm.set_scenario(0);
+    assert_eq!(usm.sm.hop_scratch.plane.capacity(), 0, "H-15: scratch SM debe liberarse al cambiar escenario");
+
+    // 2. M-10: Mps en forma canónica derecha coincide exactamente con el barrido general build_right_envs
+    let mut mps_rc = Mps::neel_vacuum(8);
+    let q_ext = vec![0i32; 8];
+    let gate = crate::mps::xxz_gate(cx(0.0, 0.15), 1.0, 0.3);
+    for site in [0usize, 2, 4, 6, 1, 3, 5] {
+        let mut t = [cx(0.0, 0.0); 4];
+        for k in 0..4 {
+            t[k] = gate[k * 4 + k];
+        }
+        mps_rc.apply_one_site(site, &[t[0], cx(0.1, 0.05), cx(-0.1, 0.05), t[3]]);
+    }
+    mps_rc.apply_schwinger_electric_mpo(cx(0.0, 0.08), &q_ext, 12, 1e-12);
+    mps_rc.canonicalize_and_normalize();
+    assert!(mps_rc.right_canonical);
+    let sz_fast = mps_rc.expect_sz();
+    let (e_fast, ef_fast) = mps_rc.schwinger_energy(1.0, 0.2, 0.5, &q_ext);
+    let mps_gen = Mps {
+        l: mps_rc.l,
+        a: mps_rc.a.clone(),
+        dl: mps_rc.dl.clone(),
+        dr: mps_rc.dr.clone(),
+        bond_s: mps_rc.bond_s.clone(),
+        right_canonical: false,
+    };
+    let sz_gen = mps_gen.expect_sz();
+    let (e_gen, ef_gen) = mps_gen.schwinger_energy(1.0, 0.2, 0.5, &q_ext);
+    for (a, b) in sz_fast.iter().zip(&sz_gen) {
+        assert!((a - b).abs() < 1e-13, "M-10 Mps expect_sz mismatch: {a} vs {b}");
+    }
+    assert!((e_fast - e_gen).abs() < 1e-12, "M-10 Mps schwinger_energy mismatch: {e_fast} vs {e_gen}");
+    for (a, b) in ef_fast.iter().zip(&ef_gen) {
+        assert!((a - b).abs() < 1e-13, "M-10 Mps e_field mismatch: {a} vs {b}");
+    }
+
+    // 2b. M-10: U1Cmps::local_occupations_right_canonical coincide con local_occupations general
+    let mpo4 = schwinger_2f_exact_mpo(4, 1.0, 0.45, 0.5);
+    let (_, gs4) = run_u1_dmrg(&mpo4, 16, 3);
+    let gs4_c = U1Cmps::from_real(&gs4);
+    let occ_fast = gs4_c.local_occupations_right_canonical();
+    let occ_gen = gs4_c.local_occupations();
+    assert_eq!(occ_fast.len(), occ_gen.len());
+    for (a, b) in occ_fast.iter().zip(&occ_gen) {
+        assert!((a - b).abs() < 1e-13, "M-10 U1Cmps occ mismatch: {a} vs {b}");
+    }
+
+    // 2c. M-10: solución espectral analítica de medida Lindblad y vía diagonal/densa CPTP
+    let lm = run_reverse_physics_lindblad_measurement(2.5, 12.0);
+    assert!(lm[0] < 1e-6 && lm[1] < 1e-13 && lm[2] < 1e-13 && lm[6] < 1e-13 && lm[7] < 1e-13, "M-10 Lindblad exacto: {:?}", &lm[..9]);
+    let (w_diag, _) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0, xi: 0.0, g3: 0.0, g4: 0.0, gamma_phi: 0.0, gamma_th: 0.5, n_th: 1.5,
+        init_kind: 2, alpha0: 1.2, t_max: 2.0, steps: 20, grid_n: 20, lim: 4.0,
+    });
+    let (w_diag_ref, _) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0, xi: 0.0, g3: 1e-14, g4: 0.0, gamma_phi: 0.0, gamma_th: 0.5, n_th: 1.5,
+        init_kind: 2, alpha0: 1.2, t_max: 2.0, steps: 20, grid_n: 20, lim: 4.0,
+    });
+    assert!(w_diag.iter().all(|v| v.is_finite()) && w_diag[6] < 1e-12 && w_diag[2] <= 1.0 + 1e-5, "M-10 vía diagonal: {:?}", w_diag);
+    for (k, (&a, &b)) in w_diag.iter().zip(&w_diag_ref).enumerate() {
+        assert!((a - b).abs() < 1e-9, "M-10 diagonal vs densa mismatch idx={k}: {a} vs {b}");
+    }
+    let (w_anh, _) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0, xi: 0.2, g3: 0.1, g4: 0.15, gamma_phi: 0.3, gamma_th: 0.2, n_th: 0.5,
+        init_kind: 1, alpha0: 0.8, t_max: 1.0, steps: 20, grid_n: 20, lim: 4.0,
+    });
+    assert!(w_anh.iter().all(|v| v.is_finite()) && w_anh[6] < 1e-12 && w_anh[2] <= 1.0 + 1e-5, "M-10 vía densa: {:?}", w_anh);
+
+    // 3. M-11: Householder+QL en jacobi_symmetric, SVD con col_norm2 y Paterson-Stockmeyer en expm_c64
+    let mut rng = SplitMix64::new(0x52_2026);
+    let n_sym = 20usize;
+    let mut sym = vec![0.0f64; n_sym * n_sym];
+    for i in 0..n_sym {
+        for j in i..n_sym {
+            let v = rng.gauss();
+            sym[i * n_sym + j] = v;
+            sym[j * n_sym + i] = v;
+        }
+    }
+    let (evals, evecs) = jacobi_symmetric(&sym, n_sym);
+    assert_eq!(evals.len(), n_sym);
+    for w in evals.windows(2) {
+        assert!(w[0] <= w[1] + 1e-14, "M-11 autovalores no ordenados: {:?}", evals);
+    }
+    for (k, &lam) in evals.iter().enumerate() {
+        let vk = &evecs[k];
+        let mut res = 0.0f64;
+        for i in 0..n_sym {
+            let av: f64 = (0..n_sym).map(|j| sym[i * n_sym + j] * vk[j]).sum();
+            res = res.max((av - lam * vk[i]).abs());
+        }
+        assert!(res < 1e-11, "M-11 jacobi_symmetric residuo alto: {res}");
+    }
+    let mut mat_r = vec![0.0f64; 10 * 6];
+    for v in &mut mat_r {
+        *v = rng.gauss();
+    }
+    let (ur, sr, vtr) = svd_real_tall(&mat_r, 10, 6);
+    for i in 0..10 {
+        for j in 0..6 {
+            let rec: f64 = (0..6).map(|k| ur[i * 6 + k] * sr[k] * vtr[k * 6 + j]).sum();
+            assert!((rec - mat_r[i * 6 + j]).abs() < 1e-11, "M-11 SVD real err");
+        }
+    }
+    let mut mat_c = vec![cx(0.0, 0.0); 8 * 5];
+    for z in &mut mat_c {
+        *z = cx(rng.gauss(), rng.gauss());
+    }
+    let (uc, sc, vhc) = svd_complex_tall(&mat_c, 8, 5);
+    for i in 0..8 {
+        for j in 0..5 {
+            let rec: Complex<f64> = (0..5).map(|k| uc[i * 5 + k] * sc[k] * vhc[k * 5 + j]).sum();
+            assert!((rec - mat_c[i * 5 + j]).norm() < 1e-11, "M-11 SVD compleja err");
+        }
+    }
+    let n_ex = 8usize;
+    let mut ih = vec![cx(0.0, 0.0); n_ex * n_ex];
+    let mut m_ih = vec![cx(0.0, 0.0); n_ex * n_ex];
+    for i in 0..n_ex {
+        let diag = rng.gauss();
+        ih[i * n_ex + i] = cx(0.0, diag);
+        m_ih[i * n_ex + i] = cx(0.0, -diag);
+        for j in (i + 1)..n_ex {
+            let z = cx(rng.gauss(), rng.gauss());
+            ih[i * n_ex + j] = cx(0.0, 1.0) * z;
+            ih[j * n_ex + i] = cx(0.0, 1.0) * z.conj();
+            m_ih[i * n_ex + j] = -ih[i * n_ex + j];
+            m_ih[j * n_ex + i] = -ih[j * n_ex + i];
+        }
+    }
+    let ep = expm_c64(&ih, n_ex);
+    let em = expm_c64(&m_ih, n_ex);
+    for i in 0..n_ex {
+        for j in 0..n_ex {
+            let prod: Complex<f64> = (0..n_ex).map(|k| ep[i * n_ex + k] * em[k * n_ex + j]).sum();
+            let target = if i == j { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+            assert!((prod - target).norm() < 1e-12, "M-11 expm_c64 exp(iH)exp(-iH) != I");
+        }
+    }
+
+    // 4. M-12: atajo c_mass == 0.0 en Vía B, centroide 1D en light.rs y render_rgba con gamma rápido
+    let perm = [2usize, 0, 5, 1, 7, 3, 6, 4];
+    let mut b_sc = OrderEvalScratch::new(perm.len(), true);
+    let m0 = eval_2order_bd_and_sj(&perm, 0.0, true, &mut b_sc);
+    let meps = eval_2order_bd_and_sj(&perm, 1e-12, true, &mut b_sc);
+    assert!((m0.s_bd - meps.s_bd).abs() < 1e-14 && (m0.s_mat - meps.s_mat).abs() < 1e-12, "M-12 c_mass=0 mismatch: {:?} vs {:?}", m0, meps);
+
+    let mut u_light = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_light.set_scenario(4);
+    u_light.inject_light_packet(5.0, 9.0, 2.5, 2.0, 0.3);
+    let cen = u_light.light_circular_centroid();
+    // Verificación exacta contra suma 2D directa (sin marginalización)
+    let lpsi = &u_light.scenario_state.light().expect("escenario luz activo").psi;
+    let (lw, lh) = (16usize, 16usize);
+    let ln = lw * lh;
+    let (mut cxs, mut sxs, mut cys, mut sys) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 0..ln {
+        let e = lpsi[i].norm_sqr() + lpsi[ln + i].norm_sqr();
+        let ax = 2.0 * std::f64::consts::PI * (i % lw) as f64 / lw as f64;
+        let ay = 2.0 * std::f64::consts::PI * (i / lw) as f64 / lh as f64;
+        cxs += e * ax.cos();
+        sxs += e * ax.sin();
+        cys += e * ay.cos();
+        sys += e * ay.sin();
+    }
+    let ref_cx = (sxs.atan2(cxs) * lw as f64 / (2.0 * std::f64::consts::PI)).rem_euclid(lw as f64);
+    let ref_cy = (sys.atan2(cys) * lh as f64 / (2.0 * std::f64::consts::PI)).rem_euclid(lh as f64);
+    assert!((cen[0] - ref_cx).abs() < 1e-13 && (cen[1] - ref_cy).abs() < 1e-13, "M-12 light_circular_centroid mismatch: {:?} vs [{ref_cx}, {ref_cy}]", cen);
+
+    let mut u_ren = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_ren.inject_energy_blob(8, 8, 0, 2.0, 0.8);
+    for g in [0.5f32, 1.0, 2.0, 0.7] {
+        u_ren.set_brightness_gamma(g);
+        u_ren.render_rgba();
+        assert!(u_ren.image.iter().step_by(4).any(|&r| r > 0), "M-12 render_rgba vacío con gamma={g}");
+    }
+
+    // 5. M-03: write_research_file rechaza escribir sobre un directorio existente
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir_path = std::path::Path::new("datos_investigacion").join("_p2_dir_guard_test");
+        let _ = std::fs::create_dir_all(&dir_path);
+        let res = crate::research_io::write_research_file("_p2_dir_guard_test", "should_fail");
+        let _ = std::fs::remove_dir(&dir_path);
+        assert!(res.is_err(), "M-03: write_research_file debe rechazar sobrescribir un directorio");
+    }
+}

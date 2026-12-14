@@ -83,7 +83,7 @@ pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: b
         if ctx.check_len("discover_discrete_floquet_map", &fm, 7) {
             println!(
                 "  Mapa aprendido: tasa={:.4e} (exacta {:.4e}, razón {:.4}) en q={:.3} (exacto {:.3}); err_moneda={:.2e}; EDP continua={:.1} ({:.2} s)",
-                fm[0], fm[1], fm[0] / fm[1].max(1e-30), fm[2], fm[3], fm[4], fm[6], t0.elapsed().as_secs_f64()
+                fm[0], fm[1], fm[0] / qca_spacetime_lab::max_propagating_nan(fm[1], 1e-30), fm[2], fm[3], fm[4], fm[6], t0.elapsed().as_secs_f64()
             );
         }
     }

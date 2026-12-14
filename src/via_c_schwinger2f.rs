@@ -12,8 +12,8 @@
 //!     a la **media geométrica exacta** v_IR = √(v_A · v_B), con transferencia de sabor ΔN_B ≡ 0!
 
 use crate::linalg::{
-    diag_sym_tridiag, jacobi_symmetric, lanczos_complex_tridiag, lanczos_real_ground, lanczos_real_tridiag,
-    svd_complex_tall, svd_real_tall,
+    diag_sym_tridiag, jacobi_symmetric, lanczos_real_ground, lanczos_real_tridiag,
+    reorth_complex_dgks, svd_complex_tall, svd_real_tall,
 };
 use crate::research_io::lin_fit_r2;
 use crate::rng::SplitMix64;
@@ -78,22 +78,26 @@ impl U1Mpo {
 // ================================================================== 1. Diagonalización exacta en sector (N_A, N_B)
 
 /// Sector exacto U(1)_A × U(1)_B de una cadena escalonada de dos sabores de `n_rungs` peldaños
-/// con N_A = N_B = n_rungs / 2 (base producto cartesiano: O(1) indexación, hasta N_r = 10 ⇒ 63 504 estados!).
+/// con N_A = N_B = n_rungs / 2 (base producto cartesiano compartida: O(1) indexación, hasta N_r = 16).
 struct Schwinger2fSector {
     n_rungs: usize,
-    states_a: Vec<u16>,
-    states_b: Vec<u16>,
-    /// Lista de adyacencia de saltos nearest-neighbor dentro de la especie A (índice destino).
-    hops_a: Vec<Vec<usize>>,
-    /// Lista de adyacencia de saltos nearest-neighbor dentro de la especie B.
-    hops_b: Vec<Vec<usize>>,
-    /// Cargas por peldaño de cada estado de A: q_a[ia][r] ∈ {−1, 0, +1} (en realidad n_r − (1−(−1)^r)/2).
-    n_a: Vec<Vec<i8>>,
-    n_b: Vec<Vec<i8>>,
+    states: Vec<u16>,
+    /// Lista de adyacencia de saltos nearest-neighbor dentro de cada especie (idéntica para A y B).
+    hops: Vec<Vec<usize>>,
+    /// Ocupaciones por peldaño de cada estado de 1 especie: occs[i][r] ∈ {0, 1}.
+    occs: Vec<Vec<i8>>,
 }
 
 impl Schwinger2fSector {
     fn new(n_rungs: usize) -> Self {
+        if n_rungs == 0 || n_rungs > 16 || !n_rungs.is_multiple_of(2) {
+            return Schwinger2fSector {
+                n_rungs: 0,
+                states: Vec::new(),
+                hops: Vec::new(),
+                occs: Vec::new(),
+            };
+        }
         let half = n_rungs / 2;
         let full = 1usize << n_rungs;
         let mut states = Vec::new();
@@ -120,38 +124,29 @@ impl Schwinger2fSector {
                 }
             }
         }
-        Schwinger2fSector {
-            n_rungs,
-            states_a: states.clone(),
-            states_b: states,
-            hops_a: hops.clone(),
-            hops_b: hops,
-            n_a: occs.clone(),
-            n_b: occs,
-        }
+        Schwinger2fSector { n_rungs, states, hops, occs }
     }
 
     #[inline(always)]
     fn dim(&self) -> usize {
-        self.states_a.len() * self.states_b.len()
+        self.states.len().saturating_mul(self.states.len())
     }
 
     /// Aplica H_Schwinger-2f sobre un vector real en O(dim · n_rungs):
     ///   H = (v_A/2) Σ (c†_{A,r} c_{A,r+1} + h.c.) + (v_B/2) Σ (c†_{B,r} c_{B,r+1} + h.c.)
     ///     + J Σ_{r=0}^{N_r-2} E_r²,   E_r = Σ_{j≤r} [n_{A,j} + n_{B,j} − (1 − (−1)^j)].
     fn matvec(&self, v: &[f64], out: &mut [f64], v_a: f64, v_b: f64, j_gauge: f64) {
-        let da = self.states_a.len();
-        let db = self.states_b.len();
+        let d = self.states.len();
         let nr = self.n_rungs;
         let wa = 0.5 * v_a;
         let wb = 0.5 * v_b;
         out.fill(0.0);
 
-        for ia in 0..da {
-            let na = &self.n_a[ia];
-            let ha = &self.hops_a[ia];
-            let row_base = ia * db;
-            for ib in 0..db {
+        for ia in 0..d {
+            let na = &self.occs[ia];
+            let ha = &self.hops[ia];
+            let row_base = ia * d;
+            for ib in 0..d {
                 let idx = row_base + ib;
                 let val = v[idx];
                 if val == 0.0 {
@@ -162,7 +157,7 @@ impl Schwinger2fSector {
                 //    y mantiene el pión neutro exactamente sin masa (c_CFT = 1) mientras el modo
                 //    cargado (n_A − n_B) adquiere la masa del bosón de Schwinger!
                 if j_gauge != 0.0 {
-                    let nb = &self.n_b[ib];
+                    let nb = &self.occs[ib];
                     let mut e_acc = 0i32;
                     let mut e2_sum = 0i32;
                     for r in 0..(nr - 1) {
@@ -173,10 +168,10 @@ impl Schwinger2fSector {
                 }
                 // 2. Saltos especie A (cambia solo ia)
                 for &ia2 in ha {
-                    out[ia2 * db + ib] += wa * val;
+                    out[ia2 * d + ib] += wa * val;
                 }
                 // 3. Saltos especie B (cambia solo ib)
-                for &ib2 in &self.hops_b[ib] {
+                for &ib2 in &self.hops[ib] {
                     out[row_base + ib2] += wb * val;
                 }
             }
@@ -216,32 +211,23 @@ fn lanczos_ir_pole_2f(
     let [w_a, w_b] = weights;
     let Schwinger2fCouplings { v_a, v_b, j_gauge } = c;
     let nr = sec.n_rungs;
-    let da = sec.states_a.len();
-    let db = sec.states_b.len();
+    let d = sec.states.len();
     let dim = sec.dim();
     let prof: Vec<f64> = (0..nr).map(|r| (PI * (r + 1) as f64 / (nr + 1) as f64).cos()).collect();
-    let mut oa_val = vec![0.0; da];
-    let mut ob_val = vec![0.0; db];
-    for (ia, oav) in oa_val.iter_mut().enumerate() {
+    let mut o_val = vec![0.0; d];
+    for (i, ov) in o_val.iter_mut().enumerate() {
         let mut s = 0.0;
-        for (&pr, &nar) in prof.iter().zip(&sec.n_a[ia]) {
-            s += pr * (nar as f64 - 0.5);
+        for (&pr, &nr_occ) in prof.iter().zip(&sec.occs[i]) {
+            s += pr * (nr_occ as f64 - 0.5);
         }
-        *oav = s;
-    }
-    for (ib, obv) in ob_val.iter_mut().enumerate() {
-        let mut s = 0.0;
-        for (&pr, &nbr) in prof.iter().zip(&sec.n_b[ib]) {
-            s += pr * (nbr as f64 - 0.5);
-        }
-        *obv = s;
+        *ov = s;
     }
 
     let mut v0 = vec![0.0; dim];
-    for (ia, &oav) in oa_val.iter().enumerate().take(da) {
+    for (ia, &oav) in o_val.iter().enumerate().take(d) {
         let fa = w_a * oav;
-        let base = ia * db;
-        for ((dst, &obv), &g) in v0[base..base + db].iter_mut().zip(&ob_val[..db]).zip(&gs0[base..base + db]) {
+        let base = ia * d;
+        for ((dst, &obv), &g) in v0[base..base + d].iter_mut().zip(&o_val[..d]).zip(&gs0[base..base + d]) {
             *dst = (fa + w_b * obv) * g;
         }
     }
@@ -563,15 +549,26 @@ impl<T: MpsScalar> U1HeffScratch<T> {
     }
 }
 
-/// Contexto precalculado por sectores de carga U(1) de un enlace `(i, i+1)` para `u1_apply_two_site_heff`.
-/// Evita iterar sobre entradas prohibidas por conservación de carga en las 4 contracciones factorizadas.
-struct U1TwoSiteCtx<'a, T> {
+/// Reutiliza un vector de cubos `Vec<Vec<X>>` limpiando el prefijo `..len` sin liberar capacidades.
+#[inline]
+fn reset_buckets<X>(v: &mut Vec<Vec<X>>, len: usize) {
+    if v.len() < len {
+        v.resize_with(len, Vec::new);
+    }
+    for bucket in v.iter_mut().take(len) {
+        bucket.clear();
+    }
+}
+
+/// Contexto reutilizable precalculado por sectores de carga U(1) de un enlace `(i, i+1)` para
+/// `u1_apply_two_site_heff`. Mantiene búferes planos entre enlaces/barridos sin `BTreeMap` por enlace.
+struct U1TwoSiteCtx<T> {
     dl: usize,
     dr: usize,
     wl_dl: usize,
     w_mid: usize,
     wr_dr: usize,
-    valid: &'a [(usize, usize, usize, usize, usize)],
+    valid: Vec<(usize, usize, usize, usize, usize)>,
     valid_by_s12_bl: Vec<Vec<(usize, usize)>>,
     le_by_wl_bl: Vec<Vec<(usize, T)>>,
     re_by_ar: Vec<Vec<(usize, usize, T)>>,
@@ -580,42 +577,103 @@ struct U1TwoSiteCtx<'a, T> {
     lt_active: Vec<Vec<usize>>,
     tl_active: Vec<Vec<usize>>,
     tr_active: Vec<Vec<usize>>,
+    // Scratch interno reutilizable en `prepare`
+    dql_by_wl: Vec<Vec<i32>>,
+    lt_dq: Vec<Vec<i32>>,
+    tl_dq: Vec<Vec<i32>>,
+    tr_dq: Vec<Vec<i32>>,
+    al_by_q: Vec<Vec<usize>>,
+    br_by_q: Vec<Vec<usize>>,
+    offsets_by_dq: Vec<Vec<usize>>,
+    offsets_built: Vec<bool>,
 }
 
-impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
-    fn new(
+impl<T: MpsScalar> U1TwoSiteCtx<T> {
+    fn new() -> Self {
+        Self {
+            dl: 0,
+            dr: 0,
+            wl_dl: 0,
+            w_mid: 0,
+            wr_dr: 0,
+            valid: Vec::new(),
+            valid_by_s12_bl: Vec::new(),
+            le_by_wl_bl: Vec::new(),
+            re_by_ar: Vec::new(),
+            wl_ops: Vec::new(),
+            wr_ops: Vec::new(),
+            lt_active: Vec::new(),
+            tl_active: Vec::new(),
+            tr_active: Vec::new(),
+            dql_by_wl: Vec::new(),
+            lt_dq: Vec::new(),
+            tl_dq: Vec::new(),
+            tr_dq: Vec::new(),
+            al_by_q: Vec::new(),
+            br_by_q: Vec::new(),
+            offsets_by_dq: Vec::new(),
+            offsets_built: Vec::new(),
+        }
+    }
+
+    fn prepare(
+        &mut self,
         ql: &[i32],
         qr: &[i32],
         le: &[T],
         re: &[T],
         wl: &U1MpoSite,
         wr: &U1MpoSite,
-        valid: &'a [(usize, usize, usize, usize, usize)],
-    ) -> Self {
+    ) -> usize {
         let dl = ql.len();
         let dr = qr.len();
         let wl_dl = wl.dl;
         let w_mid = wl.dr;
         let wr_dr = wr.dr;
+        self.dl = dl;
+        self.dr = dr;
+        self.wl_dl = wl_dl;
+        self.w_mid = w_mid;
+        self.wr_dr = wr_dr;
 
-        // Agrupa índices de enlace válidos por (s12, bl) para contraer directamente desde x_sub sin desempaquetar.
-        let mut valid_by_s12_bl = vec![Vec::new(); 4 * dl];
-        for (k, &(s1, s2, bl, br, _)) in valid.iter().enumerate() {
-            valid_by_s12_bl[(s1 * 2 + s2) * dl + bl].push((br, k));
+        // Índices válidos U(1) reutilizando `self.valid`
+        self.valid.clear();
+        for (s1, &q1) in PHYS_Q.iter().enumerate() {
+            for (s2, &q2) in PHYS_Q.iter().enumerate() {
+                let dq = q1 + q2;
+                for (a, &qla) in ql.iter().enumerate() {
+                    let qa = qla + dq;
+                    for (b, &qrb) in qr.iter().enumerate() {
+                        if qa == qrb {
+                            let idx = ((s1 * 2 + s2) * dl + a) * dr + b;
+                            self.valid.push((s1, s2, a, b, idx));
+                        }
+                    }
+                }
+            }
+        }
+        if self.valid.is_empty() || dl == 0 || dr == 0 {
+            return 0;
         }
 
-        // Extrae entradas no nulas de L agrupadas por (w_l, bl) y registra los saltos de carga dq_l por canal w_l.
-        let mut le_by_wl_bl = vec![Vec::new(); wl_dl * dl];
-        let mut dql_by_wl: Vec<Vec<i32>> = vec![Vec::new(); wl_dl];
+        // Agrupa índices válidos por (s12, bl)
+        reset_buckets(&mut self.valid_by_s12_bl, 4 * dl);
+        for (k, &(s1, s2, bl, br, _)) in self.valid.iter().enumerate() {
+            self.valid_by_s12_bl[(s1 * 2 + s2) * dl + bl].push((br, k));
+        }
+
+        // Entradas no nulas de L agrupadas por (w_l, bl) y saltos de carga por canal w_l
+        reset_buckets(&mut self.le_by_wl_bl, wl_dl * dl);
+        reset_buckets(&mut self.dql_by_wl, wl_dl);
         for w_l in 0..wl_dl {
-            let dqs = &mut dql_by_wl[w_l];
+            let dqs = &mut self.dql_by_wl[w_l];
             for al in 0..dl {
                 let l_off = (al * wl_dl + w_l) * dl;
                 let q_al = ql[al];
                 for bl in 0..dl {
                     let lv = le[l_off + bl];
                     if !lv.is_zero() {
-                        le_by_wl_bl[w_l * dl + bl].push((al, lv));
+                        self.le_by_wl_bl[w_l * dl + bl].push((al, lv));
                         let dq = ql[bl] - q_al;
                         if !dqs.contains(&dq) {
                             dqs.push(dq);
@@ -625,9 +683,9 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
             }
         }
 
-        // Extrae entradas no nulas de R agrupadas por ar.
-        let mut re_by_ar = vec![Vec::new(); dr];
-        for (ar, dst) in re_by_ar.iter_mut().enumerate() {
+        // Entradas no nulas de R agrupadas por ar
+        reset_buckets(&mut self.re_by_ar, dr);
+        for (ar, dst) in self.re_by_ar.iter_mut().take(dr).enumerate() {
             for w_r in 0..wr_dr {
                 let r_off = (ar * wr_dr + w_r) * dr;
                 for br in 0..dr {
@@ -639,32 +697,32 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
             }
         }
 
-        let mut wl_ops = Vec::new();
+        self.wl_ops.clear();
         for tl in &wl.terms {
             for s1p in 0..2 {
                 for s1 in 0..2 {
                     let c = tl.c * tl.op[s1p][s1];
                     if c != 0.0 {
-                        wl_ops.push((tl.l, tl.r, s1p, s1, c));
+                        self.wl_ops.push((tl.l, tl.r, s1p, s1, c));
                     }
                 }
             }
         }
-        let mut wr_ops = Vec::new();
+        self.wr_ops.clear();
         for tr in &wr.terms {
             for s2p in 0..2 {
                 for s2 in 0..2 {
                     let c = tr.c * tr.op[s2p][s2];
                     if c != 0.0 {
-                        wr_ops.push((tr.l, tr.r, s2p, s2, c));
+                        self.wr_ops.push((tr.l, tr.r, s2p, s2, c));
                     }
                 }
             }
         }
 
-        // Propaga los sectores de carga dq = q_R[br] - q_L[al] activos en cada paso (lt -> t_l -> t_r).
-        let mut lt_dq: Vec<Vec<i32>> = vec![Vec::new(); wl_dl * 4];
-        for (w_l, dqs) in dql_by_wl.iter().enumerate() {
+        // Propaga sectores de carga dq = q_R[br] - q_L[al] activos en cada etapa
+        reset_buckets(&mut self.lt_dq, wl_dl * 4);
+        for (w_l, dqs) in self.dql_by_wl.iter().take(wl_dl).enumerate() {
             if dqs.is_empty() {
                 continue;
             }
@@ -672,7 +730,7 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
                 for (s2, &q2) in PHYS_Q.iter().enumerate() {
                     let s12 = s1 * 2 + s2;
                     let phys_dq = q1 + q2;
-                    let slot = &mut lt_dq[w_l * 4 + s12];
+                    let slot = &mut self.lt_dq[w_l * 4 + s12];
                     for &dql in dqs {
                         let dq = dql + phys_dq;
                         if !slot.contains(&dq) {
@@ -682,11 +740,11 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
                 }
             }
         }
-        let mut tl_dq: Vec<Vec<i32>> = vec![Vec::new(); w_mid * 4];
-        for &(w_l, w_m, s1p, s1, _) in &wl_ops {
+        reset_buckets(&mut self.tl_dq, w_mid * 4);
+        for &(w_l, w_m, s1p, s1, _) in &self.wl_ops {
             for s2 in 0..2 {
-                let src = &lt_dq[w_l * 4 + s1 * 2 + s2];
-                let dst = &mut tl_dq[w_m * 4 + s1p * 2 + s2];
+                let src = &self.lt_dq[w_l * 4 + s1 * 2 + s2];
+                let dst = &mut self.tl_dq[w_m * 4 + s1p * 2 + s2];
                 for &dq in src {
                     if !dst.contains(&dq) {
                         dst.push(dq);
@@ -694,11 +752,11 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
                 }
             }
         }
-        let mut tr_dq: Vec<Vec<i32>> = vec![Vec::new(); wr_dr * 4];
-        for &(w_m, w_r, s2p, s2, _) in &wr_ops {
+        reset_buckets(&mut self.tr_dq, wr_dr * 4);
+        for &(w_m, w_r, s2p, s2, _) in &self.wr_ops {
             for s1p in 0..2 {
-                let src = &tl_dq[w_m * 4 + s1p * 2 + s2];
-                let dst = &mut tr_dq[w_r * 4 + s1p * 2 + s2p];
+                let src = &self.tl_dq[w_m * 4 + s1p * 2 + s2];
+                let dst = &mut self.tr_dq[w_r * 4 + s1p * 2 + s2p];
                 for &dq in src {
                     if !dst.contains(&dq) {
                         dst.push(dq);
@@ -707,89 +765,86 @@ impl<'a, T: MpsScalar> U1TwoSiteCtx<'a, T> {
             }
         }
 
-        // Agrupa ql y qr por carga para materializar los desplazamientos planos al*dr + br de cada dq.
-        let mut al_by_q: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        // Tablas directas indexadas por carga (sin BTreeMap) para materializar al*dr + br por dq
+        let mut ql_min = ql[0];
+        let mut ql_max = ql[0];
+        for &q in &ql[1..] {
+            ql_min = ql_min.min(q);
+            ql_max = ql_max.max(q);
+        }
+        let mut qr_min = qr[0];
+        let mut qr_max = qr[0];
+        for &q in &qr[1..] {
+            qr_min = qr_min.min(q);
+            qr_max = qr_max.max(q);
+        }
+        let ql_span = (ql_max - ql_min) as usize + 1;
+        let qr_span = (qr_max - qr_min) as usize + 1;
+        let dq_min = qr_min - ql_max;
+        let dq_max = qr_max - ql_min;
+        let dq_span = (dq_max - dq_min) as usize + 1;
+
+        reset_buckets(&mut self.al_by_q, ql_span);
         for (al, &q) in ql.iter().enumerate() {
-            al_by_q.entry(q).or_default().push(al);
+            self.al_by_q[(q - ql_min) as usize].push(al);
         }
-        let mut br_by_q: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        reset_buckets(&mut self.br_by_q, qr_span);
         for (br, &q) in qr.iter().enumerate() {
-            br_by_q.entry(q).or_default().push(br);
+            self.br_by_q[(q - qr_min) as usize].push(br);
         }
-        let mut offsets_by_dq: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
-        let mut materialize = |dq_slots: &[Vec<i32>]| -> Vec<Vec<usize>> {
-            dq_slots
-                .iter()
-                .map(|dqs| {
-                    let mut idxs = Vec::new();
-                    for &dq in dqs {
-                        let slice = offsets_by_dq.entry(dq).or_insert_with(|| {
-                            let mut out = Vec::new();
-                            for (&q_al, als) in &al_by_q {
-                                if let Some(brs) = br_by_q.get(&(q_al + dq)) {
-                                    for &al in als {
-                                        let row = al * dr;
-                                        for &br in brs {
-                                            out.push(row + br);
-                                        }
-                                    }
+        reset_buckets(&mut self.offsets_by_dq, dq_span);
+        self.offsets_built.resize(dq_span, false);
+        self.offsets_built[..dq_span].fill(false);
+
+        let al_by_q = &self.al_by_q;
+        let br_by_q = &self.br_by_q;
+        let offsets_by_dq = &mut self.offsets_by_dq;
+        let offsets_built = &mut self.offsets_built;
+        let mut materialize = |dq_slots: &[Vec<i32>], n_slots: usize, out_active: &mut Vec<Vec<usize>>| {
+            reset_buckets(out_active, n_slots);
+            for (slot_i, dqs) in dq_slots.iter().take(n_slots).enumerate() {
+                let idxs = &mut out_active[slot_i];
+                for &dq in dqs {
+                    if dq < dq_min || dq > dq_max {
+                        continue;
+                    }
+                    let d_idx = (dq - dq_min) as usize;
+                    if !offsets_built[d_idx] {
+                        let out = &mut offsets_by_dq[d_idx];
+                        for (q_off, als) in al_by_q.iter().take(ql_span).enumerate() {
+                            if als.is_empty() {
+                                continue;
+                            }
+                            let q_r = ql_min + q_off as i32 + dq;
+                            if q_r < qr_min || q_r > qr_max {
+                                continue;
+                            }
+                            let brs = &br_by_q[(q_r - qr_min) as usize];
+                            if brs.is_empty() {
+                                continue;
+                            }
+                            for &al in als {
+                                let row = al * dr;
+                                for &br in brs {
+                                    out.push(row + br);
                                 }
                             }
-                            out
-                        });
-                        idxs.extend_from_slice(slice);
+                        }
+                        offsets_built[d_idx] = true;
                     }
-                    if dqs.len() > 1 {
-                        idxs.sort_unstable();
-                        idxs.dedup();
-                    }
-                    idxs
-                })
-                .collect()
-        };
-        let lt_active = materialize(&lt_dq);
-        let tl_active = materialize(&tl_dq);
-        let tr_active = materialize(&tr_dq);
-
-        Self {
-            dl,
-            dr,
-            wl_dl,
-            w_mid,
-            wr_dr,
-            valid,
-            valid_by_s12_bl,
-            le_by_wl_bl,
-            re_by_ar,
-            wl_ops,
-            wr_ops,
-            lt_active,
-            tl_active,
-            tr_active,
-        }
-    }
-}
-
-/// Índices válidos `(s1, s2, a, b, idx)` bajo conservación exacta `q_L[a] + q(s1) + q(s2) == q_R[b]`.
-fn u1_valid_two_site(ql: &[i32], qr: &[i32]) -> Vec<(usize, usize, usize, usize, usize)> {
-    let dl = ql.len();
-    let dr = qr.len();
-    let mut valid = Vec::new();
-    for (s1, &q1) in PHYS_Q.iter().enumerate() {
-        for (s2, &q2) in PHYS_Q.iter().enumerate() {
-            let dq = q1 + q2;
-            for (a, &qla) in ql.iter().enumerate() {
-                let qa = qla + dq;
-                for (b, &qrb) in qr.iter().enumerate() {
-                    if qa == qrb {
-                        let idx = ((s1 * 2 + s2) * dl + a) * dr + b;
-                        valid.push((s1, s2, a, b, idx));
-                    }
+                    idxs.extend_from_slice(&offsets_by_dq[d_idx]);
+                }
+                if dqs.len() > 1 {
+                    idxs.sort_unstable();
+                    idxs.dedup();
                 }
             }
-        }
+        };
+        materialize(&self.lt_dq, wl_dl * 4, &mut self.lt_active);
+        materialize(&self.tl_dq, w_mid * 4, &mut self.tl_active);
+        materialize(&self.tr_dq, wr_dr * 4, &mut self.tr_active);
+        self.valid.len()
     }
-    valid
 }
 
 /// Contrae dos tensores vecinos `ta` y `tb` en el subespacio válido U(1).
@@ -812,15 +867,17 @@ fn u1_contract_two_site<T: MpsScalar>(
     v0
 }
 
-/// Contracción factorizada en 3 pasos del entorno izquierdo MPO: `L·A → W·(L·A) → A†·W·L·A`.
-fn u1_update_left<T: MpsScalar>(
+/// Contracción factorizada en 3 pasos del entorno izquierdo MPO in-place sobre `out`:
+/// `L·A → W·(L·A) → A†·W·L·A` (reutiliza capacidad entre enlaces y barridos).
+fn u1_update_left_into<T: MpsScalar>(
     l_prev: &[T],
     a: &[T],
     dl: usize,
     dr: usize,
     w: &U1MpoSite,
     sc: &mut U1HeffScratch<T>,
-) -> Vec<T> {
+    out: &mut Vec<T>,
+) {
     let ul_len = w.dl * 2;
     let ur_len = w.dr * 2;
     sc.used_l.resize(ul_len, false);
@@ -888,7 +945,9 @@ fn u1_update_left<T: MpsScalar>(
             }
         }
     }
-    let mut out = vec![T::zero(); dr * w.dr * dr];
+    let out_len = dr * w.dr * dr;
+    out.resize(out_len, T::zero());
+    out[..out_len].fill(T::zero());
     for wr in 0..w.dr {
         for s2 in 0..2 {
             if !sc.used_r[wr * 2 + s2] {
@@ -911,18 +970,19 @@ fn u1_update_left<T: MpsScalar>(
             }
         }
     }
-    out
 }
 
-/// Contracción factorizada en 3 pasos del entorno derecho MPO: `B†·R → W·(B†·R) → W·(B†·R)·B`.
-fn u1_update_right<T: MpsScalar>(
+/// Contracción factorizada en 3 pasos del entorno derecho MPO in-place sobre `out`:
+/// `B†·R → W·(B†·R) → W·(B†·R)·B` (reutiliza capacidad entre enlaces y barridos).
+fn u1_update_right_into<T: MpsScalar>(
     r_next: &[T],
     b: &[T],
     dl: usize,
     dr: usize,
     w: &U1MpoSite,
     sc: &mut U1HeffScratch<T>,
-) -> Vec<T> {
+    out: &mut Vec<T>,
+) {
     let ul_len = w.dl * 2;
     let ur_len = w.dr * 2;
     sc.used_l.resize(ul_len, false);
@@ -989,7 +1049,9 @@ fn u1_update_right<T: MpsScalar>(
             }
         }
     }
-    let mut out = vec![T::zero(); dl * w.dl * dl];
+    let out_len = dl * w.dl * dl;
+    out.resize(out_len, T::zero());
+    out[..out_len].fill(T::zero());
     for wl in 0..w.dl {
         for s1 in 0..2 {
             if !sc.used_l[wl * 2 + s1] {
@@ -1011,12 +1073,11 @@ fn u1_update_right<T: MpsScalar>(
             }
         }
     }
-    out
 }
 
 /// Aplica el Hamiltoniano efectivo factorizado de dos sitios `H_eff` por bloques de carga U(1).
 fn u1_apply_two_site_heff<T: MpsScalar>(
-    ctx: &U1TwoSiteCtx<'_, T>,
+    ctx: &U1TwoSiteCtx<T>,
     x_sub: &[T],
     y_sub: &mut [T],
     sc: &mut U1HeffScratch<T>,
@@ -1104,19 +1165,19 @@ fn u1_apply_two_site_heff<T: MpsScalar>(
     }
 
     // Limpieza dispersa para preservar el invariante de ceros fuera de los sectores activos.
-    for (slot, active) in ctx.lt_active.iter().enumerate() {
+    for (slot, active) in ctx.lt_active.iter().take(ctx.wl_dl * 4).enumerate() {
         let base = slot * stride;
         for &idx in active {
             sc.lt[base + idx] = T::zero();
         }
     }
-    for (slot, active) in ctx.tl_active.iter().enumerate() {
+    for (slot, active) in ctx.tl_active.iter().take(ctx.w_mid * 4).enumerate() {
         let base = slot * stride;
         for &idx in active {
             sc.t_l[base + idx] = T::zero();
         }
     }
-    for (slot, active) in ctx.tr_active.iter().enumerate() {
+    for (slot, active) in ctx.tr_active.iter().take(ctx.wr_dr * 4).enumerate() {
         let base = slot * stride;
         for &idx in active {
             sc.t_r[base + idx] = T::zero();
@@ -1161,8 +1222,16 @@ fn u1_svd_split_two_site<T: MpsScalar>(
         u_col: Vec<(usize, usize, T)>,
         v_row: Vec<(usize, usize, T)>,
     }
-    let mut entries = Vec::new();
-    let mut fallback: Option<SvdEntry<T>> = None;
+    struct SectorSvd<'a, T> {
+        q_mid: i32,
+        l_list: &'a [(usize, usize)],
+        r_list: &'a [(usize, usize)],
+        u: Vec<T>,
+        s: Vec<f64>,
+        vh: Vec<T>,
+    }
+    let mut sector_svds: Vec<SectorSvd<'_, T>> = Vec::new();
+    let mut s_max_global = 0.0f64;
     for (&q_mid, l_list) in &left_by_q {
         let Some(r_list) = right_by_q.get(&q_mid) else { continue };
         let bm = l_list.len();
@@ -1174,19 +1243,33 @@ fn u1_svd_split_two_site<T: MpsScalar>(
             }
         }
         let (u, s, vh) = T::svd_tall(&mat, bm, bn);
-        let kk = s.len();
-        for (c, &sc) in s.iter().enumerate() {
-            if sc < 1e-13 {
-                if c == 0 && fallback.as_ref().is_none_or(|fb| sc > fb.sig) {
-                    let u_col = (0..bm).map(|ii| (l_list[ii].0, l_list[ii].1, u[ii * kk])).collect();
-                    let v_row = (0..bn).map(|jj| (r_list[jj].0, r_list[jj].1, vh[jj])).collect();
-                    fallback = Some(SvdEntry { sig: sc, q: q_mid, u_col, v_row });
+        if let Some(&s0) = s.first() {
+            if s0.is_finite() && s0 > s_max_global {
+                s_max_global = s0;
+            }
+        }
+        sector_svds.push(SectorSvd { q_mid, l_list, r_list, u, s, vh });
+    }
+    // Truncado relativo al máximo global `s_max_global` en todos los sectores U(1)
+    let tol_abs = if s_max_global > 0.0 { 1e-13 * s_max_global } else { f64::INFINITY };
+    let mut entries = Vec::new();
+    let mut fallback: Option<SvdEntry<T>> = None;
+    for sec in &sector_svds {
+        let bm = sec.l_list.len();
+        let bn = sec.r_list.len();
+        let kk = sec.s.len();
+        for (c, &sc) in sec.s.iter().enumerate() {
+            if !sc.is_finite() || sc < tol_abs {
+                if c == 0 && sc.is_finite() && fallback.as_ref().is_none_or(|fb| sc > fb.sig) {
+                    let u_col = (0..bm).map(|ii| (sec.l_list[ii].0, sec.l_list[ii].1, sec.u[ii * kk])).collect();
+                    let v_row = (0..bn).map(|jj| (sec.r_list[jj].0, sec.r_list[jj].1, sec.vh[jj])).collect();
+                    fallback = Some(SvdEntry { sig: sc, q: sec.q_mid, u_col, v_row });
                 }
                 continue;
             }
-            let u_col = (0..bm).map(|ii| (l_list[ii].0, l_list[ii].1, u[ii * kk + c])).collect();
-            let v_row = (0..bn).map(|jj| (r_list[jj].0, r_list[jj].1, vh[c * bn + jj])).collect();
-            entries.push(SvdEntry { sig: sc, q: q_mid, u_col, v_row });
+            let u_col = (0..bm).map(|ii| (sec.l_list[ii].0, sec.l_list[ii].1, sec.u[ii * kk + c])).collect();
+            let v_row = (0..bn).map(|jj| (sec.r_list[jj].0, sec.r_list[jj].1, sec.vh[c * bn + jj])).collect();
+            entries.push(SvdEntry { sig: sc, q: sec.q_mid, u_col, v_row });
         }
     }
     if entries.is_empty() {
@@ -1194,7 +1277,7 @@ fn u1_svd_split_two_site<T: MpsScalar>(
             entries.push(fb);
         } else {
             entries.push(SvdEntry {
-                sig: 1.0,
+                sig: 0.0,
                 q: ql.first().copied().unwrap_or(0) + PHYS_Q[0],
                 u_col: vec![(0, 0, T::one())],
                 v_row: vec![(0, 0, T::one())],
@@ -1206,14 +1289,24 @@ fn u1_svd_split_two_site<T: MpsScalar>(
         entries.truncate(chi_max);
     }
     let k_new = entries.len();
-    let s_norm = entries.iter().map(|e| e.sig * e.sig).sum::<f64>().sqrt().max(1e-30);
-    let s_vec: Vec<f64> = entries.iter().map(|e| e.sig / s_norm).collect();
+    let s_top = entries.first().map_or(0.0, |e| e.sig);
+    let s_norm = if s_top > 0.0 && s_top.is_finite() {
+        let inv_top = 1.0 / s_top;
+        s_top * entries.iter().map(|e| (e.sig * inv_top).powi(2)).sum::<f64>().sqrt()
+    } else {
+        0.0
+    };
+    let s_vec: Vec<f64> = if s_norm > 0.0 && s_norm.is_finite() {
+        entries.iter().map(|e| e.sig / s_norm).collect()
+    } else {
+        vec![0.0; k_new]
+    };
     let mut new_q = Vec::with_capacity(k_new);
     let mut new_a = vec![T::zero(); 2 * dl * k_new];
     let mut new_b = vec![T::zero(); 2 * k_new * dr];
     for (c, e) in entries.iter().enumerate() {
         new_q.push(e.q);
-        let sn = e.sig / s_norm;
+        let sn = if s_norm > 0.0 && s_norm.is_finite() { e.sig / s_norm } else { 0.0 };
         for &(s1, a, uval) in &e.u_col {
             new_a[s1 * dl * k_new + a * k_new + c] = if going_right { uval } else { uval.scale_real(sn) };
         }
@@ -1227,6 +1320,7 @@ fn u1_svd_split_two_site<T: MpsScalar>(
 impl<T: MpsScalar> U1MpsGen<T> {
     /// Ortogonaliza a la derecha el enlace `i` (absorbiendo `U·S` en `i-1`). Si `renorm_left` es
     /// `true`, renormaliza `tensors[i-1]` en cada paso y devuelve `false` si colapsa a cero.
+    /// Actualiza `bond_s[i]` y `center_s` con el espectro de Schmidt normalizado del corte `i`.
     fn right_canonicalize_bond(&mut self, i: usize, renorm_left: bool) -> bool {
         let dl = self.q_bonds[i].len();
         let dr = self.q_bonds[i + 1].len();
@@ -1242,9 +1336,16 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 }
             }
         }
-        let mut new_q = Vec::new();
-        let mut u_list: Vec<SparseSvdPair<T>> = Vec::new();
-        let mut fallback: Option<SparseSvdFallback<T>> = None;
+        struct BondSectorSvd<'a, T> {
+            q: i32,
+            l_idx: &'a [usize],
+            r_idx: &'a [(usize, usize)],
+            u: Vec<T>,
+            svals: Vec<f64>,
+            vh: Vec<T>,
+        }
+        let mut sector_svds: Vec<BondSectorSvd<'_, T>> = Vec::new();
+        let mut s_max_global = 0.0f64;
         for (&q, (l_idx, r_idx)) in &by_q {
             if l_idx.is_empty() || r_idx.is_empty() {
                 continue;
@@ -1258,32 +1359,53 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 }
             }
             let (u, svals, vh) = T::svd_tall(&mat, bm, bn);
-            let kk = svals.len();
-            for (c, &sc) in svals.iter().enumerate() {
-                if sc < 1e-13 {
-                    if c == 0 && fallback.as_ref().is_none_or(|fb| sc > fb.0) {
-                        let scale = if sc > 1e-30 { sc } else { 1.0 };
-                        let ucol = (0..bm).map(|ii| (l_idx[ii], u[ii * kk].scale_real(scale))).collect();
-                        let vrow = (0..bn).map(|jj| (r_idx[jj].0, r_idx[jj].1, vh[jj])).collect();
-                        fallback = Some((sc, q, ucol, vrow));
+            if let Some(&s0) = svals.first() {
+                if s0.is_finite() && s0 > s_max_global {
+                    s_max_global = s0;
+                }
+            }
+            sector_svds.push(BondSectorSvd { q, l_idx, r_idx, u, svals, vh });
+        }
+        // Umbral relativo global `1e-13 * s_max_global`; nunca inyecta norma 1.0 en bloques nulos.
+        let tol_abs = if s_max_global > 0.0 { 1e-13 * s_max_global } else { f64::INFINITY };
+        let mut new_q = Vec::new();
+        let mut kept_s: Vec<f64> = Vec::new();
+        let mut u_list: Vec<SparseSvdPair<T>> = Vec::new();
+        let mut fallback: Option<SparseSvdFallback<T>> = None;
+        for sec in &sector_svds {
+            let bm = sec.l_idx.len();
+            let bn = sec.r_idx.len();
+            let kk = sec.svals.len();
+            for (c, &sc) in sec.svals.iter().enumerate() {
+                if !sc.is_finite() || sc < tol_abs {
+                    if c == 0 && sc.is_finite() && fallback.as_ref().is_none_or(|fb| sc > fb.0) {
+                        let ucol = (0..bm).map(|ii| (sec.l_idx[ii], sec.u[ii * kk].scale_real(sc))).collect();
+                        let vrow = (0..bn).map(|jj| (sec.r_idx[jj].0, sec.r_idx[jj].1, sec.vh[jj])).collect();
+                        fallback = Some((sc, sec.q, ucol, vrow));
                     }
                     continue;
                 }
-                new_q.push(q);
-                let ucol = (0..bm).map(|ii| (l_idx[ii], u[ii * kk + c].scale_real(sc))).collect();
-                let vrow = (0..bn).map(|jj| (r_idx[jj].0, r_idx[jj].1, vh[c * bn + jj])).collect();
+                new_q.push(sec.q);
+                kept_s.push(sc);
+                let ucol = (0..bm).map(|ii| (sec.l_idx[ii], sec.u[ii * kk + c].scale_real(sc))).collect();
+                let vrow = (0..bn).map(|jj| (sec.r_idx[jj].0, sec.r_idx[jj].1, sec.vh[c * bn + jj])).collect();
                 u_list.push((ucol, vrow));
             }
         }
         if new_q.is_empty() {
-            if let Some((_, q, ucol, vrow)) = fallback {
+            if renorm_left && s_max_global <= 0.0 {
+                return false;
+            }
+            if let Some((sc, q, ucol, vrow)) = fallback {
                 new_q.push(q);
+                kept_s.push(sc);
                 u_list.push((ucol, vrow));
             } else if renorm_left {
                 return false;
             } else {
                 let q_iso = self.q_bonds[i + 1].first().copied().unwrap_or(0) - PHYS_Q[0];
                 new_q.push(q_iso);
+                kept_s.push(0.0);
                 u_list.push((Vec::new(), vec![(0, 0, T::one())]));
             }
         }
@@ -1307,12 +1429,32 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         if renorm_left {
             let lnrm = new_left.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
-            if lnrm < 1e-15 {
+            if !lnrm.is_finite() || lnrm < 1e-15 {
                 return false;
             }
             for x in &mut new_left {
                 *x = x.div_real(lnrm);
             }
+        }
+        // Registrar el espectro de Schmidt normalizado del corte `i` para que `entanglement_at()` esté al día
+        kept_s.sort_by(|a, b| b.total_cmp(a));
+        let s_top = kept_s.first().copied().unwrap_or(0.0);
+        let s_norm = if s_top > 0.0 && s_top.is_finite() {
+            let inv_top = 1.0 / s_top;
+            s_top * kept_s.iter().map(|&v| (v * inv_top).powi(2)).sum::<f64>().sqrt()
+        } else {
+            0.0
+        };
+        let s_vec: Vec<f64> = if s_norm > 0.0 && s_norm.is_finite() {
+            kept_s.iter().map(|&v| v / s_norm).collect()
+        } else {
+            vec![0.0; kept_s.len()]
+        };
+        if i < self.bond_s.len() {
+            self.bond_s[i] = s_vec.clone();
+        }
+        if i == self.l / 2 {
+            self.center_s = s_vec;
         }
         self.q_bonds[i] = new_q;
         self.tensors[i] = new_right;
@@ -1328,10 +1470,27 @@ impl<T: MpsScalar> U1MpsGen<T> {
         for i in (1..self.l).rev() {
             self.right_canonicalize_bond(i, false);
         }
-        let nrm = self.tensors[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-30);
-        let inv = 1.0 / nrm;
-        for z in &mut self.tensors[0] {
-            *z = z.scale_real(inv);
+        let max_a = self.tensors[0]
+            .iter()
+            .fold(0.0f64, |acc, z| acc.max(z.norm_sqr().sqrt()));
+        if !max_a.is_finite() {
+            return f64::NAN;
+        }
+        if max_a == 0.0 {
+            return 0.0;
+        }
+        let inv_m = 1.0 / max_a;
+        let nrm = max_a
+            * self.tensors[0]
+                .iter()
+                .map(|z| z.scale_real(inv_m).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
+        if nrm > 0.0 && nrm.is_finite() {
+            let inv = 1.0 / nrm;
+            for z in &mut self.tensors[0] {
+                *z = z.scale_real(inv);
+            }
         }
         nrm
     }
@@ -1407,6 +1566,78 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         let [m0, m1] = ms;
         (m0, m1)
+    }
+
+    /// Calcula las ocupaciones locales ⟨n_i⟩ (i = 0..L−1) en forma canónica derecha (`R[i] = I`
+    /// para `i >= 1`), evitando reconstruir los entornos derechos `r_id` en O(L · χ³) y reutilizando scratch.
+    pub fn local_occupations_right_canonical(&self) -> Vec<f64> {
+        let l = self.l;
+        if l == 0 {
+            return Vec::new();
+        }
+        let mut l_id = vec![T::one()];
+        let mut next_l: Vec<T> = Vec::new();
+        let mut tmp: Vec<T> = Vec::new();
+        let mut occ = vec![0.0; l];
+        for (i, occ_slot) in occ.iter_mut().enumerate() {
+            let dl = self.q_bonds[i].len();
+            let dr = self.q_bonds[i + 1].len();
+            let a = &self.tensors[i];
+            let need_next = i + 1 < l;
+            if need_next {
+                next_l.resize(dr * dr, T::zero());
+                next_l[..dr * dr].fill(T::zero());
+            }
+            tmp.resize(dl * dr, T::zero());
+            let mut tr = [0.0f64; 2];
+            for (s, tr_s) in tr.iter_mut().enumerate() {
+                tmp[..dl * dr].fill(T::zero());
+                let off = s * dl * dr;
+                for al in 0..dl {
+                    for bl in 0..dl {
+                        let lv = l_id[al * dl + bl];
+                        if lv.is_zero() {
+                            continue;
+                        }
+                        let a_row = off + bl * dr;
+                        let t_row = al * dr;
+                        for br in 0..dr {
+                            tmp[t_row + br] += lv * a[a_row + br];
+                        }
+                    }
+                }
+                // Con R[i+1] = I, Tr(m_s) = Σ_{al, ar} Re(a*[s, al, ar] · tmp[al, ar]) en O(dl·dr).
+                let mut acc = 0.0;
+                for al in 0..dl {
+                    let a_row = off + al * dr;
+                    let t_row = al * dr;
+                    for ar in 0..dr {
+                        acc += (a[a_row + ar].conj() * tmp[t_row + ar]).real_part();
+                    }
+                }
+                *tr_s = acc;
+                if need_next {
+                    for ar in 0..dr {
+                        for al in 0..dl {
+                            let av = a[off + al * dr + ar].conj();
+                            if av.is_zero() {
+                                continue;
+                            }
+                            let t_row = al * dr;
+                            let n_row = ar * dr;
+                            for br in 0..dr {
+                                next_l[n_row + br] += av * tmp[t_row + br];
+                            }
+                        }
+                    }
+                }
+            }
+            *occ_slot = tr[0] / (tr[0] + tr[1]).max(1e-30);
+            if need_next {
+                std::mem::swap(&mut l_id, &mut next_l);
+            }
+        }
+        occ
     }
 
     /// Calcula las ocupaciones locales ⟨n_i⟩ (i = 0..L−1) en O(L · χ³) mediante entornos de identidad.
@@ -1667,49 +1898,50 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
     l_env[0] = vec![1.0];
     r_env[l] = vec![1.0];
     let mut scratch = U1HeffScratch::<f64>::new();
+    let mut ctx = U1TwoSiteCtx::<f64>::new();
     for i in (0..l).rev() {
         let dl = mps.q_bonds[i].len();
         let dr = mps.q_bonds[i + 1].len();
-        r_env[i] = u1_update_right(&r_env[i + 1], &mps.tensors[i], dl, dr, &mpo.sites[i], &mut scratch);
+        let (left_part, right_part) = r_env.split_at_mut(i + 1);
+        u1_update_right_into(&right_part[0], &mps.tensors[i], dl, dr, &mpo.sites[i], &mut scratch, &mut left_part[i]);
     }
 
     let mut e_best = f64::INFINITY;
     let center_bond = l / 2;
+    let mut sweep_order: Vec<(usize, bool)> = (0..(l - 1)).map(|i| (i, true)).collect();
+    sweep_order.extend((0..(l - 1)).rev().map(|i| (i, false)));
 
     for _sw in 0..total_sweeps {
-        let mut sweep_order: Vec<(usize, bool)> = (0..(l - 1)).map(|i| (i, true)).collect();
-        sweep_order.extend((0..(l - 1)).rev().map(|i| (i, false)));
-
-        for (i, going_right) in sweep_order {
+        for &(i, going_right) in &sweep_order {
             let dl = mps.q_bonds[i].len();
             let dm = mps.q_bonds[i + 1].len();
             let dr = mps.q_bonds[i + 2].len();
-            let valid = u1_valid_two_site(&mps.q_bonds[i], &mps.q_bonds[i + 2]);
-            let n_val = valid.len();
-            if n_val == 0 {
-                // Evita dejar l_env[i + 1] o r_env[i + 1] vacío y provocar panic OOB en el enlace siguiente.
-                return (f64::NAN, mps);
-            }
-            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &valid);
-            let ctx = U1TwoSiteCtx::new(
+            let n_val = ctx.prepare(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
                 &l_env[i],
                 &r_env[i + 2],
                 &mpo.sites[i],
                 &mpo.sites[i + 1],
-                &valid,
             );
+            if n_val == 0 {
+                // Evita dejar l_env[i + 1] o r_env[i + 1] vacío y provocar panic OOB en el enlace siguiente.
+                return (f64::NAN, mps);
+            }
+            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid);
             let (e_bond, psi_opt) = lanczos_real_ground(n_val, &v0, 18, |x, y| {
                 u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
             });
-            if e_bond.is_finite() && e_bond < e_best {
+            if !e_bond.is_finite() {
+                return (f64::NAN, mps);
+            }
+            if e_bond < e_best {
                 e_best = e_bond;
             }
             let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
-                &valid,
+                &ctx.valid,
                 &psi_opt,
                 chi_max,
                 going_right,
@@ -1725,20 +1957,24 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
             mps.tensors[i + 1] = new_b;
 
             if going_right {
-                l_env[i + 1] = u1_update_left(&l_env[i], &mps.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch);
+                let (left_part, right_part) = l_env.split_at_mut(i + 1);
+                u1_update_left_into(&left_part[i], &mps.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch, &mut right_part[0]);
             } else {
-                r_env[i + 1] = u1_update_right(&r_env[i + 2], &mps.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch);
+                let (left_part, right_part) = r_env.split_at_mut(i + 2);
+                u1_update_right_into(&right_part[0], &mps.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch, &mut left_part[i + 1]);
             }
         }
     }
     // Energía variacional exacta ⟨ψ|H|ψ⟩ del estado truncado final en forma canónica derecha
-    let e_var = u1_update_right(&r_env[1], &mps.tensors[0], 1, mps.q_bonds[1].len(), &mpo.sites[0], &mut scratch)[0];
+    let mut e_var_buf = Vec::with_capacity(1);
+    u1_update_right_into(&r_env[1], &mps.tensors[0], 1, mps.q_bonds[1].len(), &mpo.sites[0], &mut scratch, &mut e_var_buf);
+    let e_var = e_var_buf[0];
     let e_out = if e_var.is_finite() {
         e_var
     } else if e_best.is_finite() {
         e_best
     } else {
-        0.0
+        f64::NAN
     };
     (e_out, mps)
 }
@@ -1874,14 +2110,24 @@ fn free_2chain_exact_entropy(n_rungs: usize) -> f64 {
 ///    Chadha–Nielsen desde M_P hasta m_e con α = 1/137): en 3+1D Coulomb persiste ~69 % del
 ///    desajuste de velocidades, frente al 0,0 % (100 % suprimido) en QED 1+1D confinante.
 pub fn run_via_c_continuum_and_scaling(include_nr32: bool, chi_u1: usize) -> Vec<f64> {
+    run_via_c_continuum_and_scaling_ex(true, include_nr32, chi_u1)
+}
+
+/// Variante interna parametrizable en `include_nr10`: en nativo usa `N_r ∈ {6, 8, 10}` (63 504 estados);
+/// en `wasm32` acota el sector exacto a `N_r ∈ {4, 6, 8}` (≤ 4 900 estados) para evitar picos OOM de ~35–40 MiB.
+pub(crate) fn run_via_c_continuum_and_scaling_ex(
+    include_nr10: bool,
+    include_nr32: bool,
+    chi_u1: usize,
+) -> Vec<f64> {
     let v_a = 1.0f64;
     let v_b = 0.45f64;
     let v_geom = (v_a * v_b).sqrt();
     let mis_uv = (v_a - v_b).abs() / (0.5 * (v_a + v_b));
 
-    // --- 1. Ventana de continuo a M_S·L = const: J(N_r) = κ / N_r² (κ = 8,0) en N_r ∈ {6, 8, 10} ---
+    // --- 1. Ventana de continuo a M_S·L = const: J(N_r) = κ / N_r² (κ = 8,0) ---
     let kappa_cont = 8.0f64;
-    let nr_ex_list = [6usize, 8, 10];
+    let nr_ex_list = if include_nr10 { [6usize, 8, 10] } else { [4usize, 6, 8] };
     let eval_cont = |nr: usize| -> [f64; 5] {
         let jg = kappa_cont / ((nr * nr) as f64);
         let sec = Schwinger2fSector::new(nr);
@@ -1899,7 +2145,9 @@ pub fn run_via_c_continuum_and_scaling(include_nr32: bool, chi_u1: usize) -> Vec
     let inv_nr: Vec<f64> = cont_rows.iter().map(|r| 1.0 / r[0]).collect();
     let v_means: Vec<f64> = cont_rows.iter().map(|r| 0.5 * (r[2] + r[3])).collect();
     let (v_inf_lin, _, r2_cont) = lin_fit_r2(&inv_nr, &v_means);
-    let v_inf_quad = (100.0 * v_means[2] - 64.0 * v_means[1]) / 36.0;
+    let n1_sq = cont_rows[1][0] * cont_rows[1][0];
+    let n2_sq = cont_rows[2][0] * cont_rows[2][0];
+    let v_inf_quad = (n2_sq * v_means[2] - n1_sq * v_means[1]) / (n2_sq - n1_sq);
 
     // --- 2. Escalado multi-tamaño Calabrese–Cardy en U(1)-DMRG (N_r = 8, 12, 16, 24[, 32]) ---
     // Contraste decisivo en acoplamiento fuerte de red (Schrieffer–Wolff exacto):
@@ -2016,39 +2264,166 @@ impl U1Cmps {
     }
 }
 
-/// Exponencial de Krylov compleja exp(−i τ H) v mediante `kmax` iteraciones de Lanczos hermítico
-/// compartido (`linalg::lanczos_complex_tridiag` + `diag_sym_tridiag`, DGKS 2-pasadas).
-fn krylov_expm_complex<F>(v0: &[C], tau: f64, kmax: usize, matvec: F) -> Vec<C>
+/// Exponencial de Krylov compleja adaptativa `exp(−i τ H) v` mediante Lanczos hermítico con
+/// doble pasada DGKS y control de error a posteriori de Saad / Hochbruck–Lubich:
+///   `err ≈ |β_m · τ · [exp(−i τ T_m) e_1]_{m-1}|`.
+/// Comienza en `k_min` (p. ej. 10), amplía la base hasta `k_max` (hasta 28) si el residuo supera
+/// `tol = 1e-10` y subdivide `τ` en medios pasos (hasta 6 niveles) si el espectro sigue siendo rígido.
+/// Propaga `NaN` explícitamente ante entradas o autovalores no finitos.
+fn krylov_expm_complex<F>(v0: &[C], tau: f64, k_min: usize, mut matvec: F) -> Vec<C>
 where
     F: FnMut(&[C], &mut [C]),
 {
-    let n = v0.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let norm0 = v0.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    if !norm0.is_finite() || norm0 < 1e-30 {
-        return vec![cx(0.0, 0.0); n];
-    }
-    let v_unit: Vec<C> = v0.iter().map(|&z| z / norm0).collect();
-    let (alphas, betas, vs) = lanczos_complex_tridiag(&v_unit, kmax, matvec);
-    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
-    let m = evals.len().min(vecs.len()).min(vs.len());
-    // c_k = Σ_r V[k, r] · exp(−i τ E_r) · V[0, r]
-    let mut coeffs = vec![cx(0.0, 0.0); m];
-    for r in 0..m {
-        let ph = C::from_polar(1.0, -tau * evals[r]) * (vecs[r][0] * norm0);
-        for (k, ck) in coeffs.iter_mut().enumerate() {
-            *ck += ph * vecs[r][k];
+    fn eval_tridiag_expm(alphas: &[f64], betas: &[f64], tau: f64) -> Option<Vec<C>> {
+        let m = alphas.len();
+        if m == 0 || !alphas.iter().all(|v| v.is_finite()) || !betas.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (evals, vecs) = diag_sym_tridiag(alphas, betas);
+        if evals.len() != m || vecs.len() != m || !evals.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut coeffs = vec![cx(0.0, 0.0); m];
+        for r in 0..m {
+            let er = evals[r];
+            let v0r = vecs[r][0];
+            if !v0r.is_finite() {
+                return None;
+            }
+            let ph = C::from_polar(1.0, -tau * er) * v0r;
+            if !(ph.re.is_finite() && ph.im.is_finite()) {
+                return None;
+            }
+            for (k, ck) in coeffs.iter_mut().enumerate() {
+                *ck += ph * vecs[r][k];
+            }
+        }
+        if coeffs.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            Some(coeffs)
+        } else {
+            None
         }
     }
-    let mut out = vec![cx(0.0, 0.0); n];
-    for (k, &ck) in coeffs.iter().enumerate() {
-        for (oi, &vi) in out.iter_mut().zip(&vs[k]) {
-            *oi += vi * ck;
+
+    fn run_step<F: FnMut(&[C], &mut [C])>(
+        v0: &[C],
+        tau: f64,
+        k_min: usize,
+        k_max: usize,
+        tol: f64,
+        depth: usize,
+        matvec: &mut F,
+    ) -> Vec<C> {
+        let n = v0.len();
+        if n == 0 {
+            return Vec::new();
         }
+        if !tau.is_finite() {
+            return vec![cx(f64::NAN, f64::NAN); n];
+        }
+        if tau == 0.0 {
+            return v0.to_vec();
+        }
+        let max_a = v0.iter().fold(0.0f64, |acc, &z| {
+            let a = z.re.abs().max(z.im.abs());
+            if !acc.is_finite() || !a.is_finite() { f64::NAN } else { acc.max(a) }
+        });
+        if !max_a.is_finite() {
+            return vec![cx(f64::NAN, f64::NAN); n];
+        }
+        if max_a == 0.0 {
+            return vec![cx(0.0, 0.0); n];
+        }
+        let inv_m = 1.0 / max_a;
+        let norm0 = max_a * v0.iter().map(|&z| (z * inv_m).norm_sqr()).sum::<f64>().sqrt();
+        if !norm0.is_finite() {
+            return vec![cx(f64::NAN, f64::NAN); n];
+        }
+        if norm0 == 0.0 {
+            return vec![cx(0.0, 0.0); n];
+        }
+        let k_limit = k_max.min(n).max(1);
+        let k_check0 = k_min.min(k_limit).max(1);
+        let mut vs: Vec<Vec<C>> = Vec::with_capacity(k_limit);
+        let inv_n0 = 1.0 / norm0;
+        vs.push(v0.iter().map(|&z| z * inv_n0).collect());
+        let mut alphas = Vec::with_capacity(k_limit);
+        let mut betas = Vec::with_capacity(k_limit);
+        let mut w = vec![cx(0.0, 0.0); n];
+        let mut converged_coeffs: Option<Vec<C>> = None;
+        let mut last_err = f64::INFINITY;
+
+        for j in 0..k_limit {
+            w.fill(cx(0.0, 0.0));
+            matvec(&vs[j], &mut w);
+            if !w.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+                return vec![cx(f64::NAN, f64::NAN); n];
+            }
+            let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x.re * y.re + x.im * y.im).sum();
+            if !a.is_finite() {
+                return vec![cx(f64::NAN, f64::NAN); n];
+            }
+            alphas.push(a);
+            for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+                *wi -= vi * a;
+            }
+            if j > 0 {
+                let bp = betas[j - 1];
+                for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                    *wi -= vi * bp;
+                }
+            }
+            let b = reorth_complex_dgks(&mut w, &vs);
+            if !b.is_finite() {
+                return vec![cx(f64::NAN, f64::NAN); n];
+            }
+            let m = alphas.len();
+            let invariant = b < 1e-12 || m == n;
+            let at_check = invariant || m == k_limit || (m >= k_check0 && (m - k_check0).is_multiple_of(4));
+            if at_check {
+                let Some(coeffs) = eval_tridiag_expm(&alphas, &betas, tau) else {
+                    return vec![cx(f64::NAN, f64::NAN); n];
+                };
+                if invariant {
+                    converged_coeffs = Some(coeffs);
+                    break;
+                }
+                let tail = coeffs[m - 1].norm();
+                last_err = b * tau.abs() * tail;
+                if last_err <= tol {
+                    converged_coeffs = Some(coeffs);
+                    break;
+                }
+                if m == k_limit {
+                    converged_coeffs = Some(coeffs);
+                    break;
+                }
+            }
+            betas.push(b);
+            let inv_b = 1.0 / b;
+            vs.push(w.iter().map(|&z| z * inv_b).collect());
+        }
+
+        // Si el error a posteriori en `k_limit` sigue superando `tol`, subdividimos τ → τ/2
+        if last_err > tol && depth < 6 {
+            let mid = run_step(v0, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, matvec);
+            return run_step(&mid, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, matvec);
+        }
+
+        let Some(coeffs) = converged_coeffs else {
+            return vec![cx(f64::NAN, f64::NAN); n];
+        };
+        let mut out = vec![cx(0.0, 0.0); n];
+        for (k, &ck) in coeffs.iter().enumerate() {
+            let scale = ck * norm0;
+            for (oi, &vi) in out.iter_mut().zip(&vs[k]) {
+                *oi += vi * scale;
+            }
+        }
+        out
     }
-    out
+
+    run_step(v0, tau, k_min.max(2), k_min.max(28), 1e-10, 0, &mut matvec)
 }
 
 /// Un paso completo simétrico de 2.º orden del integrador **2-site U(1)-TDVP** (Haegeman et al., PRB 2016)
@@ -2093,81 +2468,146 @@ pub fn tdvp_2site_step(
     let n_sub = if dt.abs() > 0.5 { (dt.abs() / 0.5).ceil() as usize } else { 1 };
     let half_dt = 0.5 * (dt / n_sub as f64);
 
-    let evolve_1site_back = |site_t: &mut [C], dl: usize, dr: usize, ql: &[i32], qr: &[i32], le: &[C], re: &[C], w: &U1MpoSite| {
-        let mut valid1 = Vec::new();
+    struct OneSiteScratch {
+        valid1: Vec<(usize, usize, usize, usize)>,
+        v0: Vec<C>,
+        le_by_wl_bl: Vec<Vec<(usize, C)>>,
+        re_by_ar_wr: Vec<Vec<(usize, C)>>,
+        w_ops: Vec<(usize, usize, usize, usize, f64)>,
+        lt: Vec<C>,
+        wt: Vec<C>,
+    }
+    let mut s1_sc = OneSiteScratch {
+        valid1: Vec::new(),
+        v0: Vec::new(),
+        le_by_wl_bl: Vec::new(),
+        re_by_ar_wr: Vec::new(),
+        w_ops: Vec::new(),
+        lt: Vec::new(),
+        wt: Vec::new(),
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let evolve_1site_back = |site_t: &mut [C],
+                             dl: usize,
+                             dr: usize,
+                             ql: &[i32],
+                             qr: &[i32],
+                             le: &[C],
+                             re: &[C],
+                             w: &U1MpoSite,
+                             sc1: &mut OneSiteScratch| {
+        sc1.valid1.clear();
         for (s, &pq) in PHYS_Q.iter().enumerate() {
             for (a, &qla) in ql.iter().enumerate() {
                 let qa = qla + pq;
                 for (b, &qrb) in qr.iter().enumerate() {
                     if qa == qrb {
                         let idx = (s * dl + a) * dr + b;
-                        valid1.push((s, a, b, idx));
+                        sc1.valid1.push((s, a, b, idx));
                     }
                 }
             }
         }
-        if valid1.is_empty() {
+        if sc1.valid1.is_empty() {
             return;
         }
-        let v0: Vec<C> = valid1.iter().map(|&(_, _, _, idx)| site_t[idx]).collect();
-        let stride = dl * dr;
-        let mut full = vec![cx(0.0, 0.0); 2 * stride];
-        let mut lt = vec![cx(0.0, 0.0); w.dl * 2 * stride];
-        let mut wt = vec![cx(0.0, 0.0); w.dr * 2 * stride];
-        let res = krylov_expm_complex(&v0, -half_dt, 10, |x, y| {
-            full.fill(cx(0.0, 0.0));
-            for (k, &(_, _, _, idx)) in valid1.iter().enumerate() {
-                full[idx] = x[k];
+        sc1.v0.clear();
+        sc1.v0.extend(sc1.valid1.iter().map(|&(_, _, _, idx)| site_t[idx]));
+        reset_buckets(&mut sc1.le_by_wl_bl, w.dl * dl);
+        for w_l in 0..w.dl {
+            for al in 0..dl {
+                let l_off = (al * w.dl + w_l) * dl;
+                for bl in 0..dl {
+                    let lv = le[l_off + bl];
+                    if lv.re != 0.0 || lv.im != 0.0 {
+                        sc1.le_by_wl_bl[w_l * dl + bl].push((al, lv));
+                    }
+                }
             }
+        }
+        reset_buckets(&mut sc1.re_by_ar_wr, dr * w.dr);
+        for ar in 0..dr {
+            for w_r in 0..w.dr {
+                let r_off = (ar * w.dr + w_r) * dr;
+                let dst = &mut sc1.re_by_ar_wr[ar * w.dr + w_r];
+                for br in 0..dr {
+                    let rv = re[r_off + br];
+                    if rv.re != 0.0 || rv.im != 0.0 {
+                        dst.push((br, rv));
+                    }
+                }
+            }
+        }
+        sc1.w_ops.clear();
+        for t in &w.terms {
+            for s2 in 0..2 {
+                for s1 in 0..2 {
+                    let c = t.c * t.op[s2][s1];
+                    if c != 0.0 {
+                        sc1.w_ops.push((t.l, t.r, s2, s1, c));
+                    }
+                }
+            }
+        }
+        let stride = dl * dr;
+        let lt_len = w.dl * 2 * stride;
+        let wt_len = w.dr * 2 * stride;
+        if sc1.lt.len() < lt_len {
+            sc1.lt.resize(lt_len, cx(0.0, 0.0));
+        }
+        if sc1.wt.len() < wt_len {
+            sc1.wt.resize(wt_len, cx(0.0, 0.0));
+        }
+        let valid1 = &sc1.valid1;
+        let le_by_wl_bl = &sc1.le_by_wl_bl;
+        let re_by_ar_wr = &sc1.re_by_ar_wr;
+        let w_ops = &sc1.w_ops;
+        let lt = &mut sc1.lt[..lt_len];
+        let wt = &mut sc1.wt[..wt_len];
+        let res = krylov_expm_complex(&sc1.v0, -half_dt, 10, |x, y| {
             lt.fill(cx(0.0, 0.0));
-            for w_l in 0..w.dl {
-                for al in 0..dl {
-                    let l_off = (al * w.dl + w_l) * dl;
-                    for bl in 0..dl {
-                        let lv = le[l_off + bl];
-                        if lv == cx(0.0, 0.0) {
-                            continue;
-                        }
-                        for s1 in 0..2 {
-                            let src = (s1 * dl + bl) * dr;
-                            let dst = ((w_l * 2 + s1) * dl + al) * dr;
-                            for br in 0..dr {
-                                lt[dst + br] += lv * full[src + br];
-                            }
-                        }
+            for (k, &(s1, bl, br, _)) in valid1.iter().enumerate() {
+                let xk = x[k];
+                if xk.re == 0.0 && xk.im == 0.0 {
+                    continue;
+                }
+                for w_l in 0..w.dl {
+                    let l_list = &le_by_wl_bl[w_l * dl + bl];
+                    if l_list.is_empty() {
+                        continue;
+                    }
+                    let base = (w_l * 2 + s1) * stride + br;
+                    for &(al, lv) in l_list {
+                        lt[base + al * dr] += lv * xk;
                     }
                 }
             }
             wt.fill(cx(0.0, 0.0));
-            for t in &w.terms {
-                for s2 in 0..2 {
-                    for s1 in 0..2 {
-                        let c = t.c * t.op[s2][s1];
-                        if c == 0.0 {
-                            continue;
-                        }
-                        let src = (t.l * 2 + s1) * stride;
-                        let dst = (t.r * 2 + s2) * stride;
-                        for idx in 0..stride {
-                            wt[dst + idx] += lt[src + idx] * c;
-                        }
-                    }
+            for &(tl, tr, s2, s1, c) in w_ops {
+                let src = (tl * 2 + s1) * stride;
+                let dst = (tr * 2 + s2) * stride;
+                for idx in 0..stride {
+                    wt[dst + idx] += lt[src + idx] * c;
                 }
             }
             for (k, &(s2, al, ar, _)) in valid1.iter().enumerate() {
                 let mut s = cx(0.0, 0.0);
                 for w_r in 0..w.dr {
+                    let r_list = &re_by_ar_wr[ar * w.dr + w_r];
+                    if r_list.is_empty() {
+                        continue;
+                    }
                     let src = ((w_r * 2 + s2) * dl + al) * dr;
-                    let r_off = (ar * w.dr + w_r) * dr;
-                    for br in 0..dr {
-                        s += wt[src + br] * re[r_off + br];
+                    for &(br, rv) in r_list {
+                        s += wt[src + br] * rv;
                     }
                 }
                 y[k] = s;
             }
         });
         site_t.fill(cx(0.0, 0.0));
-        for (k, &(_, _, _, idx)) in valid1.iter().enumerate() {
+        for (k, &(_, _, _, idx)) in sc1.valid1.iter().enumerate() {
             site_t[idx] = res[k];
         }
     };
@@ -2175,33 +2615,32 @@ pub fn tdvp_2site_step(
     let mut sweep_order: Vec<(usize, bool)> = (0..(l - 1)).map(|i| (i, true)).collect();
     sweep_order.extend((0..(l - 1)).rev().map(|i| (i, false)));
     let mut scratch = U1HeffScratch::<C>::new();
+    let mut ctx = U1TwoSiteCtx::<C>::new();
 
     for _ in 0..n_sub {
         for &(i, going_right) in &sweep_order {
             let dl = mps.q_bonds[i].len();
             let dm = mps.q_bonds[i + 1].len();
             let dr = mps.q_bonds[i + 2].len();
-            let valid = u1_valid_two_site(&mps.q_bonds[i], &mps.q_bonds[i + 2]);
-            if valid.is_empty() {
-                return;
-            }
-            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &valid);
-            let ctx = U1TwoSiteCtx::new(
+            let n_val = ctx.prepare(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
                 &l_env[i],
                 &r_env[i + 2],
                 &mpo.sites[i],
                 &mpo.sites[i + 1],
-                &valid,
             );
+            if n_val == 0 {
+                return;
+            }
+            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid);
             let psi_next = krylov_expm_complex(&v0, half_dt, 10, |x, y| {
                 u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
             });
             let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
-                &valid,
+                &ctx.valid,
                 &psi_next,
                 chi_max,
                 going_right,
@@ -2219,7 +2658,8 @@ pub fn tdvp_2site_step(
             }
 
             if going_right {
-                l_env[i + 1] = u1_update_left(&l_env[i], &mps.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch);
+                let (left_part, right_part) = l_env.split_at_mut(i + 1);
+                u1_update_left_into(&left_part[i], &mps.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch, &mut right_part[0]);
                 if i + 2 < l {
                     evolve_1site_back(
                         &mut mps.tensors[i + 1],
@@ -2230,10 +2670,12 @@ pub fn tdvp_2site_step(
                         &l_env[i + 1],
                         &r_env[i + 2],
                         &mpo.sites[i + 1],
+                        &mut s1_sc,
                     );
                 }
             } else {
-                r_env[i + 1] = u1_update_right(&r_env[i + 2], &mps.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch);
+                let (left_part, right_part) = r_env.split_at_mut(i + 2);
+                u1_update_right_into(&right_part[0], &mps.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch, &mut left_part[i + 1]);
                 if i > 0 {
                     evolve_1site_back(
                         &mut mps.tensors[i],
@@ -2244,6 +2686,7 @@ pub fn tdvp_2site_step(
                         &l_env[i],
                         &r_env[i + 1],
                         &mpo.sites[i],
+                        &mut s1_sc,
                     );
                 }
             }
@@ -2265,7 +2708,7 @@ fn measure_tdvp_front_speed(
     let mpo = schwinger_2f_exact_mpo(n_rungs, c.v_a, c.v_b, c.j_gauge);
     let (_, gs_real) = run_u1_dmrg(&mpo, chi, 5);
     let mut gs_c = U1Cmps::from_real(&gs_real);
-    let occ0 = gs_c.local_occupations();
+    let occ0 = gs_c.local_occupations_right_canonical();
 
     // Proyección estrictamente local de ocupación n_{leg, center} |GS⟩ / ‖·‖:
     // - conserva EXACTAMENTE U(1)_A × U(1)_B (n es diagonal en la base de ocupación!);
@@ -2295,7 +2738,8 @@ fn measure_tdvp_front_speed(
     for i in (0..l).rev() {
         let dli = gs_c.q_bonds[i].len();
         let dri = gs_c.q_bonds[i + 1].len();
-        r_env[i] = u1_update_right(&r_env[i + 1], &gs_c.tensors[i], dli, dri, &mpo.sites[i], &mut env_scratch);
+        let (left_part, right_part) = r_env.split_at_mut(i + 1);
+        u1_update_right_into(&right_part[0], &gs_c.tensors[i], dli, dri, &mpo.sites[i], &mut env_scratch, &mut left_part[i]);
     }
     // Energía inicial del estado excitado (reutiliza r_env[0] recién contraído arriba)
     let e_init = r_env[0][0].re;
@@ -2306,7 +2750,7 @@ fn measure_tdvp_front_speed(
     r_rms.push(0.0);
     for st in 1..=n_steps {
         tdvp_2site_step(&mut gs_c, &mpo, &mut l_env, &mut r_env, dt, chi);
-        let occ = gs_c.local_occupations();
+        let occ = gs_c.local_occupations_right_canonical();
         // Exceso positivo de densidad en cada peldaño (aísla el paquete balístico +0,5·J_d(v t)² sin hueco estático!)
         let mut w_sum = 0.0;
         let mut r2_sum = 0.0;
@@ -2319,11 +2763,30 @@ fn measure_tdvp_front_speed(
         ts.push(st as f64 * dt);
         r_rms.push((r2_sum / w_sum.max(1e-12)).sqrt());
     }
-    let e_fin = u1_update_right(&r_env[1], &gs_c.tensors[0], 1, gs_c.q_bonds[1].len(), &mpo.sites[0], &mut env_scratch)[0].re;
+    let mut e_fin_buf = Vec::with_capacity(1);
+    u1_update_right_into(&r_env[1], &gs_c.tensors[0], 1, gs_c.q_bonds[1].len(), &mpo.sites[0], &mut env_scratch, &mut e_fin_buf);
+    let e_fin = e_fin_buf[0].re;
     let e_drift = ((e_fin - e_init) / e_init.abs().max(1.0)).abs();
     // Velocidad balística efectiva: √2 · pendiente de r_rms^+(t) (identidad exacta Σ d² J_d(vt)² = ½ v² t²!)
     let (_, slope, _) = lin_fit_r2(&ts, &r_rms);
     (2.0f64.sqrt() * slope, e_drift)
+}
+
+/// Campo de anclaje mínimo en los bordes (peldaño 0: doblón, último peldaño: holón) que rompe
+/// exclusivamente la degeneración Z₂ de estado gato en la fase de Néel con brecha (evitando saltos
+/// espurios ±ln 2 en S_vN(N_r)) sin alterar el escalado crítico de volumen c = 1 en Δ_ef = 1.
+fn pin_bkt_edges(mpo: &mut U1Mpo, h_pin: f64) {
+    let l = mpo.sites.len();
+    if l < 4 || h_pin == 0.0 {
+        return;
+    }
+    let sz = [[1.0, 0.0], [0.0, -1.0]];
+    // Rung 0 (sitios 0, 1): −h_pin·σ^z favorece ocupación (1, 1)
+    mpo.sites[0].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: -h_pin });
+    mpo.sites[1].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: -h_pin });
+    // Último rung (sitios L-2, L-1): +h_pin·σ^z favorece vacío (0, 0), compatible con llenado mitad
+    mpo.sites[l - 2].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: h_pin });
+    mpo.sites[l - 1].terms.push(U1MpoTerm { l: 0, r: 0, op: sz, c: h_pin });
 }
 
 /// Fase 20 (Vía C — 2-site U(1)-TDVP en tiempo real en L = 24–32 sitios + diagrama de fases BKT):
@@ -2364,22 +2827,6 @@ pub fn run_via_c_tdvp_and_bkt_diagram(nr_tdvp: usize, chi_tdvp: usize) -> Vec<f6
         (0.25, 1.00), // Δ_ef = 2,125, J = 1,0
         (0.25, 2.50), // Δ_ef = 2,125, J = 2,5 (fase Néel profunda!)
     ];
-    // Campo de anclaje mínimo en los bordes (peldaño 0: doblón, último peldaño: holón) que rompe
-    // exclusivamente la degeneración Z₂ de estado gato en la fase de Néel con brecha (evitando saltos
-    // espurios ±ln 2 en S_vN(N_r)) sin alterar el escalado crítico de volumen c = 1 en Δ_ef = 1.
-    let pin_bkt_edges = |mpo: &mut U1Mpo, h_pin: f64| {
-        let l = mpo.sites.len();
-        if l < 4 || h_pin == 0.0 {
-            return;
-        }
-        let sz = [[1.0, 0.0], [0.0, -1.0]];
-        // Rung 0 (sitios 0, 1): −h_pin·σ^z favorece ocupación (1, 1)
-        mpo.sites[0].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: -h_pin });
-        mpo.sites[1].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: -h_pin });
-        // Último rung (sitios L-2, L-1): +h_pin·σ^z favorece vacío (0, 0), compatible con llenado mitad
-        mpo.sites[l - 2].terms.push(U1MpoTerm { l: 0, r: 6, op: sz, c: h_pin });
-        mpo.sites[l - 1].terms.push(U1MpoTerm { l: 0, r: 0, op: sz, c: h_pin });
-    };
     let eval_bkt = |(vb, jg): (f64, f64)| -> [f64; 6] {
         let delta_eff = (1.0 + vb * vb) / (2.0 * vb);
         let mut m16 = schwinger_2f_exact_mpo(16, 1.0, vb, jg);
@@ -2423,10 +2870,12 @@ pub fn run_via_c_chi_convergence() -> Vec<[f64; 7]> {
         (0.25, 2.50, 56),
     ];
     let eval_one = |(vb, jg, chi): (f64, f64, usize)| -> [f64; 7] {
-        let m16 = schwinger_2f_exact_mpo(16, 1.0, vb, jg);
+        let mut m16 = schwinger_2f_exact_mpo(16, 1.0, vb, jg);
+        pin_bkt_edges(&mut m16, 0.05);
         let (_, p16) = run_u1_dmrg(&m16, chi, 6);
         let s16 = p16.entanglement_at(16);
-        let m24 = schwinger_2f_exact_mpo(24, 1.0, vb, jg);
+        let mut m24 = schwinger_2f_exact_mpo(24, 1.0, vb, jg);
+        pin_bkt_edges(&mut m24, 0.05);
         let (e24, p24) = run_u1_dmrg(&m24, chi, 6);
         let s24 = p24.entanglement_at(24);
         let c_eff = 6.0 * (s24 - s16) / (24.0f64 / 16.0).ln();
@@ -2454,13 +2903,13 @@ impl QuantumSpacetimeUniverse {
     /// c_CFT(J=0) → 2 vs c_CFT(J=1) → 1, y contraste cuantitativo frente a QED 3+1D Coulomb.
     pub fn via_c_continuum_and_scaling(&mut self, include_nr32: bool, chi_u1: u32) -> Vec<f64> {
         #[cfg(target_arch = "wasm32")]
-        let (inc32, chi) = {
+        let (inc10, inc32, chi) = {
             let _ = include_nr32;
-            (false, (chi_u1 as usize).min(44))
+            (false, false, (chi_u1 as usize).min(44))
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let (inc32, chi) = (include_nr32, chi_u1 as usize);
-        run_via_c_continuum_and_scaling(inc32, chi)
+        let (inc10, inc32, chi) = (true, include_nr32, chi_u1 as usize);
+        run_via_c_continuum_and_scaling_ex(inc10, inc32, chi)
     }
 
     /// Fase 20 (Vía C — 2-site U(1)-TDVP en tiempo real + diagrama de fases BKT):

@@ -1667,6 +1667,7 @@ impl QuantumSpacetimeUniverse {
         let cz = (z as f64).rem_euclid(self.d as f64).round() as i32;
         let (x0, y0, z0) = (cx - h, cy - h, cz - h);
         let (x1, y1, z1) = (cx + h, cy + h, cz + h);
+        let is_adj = self.higgs.mode == 3;
         let mut total = 0.0;
         // caras normales a cada eje: plano (a, b) con la normal c = a × b
         let faces: [(usize, usize); 3] = [(1, 2), (2, 0), (0, 1)];
@@ -1683,12 +1684,20 @@ impl QuantumSpacetimeUniverse {
                         p[a] = s;
                         p[b] = t;
                         let i = self.wrap_cell(p[0], p[1], p[2]);
-                        total += sign * self.plaquette_angle(i, a, b);
+                        // En modo adjunto (mode == 3) `plaquette_angle` devuelve el ángulo proyectado en φ̂;
+                        // en modo abeliano/doblete sumamos `higgs_bt` sin multiplicar dos veces por q
+                        // (igual que `higgs_plane_flux`).
+                        let val = if is_adj {
+                            self.plaquette_angle(i, a, b)
+                        } else {
+                            self.higgs_bt(i, a, b)
+                        };
+                        total += sign * val;
                     }
                 }
             }
         }
-        if self.higgs.mode == 3 {
+        if is_adj {
             total / (4.0 * PI)
         } else {
             let q = if self.higgs_q() != 0.0 { self.higgs_q() } else { 1.0 };

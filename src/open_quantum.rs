@@ -134,47 +134,509 @@ fn mat_dag(a: &[C], m: usize) -> Vec<C> {
     out
 }
 
-/// Buffers temporales reutilizables para evitar asignaciones de heap en cada subpaso RK4.
-struct LindbladScratch {
-    t1: Vec<C>,
-    t2: Vec<C>,
-}
-
-impl LindbladScratch {
-    fn new(m: usize) -> Self {
-        Self {
-            t1: vec![cx(0.0, 0.0); m * m],
-            t2: vec![cx(0.0, 0.0); m * m],
+/// Producto `A · B†` de matrices cuadradas `m × m` sabiendo que el resultado es hermítico
+/// (p. ej. `K ρ K†` o `K† M K`). Recorre filas contiguas de `A` y `B` y solo evalúa el triángulo
+/// superior `j ≥ i`, reduciendo los flops a la mitad y garantizando hermiticidad exacta.
+fn mat_mul_dag_hermitian_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
+    let Some(n2) = m.checked_mul(m) else {
+        return;
+    };
+    assert!(a.len() >= n2 && b.len() >= n2 && out.len() >= n2);
+    for i in 0..m {
+        let a_row = &a[i * m..(i + 1) * m];
+        for j in i..m {
+            let b_row = &b[j * m..(j + 1) * m];
+            let mut acc = cx(0.0, 0.0);
+            for (&ai, &bj) in a_row.iter().zip(b_row.iter()) {
+                acc += ai * bj.conj();
+            }
+            if i == j {
+                out[i * m + i] = cx(acc.re, 0.0);
+            } else {
+                out[i * m + j] = acc;
+                out[j * m + i] = acc.conj();
+            }
         }
     }
 }
 
-/// Operador de salto de Lindblad precomputado `(L, L†, L†L)` con tasa `rate`.
+/// Buffers temporales y tablas `√n` / `√((n+1)/2)` reutilizables para evitar asignaciones de heap
+/// y productos densos O(N³) sobre operadores de Fock bandeados/diagonales.
+struct LindbladScratch {
+    t1: Vec<C>,
+    t2: Vec<C>,
+    sqrt_n: Vec<f64>,
+    q_sub: Vec<f64>,
+}
+
+impl LindbladScratch {
+    fn new(m: usize) -> Self {
+        let sqrt_n: Vec<f64> = (0..=m).map(|k| (k as f64).sqrt()).collect();
+        let q_sub: Vec<f64> = (0..m.saturating_sub(1))
+            .map(|k| ((k + 1) as f64 * 0.5).sqrt())
+            .collect();
+        Self {
+            t1: vec![cx(0.0, 0.0); m * m],
+            t2: vec![cx(0.0, 0.0); m * m],
+            sqrt_n,
+            q_sub,
+        }
+    }
+}
+
+/// Estructura dispersa del operador de salto de Lindblad en base de Fock.
+#[derive(Clone, Copy)]
+enum JumpKind {
+    /// Aniquilación `a`: `(a X a†)_{ij} = √((i+1)(j+1)) X_{i+1,j+1}` (O(N²)).
+    Annihilate,
+    /// Creación `a†`: `(a† X a)_{ij} = √(i·j) X_{i-1,j-1}` (O(N²)).
+    Create,
+    /// Cuadratura de posición `q = (a + a†)/√2` tridiagonal real simétrica (O(N²)).
+    PositionQ,
+}
+
+/// Operador de salto de Lindblad en base de Fock con tasa `rate` y `L†L` precomputado.
 #[derive(Clone, Copy)]
 struct LindbladJump<'a> {
-    l: &'a [C],
-    ldag: &'a [C],
+    kind: JumpKind,
     ldag_l: &'a [C],
     rate: f64,
 }
 
-/// Aplica el disipador de Lindblad γ · (L ρ L† − ½ L†L ρ − ½ ρ L†L) y lo suma a `drho`.
+/// Suma `rate · L X L†` (o su dual `rate · L† X L` si `dual == true`) en `dst` en tiempo O(N²).
+fn add_jump_action(
+    src: &[C],
+    dst: &mut [C],
+    kind: JumpKind,
+    rate: f64,
+    dual: bool,
+    m: usize,
+    sc: &mut LindbladScratch,
+) {
+    if !rate.is_finite() || rate <= 0.0 || m == 0 {
+        return;
+    }
+    match (kind, dual) {
+        (JumpKind::Annihilate, false) | (JumpKind::Create, true) => {
+            // (a X a†)_{ij} = √((i+1)(j+1)) X_{i+1, j+1}
+            for i in 0..m.saturating_sub(1) {
+                let scale_i = rate * sc.sqrt_n[i + 1];
+                let src_row = &src[(i + 1) * m..];
+                let dst_row = &mut dst[i * m..];
+                for j in 0..m.saturating_sub(1) {
+                    dst_row[j] += src_row[j + 1] * (scale_i * sc.sqrt_n[j + 1]);
+                }
+            }
+        }
+        (JumpKind::Create, false) | (JumpKind::Annihilate, true) => {
+            // (a† X a)_{ij} = √(i·j) X_{i-1, j-1}
+            for i in 1..m {
+                let scale_i = rate * sc.sqrt_n[i];
+                let src_row = &src[(i - 1) * m..];
+                let dst_row = &mut dst[i * m..];
+                for j in 1..m {
+                    dst_row[j] += src_row[j - 1] * (scale_i * sc.sqrt_n[j]);
+                }
+            }
+        }
+        (JumpKind::PositionQ, _) => {
+            // q† = q tridiagonal real: primero t1 = q · src, luego dst += rate · (t1 · q)
+            let last = m - 1;
+            for i in 0..m {
+                let t1_row = &mut sc.t1[i * m..(i + 1) * m];
+                if i > 0 && i < last {
+                    let sm = sc.q_sub[i - 1];
+                    let sp = sc.q_sub[i];
+                    let row_m = &src[(i - 1) * m..i * m];
+                    let row_p = &src[(i + 1) * m..(i + 2) * m];
+                    for ((d, &vm), &vp) in t1_row.iter_mut().zip(row_m).zip(row_p) {
+                        *d = vm * sm + vp * sp;
+                    }
+                } else if i == 0 && last > 0 {
+                    let sp = sc.q_sub[0];
+                    let row_p = &src[m..2 * m];
+                    for (d, &vp) in t1_row.iter_mut().zip(row_p) {
+                        *d = vp * sp;
+                    }
+                } else if i == last && last > 0 {
+                    let sm = sc.q_sub[last - 1];
+                    let row_m = &src[(last - 1) * m..last * m];
+                    for (d, &vm) in t1_row.iter_mut().zip(row_m) {
+                        *d = vm * sm;
+                    }
+                } else {
+                    t1_row.fill(cx(0.0, 0.0));
+                }
+            }
+            for i in 0..m {
+                let t1_row = &sc.t1[i * m..(i + 1) * m];
+                let dst_row = &mut dst[i * m..(i + 1) * m];
+                for j in 0..m {
+                    let mut v = cx(0.0, 0.0);
+                    if j > 0 {
+                        v += t1_row[j - 1] * sc.q_sub[j - 1];
+                    }
+                    if j < last {
+                        v += t1_row[j + 1] * sc.q_sub[j];
+                    }
+                    dst_row[j] += v * rate;
+                }
+            }
+        }
+    }
+}
+
+/// Aplica el disipador de Lindblad γ · (L ρ L† − ½ {L†L, ρ}) en `drho`, explotando la estructura
+/// dispersa de `L` y la hermiticidad de `ρ` y `L†L` (`(ρ L†L)_{ij} = (L†L ρ)_{ji}^*`).
 fn add_lindblad_term(rho: &[C], jump: LindbladJump<'_>, m: usize, drho: &mut [C], sc: &mut LindbladScratch) {
-    let LindbladJump { l, ldag, ldag_l, rate } = jump;
+    let LindbladJump { kind, ldag_l, rate } = jump;
     if !rate.is_finite() || rate <= 0.0 {
         return;
     }
-    let n2 = m * m;
-    mat_mul_into(l, rho, m, &mut sc.t1);
-    mat_mul_into(&sc.t1, ldag, m, &mut sc.t2);
-    for (d, &t) in drho[..n2].iter_mut().zip(&sc.t2[..n2]) {
-        *d += t * rate;
-    }
-    mat_mul_into(ldag_l, rho, m, &mut sc.t1);
-    mat_mul_into(rho, ldag_l, m, &mut sc.t2);
+    add_jump_action(rho, drho, kind, rate, false, m, sc);
     let half_rate = 0.5 * rate;
-    for ((d, &t1), &t2) in drho[..n2].iter_mut().zip(&sc.t1[..n2]).zip(&sc.t2[..n2]) {
-        *d -= (t1 + t2) * half_rate;
+    match kind {
+        JumpKind::Annihilate => {
+            // L†L = a†a = diag(0, 1, ..., m-1)
+            for i in 0..m {
+                let di = i as f64;
+                for j in 0..m {
+                    drho[i * m + j] -= rho[i * m + j] * (half_rate * (di + j as f64));
+                }
+            }
+        }
+        JumpKind::Create => {
+            // L†L = aa† = diag(1, 2, ..., m-1, 0) en base truncada de Fock
+            for i in 0..m {
+                let di = if i + 1 < m { (i + 1) as f64 } else { 0.0 };
+                for j in 0..m {
+                    let dj = if j + 1 < m { (j + 1) as f64 } else { 0.0 };
+                    drho[i * m + j] -= rho[i * m + j] * (half_rate * (di + dj));
+                }
+            }
+        }
+        JumpKind::PositionQ => {
+            // L†L = q² hermítica real: {q², ρ}_{ij} = (q² ρ)_{ij} + (q² ρ)_{ji}^*
+            mat_mul_into(ldag_l, rho, m, &mut sc.t1);
+            for i in 0..m {
+                for j in 0..m {
+                    let anti = sc.t1[i * m + j] + sc.t1[j * m + i].conj();
+                    drho[i * m + j] -= anti * half_rate;
+                }
+            }
+        }
+    }
+}
+
+/// Hermitiza in-place una matriz cuadrada `m × m` para suprimir deriva de redondeo `O(1e-16)`.
+fn hermitize_mat(mat: &mut [C], m: usize) {
+    for i in 0..m {
+        mat[i * m + i].im = 0.0;
+        for j in (i + 1)..m {
+            let avg = (mat[i * m + j] + mat[j * m + i].conj()) * 0.5;
+            mat[i * m + j] = avg;
+            mat[j * m + i] = avg.conj();
+        }
+    }
+}
+
+/// Superoperador de saltos completamente positivo `J(X) = Σ_k γ_k L_k X L_k†` en tiempo O(N²).
+fn apply_jump_superop(src: &[C], dst: &mut [C], jumps: &[LindbladJump<'_>], m: usize, sc: &mut LindbladScratch) {
+    let n2 = m * m;
+    dst[..n2].fill(cx(0.0, 0.0));
+    for jump in jumps {
+        add_jump_action(src, dst, jump.kind, jump.rate, false, m, sc);
+    }
+}
+
+/// Superoperador adjunto de saltos `J†(X) = Σ_k γ_k L_k† X L_k` (dual de Heisenberg) en tiempo O(N²).
+fn apply_jump_dual_superop(src: &[C], dst: &mut [C], jumps: &[LindbladJump<'_>], m: usize, sc: &mut LindbladScratch) {
+    let n2 = m * m;
+    dst[..n2].fill(cx(0.0, 0.0));
+    for jump in jumps {
+        add_jump_action(src, dst, jump.kind, jump.rate, true, m, sc);
+    }
+}
+
+/// Norma infinito `‖A − I‖_∞ = máx_i Σ_j |(A − I)_{ij}|`.
+fn dist_from_id_inf_norm(a: &[C], m: usize) -> f64 {
+    let mut max_row = 0.0f64;
+    for i in 0..m {
+        let mut row = 0.0f64;
+        for j in 0..m {
+            let mut z = a[i * m + j];
+            if i == j {
+                z.re -= 1.0;
+            }
+            row += z.re.hypot(z.im);
+        }
+        if !row.is_finite() {
+            return f64::INFINITY;
+        }
+        max_row = max_row.max(row);
+    }
+    max_row
+}
+
+/// Calcula la raíz cuadrada inversa hermítica `R^{-1/2}` mediante Newton–Schulz
+/// `Y_{k+1} = ½ Y_k (3 I − Y_k R Y_k)` cuando `‖R − I‖_∞ ≤ 0.25`.
+/// Devuelve `None` si el paso `h` es demasiado grande o la iteración no converge a `< 1e-11`.
+fn inv_sqrt_hermitian_near_id(r: &[C], m: usize, sc: &mut LindbladScratch) -> Option<Vec<C>> {
+    let n2 = m * m;
+    let init_err = dist_from_id_inf_norm(r, m);
+    if !init_err.is_finite() || init_err > 0.25 {
+        return None;
+    }
+    let mut y = vec![cx(0.0, 0.0); n2];
+    for i in 0..m {
+        y[i * m + i] = cx(1.0, 0.0);
+    }
+    for _ in 0..12 {
+        mat_mul_into(r, &y, m, &mut sc.t1);
+        mat_mul_into(&y, &sc.t1, m, &mut sc.t2);
+        let err = dist_from_id_inf_norm(&sc.t2, m);
+        if !err.is_finite() {
+            return None;
+        }
+        if err < 1e-13 {
+            return Some(y);
+        }
+        for i in 0..m {
+            for j in 0..m {
+                let idx = i * m + j;
+                sc.t2[idx] = if i == j { cx(3.0, 0.0) - sc.t2[idx] } else { -sc.t2[idx] };
+            }
+        }
+        mat_mul_into(&y, &sc.t2, m, &mut sc.t1);
+        for (dst, &src) in y.iter_mut().zip(&sc.t1[..n2]) {
+            *dst = src * 0.5;
+        }
+        hermitize_mat(&mut y, m);
+    }
+    mat_mul_into(r, &y, m, &mut sc.t1);
+    mat_mul_into(&y, &sc.t1, m, &mut sc.t2);
+    let final_err = dist_from_id_inf_norm(&sc.t2, m);
+    if final_err.is_finite() && final_err < 1e-11 && y.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        Some(y)
+    } else {
+        None
+    }
+}
+
+/// Integrador GKLS/Lindblad de 2.º orden **exactamente CPTP** (completamente positivo y preservador
+/// de traza a precisión de máquina) basado en la forma de Kraus simetrizada:
+///   `Φ̃(h)(ρ) = K₀ [ ρ₁ + h J(ρ₁) + (h²/2) J²(ρ₁) ] K₀†`,   `ρ₁ = K_in ρ K_in†`,
+/// con `K₀ = exp(−i (h/2) H − (h/4) Σ γ_k L_k†L_k)` y `K_in = K₀ R(h)^{-1/2}` donde
+/// `R(h) = Φ†(h)(I) = I + O(h³)` normaliza el canal en el dual de Heisenberg (`Σ M_μ† M_μ = I`).
+struct CptpLindbladStepper {
+    nf: usize,
+    cached_h: f64,
+    is_diag: bool,
+    k0_diag: Vec<C>,
+    k_in_diag: Vec<C>,
+    k0: Vec<C>,
+    k_in: Vec<C>,
+    rho1: Vec<C>,
+    j1: Vec<C>,
+    j2: Vec<C>,
+    mix: Vec<C>,
+}
+
+impl CptpLindbladStepper {
+    fn new(nf: usize) -> Self {
+        let nf2 = nf * nf;
+        Self {
+            nf,
+            cached_h: -1.0,
+            is_diag: false,
+            k0_diag: vec![cx(0.0, 0.0); nf],
+            k_in_diag: vec![cx(0.0, 0.0); nf],
+            k0: vec![cx(0.0, 0.0); nf2],
+            k_in: vec![cx(0.0, 0.0); nf2],
+            rho1: vec![cx(0.0, 0.0); nf2],
+            j1: vec![cx(0.0, 0.0); nf2],
+            j2: vec![cx(0.0, 0.0); nf2],
+            mix: vec![cx(0.0, 0.0); nf2],
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        step_h: f64,
+        h_op: Option<&[C]>,
+        jumps: &[LindbladJump<'_>],
+        sc: &mut LindbladScratch,
+    ) -> bool {
+        if (step_h - self.cached_h).abs() <= 1e-15 * step_h.max(1.0) {
+            return true;
+        }
+        let nf = self.nf;
+        let nf2 = nf * nf;
+        let mut gen = vec![cx(0.0, 0.0); nf2];
+        if let Some(h_mat) = h_op {
+            for (g, &hv) in gen.iter_mut().zip(h_mat) {
+                *g += cx(0.0, -0.5 * step_h) * hv;
+            }
+        }
+        for jump in jumps {
+            if !jump.rate.is_finite() || jump.rate <= 0.0 {
+                continue;
+            }
+            let c = -0.25 * step_h * jump.rate;
+            for (g, &ll) in gen.iter_mut().zip(jump.ldag_l) {
+                *g += ll * c;
+            }
+        }
+
+        // Vía rápida exacta O(N²) cuando el generador efectivo es diagonal y solo hay saltos a / a†
+        // (conservan la diagonalidad de R(h) = Φ†(h)(I) y evitan expm_c64 y Newton–Schulz densos).
+        let jumps_preserve_diag = jumps
+            .iter()
+            .all(|jp| !jp.rate.is_finite() || jp.rate <= 0.0 || !matches!(jp.kind, JumpKind::PositionQ));
+        let gen_is_diag = jumps_preserve_diag && (0..nf).all(|i| {
+            (0..nf).all(|j| i == j || (gen[i * nf + j].re == 0.0 && gen[i * nf + j].im == 0.0))
+        });
+        if gen_is_diag {
+            let mut rate_down = 0.0f64;
+            let mut rate_up = 0.0f64;
+            for jp in jumps {
+                if !jp.rate.is_finite() || jp.rate <= 0.0 {
+                    continue;
+                }
+                match jp.kind {
+                    JumpKind::Annihilate => rate_down += jp.rate,
+                    JumpKind::Create => rate_up += jp.rate,
+                    JumpKind::PositionQ => {}
+                }
+            }
+            let mut a0 = vec![0.0f64; nf];
+            for i in 0..nf {
+                let kv = gen[i * nf + i].exp();
+                if !(kv.re.is_finite() && kv.im.is_finite()) {
+                    return false;
+                }
+                self.k0_diag[i] = kv;
+                a0[i] = kv.norm_sqr();
+            }
+            let apply_diag_dual = |src: &[f64], dst: &mut [f64]| {
+                for (i, d) in dst.iter_mut().enumerate().take(nf) {
+                    let mut v = 0.0;
+                    if i > 0 && rate_down > 0.0 {
+                        v += rate_down * (i as f64) * src[i - 1];
+                    }
+                    if i + 1 < nf && rate_up > 0.0 {
+                        v += rate_up * ((i + 1) as f64) * src[i + 1];
+                    }
+                    *d = v;
+                }
+            };
+            let mut a1 = vec![0.0f64; nf];
+            let mut a2 = vec![0.0f64; nf];
+            apply_diag_dual(&a0, &mut a1);
+            apply_diag_dual(&a1, &mut a2);
+            let h2_half = 0.5 * step_h * step_h;
+            for i in 0..nf {
+                let r_ii = a0[i] * (a0[i] + step_h * a1[i] + h2_half * a2[i]);
+                if !r_ii.is_finite() || r_ii <= 0.0 || (r_ii - 1.0).abs() > 0.25 {
+                    return false;
+                }
+                let kin = self.k0_diag[i] / r_ii.sqrt();
+                if !(kin.re.is_finite() && kin.im.is_finite()) {
+                    return false;
+                }
+                self.k_in_diag[i] = kin;
+            }
+            self.is_diag = true;
+            self.cached_h = step_h;
+            return true;
+        }
+
+        let k0 = expm_c64(&gen, nf);
+        if k0.len() != nf2 || !k0.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            return false;
+        }
+        let k0_dag = mat_dag(&k0, nf);
+        // R(h) = K₀† [ A₀ + h J†(A₀) + (h²/2) J†(J†(A₀)) ] K₀ con A₀ = K₀† K₀
+        mat_mul_dag_hermitian_into(&k0_dag, &k0_dag, nf, &mut self.rho1);
+        apply_jump_dual_superop(&self.rho1, &mut self.j1, jumps, nf, sc);
+        apply_jump_dual_superop(&self.j1, &mut self.j2, jumps, nf, sc);
+        let h2_half = 0.5 * step_h * step_h;
+        for (((m_slot, &a0), &a1), &a2) in self
+            .mix
+            .iter_mut()
+            .zip(&self.rho1)
+            .zip(&self.j1)
+            .zip(&self.j2)
+        {
+            *m_slot = a0 + a1 * step_h + a2 * h2_half;
+        }
+        mat_mul_into(&k0_dag, &self.mix, nf, &mut sc.t1);
+        mat_mul_dag_hermitian_into(&sc.t1, &k0_dag, nf, &mut self.rho1);
+        let Some(r_inv_sqrt) = inv_sqrt_hermitian_near_id(&self.rho1, nf, sc) else {
+            return false;
+        };
+        mat_mul_into(&k0, &r_inv_sqrt, nf, &mut self.k_in);
+        if !self.k_in.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            return false;
+        }
+        self.k0 = k0;
+        self.is_diag = false;
+        self.cached_h = step_h;
+        true
+    }
+
+    fn step(&mut self, rho: &[C], cand: &mut [C], step_h: f64, jumps: &[LindbladJump<'_>], sc: &mut LindbladScratch) {
+        let nf = self.nf;
+        let h2_half = 0.5 * step_h * step_h;
+        if self.is_diag {
+            for i in 0..nf {
+                let ki = self.k_in_diag[i];
+                for j in i..nf {
+                    let v = ki * rho[i * nf + j] * self.k_in_diag[j].conj();
+                    if i == j {
+                        self.rho1[i * nf + i] = cx(v.re, 0.0);
+                    } else {
+                        self.rho1[i * nf + j] = v;
+                        self.rho1[j * nf + i] = v.conj();
+                    }
+                }
+            }
+            apply_jump_superop(&self.rho1, &mut self.j1, jumps, nf, sc);
+            apply_jump_superop(&self.j1, &mut self.j2, jumps, nf, sc);
+            for i in 0..nf {
+                let k0i = self.k0_diag[i];
+                for j in i..nf {
+                    let idx = i * nf + j;
+                    let m_ij = self.rho1[idx] + self.j1[idx] * step_h + self.j2[idx] * h2_half;
+                    let v = k0i * m_ij * self.k0_diag[j].conj();
+                    if i == j {
+                        cand[idx] = cx(v.re, 0.0);
+                    } else {
+                        cand[idx] = v;
+                        cand[j * nf + i] = v.conj();
+                    }
+                }
+            }
+            return;
+        }
+        // ρ₁ = K_in ρ K_in† (hermítica: solo triángulo superior en el segundo producto)
+        mat_mul_into(&self.k_in, rho, nf, &mut sc.t1);
+        mat_mul_dag_hermitian_into(&sc.t1, &self.k_in, nf, &mut self.rho1);
+        // mix = ρ₁ + h J(ρ₁) + (h²/2) J(J(ρ₁))
+        apply_jump_superop(&self.rho1, &mut self.j1, jumps, nf, sc);
+        apply_jump_superop(&self.j1, &mut self.j2, jumps, nf, sc);
+        for (((dst, &r1), &v1), &v2) in self
+            .mix
+            .iter_mut()
+            .zip(&self.rho1)
+            .zip(&self.j1)
+            .zip(&self.j2)
+        {
+            *dst = r1 + v1 * step_h + v2 * h2_half;
+        }
+        // cand = K₀ mix K₀† (hermítica exacta sin pasada extra de hermitización)
+        mat_mul_into(&self.k0, &self.mix, nf, &mut sc.t1);
+        mat_mul_dag_hermitian_into(&sc.t1, &self.k0, nf, cand);
     }
 }
 
@@ -497,25 +959,27 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
 }
 
 /// Entropía exacta de von Neumann S_vN(ρ) = −Tr(ρ ln ρ) en nats de una matriz densidad
-/// hermítica `n × n` (fila mayor), diagonalizada con `hermitian_eigvals`.
-pub(crate) fn von_neumann_entropy_hermitian(rho: &[C], n: usize) -> f64 {
+/// Calcula `(S_vN(ρ), λ_min(ρ))` de una matriz densidad hermítica `n × n` (fila mayor).
+/// Si algún autovalor no es finito devuelve `(NaN, NaN)`; si `λ_min < -1e-4` (violación de
+/// positividad física) devuelve `(NaN, λ_min)` en lugar de descartar silenciosamente autovalores negativos.
+fn hermitian_spectrum_stats(rho: &[C], n: usize) -> (f64, f64) {
     let Some(n2) = n.checked_mul(n) else {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     };
     if n == 0 || rho.len() < n2 {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
     let mut sym = vec![cx(0.0, 0.0); n2];
     for i in 0..n {
         let diag = rho[i * n + i].re;
         if !diag.is_finite() {
-            return f64::NAN;
+            return (f64::NAN, f64::NAN);
         }
         sym[i * n + i] = cx(diag, 0.0);
         for j in (i + 1)..n {
             let avg = (rho[i * n + j] + rho[j * n + i].conj()) * 0.5;
             if !(avg.re.is_finite() && avg.im.is_finite()) {
-                return f64::NAN;
+                return (f64::NAN, f64::NAN);
             }
             sym[i * n + j] = avg;
             sym[j * n + i] = avg.conj();
@@ -523,15 +987,29 @@ pub(crate) fn von_neumann_entropy_hermitian(rho: &[C], n: usize) -> f64 {
     }
     let evals = hermitian_eigvals(sym, n);
     if evals.len() != n || !evals.iter().all(|v| v.is_finite()) {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
+    let mut min_eig = f64::INFINITY;
     let mut s = 0.0f64;
     for &lam in &evals {
+        if lam < min_eig {
+            min_eig = lam;
+        }
         if lam > 1e-15 {
             s -= lam * lam.ln();
         }
     }
-    s.max(0.0)
+    if min_eig < -1e-4 {
+        return (f64::NAN, min_eig);
+    }
+    (s.max(0.0), min_eig)
+}
+
+/// Entropía de von Neumann exacta `S_vN(ρ) = −Tr(ρ ln ρ)` (en nats) de una matriz densidad
+/// hermítica `n × n` (fila mayor), diagonalizada con `hermitian_eigvals`.
+/// Señala `NaN` explícito si `ρ` pierde positividad (`λ_min < -1e-4`).
+pub(crate) fn von_neumann_entropy_hermitian(rho: &[C], n: usize) -> f64 {
+    hermitian_spectrum_stats(rho, n).0
 }
 
 /// Evalúa la función de Wigner exacta W(q, p) de una matriz densidad ρ en base de Fock (n × n)
@@ -753,7 +1231,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     let d_phi_norm = 2.0 * gamma_phi * hermitian_op_norm_bound(&q2, nf);
     let d_down_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf);
     let d_up_norm = 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
-    let l_norm = 2.0 * h_norm + d_phi_norm + d_down_norm + d_up_norm;
+    let d_norm = d_phi_norm + d_down_norm + d_up_norm;
 
     let mut evolved_exact = false;
     if t_max > 0.0 && gamma_phi == 0.0 && gamma_th == 0.0 {
@@ -785,19 +1263,18 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     if t_max > 0.0 && !evolved_exact {
         let n_outer = steps.max(1);
         let dt_outer = t_max / n_outer as f64;
-        let d_norm = d_phi_norm + d_down_norm + d_up_norm;
-        // Cuando la parte unitaria (p. ej. g₄ q⁴) domina la rigidez frente al disipador,
-        // usamos partición simétrica de Strang: U(h/2) · RK4(D, h) · U(h/2), donde U(h/2) = exp(−iHh/2)
-        // es exacta e incondicionalmente estable.
-        let use_strang = h_norm > 0.0 && d_norm > 0.0 && 2.0 * h_norm > 2.0 * d_norm;
-        let eff_norm = if use_strang {
-            d_norm.max(0.25 * (h_norm * d_norm).sqrt())
+        // En el integrador CPTP de 2.º orden, K₀ = exp(−i h H/2 − h Γ/4) integra exactamente la parte
+        // unitaria y el decaimiento Γ = ½ Σ γ_k L_k†L_k; el paso se controla por la norma de saltos
+        // `gamma_norm = ½ d_norm` y el término de conmutador `O(h³ ‖H‖² ‖Γ‖)` → `(‖H‖² ‖Γ‖)^{1/3}`.
+        let gamma_norm = 0.5 * d_norm;
+        let comm_norm = if h_norm > 0.0 && gamma_norm > 0.0 {
+            (h_norm * h_norm * gamma_norm).cbrt()
         } else {
-            l_norm
+            0.0
         };
-        // Condición rigurosa de estabilidad RK4: dt_sub · ‖L_eff‖ ≤ 1.2 (margen > 2× respecto a 2.785)
+        let eff_norm = gamma_norm.max(comm_norm);
         let n_sub_init = if eff_norm > 0.0 && eff_norm.is_finite() {
-            ((dt_outer * eff_norm) / 1.2).ceil().max(1.0) as usize
+            ((dt_outer * eff_norm) / 0.8).ceil().max(1.0) as usize
         } else {
             1usize
         };
@@ -811,38 +1288,33 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
             return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
         }
 
+        let jumps = [
+            LindbladJump { kind: JumpKind::PositionQ, ldag_l: &q2, rate: gamma_phi },
+            LindbladJump { kind: JumpKind::Annihilate, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) },
+            LindbladJump { kind: JumpKind::Create, ldag_l: &a_adag, rate: gamma_th * n_th },
+        ];
         let mut sc = LindbladScratch::new(nf);
+        let mut stepper = CptpLindbladStepper::new(nf);
         let mut k1 = vec![cx(0.0, 0.0); nf2];
-        let mut k2 = vec![cx(0.0, 0.0); nf2];
-        let mut k3 = vec![cx(0.0, 0.0); nf2];
-        let mut k4 = vec![cx(0.0, 0.0); nf2];
-        let mut rhs_into = |r: &[C], dr: &mut [C], with_unitary: bool| {
-            if with_unitary {
-                mat_mul_into(&h_op, r, nf, &mut sc.t1);
-                mat_mul_into(r, &h_op, nf, &mut sc.t2);
-                for ((d, &t1), &t2) in dr.iter_mut().zip(&sc.t1).zip(&sc.t2) {
-                    let comm = t1 - t2;
-                    *d = cx(comm.im, -comm.re);
-                }
-            } else {
-                dr.fill(cx(0.0, 0.0));
-            }
-            add_lindblad_term(r, LindbladJump { l: &q_op, ldag: &q_op, ldag_l: &q2, rate: gamma_phi }, nf, dr, &mut sc);
-            add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &adag_op, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) }, nf, dr, &mut sc);
-            add_lindblad_term(r, LindbladJump { l: &adag_op, ldag: &a_op, ldag_l: &a_adag, rate: gamma_th * n_th }, nf, dr, &mut sc);
-        };
-
-        let mut u_half = vec![cx(0.0, 0.0); nf2];
-        let mut u_half_dag = vec![cx(0.0, 0.0); nf2];
-        let mut u_tmp = vec![cx(0.0, 0.0); nf2];
-        let mut u_cached_h = -1.0f64;
-        let mut rho_work = vec![cx(0.0, 0.0); nf2];
-        let mut tmp = vec![cx(0.0, 0.0); nf2];
         let mut cand = vec![cx(0.0, 0.0); nf2];
         let mut total_substeps = 0usize;
         let mut h = dt_outer / n_sub_init as f64;
         let mut stop_integration = false;
         let mut truncated = false;
+
+        let rhs_full = |r: &[C], dr: &mut [C], sc_r: &mut LindbladScratch| {
+            // H y ρ son hermíticas: [H, ρ]_{ij} = (H ρ)_{ij} − (H ρ)_{ji}^* (un único producto)
+            mat_mul_into(&h_op, r, nf, &mut sc_r.t1);
+            for i in 0..nf {
+                for j in 0..nf {
+                    let comm = sc_r.t1[i * nf + j] - sc_r.t1[j * nf + i].conj();
+                    dr[i * nf + j] = cx(comm.im, -comm.re);
+                }
+            }
+            for &jp in &jumps {
+                add_lindblad_term(r, jp, nf, dr, sc_r);
+            }
+        };
 
         for outer in 0..n_outer {
             if stop_integration {
@@ -857,10 +1329,9 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     break;
                 }
                 let step_h = h.min(dt_outer - t_in);
-                // En RK4 estándar `k1` se reutiliza en el paso; en Strang solo se comprueba estado
-                // estacionario periódicamente para evitar dos productos de matrices redundantes por subpaso.
-                if !use_strang || total_substeps.is_multiple_of(32) {
-                    rhs_into(&rho, &mut k1, true);
+                // Detección periódica de estado estacionario (evita miles de pasos superfluos una vez relajado)
+                if total_substeps.is_multiple_of(32) {
+                    rhs_full(&rho, &mut k1, &mut sc);
                     let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
                     let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
                     if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
@@ -869,97 +1340,23 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     }
                 }
 
-                if use_strang {
-                    if (step_h - u_cached_h).abs() > 1e-15 * step_h.max(1.0) {
-                        let minus_i_h = h_op.iter().map(|&z| cx(0.0, -0.5 * step_h) * z).collect::<Vec<C>>();
-                        let uh = expm_c64(&minus_i_h, nf);
-                        if uh.len() != nf2 || !uh.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
-                            truncated = true;
-                            stop_integration = true;
-                            break;
-                        }
-                        u_half.copy_from_slice(&uh);
+                let prepared = stepper.prepare(step_h, Some(&h_op), &jumps, &mut sc);
+                let step_ok = if prepared {
+                    stepper.step(&rho, &mut cand, step_h, &jumps, &mut sc);
+                    let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                    if all_finite {
+                        let mut tr_c = 0.0;
+                        let mut min_diag = f64::INFINITY;
                         for i in 0..nf {
-                            for j in 0..nf {
-                                u_half_dag[i * nf + j] = u_half[j * nf + i].conj();
-                            }
+                            let d = cand[i * nf + i].re;
+                            tr_c += d;
+                            min_diag = min_diag.min(d);
                         }
-                        u_cached_h = step_h;
+                        let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
+                        (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-4 && min_diag >= -1e-6
+                    } else {
+                        false
                     }
-                    // Primer medio paso unitario: rho_work = U(h/2) · rho · U(h/2)†
-                    mat_mul_into(&u_half, &rho, nf, &mut u_tmp);
-                    mat_mul_into(&u_tmp, &u_half_dag, nf, &mut rho_work);
-                    rhs_into(&rho_work, &mut k1, false);
-                    for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho_work).zip(&k1) {
-                        *t = r + k1v * (0.5 * step_h);
-                    }
-                    rhs_into(&tmp, &mut k2, false);
-                    for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho_work).zip(&k2) {
-                        *t = r + k2v * (0.5 * step_h);
-                    }
-                    rhs_into(&tmp, &mut k3, false);
-                    for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho_work).zip(&k3) {
-                        *t = r + k3v * step_h;
-                    }
-                    rhs_into(&tmp, &mut k4, false);
-                    let h6 = step_h / 6.0;
-                    for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
-                        .iter_mut()
-                        .zip(&rho_work)
-                        .zip(&k1)
-                        .zip(&k2)
-                        .zip(&k3)
-                        .zip(&k4)
-                    {
-                        *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
-                    }
-                    // Segundo medio paso unitario: cand = U(h/2) · cand · U(h/2)†
-                    mat_mul_into(&u_half, &cand, nf, &mut u_tmp);
-                    mat_mul_into(&u_tmp, &u_half_dag, nf, &mut cand);
-                } else {
-                    for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
-                        *t = r + k1v * (0.5 * step_h);
-                    }
-                    rhs_into(&tmp, &mut k2, true);
-                    for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
-                        *t = r + k2v * (0.5 * step_h);
-                    }
-                    rhs_into(&tmp, &mut k3, true);
-                    for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
-                        *t = r + k3v * step_h;
-                    }
-                    rhs_into(&tmp, &mut k4, true);
-                    let h6 = step_h / 6.0;
-                    for (((((c, &r), &k1v), &k2v), &k3v), &k4v) in cand
-                        .iter_mut()
-                        .zip(&rho)
-                        .zip(&k1)
-                        .zip(&k2)
-                        .zip(&k3)
-                        .zip(&k4)
-                    {
-                        *c = r + (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
-                    }
-                }
-                for i in 0..nf {
-                    cand[i * nf + i].im = 0.0;
-                    for j in (i + 1)..nf {
-                        let avg = (cand[i * nf + j] + cand[j * nf + i].conj()) * 0.5;
-                        cand[i * nf + j] = avg;
-                        cand[j * nf + i] = avg.conj();
-                    }
-                }
-                let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
-                let step_ok = if all_finite {
-                    let mut tr_c = 0.0;
-                    let mut min_diag = f64::INFINITY;
-                    for i in 0..nf {
-                        let d = cand[i * nf + i].re;
-                        tr_c += d;
-                        min_diag = min_diag.min(d);
-                    }
-                    let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
-                    (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-3 && min_diag >= -1e-4
                 } else {
                     false
                 };
@@ -984,7 +1381,11 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         }
     }
 
-    // Observables finales
+    // Observables finales (verificación espectral explícita de positividad λ_min ≥ −1e-4)
+    let (s_vn, min_eig) = hermitian_spectrum_stats(&rho, nf);
+    if !s_vn.is_finite() || !min_eig.is_finite() || min_eig < -1e-4 {
+        return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
+    }
     let expect_real = |op: &[C]| -> f64 {
         let mut s = 0.0;
         for i in 0..nf {
@@ -1003,7 +1404,6 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
     let mean_n = expect_real(&n_op);
     let (grid, w_neg, w_min, w_norm, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
-    let s_vn = von_neumann_entropy_hermitian(&rho, nf);
     // [0] w_neg, [1] w_min, [2] purity, [3] var_q, [4] var_p, [5] w_norm,
     // [6] trace_err, [7] edge_prob, [8] mean_n, [9] s_vn, [10] s_wig_pos
     let summary = vec![w_neg, w_min, purity, var_q, var_p, w_norm, (tr - 1.0).abs(), edge_prob, mean_n, s_vn, s_wig_pos];
@@ -1076,64 +1476,81 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
     }
 
     let times = [0.0f64, 0.10, 0.25, 0.50, 1.0, 2.0, 4.0];
-    let l_norm = 2.0 * gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf)
-        + 2.0 * gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
-    let dt_base = if l_norm > 0.0 && l_norm.is_finite() {
-        (0.8 / l_norm).min(0.025)
+    let gamma_norm = gamma_th * (n_th + 1.0) * hermitian_op_norm_bound(&n_op, nf)
+        + gamma_th * n_th * hermitian_op_norm_bound(&a_adag, nf);
+    let dt_base = if gamma_norm > 0.0 && gamma_norm.is_finite() {
+        (0.4 / gamma_norm).min(0.025)
     } else {
         0.01
     };
 
+    let jumps = [
+        LindbladJump { kind: JumpKind::Annihilate, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) },
+        LindbladJump { kind: JumpKind::Create, ldag_l: &a_adag, rate: gamma_th * n_th },
+    ];
     let mut sc = LindbladScratch::new(nf);
-    let mut k1 = vec![cx(0.0, 0.0); nf2];
-    let mut k2 = vec![cx(0.0, 0.0); nf2];
-    let mut k3 = vec![cx(0.0, 0.0); nf2];
-    let mut k4 = vec![cx(0.0, 0.0); nf2];
-    let mut tmp = vec![cx(0.0, 0.0); nf2];
-
-    let mut rhs_into = |r: &[C], dr: &mut [C]| {
-        dr.fill(cx(0.0, 0.0));
-        add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &adag_op, ldag_l: &n_op, rate: gamma_th * (n_th + 1.0) }, nf, dr, &mut sc);
-        add_lindblad_term(r, LindbladJump { l: &adag_op, ldag: &a_op, ldag_l: &a_adag, rate: gamma_th * n_th }, nf, dr, &mut sc);
-    };
+    let mut stepper = CptpLindbladStepper::new(nf);
+    let mut cand = vec![cx(0.0, 0.0); nf2];
 
     let mut records: Vec<[f64; 9]> = Vec::with_capacity(times.len());
     let mut max_trace_err = 0.0f64;
     let mut t_cur = 0.0f64;
+    let mut failed = false;
 
     for &t_target in &times {
         let dt_seg = (t_target - t_cur).max(0.0);
-        if dt_seg > 0.0 {
-            let n_sub = ((dt_seg / dt_base).ceil() as usize).clamp(1, 20_000);
-            let h = dt_seg / n_sub as f64;
-            let h6 = h / 6.0;
-            for _ in 0..n_sub {
-                rhs_into(&rho, &mut k1);
-                for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
-                    *t = r + k1v * (0.5 * h);
+        if dt_seg > 0.0 && !failed {
+            let n_sub_init = ((dt_seg / dt_base).ceil() as usize).clamp(1, 20_000);
+            let mut h = dt_seg / n_sub_init as f64;
+            let mut t_in = 0.0f64;
+            let mut halvings = 0usize;
+            let mut sub_count = 0usize;
+            while t_in + 1e-14 * dt_seg < dt_seg {
+                if sub_count >= 40_000 {
+                    failed = true;
+                    break;
                 }
-                rhs_into(&tmp, &mut k2);
-                for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
-                    *t = r + k2v * (0.5 * h);
-                }
-                rhs_into(&tmp, &mut k3);
-                for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
-                    *t = r + k3v * h;
-                }
-                rhs_into(&tmp, &mut k4);
-                for ((((r, &k1v), &k2v), &k3v), &k4v) in rho.iter_mut().zip(&k1).zip(&k2).zip(&k3).zip(&k4) {
-                    *r += (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
-                }
-                for i in 0..nf {
-                    rho[i * nf + i].im = 0.0;
-                    for j in (i + 1)..nf {
-                        let avg = (rho[i * nf + j] + rho[j * nf + i].conj()) * 0.5;
-                        rho[i * nf + j] = avg;
-                        rho[j * nf + i] = avg.conj();
+                let step_h = h.min(dt_seg - t_in);
+                let prepared = stepper.prepare(step_h, None, &jumps, &mut sc);
+                let step_ok = if prepared {
+                    stepper.step(&rho, &mut cand, step_h, &jumps, &mut sc);
+                    let all_finite = cand.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                    if all_finite {
+                        let mut tr_c = 0.0;
+                        let mut min_diag = f64::INFINITY;
+                        for i in 0..nf {
+                            let d = cand[i * nf + i].re;
+                            tr_c += d;
+                            min_diag = min_diag.min(d);
+                        }
+                        let pur_c: f64 = cand.iter().map(|z| z.norm_sqr()).sum();
+                        (tr_c - 1.0).abs() <= 1e-4 && pur_c <= 1.0 + 1e-4 && min_diag >= -1e-6
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if step_ok {
+                    rho.copy_from_slice(&cand);
+                    t_in += step_h;
+                    halvings = 0;
+                    sub_count += 1;
+                } else {
+                    halvings += 1;
+                    if halvings > 12 {
+                        failed = true;
+                        break;
+                    }
+                    h *= 0.5;
                 }
             }
             t_cur = t_target;
+        }
+        if failed {
+            records.push([t_cur, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN]);
+            max_trace_err = f64::NAN;
+            continue;
         }
 
         let expect_real = |op: &[C]| -> f64 {
@@ -1146,7 +1563,7 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
             s
         };
         let tr: f64 = (0..nf).map(|i| rho[i * nf + i].re).sum();
-        max_trace_err = max_trace_err.max((tr - 1.0).abs());
+        max_trace_err = crate::util::max_propagating_nan(max_trace_err, (tr - 1.0).abs());
         let purity: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
         let mean_q = expect_real(&q_op);
         let mean_p = expect_real(&p_op);
@@ -1155,7 +1572,13 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
         let dq_dp = (var_q * var_p).sqrt();
         let mean_n = expect_real(&n_op);
         let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
-        let s_vn = von_neumann_entropy_hermitian(&rho, nf);
+        let (s_vn, min_eig) = hermitian_spectrum_stats(&rho, nf);
+        if !s_vn.is_finite() || !min_eig.is_finite() || min_eig < -1e-4 {
+            failed = true;
+            records.push([t_cur, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN]);
+            max_trace_err = f64::NAN;
+            continue;
+        }
         let (_, w_neg, _, _, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
         let ent_gap = (s_wig_pos - s_vn).abs();
         records.push([t_cur, s_vn, s_wig_pos, ent_gap, w_neg, purity, dq_dp, mean_n, edge_prob]);
@@ -1338,7 +1761,6 @@ pub fn run_reverse_physics_lindblad_measurement(gamma: f64, t_max: f64) -> Vec<f
             a_op[i * m + j] = cx(sum_a, 0.0);
         }
     }
-    let a2_op = mat_mul(&a_op, &a_op, m);
 
     // Estado puro inicial |ψ₀⟩ con fases complejas y coherencias en todos los bloques
     let raw_psi = [
@@ -1376,70 +1798,67 @@ pub fn run_reverse_physics_lindblad_measurement(gamma: f64, t_max: f64) -> Vec<f
         x.iter().zip(y).map(|(a, b)| (*a - *b).norm_sqr()).sum::<f64>().sqrt()
     };
 
-    // Integración RK4 de Lindblad: dρ/dt = γ (Â ρ Â − ½ {Â², ρ})
-    let n_steps = ((t_max * gamma * 45.0).ceil() as usize).clamp(240, 12_000);
-    let dt = t_max / n_steps as f64;
-    let sample_every = (n_steps / 40).max(1);
+    // Solución espectral analítica exacta de dρ/dt = γ (Â ρ Â − ½ {Â², ρ}) en la base propia U de Â:
+    //   (Uᵀ ρ(t) U)_{pq} = exp(−½ γ (a_p − a_q)² t) · (Uᵀ ρ(0) U)_{pq}.
+    // Exactamente CPTP y en O(1) por muestra frente a 12 000 pasos RK4.
+    let mut psi_eig = vec![cx(0.0, 0.0); m];
+    for p in 0..m {
+        let mut s = cx(0.0, 0.0);
+        for i in 0..m {
+            s += psi0[i] * u[i * m + p];
+        }
+        psi_eig[p] = s;
+    }
+    let mut rho_eig0 = vec![cx(0.0, 0.0); m2];
+    let mut rho_luders_eig = vec![cx(0.0, 0.0); m2];
+    let mut decay_rate = vec![0.0f64; m2];
+    for p in 0..m {
+        for q in 0..m {
+            let v = psi_eig[p] * psi_eig[q].conj();
+            rho_eig0[p * m + q] = v;
+            let da = eig_a[p] - eig_a[q];
+            decay_rate[p * m + q] = 0.5 * gamma * da * da;
+            if p / 2 == q / 2 {
+                rho_luders_eig[p * m + q] = v;
+            }
+        }
+    }
 
-    let mut rho = rho0.clone();
-    let mut sc = LindbladScratch::new(m);
-    let mut k1 = vec![cx(0.0, 0.0); m2];
-    let mut k2 = vec![cx(0.0, 0.0); m2];
-    let mut k3 = vec![cx(0.0, 0.0); m2];
-    let mut k4 = vec![cx(0.0, 0.0); m2];
-    let mut tmp = vec![cx(0.0, 0.0); m2];
-
-    let mut rhs_into = |r: &[C], dr: &mut [C]| {
-        dr.fill(cx(0.0, 0.0));
-        add_lindblad_term(r, LindbladJump { l: &a_op, ldag: &a_op, ldag_l: &a2_op, rate: gamma }, m, dr, &mut sc);
-    };
-
-    let s_vn_init = von_neumann_entropy_hermitian(&rho, m);
+    let n_samples = 40usize;
+    let mut rho_eig = rho_eig0.clone();
+    let s_vn_init = von_neumann_entropy_hermitian(&rho_eig, m);
     let mut s_prev = s_vn_init;
     let mut s_monotone_violation = 0.0f64;
     let mut max_trace_err = 0.0f64;
-    let mut series: Vec<[f64; 4]> = Vec::with_capacity(48);
-    let pur0: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
-    series.push([0.0, s_vn_init, frob_dist(&rho, &rho_luders), pur0]);
+    let mut series: Vec<[f64; 4]> = Vec::with_capacity(n_samples + 1);
+    let pur0: f64 = rho_eig.iter().map(|z| z.norm_sqr()).sum();
+    series.push([0.0, s_vn_init, frob_dist(&rho_eig, &rho_luders_eig), pur0]);
 
-    let h6 = dt / 6.0;
-    for step in 1..=n_steps {
-        rhs_into(&rho, &mut k1);
-        for ((t, &r), &k1v) in tmp.iter_mut().zip(&rho).zip(&k1) {
-            *t = r + k1v * (0.5 * dt);
+    for step in 1..=n_samples {
+        let t = t_max * (step as f64 / n_samples as f64);
+        for idx in 0..m2 {
+            let d = decay_rate[idx];
+            rho_eig[idx] = if d == 0.0 { rho_eig0[idx] } else { rho_eig0[idx] * (-d * t).exp() };
         }
-        rhs_into(&tmp, &mut k2);
-        for ((t, &r), &k2v) in tmp.iter_mut().zip(&rho).zip(&k2) {
-            *t = r + k2v * (0.5 * dt);
-        }
-        rhs_into(&tmp, &mut k3);
-        for ((t, &r), &k3v) in tmp.iter_mut().zip(&rho).zip(&k3) {
-            *t = r + k3v * dt;
-        }
-        rhs_into(&tmp, &mut k4);
-        for ((((r, &k1v), &k2v), &k3v), &k4v) in rho.iter_mut().zip(&k1).zip(&k2).zip(&k3).zip(&k4) {
-            *r += (k1v + k2v * 2.0 + k3v * 2.0 + k4v) * h6;
-        }
-        for i in 0..m {
-            rho[i * m + i].im = 0.0;
-            for j in (i + 1)..m {
-                let avg = (rho[i * m + j] + rho[j * m + i].conj()) * 0.5;
-                rho[i * m + j] = avg;
-                rho[j * m + i] = avg.conj();
-            }
-        }
-        let tr: f64 = (0..m).map(|i| rho[i * m + i].re).sum();
+        let tr: f64 = (0..m).map(|i| rho_eig[i * m + i].re).sum();
         max_trace_err = max_trace_err.max((tr - 1.0).abs());
-        if step.is_multiple_of(sample_every) || step == n_steps {
-            let s_cur = von_neumann_entropy_hermitian(&rho, m);
-            if s_cur < s_prev {
-                s_monotone_violation = s_monotone_violation.max(s_prev - s_cur);
-            }
-            s_prev = s_cur;
-            let pur: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
-            series.push([step as f64 * dt, s_cur, frob_dist(&rho, &rho_luders), pur]);
+        let s_cur = von_neumann_entropy_hermitian(&rho_eig, m);
+        if s_cur < s_prev {
+            s_monotone_violation = s_monotone_violation.max(s_prev - s_cur);
         }
+        s_prev = s_cur;
+        let pur: f64 = rho_eig.iter().map(|z| z.norm_sqr()).sum();
+        series.push([t, s_cur, frob_dist(&rho_eig, &rho_luders_eig), pur]);
     }
+
+    // Rotamos ρ(t_max) de vuelta a la base original: ρ = U ρ_eig Uᵀ
+    let u_c: Vec<C> = u.iter().map(|&v| cx(v, 0.0)).collect();
+    let mut tmp_u = vec![cx(0.0, 0.0); m2];
+    let mut rho = vec![cx(0.0, 0.0); m2];
+    mat_mul_into(&u_c, &rho_eig, m, &mut tmp_u);
+    mat_mul_dag_hermitian_into(&tmp_u, &u_c, m, &mut rho);
+    let tr_final: f64 = (0..m).map(|i| rho[i * m + i].re).sum();
+    max_trace_err = max_trace_err.max((tr_final - 1.0).abs());
 
     let dist_luders_final = frob_dist(&rho, &rho_luders);
     let s_vn_final = von_neumann_entropy_hermitian(&rho, m);

@@ -210,7 +210,7 @@ addExperiment({
 addExperiment({
   id: 86, title: 'Pares de Schwinger con el mar lleno', desc: 'Laboratorio de pares, 1D, m = 0,1, 4096 modos, campo uniforme con q·E = 0,005, 0,01, 0,02 y 0,04. La tasa de pares es la pendiente del número de pares entre q·E·t = 1,5 y 3,0 (cada modo cruza cada hueco una vez como mucho). Caminata convencional y de Gupta y Short (θ = 0,3). Después, el mar de la caminata convencional en un anillo de 128 celdas con fases de enlace aleatorias que cambian cada paso (400 pasos).',
   async run(ctx) {
-    const u = plLab(), rows = [], qs = [0.005, 0.01, 0.02, 0.04], c0 = u.lazy_walk_c_eff(0.1, 0), c3 = u.lazy_walk_c_eff(0.1, 0.3), conv = [], gs = [];
+    const u = plLab(), rows = [], qs = [0.005, 0.01, 0.02, 0.04], c3 = u.lazy_walk_c_eff(0.1, 0.3), conv = [], gs = [];
     for (const [j, qe] of qs.entries()) {
       const s0 = await runInWorker('pair_rate_schwinger', [0.1, qe, 4096, 0]);
       const r = s0.rate, occ = s0.maxOcc, p = 2 * schPred(0.1, qe, 1); conv.push(r);
@@ -221,7 +221,7 @@ addExperiment({
       ctx.progress((j + 1) / 5); await nextFrame();
     }
     rows.push({ label: 'c_ef de la banda (θ = 0,3)', pred: '0,9388 ± 0,001 (cos θ = 0,9553)', meas: fmt(c3, 5), ok: Math.abs(c3 - 0.9388) < 0.001 });
-    const inert = u.sea_inertness(128, 400, 86n);
+    const inert = await runInWorker('sea_inertness', [128, 400, 86n]);
     rows.push({ label: 'mar convencional con fases aleatorias', pred: 'max |n − 1| y |j| < 10⁻¹¹ (ref. 4·10⁻¹⁴): la densidad y la corriente no se mueven', meas: e3(inert), ok: inert < 1e-11 });
     return {
       id: 86, rows, note: 'Con el mar de Dirac lleno, un campo uniforme barre k a ritmo q·E y cada modo que cruza el hueco salta a la banda positiva con p = exp(−π·m²/(c·q·E)) (Landau–Zener): cada salto es un par, y el hueco que deja en el mar es la antipartícula. La ocupación de cada modo nunca pasa de 1: es la estadística de Fermi (Pauli), exacta para fermiones libres en un campo clásico. Con la caminata convencional sale el doble del continuo porque el hueco de Floquet en k = π es idéntico al de k = 0: un pseudo-doblador (Gupta y Short, 2026). La caminata de Gupta y Short no lo tiene y da una sola especie, con la velocidad c_ef de su banda. En 1D, el mar de la caminata convencional es inerte: la transformación escalonada lo lleva a su complemento, así que su densidad y su corriente son las de medio llenado con cualquier campo.',
@@ -273,7 +273,11 @@ addExperiment({
     const ds = [4, 6, 8, 10, 12, 16, 24, 32], frac = [];
     for (const [j, d] of ds.entries()) {
       u.string_breaking_start(128, 0.3, 0.5, 0.4, d); let s = 0, c = 0;
-      for (let t = 1; t <= 800; t++) { const o = f64view(u.string_breaking_step(1), 5); if (t >= 300) { s += o[0]; c++; } }
+      for (const chunk of [100, 100, 99]) { u.string_breaking_step(chunk); await nextFrame(); }
+      for (let t = 300; t <= 800; t++) {
+        const o = f64view(u.string_breaking_step(1), 5); s += o[0]; c++;
+        if (t % 100 === 0) await nextFrame();
+      }
       frac.push(s / c / 0.4); ctx.progress(0.5 + 0.5 * (j + 1) / ds.length, `d = ${d}`); await nextFrame();
     }
     rows.push({ label: 'fracción de campo que queda frente a d', pred: 'gradual: 0,89 (d = 4, por debajo de 2m) … 0,35 (d = 32)', meas: ds.map((d, i) => `${d}: ${fmt(frac[i], 2)}`).join(', '), ok: frac[0] > 0.8 && frac[frac.length - 1] < 0.45 && frac[0] > frac[frac.length - 1] });
@@ -348,7 +352,7 @@ addExperiment({
     rows.push({ label: 'control: m_H = 0,35 < 2M_W = 0,424', pred: 'Floquet 0 en todas las capas: nada crece', meas: `Floquet máximo ${fmt(Math.max(resc.w.mu, resc.z.mu), 5)}; energía de W y Z ${e3(e0[2] + e0[3])} → máx ${e3(emax)}`, ok: Math.max(resc.w.mu, resc.z.mu) < 1e-3 && emax < 10 * (e0[2] + e0[3]) });
     return {
       id: 91, rows, note: 'Un Higgs homogéneo que oscila modula la masa de los W y del Z, y cada modo transverso obedece Ẅ + (κk̂² + M²(t))W = 0: la resonancia paramétrica principal está en ω_k ≈ m_H/2, la versión clásica y estimulada de H → WW y H → ZZ, que solo existe si m_H > 2M (Rajantie, Saffin y Copeland, 2001). El fotón no ve a φ y no crece en la fase lineal (no hay H → γγ en el árbol); aparece después por redispersión. Es la aproximación clásico-estadística del recalentamiento, válida con ocupaciones grandes: la semilla es ħ_ef/2 por enlace (ħ_ef = 10⁻⁸) y los exponentes no dependen de ella. No es la desintegración de un Higgs aislado.',
-      plot: { xlabel: 'paso', ylabel: 'log₁₀ energía eléctrica', series: [{ x: ts, y: pw.map(v => Math.log10(Math.max(v, 1e-300))), label: `W, k̂² = ${fmt(res.w.k2, 3)}` }, { x: ts, y: pz.map(v => Math.log10(Math.max(v, 1e-300))), label: `Z, k̂² = ${fmt(res.z.k2, 3)}`, color: '#f0883e' }, { x: ts, y: pg.map(v => Math.log10(Math.max(v, 1e-300))), label: 'fotón', color: '#f2cc60' }, { x: [ts[2], 300], y: [Math.log10(pz[2]), Math.log10(pz[2]) + 2 * res.z.mu * (300 - ts[2]) / Math.LN10], label: 'Floquet (Z)', color: '#8b95a7', dash: true }] }
+      plot: { xlabel: 'paso', ylabel: 'log₁₀ energía eléctrica', series: [{ x: ts, y: pw.map(v => Math.log10(Math.max(v, 1e-300))), label: `W, k̂² = ${fmt(res.w.k2, 3)}` }, { x: ts, y: pz.map(v => Math.log10(Math.max(v, 1e-300))), label: `Z, k̂² = ${fmt(res.z.k2, 3)}`, color: '#f0883e' }, { x: ts, y: pg.map(v => Math.log10(Math.max(v, 1e-300))), label: 'fotón', color: '#f2cc60' }, ...(pz.length > 2 ? [{ x: [ts[2], 300], y: [Math.log10(Math.max(pz[2], 1e-300)), Math.log10(Math.max(pz[2], 1e-300)) + 2 * res.z.mu * (300 - ts[2]) / Math.LN10], label: 'Floquet (Z)', color: '#8b95a7', dash: true }] : [])] }
     };
   }
 });
@@ -402,27 +406,32 @@ addExperiment({
 addExperiment({
   id: 93, title: 'La anomalía y el bosón de Schwinger', desc: 'Laboratorio de pares, 1D, mar lleno (4096 modos), campo homogéneo. Anomalía: fermiones sin masa, E constante (q·E = 0,002 y 0,005), 120 pasos, con la caminata de Gupta y Short (θ = 0,3 y 0,5) y la convencional. Bosón de Schwinger: m = 0, θ = 0,3, reacción E ← E − q·j, E₀ = 10⁻³, 1500 pasos, q = 0,05, 0,1 y 0,2. Polarización del vacío: θ = 0,3, m = 0,05, 0,1 y 0,2 con q = 0,1, E₀ = 10⁻⁴, 3000 pasos.',
   async run(ctx) {
-    const u = plLab(), rows = [], run = (m, th, q, e0, back, steps) => { const p = u.homogeneous_sea_run(m, th, q, e0, back, steps), v = Array.from(f64view(p, 2 * steps)); return { j: v.slice(0, steps), e: v.slice(steps) }; };
+    const u = plLab(), rows = [];
+    const run = async (m, th, q, e0, back, steps) => {
+      const v = Array.from(await runInWorker('homogeneous_sea_run', [m, th, q, e0, back, steps]));
+      return { j: v.slice(0, steps), e: v.slice(steps) };
+    };
     const ts = Array.from({ length: 100 }, (_, i) => 20 + i), plots = [];
     for (const th of [0.3, 0.5]) for (const qe of [0.002, 0.005]) {
-      const r = run(0, th, 1, qe, false, 120), s = linFit(ts, r.j.slice(20, 120)).b, p = Math.cos(th) * qe / Math.PI;
+      const r = await run(0, th, 1, qe, false, 120), s = linFit(ts, r.j.slice(20, 120)).b, p = Math.cos(th) * qe / Math.PI;
       rows.push({ label: `anomalía, θ = ${th}, q·E = ${qe}`, pred: `dj/dt = c·q·E/π = ${e3(p)} ± 1 % (c = cos θ)`, meas: `${e3(s)} (cociente ${fmt(s / p, 4)})`, ok: Math.abs(s / p - 1) < 0.01 });
       if (th === 0.3 && qe === 0.002) plots.push({ x: r.j.map((_, i) => i), y: r.j, label: 'j(t), Gupta y Short' });
+      await nextFrame();
     }
-    const r0 = run(0, 0, 1, 0.002, false, 120), s0 = linFit(ts, r0.j.slice(20, 120)).b;
+    const r0 = await run(0, 0, 1, 0.002, false, 120), s0 = linFit(ts, r0.j.slice(20, 120)).b;
     rows.push({ label: 'anomalía con la caminata convencional', pred: 'dj/dt = 0: el pseudo-doblador de π aporta exactamente lo contrario', meas: e3(s0), ok: Math.abs(s0) < 1e-12 });
     plots.push({ x: r0.j.map((_, i) => i), y: r0.j, label: 'j(t), convencional', color: '#8b95a7' });
     ctx.progress(0.3); await nextFrame();
     for (const q of [0.05, 0.1, 0.2]) {
-      const r = run(0, 0.3, q, 1e-3, true, 1500), c = Math.cos(0.3), p = 2 * Math.asin(q * Math.sqrt(c / Math.PI) / 2);
+      const r = await run(0, 0.3, q, 1e-3, true, 1500), c = Math.cos(0.3), p = 2 * Math.asin(q * Math.sqrt(c / Math.PI) / 2);
       const w = peakFreq(r.e, 0.2 * p, 3 * p);
       rows.push({ label: `bosón de Schwinger, q = ${q}`, pred: `2·arcsen(q·√(c/π)/2) = ${fmt(p, 5)} ± 1 % (ref. cocientes 1,0004–1,0024)`, meas: `${fmt(w, 5)} (cociente ${fmt(w / p, 4)})`, ok: Math.abs(w / p - 1) < 0.01 });
       ctx.progress(0.3 + 0.1 * q / 0.05 * 0.5); await nextFrame();
     }
-    const rb = run(0.05, 0, 0.1, 1e-3, true, 1500), mv = Math.max(...rb.e) - Math.min(...rb.e);
+    const rb = await run(0.05, 0, 0.1, 1e-3, true, 1500), mv = Math.max(...rb.e) - Math.min(...rb.e);
     rows.push({ label: 'bosón con la caminata convencional (m = 0,05)', pred: 'E(t) no se mueve', meas: `variación de E: ${e3(mv)}`, ok: mv < 1e-12 });
     for (const m of [0.05, 0.1, 0.2]) {
-      const r = run(m, 0.3, 0.1, 1e-4, true, 3000), c = u.lazy_walk_c_eff(m, 0.3), mean = r.e.slice(500).reduce((a, x) => a + x, 0) / 2500 / 1e-4;
+      const r = await run(m, 0.3, 0.1, 1e-4, true, 3000), c = u.lazy_walk_c_eff(m, 0.3), mean = r.e.slice(500).reduce((a, x) => a + x, 0) / 2500 / 1e-4;
       const eps = 1 / mean - 1, p = 0.01 * c / (6 * Math.PI * m * m);
       rows.push({ label: `polarización del vacío, m = ${m}`, pred: `ε − 1 = q²·c_ef/(6π·m²) = ${fmt(p, 4)} (ref. 2–4 % con m ≤ 0,1 y 6–10 % con m = 0,2)`, meas: `${fmt(eps, 4)} (⟨E⟩/E₀ = ${fmt(mean, 4)})`, ok: Math.abs(eps / p - 1) < (m > 0.15 ? 0.12 : 0.05) });
       ctx.progress(0.6 + 0.13 * (m / 0.05)); await nextFrame();
@@ -440,26 +449,34 @@ addExperiment({
     const rows = [];
     const ew = (lam) => { const u = ctx.universe('3d-64x2x2'); u.set_field_substeps(2); u.set_em(2, 0.2, 0.25); u.set_electroweak_couplings(0.6, 0.4); u.set_higgs(2, 1, lam); return u; };
     const series = (u) => { const s = u.w_condensate_series(), n = s[0]; return { lat: Array.from(s.slice(1, n + 2)), lin: Array.from(s.slice(n + 2, 2 * n + 3)), ch: Array.from(s.slice(2 * n + 3)) }; };
-    let u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.15, 3, 1e-7);
-    await ctx.run(4000, 50, d => ctx.progress(0.45 * d / 4000, 'k = 3·2π/64'));
-    const r = u.w_condensate_rates(200, 3800), s = series(u);
-    rows.push({ label: 'modo resonante (k = 3·2π/64, ω₀ ≈ M_W)', pred: `la integración lineal con la serie de la red: ${fmt(r[1], 5)} ± 10 % (ref. 0,00105 frente a 0,00104 medido)`, meas: fmt(r[0], 5), ok: Math.abs(r[0] / r[1] - 1) < 0.1 });
-    u.stop_w_condensate_record();
-    u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.15, 5, 1e-7);
-    await ctx.run(4000, 50, d => ctx.progress(0.45 + 0.2 * d / 4000, 'k = 5·2π/64'));
-    const s5 = series(u), g5 = Math.max(...s5.lat) / s5.lat[0];
-    rows.push({ label: 'control fuera de resonancia (k = 5·2π/64)', pred: 'no crece (crece menos de 2 veces)', meas: `${fmt(g5, 3)} veces`, ok: g5 < 2 });
-    u = ew(0.25 * 0.25 / 4); u.set_w_condensate(0.15, 3, 1e-7);
-    await ctx.run(4000, 50, d => ctx.progress(0.65 + 0.2 * d / 4000, 'm_H = 0,25'));
-    const sh = series(u), gh = Math.max(...sh.lat) / sh.lat[0];
-    rows.push({ label: 'control con m_H = 0,25 > M_W', pred: 'sin resonancia: no crece', meas: `${fmt(gh, 3)} veces`, ok: gh < 2 });
-    u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.6, 3, 1e-7); let pmin = Infinity;
-    await ctx.run(1500, 50, d => { pmin = Math.min(pmin, u.higgs_phi_at(0, 0, 0, 2)); ctx.progress(0.85 + 0.15 * d / 1500, 'θ₀ = 0,6'); });
-    rows.push({ label: 'θ₀ = 0,6 (κθ₀²/4 = 0,0225 frente a 2λ = 0,011)', pred: 'la energía del condensado restaura la simetría: φ cruza 0', meas: `φ mínimo ${fmt(pmin, 3)}`, ok: pmin < 0 });
+    let u = ew(0.15 * 0.15 / 4);
+    let s;
+    try {
+      u.set_w_condensate(0.15, 3, 1e-7);
+      await ctx.run(4000, 50, d => ctx.progress(0.45 * d / 4000, 'k = 3·2π/64'));
+      const r = u.w_condensate_rates(200, 3800); s = series(u);
+      rows.push({ label: 'modo resonante (k = 3·2π/64, ω₀ ≈ M_W)', pred: `la integración lineal con la serie de la red: ${fmt(r[1], 5)} ± 10 % (ref. 0,00105 frente a 0,00104 medido)`, meas: fmt(r[0], 5), ok: Math.abs(r[0] / r[1] - 1) < 0.1 });
+      u.stop_w_condensate_record();
+      u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.15, 5, 1e-7);
+      await ctx.run(4000, 50, d => ctx.progress(0.45 + 0.2 * d / 4000, 'k = 5·2π/64'));
+      const s5 = series(u), g5 = Math.max(...s5.lat) / s5.lat[0];
+      rows.push({ label: 'control fuera de resonancia (k = 5·2π/64)', pred: 'no crece (crece menos de 2 veces)', meas: `${fmt(g5, 3)} veces`, ok: g5 < 2 });
+      u.stop_w_condensate_record();
+      u = ew(0.25 * 0.25 / 4); u.set_w_condensate(0.15, 3, 1e-7);
+      await ctx.run(4000, 50, d => ctx.progress(0.65 + 0.2 * d / 4000, 'm_H = 0,25'));
+      const sh = series(u), gh = Math.max(...sh.lat) / sh.lat[0];
+      rows.push({ label: 'control con m_H = 0,25 > M_W', pred: 'sin resonancia: no crece', meas: `${fmt(gh, 3)} veces`, ok: gh < 2 });
+      u.stop_w_condensate_record();
+      u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.6, 3, 1e-7); let pmin = Infinity;
+      await ctx.run(1500, 50, d => { pmin = Math.min(pmin, u.higgs_phi_at(0, 0, 0, 2)); ctx.progress(0.85 + 0.15 * d / 1500, 'θ₀ = 0,6'); });
+      rows.push({ label: 'θ₀ = 0,6 (κθ₀²/4 = 0,0225 frente a 2λ = 0,011)', pred: 'la energía del condensado restaura la simetría: φ cruza 0', meas: `φ mínimo ${fmt(pmin, 3)}`, ok: pmin < 0 });
+    } finally {
+      if (u && typeof u.stop_w_condensate_record === 'function') u.stop_w_condensate_record();
+    }
     const xs = s.lat.map((_, i) => i).filter(i => i % 10 === 0);
     return {
       id: 94, rows, note: 'Un W¹ uniforme que oscila a M_W modula el término de masa del modo radial del Higgs a 2M_W (por el gradiente covariante a lo largo de z), así que hay resonancia paramétrica en ω_k = M_W: la versión clásica y estimulada de WW → HH, que solo existe si M_W > m_H. Con esto, el modelo produce clásicamente todos los bosones: W y Z desde el Higgs, el fotón por redispersión, gluones y W desde campos magnéticos, y Higgs desde un condensado de W. Es producción clásica con ocupaciones grandes; si κθ₀²/4 se acerca a 2λ, el condensado restaura la simetría.',
-      plot: { xlabel: 'paso', ylabel: 'log₁₀ amplitud del modo radial', series: [{ x: xs, y: xs.map(i => Math.log10(s.lat[i])), label: 'red' }, { x: xs, y: xs.map(i => Math.log10(s.lin[i])), label: 'integración lineal', color: '#8b95a7', dash: true }] }
+      plot: { xlabel: 'paso', ylabel: 'log₁₀ amplitud del modo radial', series: [{ x: xs, y: xs.map(i => Math.log10(Math.max(s.lat[i], 1e-300))), label: 'red' }, { x: xs, y: xs.map(i => Math.log10(Math.max(s.lin[i], 1e-300))), label: 'integración lineal', color: '#8b95a7', dash: true }] }
     };
   }
 });
