@@ -308,37 +308,59 @@ pub(crate) fn discover_cfg(m: f64, g: f64, emax: f64, alpha: f64, rho_bar: f64, 
     out
 }
 
+/// Regresión dispersa sin estado de la ecuación efectiva de la envolvente (Fase 12).
+pub fn run_discover_envelope_equation(m: f32, g: f32, alpha: f32, seed: u32) -> Vec<f64> {
+    let m = if m.is_finite() { (m as f64).clamp(0.05, 1.5) } else { 0.5 };
+    let g = if g.is_finite() { (g as f64).clamp(-1.0, 1.0) } else { 0.1 };
+    let alpha = if alpha.is_finite() { (alpha as f64).clamp(0.0, 1.0) } else { 0.0 };
+    discover(m, g, 1.0, alpha, seed as u64)
+}
+
+/// Diagnóstico sin estado de complejidad efectiva / compresión EFT (Fase 14).
+pub fn run_envelope_eft_complexity(m: f32, g: f32, alpha: f32, rho_bar: f32, k_c: f32, seed: u32) -> Vec<f64> {
+    let mf = if m.is_finite() { (m as f64).clamp(0.05, 1.5) } else { 0.5 };
+    let gf = if g.is_finite() { (g as f64).clamp(-1.0, 1.0) } else { 0.1 };
+    let af = if alpha.is_finite() { (alpha as f64).clamp(0.0, 1.0) } else { 0.0 };
+    let rh = if rho_bar.is_finite() { (rho_bar as f64).clamp(1e-4, 2.0) } else { RHO };
+    let kc = if k_c.is_finite() { (k_c as f64).clamp(0.03, 1.5) } else { K_C };
+    let res = discover_cfg(mf, gf, 1.0, af, rh, kc, seed as u64);
+    let active = res[..N_TERMS].iter().filter(|&&v| v != 0.0).count() as f64;
+    let rel = res[11];
+    let n_obs = (2 * NT * W) as f64;
+    let bic = n_obs * (rel * rel + 1e-30).ln() + active * n_obs.ln();
+    let compression = -(rel + 1e-15).log10() / active.max(1.0);
+    let m_pred = 2.0 * mf.tan();
+    let err_m = if res[12].is_finite() { (res[12] / m_pred - 1.0).abs() } else { f64::NAN };
+    let err_g = if gf.abs() > 1e-12 { (-res[5] / gf - 1.0).abs() } else { res[5].abs() };
+    let floquet = crate::analog::parametric_rate_impl(mf, gf, rh, 1.0, 1, 256, 0.0).0;
+    vec![active, rel, bic, compression, err_m, err_g, floquet]
+}
+
+/// Exportación WASM libre (sin estado) de `discover_envelope_equation`.
+#[wasm_bindgen]
+pub fn batch_discover_envelope_equation(m: f32, g: f32, alpha: f32, seed: u32) -> Vec<f64> {
+    run_discover_envelope_equation(m, g, alpha, seed)
+}
+
+/// Exportación WASM libre (sin estado) de `envelope_eft_complexity`.
+#[wasm_bindgen]
+pub fn batch_envelope_eft_complexity(m: f32, g: f32, alpha: f32, rho_bar: f32, k_c: f32, seed: u32) -> Vec<f64> {
+    run_envelope_eft_complexity(m, g, alpha, rho_bar, k_c, seed)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// §2.29: regresión dispersa en la tira de 2048 celdas (ρ̄ = 0,02, k_c = 0,2, pasos 40–99): los 11
     /// coeficientes de {φ, −i∂φ, ∂²φ, i∂³φ, ∂⁴φ, ρφ, ρ²φ, ρ³φ, (∂²ρ)φ, iρφ, i∂²φ} (0 = descartado por
     /// STRidge), el residuo relativo, m* = −1/(2·c_∂²) y E_max = −c_ρφ/c_ρ²φ (E_max = 1 en la caminata).
-    pub fn discover_envelope_equation(&mut self, m: f32, g: f32, alpha: f32, seed: u32) -> Vec<f64> {
-        let m = if m.is_finite() { (m as f64).clamp(0.05, 1.5) } else { 0.5 };
-        let g = if g.is_finite() { (g as f64).clamp(-1.0, 1.0) } else { 0.1 };
-        let alpha = if alpha.is_finite() { (alpha as f64).clamp(0.0, 1.0) } else { 0.0 };
-        discover(m, g, 1.0, alpha, seed as u64)
+    pub fn discover_envelope_equation(&self, m: f32, g: f32, alpha: f32, seed: u32) -> Vec<f64> {
+        run_discover_envelope_equation(m, g, alpha, seed)
     }
 
     /// Fase 14: diagnóstico de complejidad efectiva (compresión EFT frente a la microdinámica)
     /// variando densidad `rho_bar` y corte espectral `k_c`.
     /// Devuelve `[terminos_activos, residuo_rel, bic, compresion_eft, err_m_estrella, err_g, tasa_floquet]`.
-    pub fn envelope_eft_complexity(&mut self, m: f32, g: f32, alpha: f32, rho_bar: f32, k_c: f32, seed: u32) -> Vec<f64> {
-        let mf = if m.is_finite() { (m as f64).clamp(0.05, 1.5) } else { 0.5 };
-        let gf = if g.is_finite() { (g as f64).clamp(-1.0, 1.0) } else { 0.1 };
-        let af = if alpha.is_finite() { (alpha as f64).clamp(0.0, 1.0) } else { 0.0 };
-        let rh = if rho_bar.is_finite() { (rho_bar as f64).clamp(1e-4, 2.0) } else { RHO };
-        let kc = if k_c.is_finite() { (k_c as f64).clamp(0.03, 1.5) } else { K_C };
-        let res = discover_cfg(mf, gf, 1.0, af, rh, kc, seed as u64);
-        let active = res[..N_TERMS].iter().filter(|&&v| v != 0.0).count() as f64;
-        let rel = res[11];
-        let n_obs = (2 * NT * W) as f64;
-        let bic = n_obs * (rel * rel + 1e-30).ln() + active * n_obs.ln();
-        let compression = -(rel + 1e-15).log10() / active.max(1.0);
-        let m_pred = 2.0 * mf.tan();
-        let err_m = if res[12].is_finite() { (res[12] / m_pred - 1.0).abs() } else { f64::NAN };
-        let err_g = if gf.abs() > 1e-12 { (-res[5] / gf - 1.0).abs() } else { res[5].abs() };
-        let floquet = crate::analog::parametric_rate_impl(mf, gf, rh, 1.0, 1, 256, 0.0).0;
-        vec![active, rel, bic, compression, err_m, err_g, floquet]
+    pub fn envelope_eft_complexity(&self, m: f32, g: f32, alpha: f32, rho_bar: f32, k_c: f32, seed: u32) -> Vec<f64> {
+        run_envelope_eft_complexity(m, g, alpha, rho_bar, k_c, seed)
     }
 }

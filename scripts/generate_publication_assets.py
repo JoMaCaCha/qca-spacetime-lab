@@ -85,6 +85,14 @@ def save_fig(fig: plt.Figure, stem: str) -> None:
         atomic_save_fig(fig, OUT / f"{stem}.{ext}")
 
 
+def require_nonneg_floor(val: float | str, label: str, floor: float) -> float:
+    """Validate that a log-plotted error metric is finite and >= 0 before clamping to `floor`."""
+    num = require_finite(val, label)
+    if num < 0.0:
+        raise ValueError(f"Negative value for non-negative metric {label}: {num!r}")
+    return max(num, floor)
+
+
 def make_fig_via_a() -> dict:
     qca_rows = load_csv("via_a_qca_n4.csv")
     chiral_rows = load_csv("via_a_chiral_kaplan_sen_n4.csv")
@@ -98,8 +106,8 @@ def make_fig_via_a() -> dict:
         ax = axes[0]
         short_labels = [QCA_LABEL_MAP.get(r["modelo"], r["modelo"]) for r in qca_rows]
         x = np.arange(len(qca_rows))
-        cpt = [max(require_finite(r["cpt_asym"], "cpt_asym"), 1e-16) for r in qca_rows]
-        spr = [max(require_finite(r["a2_spread"], "a2_spread"), 1e-16) for r in qca_rows]
+        cpt = [require_nonneg_floor(r["cpt_asym"], "cpt_asym", 1e-16) for r in qca_rows]
+        spr = [require_nonneg_floor(r["a2_spread"], "a2_spread", 1e-16) for r in qca_rows]
         w = 0.36
         ax.bar(x - w / 2, np.log10(cpt), w, label=r"$\log_{10}$ asim. CPT ($n=1$)", color="#2b6cb0")
         ax.bar(x + w / 2, np.log10(spr), w, label=r"$\log_{10}$ spread $A_2$ ($n=2$)", color="#dd6b20")
@@ -115,7 +123,7 @@ def make_fig_via_a() -> dict:
         ax = axes[1]
         c_labels = [CHIRAL_LABEL_MAP.get(r["modelo"], r["modelo"]) for r in chiral_rows]
         xc = np.arange(len(chiral_rows))
-        c_spr = [max(require_finite(r["a2_spread"], "chiral a2_spread"), 1e-8) for r in chiral_rows]
+        c_spr = [require_nonneg_floor(r["a2_spread"], "chiral a2_spread", 1e-8) for r in chiral_rows]
         c_mean = [max(abs(require_finite(r["a2_mean"], "chiral a2_mean")), 1e-8) for r in chiral_rows]
         ax.bar(xc - 0.18, np.log10(c_spr), 0.34, label=r"$\log_{10}\,\mathrm{spread}(A_2)$", color="#dd6b20")
         ax.bar(xc + 0.18, np.log10(c_mean), 0.34, label=r"$\log_{10}\,|\langle A_2\rangle|$", color="#2f855a")
@@ -132,14 +140,14 @@ def make_fig_via_a() -> dict:
         ax = axes[2]
         aniso_y2 = abs(require_finite(yee4["c_dg_yee2"], "c_dg_yee2") - require_finite(yee4["c_ax_yee2"], "c_ax_yee2"))
         aniso_y4 = abs(require_finite(yee4["c_dg_yee4"], "c_dg_yee4") - require_finite(yee4["c_ax_yee4"], "c_ax_yee4"))
-        biref_mb = require_finite(yee4["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
-        biref_y4 = require_finite(yee4["pol_leak_yee4_45deg"], "pol_leak_yee4_45deg")
+        biref_mb = require_nonneg_floor(yee4["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun", 1e-12)
+        biref_y4 = require_nonneg_floor(yee4["pol_leak_yee4_45deg"], "pol_leak_yee4_45deg", 1e-12)
         aniso_impr = require_finite(yee4["aniso_improvement_yee2_over_yee4"], "aniso_improvement_yee2_over_yee4")
         biref_supp = require_finite(yee4["biref_suppression_ratio"], "biref_suppression_ratio")
         cats = ["Anisotropia\n|c_dg - c_ax|", "Birrefringencia\n45 deg (T=10)"]
         x3 = np.arange(2)
-        ax.bar(x3 - 0.18, [max(aniso_y2, 1e-12), max(biref_mb, 1e-12)], 0.34, label="Yee-2 / MB 2025", color="#c53030")
-        ax.bar(x3 + 0.18, [max(aniso_y4, 1e-12), max(biref_y4, 1e-12)], 0.34, label="Nuevo Yee-4 S4 (real 16^3)", color="#2f855a")
+        ax.bar(x3 - 0.18, [max(aniso_y2, 1e-12), biref_mb], 0.34, label="Yee-2 / MB 2025", color="#c53030")
+        ax.bar(x3 + 0.18, [max(aniso_y4, 1e-12), biref_y4], 0.34, label="Nuevo Yee-4 S4 (real 16^3)", color="#2f855a")
         ax.set_yscale("log")
         ax.set_xticks(x3)
         ax.set_xticklabels(cats, fontsize=8.4)
@@ -268,11 +276,12 @@ def make_fig_via_c() -> dict:
     try:
         # Panel (a): Continuum trajectory v_IR(N_r -> inf) -> sqrt(v_A v_B) via exact OLS fit
         ax = axes[0]
-        nr_vals = [require_finite(r["N_r"], "cont N_r") for r in cont_rows]
+        cont_sorted = sorted(cont_rows, key=lambda r: parse_int(r["N_r"], "cont N_r"))
+        nr_vals = [require_finite(r["N_r"], "cont N_r") for r in cont_sorted]
         if any(nv <= 0.0 for nv in nr_vals):
             raise ValueError(f"Non-positive N_r in via_c_continuum_traj.csv: {nr_vals!r}")
         inv_nr = np.array([1.0 / nv for nv in nr_vals], dtype=np.float64)
-        v_ir = np.array([0.5 * (require_finite(r["vA_IR"], "vA_IR") + require_finite(r["vB_IR"], "vB_IR")) for r in cont_rows], dtype=np.float64)
+        v_ir = np.array([0.5 * (require_finite(r["vA_IR"], "vA_IR") + require_finite(r["vB_IR"], "vB_IR")) for r in cont_sorted], dtype=np.float64)
         v_geom = require_finite(sc_res["v_geom"], "v_geom")
         ax.plot(inv_nr, v_ir, "o-", color="#2b6cb0", ms=6.5, lw=1.8, label=r"Lanczos exacto $v_A^{\mathrm{IR}} = v_B^{\mathrm{IR}}$")
         xs = np.linspace(0.0, 0.18, 50)
@@ -297,6 +306,8 @@ def make_fig_via_c() -> dict:
         ax = axes[1]
         cft_sorted = sorted(cft_rows, key=lambda r: parse_int(r["L_sites"], "L_sites"))
         l_vals = np.array([parse_int(r["L_sites"], "L_sites") for r in cft_sorted], dtype=np.int64)
+        if np.any(l_vals <= 0):
+            raise ValueError(f"Non-positive L_sites in via_c_cft_scaling.csv: {l_vals.tolist()!r}")
         lns = np.log(l_vals.astype(np.float64))
         s0 = np.array([require_finite(r["S_J0_exact"], "S_J0_exact") for r in cft_sorted], dtype=np.float64)
         s25_sym = np.array([require_finite(r["S_J25_sym_c1"], "S_J25_sym_c1") for r in cft_sorted], dtype=np.float64)

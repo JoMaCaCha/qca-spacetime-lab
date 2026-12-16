@@ -1,4 +1,7 @@
 {
+  "schema_version": "1.1",
+  "crate_version": "1.1.2",
+  "git_sha": "bae5beb",
   "via": "A",
   "dt": 0.25,
   "r_wilson": 1.1547005383792517,

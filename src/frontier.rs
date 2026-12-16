@@ -165,22 +165,26 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
     let ty = clamp_finite(ty, -PI, PI, 0.0);
     let tz = clamp_finite(tz, -PI, PI, 0.0);
     let ng = grid_n.clamp(12, 48);
+    let gap_from_mats = |uy_ux: &M2, ux_uy: &M2, uz: &M2| -> f64 {
+        let u1 = m2_mul(uz, uy_ux);
+        let tr_re = if alt {
+            let u2 = m2_mul(ux_uy, uz);
+            0.5 * ((u2[0][0] * u1[0][0] + u2[0][1] * u1[1][0]) + (u2[1][0] * u1[0][1] + u2[1][1] * u1[1][1])).re
+        } else {
+            0.5 * (u1[0][0].re + u1[1][1].re)
+        };
+        // Distancia a un cierre de hueco Floquet (tanto en ε = 0 como en ε = π): min(ε, π − ε)
+        let e = tr_re.clamp(-1.0, 1.0).acos();
+        let gap = e.min(PI - e);
+        if alt { 0.5 * gap } else { gap }
+    };
     let step_u = |kx: f64, ky: f64, kz: f64| -> f64 {
         let ux = lazy_axis_step(0, kx, tx);
         let uy = lazy_axis_step(1, ky, ty);
         let uz = lazy_axis_step(2, kz, tz);
-        let u1 = m2_mul(&uz, &m2_mul(&uy, &ux));
-        let u = if alt {
-            let u2 = m2_mul(&ux, &m2_mul(&uy, &uz));
-            m2_mul(&u2, &u1)
-        } else {
-            u1
-        };
-        let tr = 0.5 * (u[0][0] + u[1][1]);
-        // Distancia a un cierre de hueco Floquet (tanto en ε = 0 como en ε = π): min(ε, π − ε)
-        let e = tr.re.clamp(-1.0, 1.0).acos();
-        let gap = e.min(PI - e);
-        if alt { 0.5 * gap } else { gap }
+        let uy_ux = m2_mul(&uy, &ux);
+        let ux_uy = if alt { m2_mul(&ux, &uy) } else { uy_ux };
+        gap_from_mats(&uy_ux, &ux_uy, &uz)
     };
 
     // Velocidad mínima del cono físico en los tres ejes en |k| = 0,02
@@ -191,17 +195,24 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
     let mut k_best = [0.0; 3];
     let mut n_low = 0usize;
     let dk = 2.0 * PI / ng as f64;
-    for ix in 0..ng {
-        let kx = -PI + ix as f64 * dk;
-        for iy in 0..ng {
-            let ky = -PI + iy as f64 * dk;
-            for iz in 0..ng {
-                let kz = -PI + iz as f64 * dk;
-                let kn = (kx * kx + ky * ky + kz * kz).sqrt();
-                if kn < 0.35 {
+    let cone_r2 = 0.35 * 0.35;
+    // Tablas 1D precalculadas: 3·ng evaluaciones de `lazy_axis_step` en vez de 3·ng³.
+    let ks_1d: Vec<f64> = (0..ng).map(|i| -PI + i as f64 * dk).collect();
+    let ux_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(0, k, tx)).collect();
+    let uy_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(1, k, ty)).collect();
+    let uz_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(2, k, tz)).collect();
+    for (ix, (&kx, ux)) in ks_1d.iter().zip(&ux_tab).enumerate() {
+        let kx2 = kx * kx;
+        let _ = ix;
+        for (&ky, uy) in ks_1d.iter().zip(&uy_tab) {
+            let kxy2 = kx2 + ky * ky;
+            let uy_ux = m2_mul(uy, ux);
+            let ux_uy = if alt { m2_mul(ux, uy) } else { uy_ux };
+            for (&kz, uz) in ks_1d.iter().zip(&uz_tab) {
+                if kxy2 + kz * kz < cone_r2 {
                     continue;
                 }
-                let e = step_u(kx, ky, kz);
+                let e = gap_from_mats(&uy_ux, &ux_uy, uz);
                 if e < 0.12 {
                     n_low += 1;
                 }
@@ -212,26 +223,40 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
             }
         }
     }
-    // Refinamiento local en 4 niveles alrededor de `k_best` para distinguir un hueco real de un
-    // nodo de Weyl/doblador que haya caído entre dos puntos de la rejilla gruesa.
+    // Refinamiento local en 4 niveles alrededor de `k_best` (tablas 1D de 7 puntos por eje).
     let mut step = dk;
+    let mut rx = [0.0f64; 7];
+    let mut ry = [0.0f64; 7];
+    let mut rz = [0.0f64; 7];
+    let mut ux_ref = [[[cx(0.0, 0.0); 2]; 2]; 7];
+    let mut uy_ref = [[[cx(0.0, 0.0); 2]; 2]; 7];
+    let mut uz_ref = [[[cx(0.0, 0.0); 2]; 2]; 7];
     for _ in 0..4 {
         let center = k_best;
         let sub = step / 3.0;
-        for dx in -3..=3 {
-            for dy in -3..=3 {
-                for dz in -3..=3 {
-                    let kx = center[0] + dx as f64 * sub;
-                    let ky = center[1] + dy as f64 * sub;
-                    let kz = center[2] + dz as f64 * sub;
-                    // Envolver a [−π, π)
-                    let wx = (kx + PI).rem_euclid(2.0 * PI) - PI;
-                    let wy = (ky + PI).rem_euclid(2.0 * PI) - PI;
-                    let wz = (kz + PI).rem_euclid(2.0 * PI) - PI;
-                    if (wx * wx + wy * wy + wz * wz).sqrt() < 0.35 {
+        for (i, d) in (-3..=3).enumerate() {
+            let df = d as f64 * sub;
+            let wx = (center[0] + df + PI).rem_euclid(2.0 * PI) - PI;
+            let wy = (center[1] + df + PI).rem_euclid(2.0 * PI) - PI;
+            let wz = (center[2] + df + PI).rem_euclid(2.0 * PI) - PI;
+            rx[i] = wx;
+            ry[i] = wy;
+            rz[i] = wz;
+            ux_ref[i] = lazy_axis_step(0, wx, tx);
+            uy_ref[i] = lazy_axis_step(1, wy, ty);
+            uz_ref[i] = lazy_axis_step(2, wz, tz);
+        }
+        for (&wx, ux) in rx.iter().zip(&ux_ref) {
+            let wx2 = wx * wx;
+            for (&wy, uy) in ry.iter().zip(&uy_ref) {
+                let wxy2 = wx2 + wy * wy;
+                let uy_ux = m2_mul(uy, ux);
+                let ux_uy = if alt { m2_mul(ux, uy) } else { uy_ux };
+                for (&wz, uz) in rz.iter().zip(&uz_ref) {
+                    if wxy2 + wz * wz < cone_r2 {
                         continue;
                     }
-                    let e = step_u(wx, wy, wz);
+                    let e = gap_from_mats(&uy_ux, &ux_uy, uz);
                     if e < eps_min {
                         eps_min = e;
                         k_best = [wx, wy, wz];

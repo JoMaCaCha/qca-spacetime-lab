@@ -3730,3 +3730,440 @@ test('P3 audit regressions (round 4): JS state lifecycle helpers, open-quantum-m
   assert.ok(ciYml.includes('scripts/test_helpers.mjs'), 'ci.yml must syntax-check and watch scripts/test_helpers.mjs');
   assert.ok(ciYml.includes('via-a-yee4') && ciYml.includes('via_a_coupled_yee4.json'), 'ci.yml must smoke-test CLI JSON artifact generation in TMPDIR');
 });
+
+test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82 SM 128x128x4, Exp 101 2D/3D, Exp 104 Rd<=28 & copy_em_from', async () => {
+  const { ALLOWED_TASKS } = await import('../js/worker-tasks.js');
+  const { createWorkerClient } = await import('../js/worker-client.js');
+
+  // 1. Stateful string_breaking tasks preserve buffers until string_breaking_pairs / reset_lab_buffers
+  assert.equal(ALLOWED_TASKS.string_breaking_start.keepBuffers, true);
+  assert.equal(ALLOWED_TASKS.string_breaking_step.keepBuffers, true);
+  assert.ok(!ALLOWED_TASKS.string_breaking_pairs.keepBuffers);
+  assert.equal(ALLOWED_TASKS.reset_lab_buffers.mode, 'void');
+
+  if (!fs.existsSync(WASM_PATH)) return;
+  const { mod, wasm } = await ensureWasmInit();
+
+  // 1b. End-to-end string_breaking session via worker-client main-thread fallback (exercises finally reset logic)
+  const prevWorker = globalThis.Worker;
+  globalThis.Worker = undefined;
+  const labU = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
+  let resetCalls = 0;
+  try {
+    const client = createWorkerClient({
+      getWasm: () => wasm,
+      getPlLab: () => labU,
+      resetPlLabBuffers: () => {
+        resetCalls++;
+        labU.reset_lab_buffers();
+      },
+      isBusy: () => false,
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+      onFatal: (err) => { throw err; },
+    });
+    const info = await client.runInWorker('string_breaking_start', [32, 0.3, 0.5, 0.4, 12]);
+    assert.ok(info instanceof Float64Array && info[0] === 32);
+    assert.equal(resetCalls, 0, 'string_breaking_start must not wipe ring buffers');
+    const s1 = await client.runInWorker('string_breaking_step', [4]);
+    assert.equal(resetCalls, 0, 'string_breaking_step must preserve ring buffers');
+    assert.equal(s1.out.length, 5);
+    assert.equal(s1.profiles.length, 64);
+    assert.ok(Math.abs(s1.out[0]) > 0.05, `Expected non-zero inner E, got ${s1.out[0]}`);
+    assert.ok(s1.profiles.some((v) => Math.abs(v) > 0.05), 'Expected non-zero E(x)/n(x) profile');
+    const s2 = await client.runInWorker('string_breaking_step', [12]);
+    assert.equal(s2.out.length, 5);
+    assert.equal(s2.profiles.length, 64);
+    assert.ok(Number.isFinite(s2.out[4]) && s2.out[4] > 0);
+    const pairs = await client.runInWorker('string_breaking_pairs', []);
+    assert.equal(resetCalls, 1, 'string_breaking_pairs must release buffers once done');
+    assert.ok(pairs instanceof Float64Array && pairs.length === 2 && Number.isFinite(pairs[0]));
+  } finally {
+    globalThis.Worker = prevWorker;
+    labU.free();
+  }
+
+  // 2. Exp 82: 128x128x4 (65,536 cells) Standard Model succeeds in WASM; 48^3 (> 65,536) stays safely capped
+  {
+    const u82 = new mod.QuantumSpacetimeUniverse(128, 128, 4, 0.5, 0.0, 1);
+    try {
+      u82.set_scenario(6);
+      assert.equal(u82.scenario(), 6, `Expected scenario 6 on 128x128x4, msg=${u82.take_message()}`);
+      u82.set_scenario_sm(1, true, false, 0.6, 0.4, 0.8);
+      assert.equal(u82.take_message(), '');
+      u82.set_yukawa_sm(0, 0, 0);
+      u82.set_sm_bosons_dynamic(false);
+      u82.inject_sm_packet(1, 20, 64, 2, 12, 0.3, 0, 0, 0);
+      assert.ok(u82.species_norm(1) > 0.99, `Expected unit e_L packet norm, got ${u82.species_norm(1)}`);
+    } finally {
+      u82.free();
+    }
+    const uBig = new mod.QuantumSpacetimeUniverse(48, 48, 48, 0.5, 0.0, 1);
+    try {
+      uBig.set_scenario(6);
+      assert.equal(uBig.scenario(), 0, '48^3 (> 65,536) must stay capped in WASM');
+      assert.ok(uBig.take_message().length > 0, 'Rejected SM transition must set a diagnostic message');
+    } finally {
+      uBig.free();
+    }
+    // 2b. scenarioUniverse({ strict: true }) must throw instead of silently returning scenario 0
+    const stateMod = await import('../js/state.js');
+    const univMod = await import('../js/universe.js');
+    const { doc } = createMockDocument();
+    await withRestoredGlobals({ document: doc }, async () => {
+      await withRestoredState(stateMod, async () => {
+        try {
+          assert.throws(
+            () => univMod.scenarioUniverse('3d-48', 6, { strict: true }),
+            /65 536|escenario 6/i,
+          );
+        } finally {
+          if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {
+            try { stateMod.S.u.free(); } catch (_) { /* ignore */ }
+          }
+        }
+      });
+    });
+  }
+
+  // 3. Exp 101 & Exp 104: parametric_resonance (2D/3D) and vortex_radial_bdg (R/xi = 19.3, 24.1) in WASM
+  {
+    const uAn = new mod.QuantumSpacetimeUniverse(16, 1, 1, 0.5, 0.0, 1);
+    try {
+      const pr2d = Array.from(uAn.parametric_resonance(1.4, -0.01, 0.5, 2, 1024, 0));
+      assert.ok(Math.abs(pr2d[4] - 0.012) < 0.003, `Exp 101 2D m=1.4 failed in WASM: ${pr2d[4]}`);
+      const pr3d = Array.from(uAn.parametric_resonance(1.4, -0.01, 0.5, 3, 96, 0));
+      assert.ok(Math.abs(pr3d[4] - 0.041) < 0.01, `Exp 101 3D m=1.4 failed in WASM: ${pr3d[4]}`);
+
+      const bdg19 = Array.from(new Float64Array(wasm.memory.buffer, uAn.vortex_radial_bdg(2, 19.3, 2), uAn.vortex_radial_bdg_len()));
+      assert.ok(Math.abs(bdg19[1] - 0.017) < 0.005, `Exp 104 R/xi=19.3 failed in WASM: ${bdg19[1]}`);
+      const bdg24 = Array.from(new Float64Array(wasm.memory.buffer, uAn.vortex_radial_bdg(2, 24.1, 2), uAn.vortex_radial_bdg_len()));
+      assert.ok(bdg24[1] < 0.005, `Exp 104 R/xi=24.1 failed in WASM: ${bdg24[1]}`);
+    } finally {
+      uAn.free();
+    }
+  }
+
+  // 4. P0-4: copy_em_from after scenario switch (static EM -> Dirac 2D & dynamic EM -> bare SM) must not trap
+  {
+    const a = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.0, 1);
+    const b = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.0, 1);
+    try {
+      a.set_em(1, 0.2, 0.25);
+      a.set_scenario(2);
+      b.copy_em_from(a);
+    } finally {
+      a.free();
+      b.free();
+    }
+    const c = new mod.QuantumSpacetimeUniverse(8, 8, 8, 0.5, 0.0, 1);
+    const d = new mod.QuantumSpacetimeUniverse(8, 8, 8, 0.5, 0.0, 1);
+    try {
+      c.set_em(2, 0.2, 0.25);
+      c.set_scenario_bare(6);
+      d.copy_em_from(c);
+    } finally {
+      c.free();
+      d.free();
+    }
+  }
+});
+
+test('Ola 2 P1 regressions: UI state/crash guards, non-cubic 3D guards, capacity_pass DoS cap, gaussian_open & bosons message hygiene', async () => {
+  const stateMod = await import('../js/state.js');
+  const controlsSrc = fs.readFileSync(path.join(ROOT, 'js', 'controls.js'), 'utf8');
+  const hudSrc = fs.readFileSync(path.join(ROOT, 'js', 'hud.js'), 'utf8');
+
+  // 1. P1-8: bindBusyButton nests try/finally around onFinally & setBusy(false); non-cubic 3D guards use volume/per-axis centers
+  assert.ok(controlsSrc.includes('if (onFinally) onFinally(state);') && controlsSrc.includes('setBusy(false);'));
+  assert.ok(controlsSrc.includes('S.W * S.H * S.D > 48 ** 3'), 'gauge-group must check 3D volume, not S.W');
+  assert.ok(controlsSrc.includes('S.W * S.H * S.D > 32 ** 3'), 'dirac-colour must check 3D volume, not S.W');
+  assert.ok(controlsSrc.includes('S.W * S.H * S.D > 24 ** 3'), 'btn-sm-apply must check 3D volume, not S.W');
+  assert.ok(controlsSrc.includes('S.u.seed_thooft_polyakov(S.W / 2 - 0.5, S.H / 2 - 0.5, S.D / 2 - 0.5)'));
+  assert.ok(hudSrc.includes('Math.min(S.W, S.H, S.D)') && hudSrc.includes('u.monopole_flux(cx, cy, cz, R)'));
+
+  // 2. P1-8: showToast and cancelActiveWork do not overwrite fatal crash state
+  const { doc } = createMockDocument({ autoCreate: true });
+  await withRestoredGlobals({ document: doc }, async () => {
+    await withRestoredState(stateMod, () => {
+      stateMod.S.crashed = true;
+      stateMod.S.toast = null;
+      stateMod.showToast('Spurious toast', 'w-info');
+      assert.equal(stateMod.S.toast, null, 'showToast must suppress toasts after fatal crash');
+      stateMod.cancelActiveWork();
+      assert.equal(stateMod.S.toast, null, 'cancelActiveWork must not show cancel toast after fatal crash');
+    });
+  });
+
+  if (!fs.existsSync(WASM_PATH)) return;
+  const { mod, wasm } = await ensureWasmInit();
+
+  // 3. P1-8: applyScenario rejection (e.g. Vortex 2D on 3D grid) keeps S.scenario & #scenario synchronized with S.u.scenario()
+  {
+    const univMod = await import('../js/universe.js');
+    const phasesMod = await import('../js/phases.js');
+    const { doc: d2 } = createMockDocument({ autoCreate: true });
+    await withRestoredGlobals({ document: d2 }, async () => {
+      await withRestoredState(stateMod, () => {
+        try {
+          univMod.createUniverse('3d-16');
+          assert.equal(stateMod.S.scenario, 0);
+          const ok = phasesMod.applyScenario(1, true);
+          assert.equal(ok, false);
+          assert.equal(stateMod.S.scenario, 0);
+          assert.equal(d2.getElementById('scenario').value, '0');
+        } finally {
+          if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {
+            try { stateMod.S.u.free(); } catch (_) { /* ignore */ }
+          }
+        }
+      });
+    });
+  }
+
+  // 4. P1-8: set_uniform_colour_b clears stale Rust self.message before running
+  {
+    const u = new mod.QuantumSpacetimeUniverse(8, 8, 8, 0.5, 0.0, 1);
+    try {
+      u.set_scenario(1); // rejected in 3D -> sets self.message
+      u.set_uniform_colour_b(1, 1e-6);
+      assert.equal(u.take_message(), '', 'set_uniform_colour_b must clear stale messages before succeeding');
+    } finally {
+      u.free();
+    }
+  }
+
+  // 5. P1-3: capacity_pass DoS in WASM is bounded (<= 8001 iters/step and early cutoff in step_n)
+  {
+    const u = new mod.QuantumSpacetimeUniverse(64, 64, 1, 0.5, 0.0, 1);
+    try {
+      u.set_capacity(1e-10);
+      u.inject_wavepacket(32, 32, 0, 2, 1e-7, 0, 0, 0, 0);
+      const done = u.step_n(1000);
+      assert.ok(done < 1000, `step_n must cut off early on saturated capacity_pass in WASM: done=${done}`);
+      assert.ok(u.capacity_last_iterations() <= 8001, `capacity_pass exceeded WASM cap: ${u.capacity_last_iterations()}`);
+    } finally {
+      u.free();
+    }
+  }
+
+  // 6. P1-5: gaussian_open exact unitary evolution (omega=1000) & closed-form same-purity in WASM
+  {
+    const u = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
+    try {
+      const ptr = u.gaussian_desqueezing_run(1000, 0.5, 0, 0, 0, 1, 100);
+      const out = Array.from(new Float64Array(wasm.memory.buffer, ptr, u.gaussian_desqueezing_len()));
+      assert.ok(Math.abs(out[0] - 1) < 1e-10, `gaussian_desqueezing omega=1000 purity broke in WASM: ${out[0]}`);
+      assert.ok(Math.abs(out[3] - 0.5) < 1e-10, `gaussian_desqueezing omega=1000 nu_minus broke in WASM: ${out[3]}`);
+      const cmp = Array.from(u.gaussian_same_purity_comparison(1.5, 0.4, 0.2, 0.1, 10.0));
+      assert.ok(cmp.every(Number.isFinite), `gaussian_same_purity_comparison non-finite in WASM: ${cmp}`);
+      assert.ok(Math.abs(cmp[0] - cmp[4]) < 1e-12, `purities diverged in WASM: ${cmp[0]} vs ${cmp[4]}`);
+    } finally {
+      u.free();
+    }
+  }
+});
+
+test('Ola 3 P1/P2 CI, build_wasm, ResizeObserver & drawDiag/WASM perf regressions', async () => {
+  // 1. P1-10: ci.yml filters, quotePath=false, HEAD validation & LaTeX table parity check
+  const ciSrc = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciSrc.includes('core.quotePath=false'), 'ci.yml must disable Git path quoting in diff');
+  assert.ok(ciSrc.includes('$HEAD^{commit}'), 'ci.yml must validate HEAD commit alongside BASE');
+  assert.ok(ciSrc.includes('datos_investigacion/checkpoints/'), 'ci.yml RUST filter must include checkpoints/');
+  assert.ok(ciSrc.includes('figuras_publicacion\\/'), 'ci.yml PYTHON filter must include figuras_publicacion/');
+  assert.ok(ciSrc.includes('SECURITY\\.md'), 'ci.yml PAGES filter must include SECURITY.md');
+  assert.ok(ciSrc.includes('git diff --exit-code figuras_publicacion/tablas_latex.tex'), 'ci.yml must verify LaTeX tables stay synchronized');
+
+  // 2. P1-10: build_wasm.mjs version pin, pre-wasm-pack symlink check & WebAssembly.validate
+  const buildSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build_wasm.mjs'), 'utf8');
+  assert.ok(buildSrc.includes('MIN_WASM_OPT_VERSION = 117'), 'build_wasm.mjs must enforce wasm-opt >= 117');
+  assert.ok(buildSrc.includes('WebAssembly.validate(wasmBytes)'), 'build_wasm.mjs must validate generated WASM binary');
+  const idxSymlink = buildSrc.indexOf('assertNotSymlink(path.dirname(PKG_WASM))');
+  const idxWasmPack = buildSrc.indexOf("runStep('wasm-pack'");
+  assert.ok(idxSymlink > 0 && idxWasmPack > idxSymlink, 'build_wasm.mjs must check symlinks BEFORE running wasm-pack');
+
+  // 3. §4.1: drawHistogram uses ResizeObserver cache to avoid repeated getBoundingClientRect() reflows
+  const { drawHistogram } = await import('../js/plots.js');
+  let roCallback = null;
+  const observedTargets = [];
+  class MockResizeObserver {
+    constructor(cb) { roCallback = cb; }
+    observe(el) { observedTargets.push(el); }
+    unobserve() {}
+    disconnect() {}
+  }
+  await withRestoredGlobals({ ResizeObserver: MockResizeObserver }, () => {
+    let rectCalls = 0;
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getBoundingClientRect() { rectCalls++; return { width: 220, height: 80 }; },
+      getContext() {
+        return {
+          clearRect() {},
+          fillRect() {},
+          fillText() {},
+          set font(_) {},
+          set fillStyle(_) {},
+        };
+      },
+    };
+    const sols = [{ N: 5 }, { N: 12 }, { N: 19 }];
+    drawHistogram(fakeCanvas, sols);
+    assert.equal(rectCalls, 1, 'initial drawHistogram may measure once before ResizeObserver fires');
+    assert.equal(observedTargets.length, 1, 'drawHistogram must observe canvas with ResizeObserver');
+    drawHistogram(fakeCanvas, sols);
+    drawHistogram(fakeCanvas, sols);
+    assert.equal(rectCalls, 1, 'subsequent drawHistogram calls must reuse cached ResizeObserver rect without reflow');
+    roCallback([{ target: fakeCanvas, contentRect: { width: 300, height: 100 } }]);
+    drawHistogram(fakeCanvas, sols);
+    assert.equal(rectCalls, 1, 'ResizeObserver update must refresh canvas dimensions without calling getBoundingClientRect');
+    assert.equal(fakeCanvas.width, 300);
+    assert.equal(fakeCanvas.height, 100);
+  });
+
+  // 4. §4.2: drawDiag skips compute_power_spectrum() in Scenarios 2-9 (non-Grover)
+  const stateMod = await import('../js/state.js');
+  const renderMod = await import('../js/render.js');
+  const diagEl = {
+    width: 400,
+    height: 160,
+    getContext() {
+      return {
+        clearRect() {}, strokeRect() {}, fillText() {}, beginPath() {}, moveTo() {}, lineTo() {},
+        stroke() {}, setLineDash() {}, save() {}, restore() {}, rect() {}, clip() {},
+        measureText: () => ({ width: 20 }),
+        set font(_) {}, set fillStyle(_) {}, set strokeStyle(_) {}, set lineWidth(_) {},
+      };
+    },
+  };
+  const { doc } = createMockDocument({
+    autoCreate: true,
+    elements: { diag: diagEl },
+  });
+  await withRestoredGlobals({ document: doc }, async () => {
+    await withRestoredState(stateMod, () => {
+      let fftCalls = 0;
+      stateMod.refreshCanvasBindings();
+      stateMod.S.u = {
+        time_step: () => 5,
+        compute_power_spectrum: () => { fftCalls++; },
+        spectrum_len: () => 0,
+        spectrum_ptr: () => 0,
+        spectrum_dk: () => 0.1,
+        total_norm: () => 1,
+        g: () => 0,
+        e_max: () => 1,
+        effective_mass: () => 1,
+      };
+      stateMod.S.hist = [];
+      stateMod.S.an = null;
+      stateMod.S.diagSeries = null;
+      stateMod.S.autoSpec = null;
+      stateMod.S.spectrumDirty = true;
+      stateMod.S.lastSpectrumStep = -1;
+      for (const sc of [2, 3, 4, 5, 6, 7, 8, 9]) {
+        stateMod.S.scenario = sc;
+        renderMod.drawDiag();
+      }
+      assert.equal(fftCalls, 0, 'drawDiag must skip compute_power_spectrum in scenarios 2..9');
+      stateMod.S.scenario = 0;
+      renderMod.drawDiag();
+      assert.equal(fftCalls, 1, 'drawDiag must still run compute_power_spectrum in scenario 0');
+    });
+  });
+
+  // 5. §4.5/§4.6/§4.9 WASM smoke check: total_momentum 1D FFT, Dirac nc=2 colour & Skyrme batched step_n
+  if (!fs.existsSync(WASM_PATH)) return;
+  const { mod } = await ensureWasmInit();
+  {
+    const u = new mod.QuantumSpacetimeUniverse(32, 32, 1, 0.5, 0.0, 1);
+    try {
+      u.inject_energy_blob(16, 16, 0, 4.0, 4.0);
+      const kx = Math.PI / 4;
+      u.boost_field(kx, 0, 0);
+      const p0 = u.total_momentum(0);
+      const expected = kx * u.total_norm();
+      assert.ok(Math.abs(p0 - expected) < 1e-3, `WASM total_momentum 1D mismatch: ${p0} vs ${expected}`);
+
+      u.set_scenario(2);
+      u.set_dirac_colour(3);
+      assert.equal(u.gauge_group(), 3);
+      assert.equal(u.step_n(2), 2);
+
+      u.set_scenario(8);
+      u.skyrme_init(1, 0.5, 2.5);
+      const e0 = u.skyrme_energy();
+      assert.equal(u.step_n(3), 3);
+      assert.ok(Number.isFinite(u.skyrme_energy()) && u.skyrme_energy() <= e0 + 1e-9);
+    } finally {
+      u.free();
+    }
+  }
+});
+
+test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM batch exports', async () => {
+  // 1. P3-3: js/controls.js has only a single #lab > details toggle listener
+  const controlsSrc = fs.readFileSync(path.join(ROOT, 'js', 'controls.js'), 'utf8');
+  const toggleMatches = controlsSrc.match(/addEventListener\('toggle'/g) || [];
+  assert.equal(toggleMatches.length, 1, `expected 1 consolidated toggle listener in controls.js, found ${toggleMatches.length}`);
+
+  // 2. P3-3: colourOptions preserves user selection across repeated calls when valid
+  const univMod = await import('../js/universe.js');
+  const stateMod = await import('../js/state.js');
+  const { doc } = createMockDocument({ autoCreate: true });
+  const sel = doc.getElementById('inj-colour');
+  await withRestoredGlobals({ document: doc }, () => {
+    univMod.colourOptions(3);
+    assert.equal(sel.children.length, 3);
+    sel.value = '2';
+    univMod.colourOptions(3);
+    assert.equal(sel.value, '2', 'colourOptions(3) must not reset selected colour when group is unchanged');
+    univMod.colourOptions(2);
+    assert.equal(sel.children.length, 2);
+    assert.equal(sel.value, '0', 'colourOptions(2) must clamp out-of-range previous value to 0');
+  });
+
+  // 3. P3-4: withRestoredState deeply isolates Array/Map/plain-object mutations on S
+  const prevHistLen = stateMod.S.hist.length;
+  stateMod.S.diagSeries = { kind: 'hosc', t: [1, 2], w: [0.1, 0.2] };
+  try {
+    await withRestoredState(stateMod, () => {
+      stateMod.S.hist.push({ t: 999, ipr: 1, n: 0 });
+      stateMod.S.diagSeries.t.push(3);
+      stateMod.S.extraScratchKey = 'leaked';
+    });
+    assert.equal(stateMod.S.hist.length, prevHistLen, 'withRestoredState must isolate S.hist mutations');
+    assert.deepEqual(stateMod.S.diagSeries.t, [1, 2], 'withRestoredState must isolate nested S.diagSeries.t mutations');
+    assert.equal(Object.prototype.hasOwnProperty.call(stateMod.S, 'extraScratchKey'), false, 'withRestoredState must remove added keys');
+  } finally {
+    stateMod.S.diagSeries = null;
+  }
+
+  // 4. P3-1: Free stateless WASM batch functions exist and execute without constructing QuantumSpacetimeUniverse
+  if (!fs.existsSync(WASM_PATH)) return;
+  const { mod } = await ensureWasmInit();
+  const freeExports = [
+    'batch_discover_envelope_equation',
+    'batch_envelope_eft_complexity',
+    'batch_study1_two_species_lorentz_phases',
+    'batch_study2_3d_qca_triple_classification',
+    'batch_study3_causal_set_matter_backreaction',
+    'batch_via_a_realspace_n4_qca',
+    'batch_via_a_chiral_kaplan_sen_n4',
+    'batch_via_a_coupled_yee4_3d',
+    'batch_via_b_causal_pt_scaling',
+    'batch_via_b_adaptive_fss',
+    'batch_via_b_wl_and_matter_sweep',
+    'batch_via_b_multichain_rhat',
+    'batch_via_c_schwinger2f_lorentz',
+    'batch_via_c_continuum_and_scaling',
+    'batch_via_c_tdvp_and_bkt_diagram',
+    'batch_schwinger_theta_vacuum_study',
+  ];
+  for (const name of freeExports) {
+    assert.equal(typeof mod[name], 'function', `free stateless WASM export missing: ${name}`);
+  }
+  const st2 = Array.from(mod.batch_study2_3d_qca_triple_classification(12));
+  assert.ok(st2.length >= 49 && st2.every(Number.isFinite), `free batch_study2 returned invalid output: len=${st2.length}`);
+});

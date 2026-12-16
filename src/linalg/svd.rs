@@ -16,6 +16,7 @@ trait DgksScalar: Copy {
     fn add_assign(&mut self, rhs: Self);
     fn sub_assign(&mut self, rhs: Self);
     fn scale_f64(self, s: f64) -> Self;
+    fn div_f64(self, s: f64) -> Self;
 }
 
 impl DgksScalar for f64 {
@@ -70,6 +71,10 @@ impl DgksScalar for f64 {
     #[inline(always)]
     fn scale_f64(self, s: f64) -> Self {
         self * s
+    }
+    #[inline(always)]
+    fn div_f64(self, s: f64) -> Self {
+        self / s
     }
 }
 
@@ -126,6 +131,10 @@ impl DgksScalar for C {
     fn scale_f64(self, s: f64) -> Self {
         self * s
     }
+    #[inline(always)]
+    fn div_f64(self, s: f64) -> Self {
+        Complex::new(self.re / s, self.im / s)
+    }
 }
 
 /// Norma euclídea escalada por `max_abs` cuando el rango excede `[1e-100, 1e100]`
@@ -148,8 +157,8 @@ fn scaled_norm_dgks<T: DgksScalar>(w: &[T]) -> f64 {
     if (1e-100..=1e100).contains(&scale) {
         w.iter().map(|&x| x.norm_sqr()).sum::<f64>().sqrt()
     } else {
-        let inv = 1.0 / scale;
-        let sum: f64 = w.iter().map(|&x| x.scale_f64(inv).norm_sqr()).sum();
+        // Dividir directamente por `scale` evita desbordar `1.0 / scale -> +Inf` en subnormales (`0.0 * Inf = NaN`).
+        let sum: f64 = w.iter().map(|&x| x.div_f64(scale).norm_sqr()).sum();
         scale * sum.sqrt()
     }
 }
@@ -622,15 +631,13 @@ pub fn orthonormalize_columns(vecs: &[Vec<C>], tol: f64) -> Vec<Vec<C>> {
         if !n0.is_finite() || n0 <= tol {
             continue;
         }
-        // Pre-escalar por 1/n0 evita overflow/underflow durante los productos internos de DGKS.
-        let inv0 = 1.0 / n0;
-        let mut cur: Vec<C> = v.iter().map(|&z| z * inv0).collect();
+        // Dividir directamente por `n0` evita overflow/underflow incluso en subnormales (`1.0 / n0 -> +Inf`).
+        let mut cur: Vec<C> = v.iter().map(|&z| z / n0).collect();
         let nrm_rel = reorth_dgks_core(&mut cur, out.as_slice());
         let nrm_eff = nrm_rel * n0;
         if nrm_rel.is_finite() && nrm_rel > 0.0 && nrm_eff > tol {
-            let inv = 1.0 / nrm_rel;
             for z in &mut cur {
-                *z *= inv;
+                *z /= nrm_rel;
             }
             if expected_len.is_none() {
                 expected_len = Some(cur.len());
@@ -698,26 +705,49 @@ fn qr_thin_core<T: DgksScalar>(a: &[T], m: usize, n: usize) -> (Vec<T>, Vec<T>) 
         if j + 1 >= m {
             break;
         }
-        let mut sigma = 0.0f64;
+        let mut sub_scale = 0.0f64;
         for r in (j + 1)..m {
-            sigma += work[r * n + j].norm_sqr();
+            let a = work[r * n + j].abs_max();
+            if !a.is_finite() {
+                return (vec![T::nan(); m * k], vec![T::nan(); k * n]);
+            }
+            if a > sub_scale {
+                sub_scale = a;
+            }
         }
-        if sigma == 0.0 {
+        if sub_scale == 0.0 {
+            continue;
+        }
+        let sub_norm = if (1e-100..=1e100).contains(&sub_scale) {
+            let mut sigma = 0.0f64;
+            for r in (j + 1)..m {
+                sigma += work[r * n + j].norm_sqr();
+            }
+            sigma.sqrt()
+        } else {
+            let mut sigma = 0.0f64;
+            for r in (j + 1)..m {
+                sigma += work[r * n + j].div_f64(sub_scale).norm_sqr();
+            }
+            sub_scale * sigma.sqrt()
+        };
+        if !sub_norm.is_finite() || sub_norm == 0.0 {
             continue;
         }
         let x0 = work[j * n + j];
         let ax0 = x0.abs_hypot();
-        let xnorm = ax0.hypot(sigma.sqrt());
+        let xnorm = ax0.hypot(sub_norm);
         if !xnorm.is_finite() || xnorm == 0.0 {
             continue;
         }
-        let phase = if ax0 > 0.0 { x0.scale_f64(1.0 / ax0) } else { T::one() };
+        let phase = if ax0 > 0.0 { x0.div_f64(ax0) } else { T::one() };
         let alpha = phase.scale_f64(-xnorm);
-        let inv_v0 = phase.conj().scale_f64(1.0 / (ax0 + xnorm));
+        let denom = ax0 + xnorm;
+        let phase_conj = phase.conj();
 
         let mut v_norm2 = 1.0f64;
         for r in (j + 1)..m {
-            let vr = work[r * n + j].mul(inv_v0);
+            let vr = work[r * n + j].div_f64(denom).mul(phase_conj);
             work[r * n + j] = vr;
             v_norm2 += vr.norm_sqr();
         }

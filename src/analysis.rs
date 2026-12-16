@@ -168,6 +168,19 @@ impl SolitonAnalyzer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_prev_outlier(&mut self, center: [f64; 3], rg: f64, id: u32) {
+        let p = self.prev_count;
+        if p < MAX_SOLITONS && p < self.prev_center.len() {
+            self.prev_center[p] = center;
+            self.prev_rg[p] = rg;
+            self.prev_id[p] = id;
+            self.prev_peak[p] = 1.0;
+            self.prev_phase[p] = 0.0;
+            self.prev_count = p + 1;
+        }
+    }
+
     /// Libera los búferes grandes de etiquetado y búsqueda para reducir retención de memoria en WASM.
     pub fn release_buffers(&mut self) {
         self.count = 0;
@@ -541,8 +554,31 @@ impl QuantumSpacetimeUniverse {
         let mut pairs = std::mem::take(&mut self.sol.pairs);
         pairs.clear();
         if count > 0 && prev_n > 0 {
-            let max_prev_rg = self.sol.prev_rg[..prev_n].iter().copied().fold(0.0f64, f64::max);
-            let cell_size = (2.0 * max_prev_rg + 1.0).clamp(8.0, 64.0);
+            // Separa solitones previos grandes (> percentil 90 de r_g) en `large_prev` para evitar
+            // que un único filamento extenso degrade las cubetas espaciales a O(M²).
+            let mut rg_sorted: Vec<f64> = self.sol.prev_rg[..prev_n]
+                .iter()
+                .map(|&r| if r.is_finite() && r > 0.0 { r } else { 0.0 })
+                .collect();
+            let p90_idx = ((prev_n * 9) / 10).min(prev_n - 1);
+            let (_, &mut p90_rg, _) = rg_sorted.select_nth_unstable_by(p90_idx, f64::total_cmp);
+            let mut max_bucket_rg = 0.0f64;
+            let mut has_bucketed = false;
+            let mut large_prev: Vec<usize> = Vec::new();
+            for (p, &r) in self.sol.prev_rg[..prev_n].iter().enumerate() {
+                if !r.is_finite() {
+                    continue;
+                }
+                if r > p90_rg {
+                    large_prev.push(p);
+                } else {
+                    has_bucketed = true;
+                    if r > max_bucket_rg {
+                        max_bucket_rg = r;
+                    }
+                }
+            }
+            let cell_size = (2.0 * max_bucket_rg + 1.0).clamp(8.0, 64.0);
             let nx = ((dims[0] / cell_size).floor() as usize).clamp(1, 64);
             let ny = ((dims[1] / cell_size).floor() as usize).clamp(1, 64);
             let nz = if self.dim == 3 { ((dims[2] / cell_size).floor() as usize).clamp(1, 16) } else { 1 };
@@ -551,77 +587,99 @@ impl QuantumSpacetimeUniverse {
             let nb_total = nx * ny * nz;
             let mut bucket_head = std::mem::take(&mut self.sol.bucket_head);
             let mut bucket_next = std::mem::take(&mut self.sol.bucket_next);
-            if bucket_head.len() < nb_total {
-                bucket_head.resize(nb_total, -1);
-            }
-            bucket_head[..nb_total].fill(-1);
-            if bucket_next.len() < prev_n {
-                bucket_next.resize(prev_n, -1);
+            if has_bucketed {
+                if bucket_head.len() < nb_total {
+                    bucket_head.resize(nb_total, -1);
+                }
+                bucket_head[..nb_total].fill(-1);
+                if bucket_next.len() < prev_n {
+                    bucket_next.resize(prev_n, -1);
+                }
             }
             let bucket_axis = |pos: f64, a: usize| -> usize {
                 let f = (pos.rem_euclid(dims[a]) / bw[a]).floor() as isize;
                 f.rem_euclid(nb[a] as isize) as usize
             };
-            for (p, (&pc, next_slot)) in self.sol.prev_center.iter().zip(bucket_next.iter_mut()).enumerate().take(prev_n) {
-                let bx = bucket_axis(pc[0], 0);
-                let by = bucket_axis(pc[1], 1);
-                let bz = if self.dim == 3 { bucket_axis(pc[2], 2) } else { 0 };
-                let bi = (bz * ny + by) * nx + bx;
-                *next_slot = bucket_head[bi];
-                bucket_head[bi] = p as i32;
+            if has_bucketed {
+                for (p, (&pc, next_slot)) in self.sol.prev_center.iter().zip(bucket_next.iter_mut()).enumerate().take(prev_n) {
+                    let r = self.sol.prev_rg[p];
+                    if !r.is_finite() || r > p90_rg {
+                        continue;
+                    }
+                    let bx = bucket_axis(pc[0], 0);
+                    let by = bucket_axis(pc[1], 1);
+                    let bz = if self.dim == 3 { bucket_axis(pc[2], 2) } else { 0 };
+                    let bi = (bz * ny + by) * nx + bx;
+                    *next_slot = bucket_head[bi];
+                    bucket_head[bi] = p as i32;
+                }
             }
             for s in 0..count {
                 let base = s * SOLITON_FIELDS;
                 let c = [self.sol.stats[base + 2] as f64, self.sol.stats[base + 3] as f64, self.sol.stats[base + 4] as f64];
                 let rg = self.sol.stats[base + 8] as f64;
-                let max_r = 2.0 * rg.max(max_prev_rg) + 1.0;
-                let sb = [
-                    bucket_axis(c[0], 0) as i32,
-                    bucket_axis(c[1], 1) as i32,
-                    if self.dim == 3 { bucket_axis(c[2], 2) as i32 } else { 0 },
-                ];
-                let range_axis = |a: usize| -> (i32, i32) {
-                    if a >= self.dim || nb[a] <= 1 {
-                        return (0, 0);
-                    }
-                    let ratio = if max_r.is_finite() && bw[a] > 0.0 {
-                        (max_r / bw[a]).clamp(0.0, nb[a] as f64)
-                    } else {
-                        nb[a] as f64
+                if has_bucketed {
+                    let max_r = 2.0 * rg.max(max_bucket_rg) + 1.0;
+                    let sb = [
+                        bucket_axis(c[0], 0) as i32,
+                        bucket_axis(c[1], 1) as i32,
+                        if self.dim == 3 { bucket_axis(c[2], 2) as i32 } else { 0 },
+                    ];
+                    let range_axis = |a: usize| -> (i32, i32) {
+                        if a >= self.dim || nb[a] <= 1 {
+                            return (0, 0);
+                        }
+                        let ratio = if max_r.is_finite() && bw[a] > 0.0 {
+                            (max_r / bw[a]).clamp(0.0, nb[a] as f64)
+                        } else {
+                            nb[a] as f64
+                        };
+                        let dr = ratio.floor() as i32 + 1;
+                        if 2 * dr + 1 >= nb[a] as i32 {
+                            (0, nb[a] as i32 - 1)
+                        } else {
+                            (sb[a] - dr, sb[a] + dr)
+                        }
                     };
-                    let dr = ratio.floor() as i32 + 1;
-                    if 2 * dr + 1 >= nb[a] as i32 {
-                        (0, nb[a] as i32 - 1)
-                    } else {
-                        (sb[a] - dr, sb[a] + dr)
-                    }
-                };
-                let (x_lo, x_hi) = range_axis(0);
-                let (y_lo, y_hi) = range_axis(1);
-                let (z_lo, z_hi) = range_axis(2);
-                for bz_i in z_lo..=z_hi {
-                    let bz = if self.dim == 3 { crate::util::wrap_i(bz_i, nz) } else { 0 };
-                    for by_i in y_lo..=y_hi {
-                        let by = crate::util::wrap_i(by_i, ny);
-                        let b_row = (bz * ny + by) * nx;
-                        for bx_i in x_lo..=x_hi {
-                            let bx = crate::util::wrap_i(bx_i, nx);
-                            let mut pi = bucket_head[b_row + bx];
-                            while pi >= 0 {
-                                let p = pi as usize;
-                                let pc = self.sol.prev_center[p];
-                                let mut r2 = 0.0;
-                                for a in 0..self.dim {
-                                    let dd = min_image(c[a] - pc[a], dims[a]);
-                                    r2 += dd * dd;
+                    let (x_lo, x_hi) = range_axis(0);
+                    let (y_lo, y_hi) = range_axis(1);
+                    let (z_lo, z_hi) = range_axis(2);
+                    for bz_i in z_lo..=z_hi {
+                        let bz = if self.dim == 3 { crate::util::wrap_i(bz_i, nz) } else { 0 };
+                        for by_i in y_lo..=y_hi {
+                            let by = crate::util::wrap_i(by_i, ny);
+                            let b_row = (bz * ny + by) * nx;
+                            for bx_i in x_lo..=x_hi {
+                                let bx = crate::util::wrap_i(bx_i, nx);
+                                let mut pi = bucket_head[b_row + bx];
+                                while pi >= 0 {
+                                    let p = pi as usize;
+                                    let pc = self.sol.prev_center[p];
+                                    let mut r2 = 0.0;
+                                    for a in 0..self.dim {
+                                        let dd = min_image(c[a] - pc[a], dims[a]);
+                                        r2 += dd * dd;
+                                    }
+                                    let lim = 2.0 * rg.max(self.sol.prev_rg[p]) + 1.0;
+                                    if r2 <= lim * lim {
+                                        pairs.push((r2, s as u16, p as u16));
+                                    }
+                                    pi = bucket_next[p];
                                 }
-                                let lim = 2.0 * rg.max(self.sol.prev_rg[p]) + 1.0;
-                                if r2 <= lim * lim {
-                                    pairs.push((r2, s as u16, p as u16));
-                                }
-                                pi = bucket_next[p];
                             }
                         }
+                    }
+                }
+                for &p in &large_prev {
+                    let pc = self.sol.prev_center[p];
+                    let mut r2 = 0.0;
+                    for a in 0..self.dim {
+                        let dd = min_image(c[a] - pc[a], dims[a]);
+                        r2 += dd * dd;
+                    }
+                    let lim = 2.0 * rg.max(self.sol.prev_rg[p]) + 1.0;
+                    if r2 <= lim * lim {
+                        pairs.push((r2, s as u16, p as u16));
                     }
                 }
             }
@@ -765,67 +823,116 @@ impl QuantumSpacetimeUniverse {
         self.centroid_axis(a, power.clamp(1, 16), Some(([cx as f64, cy as f64, cz as f64], half as f64)))
     }
 
-    /// P = Σ_canales Σ_k k·|ψ̂(k)|² / N_celdas, con k ∈ [−π, π) (FFT).
+    /// P = Σ_canales Σ_k k·|ψ̂(k)|² / N_celdas, con k ∈ [−π, π).
+    /// Por Parseval en los ejes ortogonales, basta FFT 1D a lo largo de `axis` sin reservar `cbuf`.
     pub fn total_momentum(&mut self, axis: u32) -> f64 {
         if !self.has_matter_read() {
             return 0.0;
         }
         let a = (axis as usize).min(self.dim - 1);
-        let stride = self.stride();
-        let mut total = 0.0f64;
         let (w, h, d) = (self.w, self.h, self.d);
-        if self.cbuf.len() != self.n {
-            self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
-        }
         let k_len = match a {
             0 => w,
             1 => h,
             _ => d,
         };
+        if k_len <= 1 {
+            return 0.0;
+        }
+        let namp = self.nc * self.ncol;
+        let stride = self.stride();
         let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
-        self.ensure_fft();
-        let mut buf = std::mem::take(&mut self.cbuf);
-        for k in 0..self.nc * self.ncol {
-            for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
-                *slot = Complex::new(
-                    self.buffer_read[i * stride + 2 * k] as f64,
-                    self.buffer_read[i * stride + 2 * k + 1] as f64,
-                );
+        let fft = crate::fftn::plan_fft_forward_f64(k_len);
+        let mut line = vec![Complex::new(0.0f64, 0.0); k_len];
+        let mut scratch = vec![Complex::new(0.0f64, 0.0); fft.get_inplace_scratch_len()];
+        let buf = &self.buffer_read;
+        let mut total = 0.0f64;
+        match a {
+            0 => {
+                for z in 0..d {
+                    for y in 0..h {
+                        let row = (z * h + y) * w;
+                        for k in 0..namp {
+                            let ch_off = 2 * k;
+                            let mut non_zero = false;
+                            for (x, slot) in line.iter_mut().enumerate() {
+                                let base = (row + x) * stride + ch_off;
+                                let re = buf[base] as f64;
+                                let im = buf[base + 1] as f64;
+                                *slot = Complex::new(re, im);
+                                if re != 0.0 || im != 0.0 {
+                                    non_zero = true;
+                                }
+                            }
+                            if !non_zero {
+                                continue;
+                            }
+                            fft.process_with_scratch(&mut line, &mut scratch);
+                            for (&kk, v) in k_tab.iter().zip(&line) {
+                                total += kk * v.norm_sqr();
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(fft) = self.fft.as_mut() {
-                fft.forward(&mut buf);
+            1 => {
+                for z in 0..d {
+                    let plane = z * h * w;
+                    for x in 0..w {
+                        for k in 0..namp {
+                            let ch_off = 2 * k;
+                            let mut non_zero = false;
+                            for (y, slot) in line.iter_mut().enumerate() {
+                                let base = (plane + y * w + x) * stride + ch_off;
+                                let re = buf[base] as f64;
+                                let im = buf[base + 1] as f64;
+                                *slot = Complex::new(re, im);
+                                if re != 0.0 || im != 0.0 {
+                                    non_zero = true;
+                                }
+                            }
+                            if !non_zero {
+                                continue;
+                            }
+                            fft.process_with_scratch(&mut line, &mut scratch);
+                            for (&kk, v) in k_tab.iter().zip(&line) {
+                                total += kk * v.norm_sqr();
+                            }
+                        }
+                    }
+                }
             }
-            for z in 0..d {
+            _ => {
+                let plane_stride = h * w;
                 for y in 0..h {
-                    let row = (z * h + y) * w;
-                    match a {
-                        0 => {
-                            for (x, &kk) in k_tab.iter().enumerate() {
-                                total += kk * buf[row + x].norm_sqr();
+                    let row = y * w;
+                    for x in 0..w {
+                        let col = row + x;
+                        for k in 0..namp {
+                            let ch_off = 2 * k;
+                            let mut non_zero = false;
+                            for (z, slot) in line.iter_mut().enumerate() {
+                                let base = (z * plane_stride + col) * stride + ch_off;
+                                let re = buf[base] as f64;
+                                let im = buf[base + 1] as f64;
+                                *slot = Complex::new(re, im);
+                                if re != 0.0 || im != 0.0 {
+                                    non_zero = true;
+                                }
                             }
-                        }
-                        1 => {
-                            let kk = k_tab[y];
-                            let mut row_s = 0.0f64;
-                            for v in &buf[row..row + w] {
-                                row_s += v.norm_sqr();
+                            if !non_zero {
+                                continue;
                             }
-                            total += kk * row_s;
-                        }
-                        _ => {
-                            let kk = k_tab[z];
-                            let mut row_s = 0.0f64;
-                            for v in &buf[row..row + w] {
-                                row_s += v.norm_sqr();
+                            fft.process_with_scratch(&mut line, &mut scratch);
+                            for (&kk, v) in k_tab.iter().zip(&line) {
+                                total += kk * v.norm_sqr();
                             }
-                            total += kk * row_s;
                         }
                     }
                 }
             }
         }
-        self.cbuf = buf;
-        total / self.n as f64
+        total / k_len as f64
     }
 
     /// Detecta, mide y empareja solitones; devuelve cuántos hay.

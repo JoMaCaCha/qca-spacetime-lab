@@ -13,7 +13,7 @@ use crate::QuantumSpacetimeUniverse;
 
 #[test]
 fn t186_via_a_realspace_n4_qca_and_photons() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_a_realspace_n4_qca(0.25);
     println!(
         "t186 Vía A espacio real 6³ (U(1) dinámico, S₄): norm_drift={:.2e}, gauss={:.2e}, gauge_dens={:.2e}, gauge_E={:.2e}",
@@ -56,7 +56,7 @@ fn t186_via_a_realspace_n4_qca_and_photons() {
 
 #[test]
 fn t187_via_b_causal_pt_scaling() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_b_causal_pt_scaling(16, 22, 320);
     let n_runs = out[0] as usize;
     let nb = out[1] as usize;
@@ -90,7 +90,7 @@ fn t187_via_b_causal_pt_scaling() {
 
 #[test]
 fn t188_via_c_schwinger2f_lorentz_and_u1_dmrg() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_c_schwinger2f_lorentz(8, 32);
     let v_geom = out[0];
     println!(

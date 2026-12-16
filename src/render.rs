@@ -20,7 +20,7 @@ pub struct RenderScratch {
     pub kap_h: Vec<usize>,
     pub kap_bg_rgba: Vec<[u8; 4]>,
     pub cell_rgba: Vec<[u8; 4]>,
-    pub ym_dens_key: Option<(u32, usize, usize, u32, u64)>,
+    pub ym_dens_key: Option<(u32, usize, usize, u32, u64, u64)>,
 }
 
 impl RenderScratch {
@@ -121,12 +121,12 @@ fn apply_gamma(x: f32, gamma: f32) -> f32 {
     }
 }
 
-/// Razón segura en `[0, 1]` que evita `Inf / Inf = NaN` (mapeando `+Inf` a saturación `1.0`).
+/// Razón segura en `[0, 1]` que evita `Inf / Inf = NaN` (mapeando `num == +Inf` a `1.0` y `den == +Inf` con `num` finito a `0.0`).
 #[inline(always)]
 fn safe_ratio01(num: f32, den: f32) -> f32 {
     if num.is_finite() && den.is_finite() && den > 0.0 {
-        (num / den).clamp(0.0, 1.0)
-    } else if num > 0.0 && (num.is_infinite() || den.is_infinite()) {
+        ((num as f64) / (den as f64)).clamp(0.0, 1.0) as f32
+    } else if num.is_infinite() && num > 0.0 {
         1.0
     } else {
         0.0
@@ -139,13 +139,36 @@ fn safe_hue(y: f32, x: f32) -> f32 {
     if h.is_finite() { h } else { 0.0 }
 }
 
-/// Brillo normalizado con protección frente a `Inf * 0.0 = NaN` cuando `emax` solo acumula celdas finitas.
+/// Brillo normalizado en `f64` mediante división directa (`e / emax`), evitando `+Inf`/`NaN`
+/// con `emax` subnormal o `e == +Inf`.
 #[inline(always)]
-fn norm_brightness(e: f32, inv: f32, gamma: f32) -> f32 {
+fn norm_brightness(e: f32, emax: f32, gamma: f32) -> f32 {
     if e.is_infinite() && e > 0.0 {
         return 1.0;
     }
-    apply_gamma(e * inv, gamma)
+    if !e.is_finite() || e <= 0.0 || !emax.is_finite() || emax <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ((e as f64) / (emax as f64)).clamp(0.0, 1.0) as f32;
+    apply_gamma(ratio, gamma)
+}
+
+/// Normaliza el búfer volumétrico 3D `e_eff` en `f64` con división directa acotada a `[0, 1]`
+/// antes de multiplicar por `e_max`, evitando desbordamiento de `(1/emax)*e_max` en `f32` y `0*Inf = NaN`.
+fn normalize_volumetric_e_eff(buf: &mut [f32], emax: f32, e_max: f32) {
+    let emax_d = emax as f64;
+    let scale_d = if e_max.is_finite() && e_max > 0.0 { e_max as f64 } else { 0.0 };
+    for v in buf.iter_mut() {
+        let vf = *v;
+        if vf.is_infinite() && vf > 0.0 {
+            *v = e_max;
+        } else if vf.is_finite() && vf > 0.0 && emax_d > 0.0 && emax_d.is_finite() {
+            let ratio = ((vf as f64) / emax_d).clamp(0.0, 1.0);
+            *v = (ratio * scale_d) as f32;
+        } else {
+            *v = 0.0;
+        }
+    }
 }
 
 #[inline(always)]
@@ -317,7 +340,6 @@ impl QuantumSpacetimeUniverse {
                 emax = emax.max(e);
             }
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let need_spin = self.render_mode == 3;
         for i in 0..n {
             let b = i * stride;
@@ -352,7 +374,7 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
             }
-            let v = norm_brightness(e, inv, self.brightness_gamma);
+            let v = norm_brightness(e, emax, self.brightness_gamma);
             let rgb = if need_spin {
                 if v <= 0.0 {
                     (0.0, 0.0, 0.0)
@@ -441,7 +463,11 @@ impl QuantumSpacetimeUniverse {
         let mut emax = 0.0f32;
         if self.dim == 3 && self.view == 2 {
             if self.e_eff.len() != self.n {
-                self.e_eff.resize(self.n, 0.0);
+                let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
+                    return;
+                };
+                self.e_eff = v;
             }
             for i in 0..self.n {
                 let e = self.spinor_density_only(i);
@@ -450,10 +476,7 @@ impl QuantumSpacetimeUniverse {
                     emax = emax.max(e);
                 }
             }
-            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
-            for v in self.e_eff.iter_mut() {
-                *v *= inv * self.e_max;
-            }
+            normalize_volumetric_e_eff(&mut self.e_eff[..self.n], emax, self.e_max);
             return;
         }
         if use_mip {
@@ -484,7 +507,6 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
             self.refresh_ym_densities_cached();
         }
@@ -504,7 +526,7 @@ impl QuantumSpacetimeUniverse {
                     continue;
                 }
                 let (e, sx, sz, re, im) = self.spinor_cell(cell);
-                let v = norm_brightness(e, inv, self.brightness_gamma);
+                let v = norm_brightness(e, emax, self.brightness_gamma);
                 let mut rgb = match self.render_mode {
                     3 => {
                         if !(e.is_finite() && sx.is_finite() && sz.is_finite()) {
@@ -557,7 +579,11 @@ impl QuantumSpacetimeUniverse {
         let mut emax = 0.0f32;
         if self.view == 2 {
             if self.e_eff.len() != self.n {
-                self.e_eff.resize(self.n, 0.0);
+                let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
+                    return;
+                };
+                self.e_eff = v;
             }
             for i in 0..self.n {
                 let e: f64 = (0..5).map(|f| self.sm_field_density(i, f)).sum();
@@ -567,10 +593,7 @@ impl QuantumSpacetimeUniverse {
                     emax = emax.max(ef);
                 }
             }
-            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
-            for v in self.e_eff.iter_mut() {
-                *v *= inv * self.e_max;
-            }
+            normalize_volumetric_e_eff(&mut self.e_eff[..self.n], emax, self.e_max);
             return;
         }
         let higgs = self.render_mode == 6 && self.higgs.phi.len() == 4 * self.n;
@@ -606,7 +629,6 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         for y in 0..h {
             for x in 0..w {
                 let px = y * w + x;
@@ -616,7 +638,7 @@ impl QuantumSpacetimeUniverse {
                     continue;
                 }
                 let e = self.render_scratch.best_e[px];
-                let v = norm_brightness(e, inv, self.brightness_gamma);
+                let v = norm_brightness(e, emax, self.brightness_gamma);
                 let mut rgb = if e.is_infinite() && e > 0.0 {
                     (v, v, v)
                 } else {
@@ -658,7 +680,11 @@ impl QuantumSpacetimeUniverse {
         let mut emax = 0.0f32;
         if self.view == 2 {
             if self.e_eff.len() != n {
-                self.e_eff.resize(n, 0.0);
+                let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
+                    return;
+                };
+                self.e_eff = v;
             }
             for i in 0..n {
                 let e = (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum::<f64>() as f32;
@@ -667,10 +693,7 @@ impl QuantumSpacetimeUniverse {
                     emax = emax.max(e);
                 }
             }
-            let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
-            for v in self.e_eff.iter_mut() {
-                *v *= inv * self.e_max;
-            }
+            normalize_volumetric_e_eff(&mut self.e_eff[..n], emax, self.e_max);
             return;
         }
         let use_mip = self.view != 1;
@@ -705,7 +728,6 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let gamma = self.brightness_gamma;
         let has_dyn_e = twd.dynamic && twd.e.len() >= 3 * n;
         let img = &mut self.image;
@@ -717,7 +739,7 @@ impl QuantumSpacetimeUniverse {
                     put_pixel_in(img, px, (0.0, 0.0, 0.0));
                     continue;
                 }
-                let v = norm_brightness(self.render_scratch.best_e[px], inv, gamma);
+                let v = norm_brightness(self.render_scratch.best_e[px], emax, gamma);
                 let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| twd.psi[4 * cell + a]).sum();
                 let mut rgb = if !(s.re.is_finite() && s.im.is_finite()) {
                     (v, v, v)
@@ -959,7 +981,6 @@ impl QuantumSpacetimeUniverse {
                 emax = emax.max(e);
             }
         }
-        let inv = if emax > 0.0 { 1.0 / emax } else { 0.0 };
         let c0 = light.theta0.cos();
         let uni_cs = if light.metric_kind != 0 {
             Some(light.metric_thetas(light.rounds as f64).0.cos())
@@ -969,7 +990,14 @@ impl QuantumSpacetimeUniverse {
         let gamma = self.brightness_gamma;
         let img = &mut self.image;
         for i in 0..n {
-            let e = (light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr()) * inv;
+            let raw_e = light.psi[i].norm_sqr() + light.psi[n + i].norm_sqr();
+            let e = if raw_e.is_infinite() && raw_e > 0.0 {
+                1.0
+            } else if raw_e.is_finite() && raw_e > 0.0 && emax > 0.0 && emax.is_finite() {
+                (raw_e / emax).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let v = apply_gamma(e as f32, gamma);
             let cs = uni_cs.unwrap_or_else(|| light.cs[0][i]);
             let nn = c0 / cs.max(1e-12) - 1.0;
@@ -1280,9 +1308,9 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Recalcula `ym.energy_density` y `ym_dens_max` filtrando no finitos y cacheando por
-    /// `(t, n, ncol, em.mode, ym.rev)` para evitar recomputar plaquetas 3×3 en pausa sin servir datos obsoletos.
+    /// `(t, n, ncol, em.mode, ym.rev, em.kappa)` para evitar recomputar plaquetas 3×3 en pausa sin servir datos obsoletos.
     fn refresh_ym_densities_cached(&mut self) {
-        let key = (self.t, self.n, self.ncol, self.em.mode, self.ym.rev);
+        let key = (self.t, self.n, self.ncol, self.em.mode, self.ym.rev, self.em.kappa.to_bits());
         if self.render_scratch.ym_dens_key == Some(key)
             && self.ym.energy_density.len() == self.n
         {

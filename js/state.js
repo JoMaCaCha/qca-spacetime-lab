@@ -387,6 +387,7 @@ export function renderToast() {
 
 let toastTimer = null;
 export function showToast(t, level = 'w-info') {
+  if (S.crashed) return;
   S.toast = translateWasmMessage(t);
   S.toastLevel = level === 'w-warn' ? 'w-warn' : 'w-info';
   clearTimeout(toastTimer);
@@ -403,6 +404,13 @@ export function showToast(t, level = 'w-info') {
   if (toastTimer && typeof toastTimer.unref === 'function') toastTimer.unref();
 }
 
+export function consumeWasmMessage(u = S.u, level = 'w-warn') {
+  if (!u || typeof u.take_message !== 'function') return '';
+  const msg = u.take_message();
+  if (msg) showToast(msg, level);
+  return msg;
+}
+
 export const workerClient = createWorkerClient({
   getWasm: () => wasm,
   getWasmModule: () => wasmModule,
@@ -412,7 +420,7 @@ export const workerClient = createWorkerClient({
   isBusy,
   getCancelMessage: () => tr('cancelled_msg'),
   onCancel: () => {
-    showToast(tr('cancel_requested'), 'w-info');
+    if (!S.crashed) showToast(tr('cancel_requested'), 'w-info');
   },
   onFatal: haltWithFatalError,
 });

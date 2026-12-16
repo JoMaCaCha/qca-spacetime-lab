@@ -144,14 +144,24 @@ impl QuantumSpacetimeUniverse {
         if !self.has_matter_read() {
             return;
         }
-        self.autocorr.ensure_buf();
         let n = self.n;
         let namp = self.namp();
         let stride = self.stride();
+        let Some(total_len) = n.checked_mul(stride) else {
+            return;
+        };
+        if !self.check_mode_budget(total_len.checked_mul(std::mem::size_of::<f32>()), "la autocorrelación") {
+            return;
+        }
+        let Some(mut psi0_buf) = crate::util::try_alloc_vec(total_len, 0.0f32) else {
+            self.set_message("Memoria insuficiente para iniciar la autocorrelación.");
+            return;
+        };
+        self.autocorr.ensure_buf();
         let mut rng = SplitMix64::new(seed as u64 ^ 0xAC0F);
         let dirac = self.scenario != 0 && self.scenario != 1;
         if dirac {
-            for v in self.buffer_read.iter_mut().take(n * stride) {
+            for v in self.buffer_read.iter_mut().take(total_len) {
                 *v = rng.gauss() as f32;
             }
         } else {
@@ -159,7 +169,11 @@ impl QuantumSpacetimeUniverse {
             let mut field = if had_write {
                 std::mem::take(&mut self.buffer_write)
             } else {
-                vec![0.0f32; 2 * n]
+                let Some(f) = crate::util::try_alloc_vec(2 * n, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para iniciar la autocorrelación.");
+                    return;
+                };
+                f
             };
             for v in field.iter_mut().take(2 * n) {
                 *v = rng.gauss() as f32;
@@ -191,12 +205,13 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[b..b + stride].fill(0.0);
             }
         }
-        let norm: f64 = self.buffer_read[..n * stride].iter().map(|v| (*v as f64).powi(2)).sum();
+        let norm: f64 = self.buffer_read[..total_len].iter().map(|v| (*v as f64).powi(2)).sum();
         let s = if norm > 0.0 { (1.0 / norm).sqrt() as f32 } else { 0.0 };
-        for v in self.buffer_read[..n * stride].iter_mut() {
+        for v in self.buffer_read[..total_len].iter_mut() {
             *v *= s;
         }
-        self.autocorr.psi0 = self.buffer_read[..n * stride].to_vec();
+        psi0_buf.copy_from_slice(&self.buffer_read[..total_len]);
+        self.autocorr.psi0 = psi0_buf;
         self.autocorr.count = 0;
         self.autocorr.spec_count = 0;
         self.autocorr.bins = 0;
@@ -206,17 +221,29 @@ impl QuantumSpacetimeUniverse {
 
     /// Sigue acumulando c(t) con el estado actual como ψ₀ (sin reemplazar el campo).
     pub fn start_autocorrelation_from_current(&mut self) {
-        self.autocorr.ensure_buf();
         if self.sw.active {
             self.sw_mirror();
         }
         if !self.has_matter_read() {
             return;
         }
-        let n = self.n * self.stride();
+        let Some(n) = self.n.checked_mul(self.stride()) else {
+            return;
+        };
+        if !self.check_mode_budget(n.checked_mul(std::mem::size_of::<f32>()), "la autocorrelación") {
+            return;
+        }
+        let Some(mut psi0_buf) = crate::util::try_alloc_vec(n, 0.0f32) else {
+            self.set_message("Memoria insuficiente para iniciar la autocorrelación.");
+            return;
+        };
+        self.autocorr.ensure_buf();
         let norm: f64 = self.buffer_read[..n].iter().map(|v| (*v as f64).powi(2)).sum();
         let s = if norm > 0.0 { (1.0 / norm).sqrt() as f32 } else { 0.0 };
-        self.autocorr.psi0 = self.buffer_read[..n].iter().map(|v| v * s).collect();
+        for (dst, &src) in psi0_buf.iter_mut().zip(&self.buffer_read[..n]) {
+            *dst = src * s;
+        }
+        self.autocorr.psi0 = psi0_buf;
         self.autocorr.count = 0;
         self.autocorr.spec_count = 0;
         self.autocorr.bins = 0;
@@ -235,13 +262,27 @@ impl QuantumSpacetimeUniverse {
             self.start_autocorrelation(seed);
             return;
         }
-        self.autocorr.ensure_buf();
         let n = self.n;
         let st = 2 * self.sw_namp();
-        let need = n.saturating_mul(st);
+        let Some(need) = n.checked_mul(st) else {
+            return;
+        };
         if st == 0 || self.sw.psi.len() < need || self.buffer_read.len() < need {
             return;
         }
+        if !self.check_mode_budget(need.checked_mul(std::mem::size_of::<f32>()), "la autocorrelación de espinores") {
+            return;
+        }
+        let Some(mut psi0_buf) = crate::util::try_alloc_vec(need, 0.0f32) else {
+            self.set_message("Memoria insuficiente para iniciar la autocorrelación.");
+            return;
+        };
+        self.autocorr.ensure_buf();
+        // Limpiar partículas previas (modo multiparticula `distinct`) para que `c(t)` mida `sw.psi`
+        self.sw.parts.clear();
+        self.sw.part_centers.clear();
+        self.sw.part_flux.clear();
+        self.sw.flux = [0.0; 3];
         let mut rng = SplitMix64::new(seed as u64 ^ 0xAC0F);
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
         let plane = self.w * self.h;
@@ -284,7 +325,8 @@ impl QuantumSpacetimeUniverse {
             *v *= s;
         }
         self.sw_mirror();
-        self.autocorr.psi0 = self.buffer_read[..need].to_vec();
+        psi0_buf.copy_from_slice(&self.buffer_read[..need]);
+        self.autocorr.psi0 = psi0_buf;
         self.autocorr.count = 0;
         self.autocorr.spec_count = 0;
         self.autocorr.bins = 0;
@@ -446,6 +488,9 @@ impl QuantumSpacetimeUniverse {
     pub fn dirac_band_population(&mut self) -> f64 {
         if self.scenario != 2 || self.dim != 2 {
             return -1.0;
+        }
+        if self.sw.active {
+            return self.spinor_band_population();
         }
         self.band_population_2d()
     }

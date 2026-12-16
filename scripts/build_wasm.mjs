@@ -16,6 +16,7 @@ const PKG_WASM = path.join(ROOT, 'pkg', 'qca_spacetime_lab_bg.wasm');
 const PKG_JS = path.join(ROOT, 'pkg', 'qca_spacetime_lab.js');
 
 const VALID_MODES = new Set(['no-install', 'normal', 'force']);
+const MIN_WASM_OPT_VERSION = 117;
 
 function parseArgs(argv) {
   let mode = null;
@@ -119,9 +120,26 @@ function probeWasmOptVersion(bin) {
   return m ? Number(m[1]) : 0;
 }
 
+function assertNotSymlink(targetPath) {
+  let st;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink destination: ${targetPath}`);
+  }
+}
+
 function findWasmOpt() {
   const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
-  if (probeWasmOptVersion(exe) !== null) return exe;
+  const candidates = [];
+  const pathVer = probeWasmOptVersion(exe);
+  if (pathVer !== null) {
+    candidates.push({ cand: exe, ver: pathVer, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true });
+  }
 
   const cacheRoots = [];
   if (process.env.LOCALAPPDATA) cacheRoots.push(path.join(process.env.LOCALAPPDATA, '.wasm-pack'));
@@ -130,12 +148,17 @@ function findWasmOpt() {
   cacheRoots.push(path.join(os.homedir(), 'Library', 'Caches', '.wasm-pack'));
 
   const seen = new Set();
-  const candidates = [];
   for (const dir of cacheRoots) {
     const resolved = path.resolve(dir);
     if (seen.has(resolved) || !fs.existsSync(resolved)) continue;
     seen.add(resolved);
-    for (const entry of fs.readdirSync(resolved)) {
+    let entries;
+    try {
+      entries = fs.readdirSync(resolved);
+    } catch (_) {
+      continue;
+    }
+    for (const entry of entries) {
       if (!entry.startsWith('wasm-opt-')) continue;
       const cand = path.join(resolved, entry, 'bin', exe);
       if (!fs.existsSync(cand)) continue;
@@ -143,11 +166,15 @@ function findWasmOpt() {
       if (ver === null) continue;
       let mtimeMs = 0;
       try { mtimeMs = fs.statSync(cand).mtimeMs; } catch (_) { /* ignore */ }
-      candidates.push({ cand, ver, mtimeMs });
+      candidates.push({ cand, ver, mtimeMs, fromPath: false });
     }
   }
-  candidates.sort((a, b) => (b.ver - a.ver) || (b.mtimeMs - a.mtimeMs));
-  return candidates.length > 0 ? candidates[0].cand : null;
+  candidates.sort((a, b) => {
+    const aOk = a.ver >= MIN_WASM_OPT_VERSION ? 1 : 0;
+    const bOk = b.ver >= MIN_WASM_OPT_VERSION ? 1 : 0;
+    return (bOk - aOk) || (b.ver - a.ver) || (b.mtimeMs - a.mtimeMs);
+  });
+  return candidates.length > 0 ? candidates[0] : null;
 }
 
 function sleepMs(ms) {
@@ -194,35 +221,46 @@ try {
   if (mode) wpArgs.push('--mode', mode);
   wpArgs.push('--', '--locked');
 
+  // Refuse symlink destinations BEFORE invoking wasm-pack so output files cannot escape pkg/
+  assertNotSymlink(path.dirname(PKG_WASM));
+  assertNotSymlink(PKG_WASM);
+  assertNotSymlink(PKG_JS);
+
   console.log(`[build_wasm] wasm-pack ${wpArgs.join(' ')}`);
   runStep('wasm-pack', wpArgs);
 
   const wasmOptFlags = readWasmOptFlags();
-  const wasmOptBin = findWasmOpt();
-  if (wasmOptBin) {
-    if (fs.lstatSync(PKG_WASM).isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink destination: ${PKG_WASM}`);
-    }
+  const wasmOptInfo = findWasmOpt();
+  if (wasmOptInfo && wasmOptInfo.ver >= MIN_WASM_OPT_VERSION) {
+    assertNotSymlink(PKG_WASM);
     const tmpDir = fs.mkdtempSync(path.join(path.dirname(PKG_WASM), '.wasm-opt-'));
     const tmpOut = path.join(tmpDir, 'out.wasm');
-    console.log(`[build_wasm] ${wasmOptBin} ${wasmOptFlags.join(' ')} ${path.relative(ROOT, PKG_WASM)}`);
+    console.log(`[build_wasm] ${wasmOptInfo.cand} (v${wasmOptInfo.ver}) ${wasmOptFlags.join(' ')} ${path.relative(ROOT, PKG_WASM)}`);
     try {
-      runStep(wasmOptBin, [...wasmOptFlags, PKG_WASM, '-o', tmpOut]);
+      runStep(wasmOptInfo.cand, [...wasmOptFlags, PKG_WASM, '-o', tmpOut]);
       renameWithRetry(tmpOut, PKG_WASM);
     } finally {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     }
   } else if (requireWasmOpt) {
-    const err = new Error('[build_wasm] ERROR: wasm-opt not found (required by --require-wasm-opt)');
+    const foundDesc = wasmOptInfo ? `found version ${wasmOptInfo.ver} < ${MIN_WASM_OPT_VERSION}` : 'not found';
+    const err = new Error(`[build_wasm] ERROR: wasm-opt >= ${MIN_WASM_OPT_VERSION} required (${foundDesc})`);
     err.exitCode = 1;
     throw err;
+  } else if (wasmOptInfo) {
+    console.warn(`[build_wasm] WARN: wasm-opt version ${wasmOptInfo.ver} < ${MIN_WASM_OPT_VERSION}; skipping binaryen pass.`);
   } else {
     console.warn('[build_wasm] WARN: wasm-opt not found on PATH or wasm-pack cache; skipping binaryen pass.');
   }
 
   runStep(process.execPath, ['--check', PKG_JS]);
-  const bytes = fs.statSync(PKG_WASM).size;
-  console.log(`[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(bytes / 1024).toFixed(1)} KiB)`);
+  const wasmBytes = fs.readFileSync(PKG_WASM);
+  if (!WebAssembly.validate(wasmBytes)) {
+    const err = new Error(`[build_wasm] ERROR: ${path.relative(ROOT, PKG_WASM)} failed WebAssembly.validate()`);
+    err.exitCode = 1;
+    throw err;
+  }
+  console.log(`[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} KiB, valid=true)`);
 } catch (err) {
   if (!err || !err.quiet) {
     console.error(err && err.message ? err.message : err);

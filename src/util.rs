@@ -11,6 +11,135 @@ pub const fn cx(re: f64, im: f64) -> Complex<f64> {
     Complex::new(re, im)
 }
 
+/// Reserva falible de un `Vec<T>` inicializado a `value`, evitando abortos OOM bajo `panic = "abort"`.
+pub(crate) fn try_alloc_vec<T: Clone>(count: usize, value: T) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).ok()?;
+    v.resize(count, value);
+    Some(v)
+}
+
+/// Clona un slice de forma falible con `try_reserve_exact`.
+pub(crate) fn try_clone_slice<T: Clone>(src: &[T]) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(src.len()).ok()?;
+    v.extend_from_slice(src);
+    Some(v)
+}
+
+/// Norma euclídea escalada `‖xs‖₂` segura frente a overflow/underflow y con propagación de `NaN`.
+pub(crate) fn scaled_norm_f64(xs: &[f64]) -> f64 {
+    let mut scale = 0.0f64;
+    for &x in xs {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        let a = x.abs();
+        if a > scale {
+            scale = a;
+        }
+    }
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let s2: f64 = xs.iter().map(|&x| (x / scale).powi(2)).sum();
+    scale * s2.sqrt()
+}
+
+/// Entropía de entrelazamiento de von Neumann `S_vN = −Σ p_i ln p_i` a partir de valores singulares
+/// de Schmidt `svs`. Si `normalize` es `true`, normaliza `p_i = (s_i / ‖s‖₂)²` de forma invariante
+/// a escala; propaga `NaN` ante entradas no finitas.
+pub(crate) fn von_neumann_entropy_from_sv(svs: &[f64], normalize: bool) -> f64 {
+    if svs.is_empty() {
+        return 0.0;
+    }
+    if svs.iter().any(|s| !s.is_finite()) {
+        return f64::NAN;
+    }
+    let norm = if normalize {
+        let n = scaled_norm_f64(svs);
+        if !n.is_finite() {
+            return f64::NAN;
+        }
+        if n <= 1e-15 {
+            return 0.0;
+        }
+        n
+    } else {
+        1.0
+    };
+    let mut ent = 0.0;
+    for &sv in svs {
+        let r = sv / norm;
+        let p = r * r;
+        if p > 1e-15 {
+            ent -= p * p.ln();
+        }
+    }
+    if ent.is_finite() { ent.max(0.0) } else { f64::NAN }
+}
+
+/// Factor unitario `(cos θ, sin θ)` de la fase periódica de un vórtice en el toro `w × h` sobre
+/// la cuadrícula de imágenes `[-half_images..=half_images]²`, evaluado por producto complejo
+/// normalizado por filas (sin llamadas a `atan2` ni riesgo de desbordamiento).
+pub(crate) fn periodic_vortex_phase_unit(dx: f64, dy: f64, w: f64, h: f64, half_images: i32) -> (f64, f64) {
+    let (mut pr, mut pi) = (1.0f64, 0.0f64);
+    for jy in -half_images..=half_images {
+        let yj = dy - jy as f64 * h;
+        let (mut rr, mut ri) = (1.0f64, 0.0f64);
+        for ix in -half_images..=half_images {
+            let xj = dx - ix as f64 * w;
+            if xj != 0.0 || yj != 0.0 {
+                let nr = rr * xj - ri * yj;
+                ri = rr * yj + ri * xj;
+                rr = nr;
+                if rr.abs().max(ri.abs()) > 1e100 {
+                    let s = rr.hypot(ri);
+                    if s > 0.0 && s.is_finite() {
+                        rr /= s;
+                        ri /= s;
+                    }
+                }
+            }
+        }
+        let inv = rr.hypot(ri);
+        if inv > 0.0 && inv.is_finite() {
+            let (ur, ui) = (rr / inv, ri / inv);
+            let nr = pr * ur - pi * ui;
+            pi = pr * ui + pi * ur;
+            pr = nr;
+        }
+    }
+    let pnorm = pr.hypot(pi);
+    if pnorm > 0.0 && pnorm.is_finite() {
+        (pr / pnorm, pi / pnorm)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+/// Exponenciación entera exacta `(re + i·im)^q` de un fasor unitario (evita `atan2` y `sin_cos`).
+#[inline]
+pub(crate) fn complex_powi_unit(re: f64, im: f64, q: i32) -> (f64, f64) {
+    let (mut cs, mut sn) = (1.0f64, 0.0f64);
+    let (mut br, mut bi) = if q >= 0 { (re, im) } else { (re, -im) };
+    let mut exp = q.unsigned_abs();
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            let nr = cs * br - sn * bi;
+            sn = cs * bi + sn * br;
+            cs = nr;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            let nr = br * br - bi * bi;
+            bi *= 2.0 * br;
+            br = nr;
+        }
+    }
+    (cs, sn)
+}
+
 /// Centroide circular en `[0, period)` a partir de sumas trigonométricas `(Σ w·sin θ, Σ w·cos θ)`.
 /// Devuelve `f64::NAN` si los acumuladores o el período no son finitos o si el vector medio es nulo.
 #[inline]
@@ -22,6 +151,13 @@ pub fn circular_mean_trig(sn: f64, cs: f64, period: f64) -> f64 {
 }
 
 /// Máximo de dos `f64` que propaga `NaN`/`±Inf` en lugar de ocultarlos (a diferencia de `0.0_f64.max(NaN) == 0.0`).
+///
+/// ```
+/// use qca_spacetime_lab::max_propagating_nan;
+/// assert_eq!(max_propagating_nan(1.5, 3.0), 3.0);
+/// assert!(max_propagating_nan(1.5, f64::NAN).is_nan());
+/// assert!(max_propagating_nan(f64::INFINITY, 0.0).is_nan());
+/// ```
 #[inline(always)]
 pub fn max_propagating_nan(a: f64, b: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() {
@@ -442,14 +578,12 @@ pub fn fit_linear_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) {
         return (my, 0.0, 1.0);
     }
-    let inv_sx = 1.0 / sx_scale;
-    let inv_sy = 1.0 / sy_scale;
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     let mut syy = 0.0;
     for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
-        let dx = (x - mx) * inv_sx;
-        let dy = (y - my) * inv_sy;
+        let dx = (x - mx) / sx_scale;
+        let dy = (y - my) / sy_scale;
         sxx += dx * dx;
         sxy += dx * dy;
         syy += dy * dy;
@@ -457,7 +591,7 @@ pub fn fit_linear_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) || sxx <= 0.0 || syy <= 0.0 {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let b = (sxy / sxx) * (sy_scale * inv_sx);
+    let b = (sxy / sxx) * (sy_scale / sx_scale);
     let a = my - b * mx;
     let r2 = (sxy * sxy) / (sxx * syy);
     if !(a.is_finite() && b.is_finite() && r2.is_finite()) {

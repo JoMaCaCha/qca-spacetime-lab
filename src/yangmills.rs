@@ -775,8 +775,9 @@ impl QuantumSpacetimeUniverse {
     fn estimate_colour_bytes_inner(&self, ncol: usize, alloc_matter: bool) -> Option<usize> {
         let ncol = ncol.max(1);
         let mut total = if alloc_matter {
-            let buf_elems = self.n.checked_mul(2)?.checked_mul(self.nc_max)?.checked_mul(ncol)?;
-            buf_elems.checked_mul(2 * std::mem::size_of::<f32>())?
+            let n_bufs = if self.sw.active { 1 } else { 2 };
+            let buf_elems = self.n.checked_mul(2)?.checked_mul(self.nc.max(1))?.checked_mul(ncol)?;
+            buf_elems.checked_mul(n_bufs * std::mem::size_of::<f32>())?
         } else {
             0
         };
@@ -821,18 +822,42 @@ impl QuantumSpacetimeUniverse {
             let Some(len) = self
                 .n
                 .checked_mul(2)
-                .and_then(|v| v.checked_mul(self.nc_max))
+                .and_then(|v| v.checked_mul(self.nc.max(1)))
                 .and_then(|v| v.checked_mul(ncol.max(1)))
             else {
                 self.set_message("Desbordamiento de tamaño de búfer en resize_colour.");
                 return false;
             };
+            let need_write = !self.sw.active;
+            let new_read = if self.buffer_read.len() == len {
+                None
+            } else {
+                let Some(v) = crate::util::try_alloc_vec(len, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para los búferes de materia en resize_colour.");
+                    return false;
+                };
+                Some(v)
+            };
+            let new_write = if !need_write || self.buffer_write.len() == len {
+                None
+            } else {
+                let Some(v) = crate::util::try_alloc_vec(len, 0.0f32) else {
+                    self.set_message("Memoria insuficiente para los búferes de materia en resize_colour.");
+                    return false;
+                };
+                Some(v)
+            };
             self.ncol = ncol;
-            if self.buffer_read.len() != len {
-                self.buffer_read = vec![0.0; len];
-                self.buffer_write = vec![0.0; len];
+            if let Some(v) = new_read {
+                self.buffer_read = v;
             } else {
                 self.buffer_read.fill(0.0);
+            }
+            if !need_write {
+                self.buffer_write = Vec::new();
+            } else if let Some(v) = new_write {
+                self.buffer_write = v;
+            } else {
                 self.buffer_write.fill(0.0);
             }
         } else {
@@ -1253,15 +1278,40 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let dim = self.dim;
         let ng = if self.ncol > 1 { self.ym.ng } else { 1 };
+        let Some(links) = dim.checked_mul(n) else {
+            return;
+        };
+        let Some(noise_len) = links.checked_mul(ng) else {
+            return;
+        };
+        let est = links
+            .checked_mul(std::mem::size_of::<Complex<f64>>())
+            .and_then(|b| b.checked_add(noise_len.checked_mul(std::mem::size_of::<f64>())?));
+        if !self.check_mode_budget(est, "el baño de gluones") {
+            return;
+        }
+        let mut comp: Vec<Vec<Complex<f64>>> = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            let Some(buf) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                self.set_message("Memoria insuficiente para asignar el baño de gluones.");
+                return;
+            };
+            comp.push(buf);
+        }
+        let Some(mut noise) = crate::util::try_alloc_vec(noise_len, 0.0f64) else {
+            self.set_message("Memoria insuficiente para asignar el baño de gluones.");
+            return;
+        };
         if self.ncol > 1 {
             self.ym_init_gauss();
         } else {
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
             self.em_init_gauss();
         }
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x6100_B47A);
         let mut fft = self.em_fft();
-        let mut comp: Vec<Vec<Complex<f64>>> = (0..dim).map(|_| vec![Complex::new(0.0, 0.0); n]).collect();
-        let mut noise = vec![0.0f64; dim * n * ng];
         for c in 0..ng {
             for comp_a in &mut comp {
                 for slot in comp_a.iter_mut() {
@@ -1309,7 +1359,9 @@ impl QuantumSpacetimeUniverse {
             self.ym_store_gauss_ref();
             self.ym.bump_rev();
         } else {
-            self.ensure_em_buffers();
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
             for (ev, &nv) in self.em.e.iter_mut().zip(&noise).take(dim * n) {
                 *ev += s * nv;
             }
@@ -1330,10 +1382,16 @@ impl QuantumSpacetimeUniverse {
                 for (ev, &fv) in self.ym.e.iter_mut().zip(&self.ym.force) {
                     *ev += s * fv;
                 }
+                self.ym.bump_rev();
             }
         } else {
-            self.ensure_em_buffers();
-            let mut f = vec![0.0f64; self.dim * self.n];
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
+            let Some(mut f) = crate::util::try_alloc_vec(self.dim * self.n, 0.0f64) else {
+                self.set_message("Memoria insuficiente para perturbar el campo gauge.");
+                return;
+            };
             self.accumulate_curl_b(&self.em.a, &mut f, false, 0.0);
             let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             if fmax > 0.0 && fmax.is_finite() {
@@ -1398,6 +1456,7 @@ impl QuantumSpacetimeUniverse {
             } else {
                 self.ym.g_ref = other.ym.g_ref.clone();
             }
+            self.ym.bump_rev();
         }
         self.buffer_read.copy_from_slice(&other.buffer_read);
         if self.sw.active && other.sw.active && self.sw.psi.len() == other.sw.psi.len() {
@@ -1644,6 +1703,9 @@ impl QuantumSpacetimeUniverse {
         let rc = 4.0 * sigma;
         let mut norm = 0.0;
         for i in 0..self.n {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let (x, y, _) = self.coords(i);
             let dx = crate::util::min_image(x as f64 - x0, w);
             let dy = crate::util::min_image(y as f64 - y0, h);
@@ -1657,6 +1719,9 @@ impl QuantumSpacetimeUniverse {
         }
         let amp = 1.0 / norm.sqrt();
         for i in 0..self.n {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let (x, y, _) = self.coords(i);
             let dx = crate::util::min_image(x as f64 - x0, w);
             let dy = crate::util::min_image(y as f64 - y0, h);

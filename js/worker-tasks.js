@@ -14,9 +14,10 @@ export const ALLOWED_TASKS = Object.freeze({
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
   pair_rate_schwinger: Object.freeze({ mode: 'pairSchwinger' }),
   pair_rate_colour_schwinger: Object.freeze({ mode: 'scalar' }),
-  string_breaking_start: Object.freeze({ mode: 'stringStart' }),
-  string_breaking_step: Object.freeze({ mode: 'stringStep', lenGetter: 'string_breaking_out_len' }),
+  string_breaking_start: Object.freeze({ mode: 'stringStart', keepBuffers: true }),
+  string_breaking_step: Object.freeze({ mode: 'stringStep', lenGetter: 'string_breaking_out_len', keepBuffers: true }),
   string_breaking_pairs: Object.freeze({ mode: 'typedArray' }),
+  reset_lab_buffers: Object.freeze({ mode: 'void' }),
   sea_inertness: Object.freeze({ mode: 'scalar' }),
   homogeneous_sea_run: Object.freeze({ mode: 'argMulPtr', argIdx: 5, mul: 2, maxArg: 20_000, lenGetter: 'homogeneous_sea_len' }),
   lorentz_violation_coefficients: Object.freeze({ mode: 'fixedPtr', len: 10, lenGetter: 'lorentz_violation_coefficients_len' }),
@@ -185,19 +186,24 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       : view.slice()
   );
 
+  const keepBuffers = Boolean(task.keepBuffers);
+
   switch (task.mode) {
+    case 'void':
+      return { out: null, transfer: [], keepBuffers };
+
     case 'scalar':
-      return { out: res, transfer: [] };
+      return { out: res, transfer: [], keepBuffers };
 
     case 'pairSchwinger': {
       const maxOcc = typeof u.pair_max_occupation === 'function' ? u.pair_max_occupation() : NaN;
-      return { out: { rate: res, maxOcc }, transfer: [] };
+      return { out: { rate: res, maxOcc }, transfer: [], keepBuffers };
     }
 
     case 'stringStart': {
       const infoRaw = typeof u.string_breaking_info === 'function' ? u.string_breaking_info() : new Float64Array(0);
       const info = ownTypedArray(infoRaw);
-      return { out: info, transfer: [info.buffer] };
+      return { out: info, transfer: [info.buffer], keepBuffers };
     }
 
     case 'stringStep': {
@@ -215,6 +221,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       return {
         out: { out, profiles },
         transfer: [out.buffer, profiles.buffer],
+        keepBuffers,
       };
     }
 
@@ -223,7 +230,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
         throw new TypeError(`Expected TypedArray result from ${method}`);
       }
       const owned = ownTypedArray(res);
-      return { out: owned, transfer: [owned.buffer] };
+      return { out: owned, transfer: [owned.buffer], keepBuffers };
     }
 
     case 'fixedPtr': {
@@ -232,7 +239,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
         throw new RangeError(`Output buffer too short for ${method}: expected ${task.len}, got ${actualLen}`);
       }
       const copy = readF64Slice(mem.buffer, res, task.len);
-      return { out: copy, transfer: [copy.buffer] };
+      return { out: copy, transfer: [copy.buffer], keepBuffers };
     }
 
     case 'argMulPtr': {
@@ -240,7 +247,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       const actualLen = authoritativeLen();
       const total = actualLen !== null ? Math.min(expected, actualLen) : expected;
       const copy = readF64Slice(mem.buffer, res, total);
-      return { out: copy, transfer: [copy.buffer] };
+      return { out: copy, transfer: [copy.buffer], keepBuffers };
     }
 
     case 'prefixPtr': {
@@ -258,7 +265,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
         throw new RangeError(`Prefixed output length ${total} exceeds authoritative buffer length ${actualLen} for ${method}`);
       }
       const copy = readF64Slice(mem.buffer, res, total);
-      return { out: copy, transfer: [copy.buffer] };
+      return { out: copy, transfer: [copy.buffer], keepBuffers };
     }
 
     case 'wigner': {
@@ -275,6 +282,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
       return {
         out: { stats, ngrid, grid },
         transfer: [stats.buffer, grid.buffer],
+        keepBuffers,
       };
     }
 

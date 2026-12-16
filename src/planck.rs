@@ -218,6 +218,7 @@ fn ylm_norms() -> [f64; 10] {
 }
 
 /// Y_jm(n̂) complejos (Condon–Shortley) con j ≤ 3 y m ≥ 0, en el orden (0,0), (1,0), (1,1), (2,0), …, (3,3).
+#[cfg(test)]
 #[inline]
 fn ylm_all(n: [f64; 3], c: &[f64; 10]) -> [C; 10] {
     let (x, y, z) = (n[0], n[1], n[2]);
@@ -244,6 +245,107 @@ fn ylm_index(j: usize, m: usize) -> usize {
     j * (j + 1) / 2 + m
 }
 
+/// Momentos cartesianos de orden 0..=3 de w_i = ½ A₁(d_i) ΔΩ sobre las direcciones de la red.
+/// Como Y_jm^*(R d) para j ≤ 3 es exactamente un polinomio de grado ≤ 3 en s = R d, contraer estos
+/// momentos con las filas de R reproduce la proyección directa ∑ w_i Y_jm^*(R d_i) a precisión de
+/// máquina (~10⁻¹⁵) en O(1) por orientación en vez de O(N_dirs).
+struct YlmMoments3 {
+    m0: f64,
+    m1: [f64; 3],
+    m2: [[f64; 3]; 3],
+    m3: [[[f64; 3]; 3]; 3],
+}
+
+impl YlmMoments3 {
+    fn from_samples(dirs: &[[f64; 3]], a1: &[f64], wq: f64) -> Self {
+        let mut m0 = 0.0f64;
+        let mut m1 = [0.0f64; 3];
+        let mut m2 = [[0.0f64; 3]; 3];
+        let mut m3 = [[[0.0f64; 3]; 3]; 3];
+        for (d, &a) in dirs.iter().zip(a1) {
+            let w = 0.5 * a * wq;
+            m0 += w;
+            for p in 0..3 {
+                let wp = w * d[p];
+                m1[p] += wp;
+                for q in 0..3 {
+                    let wpq = wp * d[q];
+                    m2[p][q] += wpq;
+                    for r in 0..3 {
+                        m3[p][q][r] += wpq * d[r];
+                    }
+                }
+            }
+        }
+        Self { m0, m1, m2, m3 }
+    }
+
+    #[inline]
+    fn project(&self, rot: &[[f64; 3]; 3], c: &[f64; 10]) -> [C; 10] {
+        // s_z = z·d, s_x − i s_y = u·d con z = rot[2] y u = rot[0] − i rot[1].
+        let z = rot[2];
+        let u = [
+            C::new(rot[0][0], -rot[1][0]),
+            C::new(rot[0][1], -rot[1][1]),
+            C::new(rot[0][2], -rot[1][2]),
+        ];
+        // Grado 1
+        let vz = z[0] * self.m1[0] + z[1] * self.m1[1] + z[2] * self.m1[2];
+        let vu = u[0] * self.m1[0] + u[1] * self.m1[1] + u[2] * self.m1[2];
+
+        // Grado 2: M₂(z, z), M₂(u, z), M₂(u, u)
+        let mut m2z = [0.0f64; 3];
+        let mut m2u = [C::new(0.0, 0.0); 3];
+        for p in 0..3 {
+            m2z[p] = self.m2[p][0] * z[0] + self.m2[p][1] * z[1] + self.m2[p][2] * z[2];
+            m2u[p] = u[0] * self.m2[p][0] + u[1] * self.m2[p][1] + u[2] * self.m2[p][2];
+        }
+        let zz = z[0] * m2z[0] + z[1] * m2z[1] + z[2] * m2z[2];
+        let uz = u[0] * m2z[0] + u[1] * m2z[1] + u[2] * m2z[2];
+        let uu = u[0] * m2u[0] + u[1] * m2u[1] + u[2] * m2u[2];
+
+        // Grado 3: contracción con z (matriz real 3×3) y con u (vector complejo de longitud 3)
+        let mut a_z = [[0.0f64; 3]; 3];
+        for (az_row, m3_plane) in a_z.iter_mut().zip(&self.m3) {
+            for (az_val, m3_line) in az_row.iter_mut().zip(m3_plane) {
+                *az_val = m3_line[0] * z[0] + m3_line[1] * z[1] + m3_line[2] * z[2];
+            }
+        }
+        let mut az_z = [0.0f64; 3];
+        let mut az_u = [C::new(0.0, 0.0); 3];
+        for p in 0..3 {
+            az_z[p] = a_z[p][0] * z[0] + a_z[p][1] * z[1] + a_z[p][2] * z[2];
+            az_u[p] = u[0] * a_z[p][0] + u[1] * a_z[p][1] + u[2] * a_z[p][2];
+        }
+        let zzz = z[0] * az_z[0] + z[1] * az_z[1] + z[2] * az_z[2];
+        let uzz = u[0] * az_z[0] + u[1] * az_z[1] + u[2] * az_z[2];
+        let uuz = u[0] * az_u[0] + u[1] * az_u[1] + u[2] * az_u[2];
+
+        let mut uuu = C::new(0.0, 0.0);
+        for p in 0..3 {
+            let mut acc_q = C::new(0.0, 0.0);
+            for q in 0..3 {
+                let acc_r = u[0] * self.m3[p][q][0] + u[1] * self.m3[p][q][1] + u[2] * self.m3[p][q][2];
+                acc_q += u[q] * acc_r;
+            }
+            uuu += u[p] * acc_q;
+        }
+
+        [
+            C::new(c[0] * self.m0, 0.0),
+            C::new(c[1] * vz, 0.0),
+            vu * c[2],
+            C::new(c[3] * (3.0 * zz - self.m0), 0.0),
+            uz * c[4],
+            uu * c[5],
+            C::new(c[6] * (5.0 * zzz - 3.0 * vz), 0.0),
+            (uzz * 5.0 - vu) * c[7],
+            uuz * c[8],
+            uuu * c[9],
+        ]
+    }
+}
+
 /// Orientación al azar (método de Shoemake) delegada en `crate::linalg::random_rotation_so3`.
 fn random_rotation(u: [f64; 3]) -> [[f64; 3]; 3] {
     crate::linalg::random_rotation_so3(u)
@@ -261,20 +363,10 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
     }
     let wq = 4.0 * PI / dirs.len() as f64;
     let norms = ylm_norms();
+    let moments = YlmMoments3::from_samples(dirs, a1, wq);
     let mut rng = SplitMix64::from_state(0x9E37_79B9_7F4A_7C15);
-    let project = |rot: &[[f64; 3]; 3]| -> [C; 10] {
-        let mut kjm = [C::new(0.0, 0.0); 10];
-        for (d, &a) in dirs.iter().zip(a1) {
-            let s = [0, 1, 2].map(|i| rot[i][0] * d[0] + rot[i][1] * d[1] + rot[i][2] * d[2]);
-            let weight = 0.5 * a * wq;
-            for (acc, y) in kjm.iter_mut().zip(ylm_all(s, &norms)) {
-                *acc += y.conj() * weight;
-            }
-        }
-        kjm
-    };
     let ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let k0 = project(&ident);
+    let k0 = moments.project(&ident, &norms);
     let mut norm2 = 0.0;
     for j in 0..4 {
         for m in 0..=j {
@@ -284,7 +376,7 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
     let mut bounds = Vec::with_capacity(norients);
     for _ in 0..norients {
         let rot = random_rotation([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
-        let kjm = project(&rot);
+        let kjm = moments.project(&rot, &norms);
         let mut best = f64::INFINITY;
         for &(j, m, re, lim) in KK_LIMITS.iter() {
             let c = kjm[ylm_index(j, m)];
@@ -300,6 +392,31 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
         return [f64::INFINITY, f64::INFINITY, norm2.sqrt()];
     }
     [bounds[bounds.len() / 2], bounds[bounds.len() - 1], norm2.sqrt()]
+}
+
+#[cfg(test)]
+pub(crate) fn verify_birefringence_moments_parity(dirs: &[[f64; 3]], a1: &[f64]) -> f64 {
+    let wq = 4.0 * PI / dirs.len().max(1) as f64;
+    let norms = ylm_norms();
+    let moments = YlmMoments3::from_samples(dirs, a1, wq);
+    let mut rng = SplitMix64::from_state(0xCAFE_BABE_1234_5678);
+    let mut max_err = 0.0f64;
+    for _ in 0..16 {
+        let rot = random_rotation([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
+        let fast = moments.project(&rot, &norms);
+        let mut direct = [C::new(0.0, 0.0); 10];
+        for (d, &a) in dirs.iter().zip(a1) {
+            let s = [0, 1, 2].map(|i| rot[i][0] * d[0] + rot[i][1] * d[1] + rot[i][2] * d[2]);
+            let weight = 0.5 * a * wq;
+            for (acc, y) in direct.iter_mut().zip(ylm_all(s, &norms)) {
+                *acc += y.conj() * weight;
+            }
+        }
+        for (f, d) in fast.iter().zip(&direct) {
+            max_err = max_err.max((*f - *d).norm());
+        }
+    }
+    max_err
 }
 
 type M3 = [[f64; 3]; 3];

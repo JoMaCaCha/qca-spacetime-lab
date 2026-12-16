@@ -879,14 +879,32 @@ pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_s
     out
 }
 
+/// Exportación WASM libre (sin estado) del Estudio 1 (restauración de Lorentz de dos especies).
+#[wasm_bindgen]
+pub fn batch_study1_two_species_lorentz_phases(chi_dmrg: u32, _chi_rt: u32) -> Vec<f64> {
+    run_study1_two_species_lorentz_phases((chi_dmrg as usize).clamp(14, 36))
+}
+
+/// Exportación WASM libre (sin estado) del Estudio 2 (clasificación triple de QCA 3+1D).
+#[wasm_bindgen]
+pub fn batch_study2_3d_qca_triple_classification(grid_n: u32) -> Vec<f64> {
+    run_study2_3d_qca_triple_classification(grid_n as usize)
+}
+
+/// Exportación WASM libre (sin estado) del Estudio 3 (retroacción materia-geometría en conjuntos causales 2D).
+#[wasm_bindgen]
+pub fn batch_study3_causal_set_matter_backreaction(n_mc: u32, sweeps: u32, n_seeds: u32) -> Vec<f64> {
+    run_study3_causal_set_matter_backreaction(n_mc as usize, sweeps as usize, n_seeds as usize)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 17 (Estudio 1 — Pregunta abierta #1): diagrama de fases no perturbativo de restauración
     /// de Lorentz en dos especies cuánticas acopladas (Lanczos exacto periódico N_r = 4,6,8 +
     /// factor de estructura dinámico infrarrojo S_{αα}(q, ω) + transferencia RK4 + DMRG N_r = 8,16).
     /// Devuelve `[4, v_harm_pred, ...4 × [gap_inf, S8, S16, vA_IR, vB_IR, mismatch, max_dNB, dS]]`.
-    pub fn study1_two_species_lorentz_phases(&self, chi_dmrg: u32, _chi_rt: u32) -> Vec<f64> {
-        run_study1_two_species_lorentz_phases((chi_dmrg as usize).clamp(14, 36))
+    pub fn study1_two_species_lorentz_phases(&self, chi_dmrg: u32, chi_rt: u32) -> Vec<f64> {
+        batch_study1_two_species_lorentz_phases(chi_dmrg, chi_rt)
     }
 
     /// Fase 17 (Estudio 2 — Pregunta abierta #2): clasificación exhaustiva de 8 familias de QCA 3+1D
@@ -894,13 +912,13 @@ impl QuantumSpacetimeUniverse {
     /// QCA palindrómico isotrópico SC+FCC Wilson–Dirac (r = 2/√3) con orden n = 4 exacto.
     /// Devuelve `[8, ...8 × [cpt_asym, doubler_gap, a2_spread, a2_mean, a4_max, pass_all3]]`.
     pub fn study2_3d_qca_triple_classification(&self, grid_n: u32) -> Vec<f64> {
-        run_study2_3d_qca_triple_classification(grid_n as usize)
+        batch_study2_3d_qca_triple_classification(grid_n)
     }
 
     /// Fase 17 (Estudio 3 — Pregunta abierta #3): propagador retardado exacto de Johnston (PRL 2009)
     /// y Monte Carlo dinámico de conjuntos causales 2D acoplados a N_f = 0, 1, 2 campos escalares
     /// cuánticos (acción espectral de Sorkin–Johnston con barras de error de semillas independientes).
     pub fn study3_causal_set_matter_backreaction(&self, n_mc: u32, sweeps: u32, n_seeds: u32) -> Vec<f64> {
-        run_study3_causal_set_matter_backreaction(n_mc as usize, sweeps as usize, n_seeds as usize)
+        batch_study3_causal_set_matter_backreaction(n_mc, sweeps, n_seeds)
     }
 }

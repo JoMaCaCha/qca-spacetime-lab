@@ -75,7 +75,7 @@ fn t214_mps_strang_second_order_convergence() {
 }
 
 #[test]
-fn t215_analog_gaussian_invariants_nan_and_high_squeezing() {
+fn t259_analog_gaussian_invariants_nan_and_high_squeezing() {
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     // 1. Alta compresión sin decoh: pureza = 1, ν_- = 0.5, E_N ≈ 2 r / ln 2 sin cancelación
     let ptr = u.gaussian_desqueezing_run(0.0, 1.0, 0.0, 0.0, 0.0, 4.0, 400);
@@ -1136,5 +1136,236 @@ fn t248_p1_audit_round4_numerics_render_and_budgets() {
     assert!(
         cap_grav < cap_base && cap_grav_em < cap_grav,
         "wasm_step_n_cap debe reducirse al activar gravedad y EM dinámico: base={cap_base}, grav={cap_grav}, grav+em={cap_grav_em}"
+    );
+}
+
+#[test]
+fn t254_ola2_p1_budget_em_static_and_step_n_cap() {
+    // 1. P1-2: EM estático (modo 1) evita asignar búferes dinámicos (e, j, j_ext, rho_ext, absorb)
+    let mut u_em = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_em.set_em(1, 0.2, 0.25);
+    assert_eq!(u_em.em_mode(), 1);
+    assert!(!u_em.em.a.is_empty() && !u_em.em.ph.is_empty());
+    assert!(
+        u_em.em.e.is_empty()
+            && u_em.em.j.is_empty()
+            && u_em.em.j_ext.is_empty()
+            && u_em.em.rho_ext.is_empty()
+            && u_em.em.absorb.is_empty(),
+        "EM estático no debe asignar búferes dinámicos"
+    );
+    u_em.step();
+    u_em.set_em(2, 0.2, 0.25);
+    assert_eq!(u_em.em.e.len(), 2 * u_em.n);
+    assert_eq!(u_em.em.j.len(), 2 * u_em.n);
+
+    // 2. P1-2: Guardias de OOM en step() para Dirac2d y Grover (sin pánico si faltan búferes)
+    let mut u_d = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_d.set_scenario(2);
+    u_d.buffer_write = Vec::new();
+    u_d.step();
+    let mut u_g = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_g.e_eff = Vec::new();
+    u_g.step();
+
+    // 3. P1-2: reset_lab_buffers libera cap_shadow
+    let mut u_cap = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_cap.set_capacity(0.1);
+    u_cap.inject_wavepacket(4, 4, 0, 1.0, 1.5, 0.0, 0.0, 0.0, 0.0);
+    u_cap.step();
+    assert!(!u_cap.cap_shadow.is_empty());
+    u_cap.reset_lab_buffers();
+    assert!(u_cap.cap_shadow.is_empty(), "reset_lab_buffers debe liberar cap_shadow");
+
+    // 4. P1-3: wasm_step_n_cap refleja ncol/parts en Spinor, ng/colour_dynamic en SM, grav.mode==2/exp_on y Flavour
+    let mut u_sw = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.0, 1.0);
+    u_sw.set_scenario(2);
+    let cap_sw1 = u_sw.wasm_step_n_cap(u32::MAX);
+    u_sw.set_packet_parts(true);
+    u_sw.inject_dirac_packet_3d(8.0, 8.0, 8.0, 2.0, 0.2, 0.0, 0.0, 1, 0);
+    u_sw.inject_dirac_packet_3d(4.0, 4.0, 4.0, 2.0, -0.2, 0.0, 0.0, 1, 0);
+    let cap_sw_parts = u_sw.wasm_step_n_cap(u32::MAX);
+    assert!(cap_sw_parts < cap_sw1, "Spinor con múltiples partes debe reducir cap: {cap_sw_parts} vs {cap_sw1}");
+
+    let mut u_sm = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_sm.set_scenario_sm(1, true, false, 0.6, 0.4, 0.8);
+    let cap_sm_1s = u_sm.wasm_step_n_cap(u32::MAX);
+    u_sm.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    let cap_sm_1d = u_sm.wasm_step_n_cap(u32::MAX);
+    u_sm.set_scenario_sm(3, true, true, 0.6, 0.4, 0.8);
+    let cap_sm_3d = u_sm.wasm_step_n_cap(u32::MAX);
+    assert!(cap_sm_1d < cap_sm_1s && cap_sm_3d < cap_sm_1d, "SM cap debe reflejar colour_dynamic y ng: {cap_sm_1s} > {cap_sm_1d} > {cap_sm_3d}");
+
+    let mut u_fl = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    u_fl.set_scenario(2);
+    let cap_fl_off = u_fl.wasm_step_n_cap(u32::MAX);
+    u_fl.set_flavour_mixing(&[0.05, 0.1, 0.2], &[0.3, 0.4, 0.2], 0.5);
+    let cap_fl_on = u_fl.wasm_step_n_cap(u32::MAX);
+    assert!(cap_fl_on < cap_fl_off, "Flavour nf=3 debe reducir wasm_step_n_cap: {cap_fl_on} vs {cap_fl_off}");
+}
+
+#[test]
+fn t255_ola2_p1_via_b_gaussian_u1_mps_and_tdvp() {
+    // 1. P1-4: Vía B con m_scalar = 3.0 en cadena N = 24 usa respaldo SVD sin colapsar a NaN
+    let chain: Vec<usize> = (0..24).collect();
+    let mut sc = crate::via_b_causal_pt::OrderEvalScratch::new(24, true);
+    let m_res = crate::via_b_causal_pt::eval_2order_bd_and_sj(&chain, 3.0, true, &mut sc);
+    assert!(
+        m_res.s_mat.is_finite() && m_res.s_mat > 0.0,
+        "eval_2order_bd_and_sj con m=3.0, N=24 debe ser finito vía SVD: {:?}",
+        m_res.s_mat
+    );
+    let nf_m3 = crate::via_b_causal_pt::run_via_b_large_nf_point(24, 1, 3.0, 20, 7);
+    assert!(nf_m3.iter().all(|v| v.is_finite()), "run_via_b_large_nf_point(m=3.0) debe ser finito: {nf_m3:?}");
+
+    // 2. P1-5: gaussian_open preserva unitariedad exacta con omega = 1000 y cierra same_purity en O(1)
+    let mut ug = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let ptr = ug.gaussian_desqueezing_run(1000.0, 0.5, 0.0, 0.0, 0.0, 1.0, 100);
+    let head = unsafe {
+        // SAFETY: `gaussian_desqueezing_run` escribe cabecera de 7 f64 en `self.an.out`.
+        std::slice::from_raw_parts(ptr, 7)
+    };
+    assert!(head.iter().all(|v| v.is_finite()), "gaussian_desqueezing omega=1000 no finito: {head:?}");
+    assert!((head[0] - 1.0).abs() < 1e-10, "pureza unitaria rota con omega=1000: {}", head[0]);
+    assert!((head[3] - 0.5).abs() < 1e-10, "nu_minus unitario roto con omega=1000: {}", head[3]);
+
+    let cmp = crate::gaussian_open::run_gaussian_same_purity_comparison(1.5, 0.4, 0.2, 0.1, 10.0);
+    assert!(cmp.iter().all(|v| v.is_finite()), "same_purity t=10 debe ser finito: {cmp:?}");
+    assert!(
+        (cmp[0] - cmp[4]).abs() < 1e-12,
+        "purezas A y B deben coincidir a precisión máquina: {} vs {}",
+        cmp[0],
+        cmp[4]
+    );
+
+    // 3. P1-6: U1Cmps::right_canonicalize propaga NaN, tdvp_2site_step rechaza dt no finito y q_bonds inválidos sin mutar
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps};
+    let mpo = schwinger_2f_exact_mpo(2, 0.4, 0.4, 0.5);
+    let (_, gs) = run_u1_dmrg(&mpo, 16, 4);
+    let mut cmps_nan = U1Cmps::from_real(&gs);
+    cmps_nan.tensors[2][0] = crate::util::cx(f64::NAN, 0.0);
+    assert!(
+        cmps_nan.right_canonicalize().is_nan(),
+        "right_canonicalize debe propagar NaN desde un tensor interior"
+    );
+
+    let mut cmps = U1Cmps::from_real(&gs);
+    cmps.right_canonicalize();
+    let build_zero_envs = |m: &U1Cmps| -> (Vec<Vec<crate::sun::C>>, Vec<Vec<crate::sun::C>>) {
+        let l = m.l;
+        let mut le: Vec<Vec<crate::sun::C>> = vec![Vec::new(); l + 1];
+        let mut re: Vec<Vec<crate::sun::C>> = vec![Vec::new(); l + 1];
+        le[0] = vec![crate::util::cx(1.0, 0.0)];
+        re[l] = vec![crate::util::cx(1.0, 0.0)];
+        for i in 0..l {
+            let dr = m.q_bonds[i + 1].len();
+            re[i + 1] = vec![crate::util::cx(0.0, 0.0); dr * mpo.sites[i].dr * dr];
+        }
+        re[l] = vec![crate::util::cx(1.0, 0.0)];
+        (le, re)
+    };
+    let (mut l_env, mut r_env) = build_zero_envs(&cmps);
+    let snap_t0 = cmps.tensors[0].clone();
+    assert!(!tdvp_2site_step(&mut cmps, &mpo, &mut l_env, &mut r_env, f64::NAN, 16), "tdvp debe rechazar dt=NaN");
+    assert!(!tdvp_2site_step(&mut cmps, &mpo, &mut l_env, &mut r_env, f64::INFINITY, 16), "tdvp debe rechazar dt=Inf");
+    assert_eq!(cmps.tensors[0], snap_t0, "tdvp fallido no debe mutar el MPS");
+
+    // q_bonds[0] con longitud != 1 debe rechazarse limpiamente sin pánico
+    let mut bad_mps = cmps.clone();
+    bad_mps.q_bonds[0] = vec![0, 2];
+    assert!(
+        !tdvp_2site_step(&mut bad_mps, &mpo, &mut l_env, &mut r_env, 0.1, 16),
+        "tdvp debe rechazar q_bonds[0].len() != 1 sin pánico"
+    );
+
+    // Cargas extremas (i32::MIN, i32::MAX) en q_bonds no deben causar overflow ni OOM en prepare()
+    let mut extreme_mps = cmps.clone();
+    extreme_mps.q_bonds[2] = vec![i32::MIN + 4, i32::MAX - 4];
+    extreme_mps.tensors[1] = vec![crate::util::cx(0.0, 0.0); 2 * extreme_mps.q_bonds[1].len() * 2];
+    extreme_mps.tensors[2] = vec![crate::util::cx(0.0, 0.0); 2 * 2 * extreme_mps.q_bonds[3].len()];
+    let (mut l_ext, mut r_ext) = build_zero_envs(&extreme_mps);
+    assert!(
+        !tdvp_2site_step(&mut extreme_mps, &mpo, &mut l_ext, &mut r_ext, 0.1, 16),
+        "tdvp debe rechazar span extremo de cargas sin pánico ni OOM"
+    );
+}
+
+#[test]
+fn t256_ola2_p1_render_ym_cache_higgs_and_spectral() {
+    // 1. P1-7: render_spinor volumétrico 3D con emax muy pequeño y e_max grande no produce NaN en ceros
+    let mut u_vol = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1e12);
+    u_vol.set_scenario(2);
+    u_vol.set_view(2, 0);
+    u_vol.sw.psi.fill(0.0);
+    u_vol.sw.psi[0] = 1e-16; // densidad = 1e-32; (1/1e-32)*1e12 desbordaría f32::MAX (~3.4e38) a +Inf
+    u_vol.render_rgba();
+    assert!(u_vol.e_eff.iter().all(|v| v.is_finite()), "render volumétrico no debe producir NaN: {:?}", &u_vol.e_eff[..8]);
+    assert_eq!(u_vol.e_eff[1], 0.0, "vóxel vacío debe seguir en 0.0");
+    assert!((u_vol.e_eff[0] - 1e12).abs() / 1e12 < 1e-5, "vóxel pico debe escalar a e_max: {}", u_vol.e_eff[0]);
+
+    // 2. P1-7: caché YM se invalida con cambio de kappa, perturb_gauge_field y copy_gauge_from
+    let mut u_ym = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ym.set_gauge_group(2);
+    u_ym.set_em(2, 0.2, 0.1);
+    u_ym.seed_gluon_bath(0.2, 7);
+    u_ym.step(); // genera B ≠ 0 a partir del baño eléctrico inicial (U = 1)
+    u_ym.set_render_mode(4);
+    u_ym.render_rgba();
+    let max_k1 = u_ym.ym_dens_max;
+    u_ym.set_em(2, 0.2, 0.45);
+    u_ym.render_rgba();
+    let max_k2 = u_ym.ym_dens_max;
+    assert_ne!(max_k1, max_k2, "cambiar kappa debe invalidar la caché de densidades YM");
+
+    let rev_before = u_ym.ym.rev;
+    u_ym.perturb_gauge_field(0.1);
+    assert_ne!(u_ym.ym.rev, rev_before, "perturb_gauge_field debe incrementar ym.rev");
+
+    let mut u_ym2 = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ym2.set_gauge_group(2);
+    u_ym2.set_em(2, 0.2, 1.0);
+    let rev2_before = u_ym2.ym.rev;
+    u_ym2.copy_gauge_from(&u_ym);
+    assert_ne!(u_ym2.ym.rev, rev2_before, "copy_gauge_from debe incrementar ym.rev");
+
+    // 3. P1-9: boost_higgs_region en modo compacto no inyecta pico 2π/q sobre la costura de Landau
+    let mut uh = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    uh.set_em(2, 0.2, 0.25);
+    uh.set_compact_magnetic_energy(true);
+    uh.set_higgs(1, 1.0, 0.002);
+    uh.set_uniform_magnetic_field(1);
+    let b_unif = uh.uniform_field_b(1);
+    uh.boost_higgs_region(0, 0, 16, 16, 0.1, 0.0);
+    let max_e = uh.em.e.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    // Sin el fix, en x = W-1 el pico de costura era ~0.1 * 2π/0.2 ≈ 3.14; con el fix es ~0.1 * |b_unif| ≈ 0.012
+    assert!(
+        max_e < 0.25 && max_e < 5.0 * (0.1 * b_unif.abs() + 1e-3),
+        "boost_higgs_region no debe inyectar pico de costura de Landau: max_e={max_e}, 0.1*|B|={}",
+        0.1 * b_unif.abs()
+    );
+
+    // 4. P1-9: dirac_band_population en corte 2D (set_dirac_slice) delega a spinor_band_population
+    let mut ud = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    ud.set_scenario(2);
+    ud.set_dirac_slice(true);
+    ud.inject_dirac_packet_3d(8.0, 8.0, 0.0, 3.0, 0.2, 0.0, 0.0, 1, 0);
+    let pop_dirac = ud.dirac_band_population();
+    let pop_spinor = ud.spinor_band_population();
+    assert!(
+        (pop_dirac - pop_spinor).abs() < 1e-12 && pop_dirac > 0.99,
+        "dirac_band_population con set_dirac_slice debe delegar a spinor_band_population: {pop_dirac} vs {pop_spinor}"
+    );
+
+    // 5. P1-9: start_spinor_autocorrelation limpia sw.parts en modo distinct
+    let mut us = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    us.set_scenario(2);
+    us.set_packet_parts(true);
+    us.set_distinguishable_parts(true);
+    us.inject_dirac_packet_3d(4.0, 4.0, 4.0, 2.0, 0.2, 0.0, 0.0, 1, 0);
+    assert_eq!(us.sw.parts.len(), 1);
+    us.start_spinor_autocorrelation(42, 4.0, 4.0, 4.0, 2.0, false);
+    assert!(
+        us.sw.parts.is_empty() && us.sw.part_centers.is_empty(),
+        "start_spinor_autocorrelation debe limpiar sw.parts previos"
     );
 }

@@ -61,7 +61,7 @@ fn t229_active_engine_transitions_and_idle_buffer_release() {
 }
 
 #[test]
-fn t230_p3_medium_edge_cases_and_consolidated_engines() {
+fn t260_p3_medium_edge_cases_and_consolidated_engines() {
     // 1. SplitMix64 snapshot conserva Box–Muller spare bit a bit
     let mut r1 = SplitMix64::new(777);
     let _ = r1.gauss();
@@ -189,7 +189,7 @@ fn t230_p3_medium_edge_cases_and_consolidated_engines() {
 }
 
 #[test]
-fn t231_wasm_coverage_core_analysis_seed_spectral_vortex_ergo() {
+fn t261_wasm_coverage_core_analysis_seed_spectral_vortex_ergo() {
     let mut u = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.1, 1.0);
     u.inject_wavepacket_at(16.0, 16.0, 0.0, 3.0, 80.0, 0.2, 0.0, 0.0, 0.5);
     assert!(u.max_density_in_sphere(16.0, 16.0, 0.0, 5.0) > 0.0);
@@ -254,7 +254,7 @@ fn t231_wasm_coverage_core_analysis_seed_spectral_vortex_ergo() {
 }
 
 #[test]
-fn t232_wasm_coverage_em_yangmills_bosons_plasma() {
+fn t262_wasm_coverage_em_yangmills_bosons_plasma() {
     // EM + dark photon + plasma + copy_em_from
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
     u.set_field_substeps(2);
@@ -311,7 +311,7 @@ fn t232_wasm_coverage_em_yangmills_bosons_plasma() {
 }
 
 #[test]
-fn t233_wasm_coverage_gravity_higgs_string_metric() {
+fn t263_wasm_coverage_gravity_higgs_string_metric() {
     // Gravity
     let mut ug = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
     ug.inject_energy_blob(8, 8, 0, 3.0, 40.0);
@@ -354,7 +354,7 @@ fn t233_wasm_coverage_gravity_higgs_string_metric() {
 }
 
 #[test]
-fn t234_wasm_coverage_dirac2d_walls_flavour_light_spinor_weyl_twd() {
+fn t265_wasm_coverage_dirac2d_walls_flavour_light_spinor_weyl_twd() {
     // Dirac 2D + walls + flavour
     let mut ud = QuantumSpacetimeUniverse::new(24, 24, 1, 0.3, 0.0, 1.0);
     ud.set_scenario(2);
@@ -417,7 +417,7 @@ fn t234_wasm_coverage_dirac2d_walls_flavour_light_spinor_weyl_twd() {
 }
 
 #[test]
-fn t235_wasm_coverage_analog_unruh_floquet_open_quantum() {
+fn t266_wasm_coverage_analog_unruh_floquet_open_quantum() {
     // Analog strip + Hawking incremental API + parametric_resonance
     let mut ua = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
     let pr = ua.parametric_resonance(0.5, -0.05, 0.5, 1, 64, 0.0);
@@ -456,7 +456,7 @@ fn t235_wasm_coverage_analog_unruh_floquet_open_quantum() {
 }
 
 #[test]
-fn t236_p0_cross_engine_ffi_safety_parser_dos_and_chiral_cap() {
+fn t267_p0_cross_engine_ffi_safety_parser_dos_and_chiral_cap() {
     use crate::floquet::chiral_counts;
     use crate::via_b_causal_pt::parse_pt_checkpoint_json;
 
@@ -582,7 +582,7 @@ fn t236_p0_cross_engine_ffi_safety_parser_dos_and_chiral_cap() {
 }
 
 #[test]
-fn t237_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
+fn t268_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
     use crate::mps::mps_interacting_lightcone;
 
     // 1. `seed_thomas_fermi`: evita R½ negativo si la densidad media satura ρ₀ y respeta `ncol > 1`
@@ -663,7 +663,7 @@ fn t237_p1_physics_clear_em_higgs_and_weyl_worker_helpers() {
 }
 
 #[test]
-fn t238_p2_fft_cache_sm_twd_invariants_and_json_fuzz() {
+fn t269_p2_fft_cache_sm_twd_invariants_and_json_fuzz() {
     use crate::dmrg::run_two_species_lorentz_rg;
     use crate::research_io::write_research_file;
     use crate::rng::SplitMix64;
@@ -746,7 +746,7 @@ fn t238_p2_fft_cache_sm_twd_invariants_and_json_fuzz() {
 }
 
 #[test]
-fn t239_p3_scenario_state_algebra_and_cholesky_invariants() {
+fn t271_p3_scenario_state_algebra_and_cholesky_invariants() {
     use crate::linalg::{cholesky_half_log_det_lower, m2x2_dag, m2x2_mul, M2x2};
     use crate::spinor::cx;
     use crate::sun::{quat_mul, quat_mul_hamilton};
@@ -819,7 +819,7 @@ fn t239_p3_scenario_state_algebra_and_cholesky_invariants() {
 }
 
 #[test]
-fn t240_p0_audit_fixes() {
+fn t272_p0_audit_fixes() {
     use crate::mps::Mps;
     use rustfft::num_complex::Complex;
     use std::f64::consts::PI;
@@ -1004,7 +1004,7 @@ fn t240_p0_audit_fixes() {
 
 /// Regresión integral de auditoría P1 (álgebra lineal, física numérica, FFI, I/O y máquinas de estado).
 #[test]
-fn t241_p1_audit_fixes() {
+fn t273_p1_audit_fixes() {
     use rustfft::num_complex::Complex;
     let cx = Complex::new;
 
@@ -1198,7 +1198,7 @@ fn t241_p1_audit_fixes() {
 }
 
 #[test]
-fn t242_p2_audit_fixes() {
+fn t274_p2_audit_fixes() {
     use rustfft::num_complex::Complex;
 
     let cx = |re: f64, im: f64| Complex::new(re, im);
@@ -1294,11 +1294,13 @@ fn t242_p2_audit_fixes() {
     assert!(mu_b.is_finite() && err_b.is_finite() && err_b > 0.0);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let fname = format!("_p2_atomic_roundtrip_{}.tmp", std::process::id());
-        let _guard = crate::tests::common::TempPathGuard(std::path::Path::new("datos_investigacion").join(&fname));
+        let base_tmp = std::env::temp_dir().join(format!("qca_p2_atomic_roundtrip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let _guard = crate::tests::common::TempPathGuard(base_tmp.clone());
+        let fname = "roundtrip.tmp";
         let payload = "alpha,beta\n1,2\n";
-        crate::research_io::write_research_file(&fname, payload).expect("roundtrip write");
-        let got = crate::research_io::read_research_file_result(&fname).expect("roundtrip read");
+        crate::research_io::write_research_file_in_dir(&base_tmp, fname, payload).expect("roundtrip write");
+        let got = crate::research_io::read_research_file_in_dir(&base_tmp, fname).expect("roundtrip read");
         assert_eq!(got, payload);
     }
 
@@ -1743,7 +1745,7 @@ fn t245_p3_audit_round2_modularity_guards_and_microperf() {
 /// de utilidades (`cx`, `circular_mean_trig`, `fit_linear_r2`), modularización `src/linalg/`, y
 /// núcleos unificados en `via_b_causal_pt` y `open_quantum`.
 #[test]
-fn t249_p3_audit_round3_arch_dedup() {
+fn t276_p3_audit_round3_arch_dedup() {
     use crate::util::{circular_mean_trig, cx, fit_linear, fit_linear_r2};
 
     // 1. Constructor canónico `cx` y `circular_mean_trig` (casos normales, nulos y NaN)
@@ -1906,4 +1908,80 @@ fn t251_p3_round4_unification_and_modularization() {
         assert_eq!(u.time_step(), 0);
     }
     assert!(u.buffer_read.len() == 8 * 8 * 8 * 6 * 2);
+}
+
+#[test]
+fn t277_ola4_p3_arch_dedup_dmrg_and_batch_invariants() {
+    use crate::batch::{batch_discover_envelope_equation, batch_study2_3d_qca_triple_classification};
+    use crate::util::{
+        complex_powi_unit, periodic_vortex_phase_unit, scaled_norm_f64, von_neumann_entropy_from_sv,
+    };
+
+    // 1. P3-1: Funciones libres batch_* sin estado coinciden bit a bit con los métodos `&self` del universo
+    let u_ro = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.1, 1.0);
+    let env_free = batch_discover_envelope_equation(0.5, 0.1, 0.0, 17);
+    let env_meth = u_ro.discover_envelope_equation(0.5, 0.1, 0.0, 17);
+    assert_eq!(env_free.len(), env_meth.len());
+    assert!(env_free.iter().zip(&env_meth).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    let st2_free = batch_study2_3d_qca_triple_classification(12);
+    let st2_meth = u_ro.study2_3d_qca_triple_classification(12);
+    assert_eq!(st2_free.len(), st2_meth.len());
+    assert!(st2_free.iter().zip(&st2_meth).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    // 2. P3-2/P3-3: Helpers unificados `scaled_norm_f64` y `von_neumann_entropy_from_sv`
+    assert!((scaled_norm_f64(&[3e-200, 4e-200]) - 5e-200).abs() < 1e-214);
+    assert!((scaled_norm_f64(&[3e200, 4e200]) - 5e200).abs() < 1e186);
+    assert!(scaled_norm_f64(&[1.0, f64::NAN]).is_nan());
+
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    assert!((von_neumann_entropy_from_sv(&[inv_s2, inv_s2], false) - 2.0_f64.ln()).abs() < 1e-14);
+    assert!((von_neumann_entropy_from_sv(&[1e150, 1e150], true) - 2.0_f64.ln()).abs() < 1e-14);
+    assert_eq!(von_neumann_entropy_from_sv(&[1.0, 0.0], true), 0.0);
+    assert!(von_neumann_entropy_from_sv(&[inv_s2, f64::NAN], true).is_nan());
+
+    // 3. P3-3: Fase periódica de vórtice sin `atan2` coincide con la suma directa `atan2` a < 1e-13
+    for &half_img in &[4i32, 8i32] {
+        let (dx, dy, w, h) = (13.25, -7.75, 32.0, 32.0);
+        let (pr, pi) = periodic_vortex_phase_unit(dx, dy, w, h, half_img);
+        let mut th_ref = 0.0;
+        for jy in -half_img..=half_img {
+            for ix in -half_img..=half_img {
+                th_ref += (dy - jy as f64 * h).atan2(dx - ix as f64 * w);
+            }
+        }
+        for q in [-3i32, -1, 1, 2, 4] {
+            let (cs, sn) = complex_powi_unit(pr, pi, q);
+            let (s_ref, c_ref) = (q as f64 * th_ref).sin_cos();
+            let err = (cs - c_ref).hypot(sn - s_ref);
+            assert!(err < 1e-12, "periodic_vortex_phase_unit(m={half_img}, q={q}) err={err:e}");
+        }
+    }
+
+    // 4. P3-2: `dmrg::run_two_species_lorentz_rg` con `r_env` transpuesto corregido produce resultados finitos y coherentes
+    let rg = crate::batch::run_two_species_lorentz_rg(4, 1.0, 0.5, 0.4, 16);
+    assert!(rg.len() >= 8 && rg.iter().all(|v| v.is_finite()), "run_two_species_lorentz_rg inválido: {rg:?}");
+
+    // 5. P3-3: Inyección de paquetes en `yangmills` y `metric` respeta muros sólidos (`wall != 0`)
+    let mut ud = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    ud.set_scenario(2);
+    ud.set_dirac_colour(2);
+    ud.add_wall(6, 6, 0, 4, 4, 1);
+    ud.inject_colour_wavepacket(8, 8, 0, 3.0, 2.0, 0.3, 0.0, 0.0, 0);
+    for y in 6..10 {
+        for x in 6..10 {
+            let i = ud.idx(x, y, 0);
+            assert_eq!(ud.density(i), 0.0, "add_dirac_colour_packet no debe escribir sobre muros en ({x},{y})");
+        }
+    }
+    let mut um = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    um.set_scenario(2);
+    um.add_wall(7, 0, 0, 2, 16, 1);
+    um.inject_dirac_plane_wave_y(8.0, 2.5, 0.2, 1);
+    for y in 0..16 {
+        for x in 7..9 {
+            let i = um.idx(x, y, 0);
+            assert_eq!(um.density(i), 0.0, "inject_dirac_plane_wave_y no debe escribir sobre muros en ({x},{y})");
+        }
+    }
 }

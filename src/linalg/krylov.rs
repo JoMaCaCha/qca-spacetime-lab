@@ -209,9 +209,8 @@ where
             }
         } else {
             ws.betas.push(beta);
-            let inv = 1.0 / beta;
             for (dst, &wi) in ws.vs[next_off..next_off + dim].iter_mut().zip(&ws.w) {
-                *dst = wi * inv;
+                *dst = wi / beta;
             }
             n_basis += 1;
         }
@@ -313,8 +312,7 @@ where
             break;
         }
         betas.push(b);
-        let inv = 1.0 / b;
-        vs.push(w.iter().map(|x| x * inv).collect());
+        vs.push(w.iter().map(|x| x / b).collect());
     }
     (alphas, betas, vs)
 }
@@ -366,8 +364,7 @@ where
             break;
         }
         betas.push(b);
-        let inv = 1.0 / b;
-        vs.push(w.iter().map(|&z| z * inv).collect());
+        vs.push(w.iter().map(|&z| z / b).collect());
     }
     (alphas, betas, vs)
 }

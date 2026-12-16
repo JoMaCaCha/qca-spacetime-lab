@@ -220,23 +220,63 @@ pub fn light_upper(thx: f64, thy: f64, k: [f64; 2]) -> (f64, [C; 2]) {
 }
 
 impl QuantumSpacetimeUniverse {
-    pub(crate) fn light_alloc(&mut self) {
-        let n = self.w * self.h;
-        let Some(l) = self.scenario_state.light_mut() else {
-            return;
+    pub(crate) fn light_alloc(&mut self) -> bool {
+        let Some(n) = self.w.checked_mul(self.h) else {
+            return false;
         };
-        let th0 = l.theta0;
+        let est = n.checked_mul(10 * std::mem::size_of::<f64>() + 4 * std::mem::size_of::<C>());
+        if !self.check_mode_budget(est, "el escenario de luz y horizonte") {
+            return false;
+        }
+        let Some(th0) = self.scenario_state.light().map(|l| l.theta0) else {
+            return false;
+        };
         let (sn, cs) = th0.sin_cos();
         let (sh, ch) = (0.5 * th0).sin_cos();
+        let mut th = [Vec::new(), Vec::new()];
+        let mut cs_v = [Vec::new(), Vec::new()];
+        let mut sn_v = [Vec::new(), Vec::new()];
+        let mut ch_v = [Vec::new(), Vec::new()];
+        let mut sh_v = [Vec::new(), Vec::new()];
         for half in 0..2 {
-            l.th[half] = vec![th0; n];
-            l.cs[half] = vec![cs; n];
-            l.sn[half] = vec![sn; n];
-            l.ch[half] = vec![ch; n];
-            l.sh[half] = vec![sh; n];
+            let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (
+                crate::util::try_alloc_vec(n, th0),
+                crate::util::try_alloc_vec(n, cs),
+                crate::util::try_alloc_vec(n, sn),
+                crate::util::try_alloc_vec(n, ch),
+                crate::util::try_alloc_vec(n, sh),
+            ) else {
+                self.set_message("Memoria insuficiente para asignar el escenario de luz.");
+                return false;
+            };
+            th[half] = a;
+            cs_v[half] = b;
+            sn_v[half] = c;
+            ch_v[half] = d;
+            sh_v[half] = e;
         }
-        l.psi = vec![cx(0.0, 0.0); 2 * n];
-        l.tmp = vec![cx(0.0, 0.0); 2 * n];
+        let Some(n2) = n.checked_mul(2) else {
+            return false;
+        };
+        let (Some(psi), Some(tmp)) = (
+            crate::util::try_alloc_vec(n2, cx(0.0, 0.0)),
+            crate::util::try_alloc_vec(n2, cx(0.0, 0.0)),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el escenario de luz.");
+            return false;
+        };
+        if let Some(l) = self.scenario_state.light_mut() {
+            l.th = th;
+            l.cs = cs_v;
+            l.sn = sn_v;
+            l.ch = ch_v;
+            l.sh = sh_v;
+            l.psi = psi;
+            l.tmp = tmp;
+            true
+        } else {
+            false
+        }
     }
 
     /// Una ronda W = [R_y·U_y²·R_y†]·[R_x·U_x²·R_x†] (4 pasos de caminata).
@@ -247,6 +287,19 @@ impl QuantumSpacetimeUniverse {
             let Some(l) = self.scenario_state.light_mut() else {
                 return;
             };
+            if l.psi.len() < 2 * n
+                || l.tmp.len() < 2 * n
+                || l.cs[0].len() < n
+                || l.cs[1].len() < n
+                || l.sn[0].len() < n
+                || l.sn[1].len() < n
+                || l.ch[0].len() < n
+                || l.ch[1].len() < n
+                || l.sh[0].len() < n
+                || l.sh[1].len() < n
+            {
+                return;
+            }
             // En métricas uniformes dependientes del tiempo (metric_kind != 0), usar los ángulos
             // escalares directamente sin rellenar 10 arreglos de tamaño `n` en cada ronda.
             let uni = if l.metric_kind != 0 {

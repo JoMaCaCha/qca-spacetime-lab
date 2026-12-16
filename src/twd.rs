@@ -405,7 +405,11 @@ impl QuantumSpacetimeUniverse {
         let mut ph = std::mem::take(&mut twd.ph_buf);
         if q != 0.0 {
             if ph.len() != 3 * n {
-                ph.resize(3 * n, cx(1.0, 0.0));
+                let Some(v) = crate::util::try_alloc_vec(3 * n, cx(1.0, 0.0)) else {
+                    self.set_message("Memoria insuficiente en las fases de Wilson–Dirac 3D.");
+                    return;
+                };
+                ph = v;
             }
             for (dst, &av) in ph.iter_mut().zip(&twd.a) {
                 *dst = C::from_polar(1.0, q * av);
@@ -435,11 +439,22 @@ impl QuantumSpacetimeUniverse {
             let dt_sub = dt / s as f64;
             let mut plaq = std::mem::take(&mut twd.plaq_buf);
             if plaq.len() != 3 * n {
-                plaq.resize(3 * n, 0.0);
+                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
+                    twd.j = cur;
+                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
+                    return;
+                };
+                plaq = v;
             }
             let mut force = std::mem::take(&mut twd.force_buf);
             if force.len() != 3 * n {
-                force.resize(3 * n, 0.0);
+                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
+                    twd.plaq_buf = plaq;
+                    twd.j = cur;
+                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
+                    return;
+                };
+                force = v;
             }
             for _ in 0..s {
                 // Una sola pasada de plaquetas por coordenadas (z, y, x) sin divisiones enteras:
@@ -538,33 +553,48 @@ impl QuantumSpacetimeUniverse {
             self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
             return;
         }
-        // Huella estimada: psi (4 C = 64 B/celda) + e/a/j/g_ref (10 f64 = 80 B/celda) = 144 B/celda
-        let est_twd = self
-            .n
-            .checked_mul(4 * std::mem::size_of::<C>() + 10 * std::mem::size_of::<f64>());
-        if !self.check_mode_budget(est_twd, "el escenario Wilson–Dirac 3D") {
-            return;
-        }
-        if self.scenario != 7 {
-            self.set_scenario_core(7, false);
-        }
-        let n = self.n;
         let m = clamp_finite(m as f64, -10.0, 10.0, 0.1);
         let r = clamp_finite(r as f64, 0.0, 10.0, 1.0);
         let dt = clamp_finite(dt as f64, 0.01, 1.0, 0.3);
         let q = clamp_finite(q as f64, -10.0, 10.0, 0.0);
+        let dynamic = field_dynamic && q != 0.0;
+        // Huella real por celda:
+        //   psi (4 C = 64 B) + e/a/j/g_ref (10 f64 = 80 B)
+        //   + ph_buf (3 C = 48 B si q != 0) + plaq_buf/force_buf (6 f64 = 48 B si dynamic).
+        let bytes_per_cell = 4 * std::mem::size_of::<C>()
+            + 10 * std::mem::size_of::<f64>()
+            + if q != 0.0 { 3 * std::mem::size_of::<C>() } else { 0 }
+            + if dynamic { 6 * std::mem::size_of::<f64>() } else { 0 };
+        let est_twd = self.n.checked_mul(bytes_per_cell);
+        if !self.check_mode_budget(est_twd, "el escenario Wilson–Dirac 3D") {
+            return;
+        }
+        let n = self.n;
+        let (Some(psi), Some(e), Some(a), Some(j), Some(g_ref)) = (
+            crate::util::try_alloc_vec(4 * n, cx(0.0, 0.0)),
+            crate::util::try_alloc_vec(3 * n, 0.0f64),
+            crate::util::try_alloc_vec(3 * n, 0.0f64),
+            crate::util::try_alloc_vec(3 * n, 0.0f64),
+            crate::util::try_alloc_vec(n, 0.0f64),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el escenario Wilson–Dirac 3D.");
+            return;
+        };
+        if self.scenario != 7 {
+            self.set_scenario_core(7, false);
+        }
         if dt > 0.5 {
             self.set_message("dt > 0,5: las cuasi-energías de los dobladores se acercan a ±π (pseudo-dobladores); el motor necesita dt ≲ 0,5.");
         }
         let mut twd = Twd::new();
         twd.gates = Some(TwdGates::new(m, r, dt));
         twd.q = q;
-        twd.dynamic = field_dynamic && q != 0.0;
-        twd.psi = vec![cx(0.0, 0.0); 4 * n];
-        twd.e = vec![0.0; 3 * n];
-        twd.a = vec![0.0; 3 * n];
-        twd.j = vec![0.0; 3 * n];
-        twd.g_ref = vec![0.0; n];
+        twd.dynamic = dynamic;
+        twd.psi = psi;
+        twd.e = e;
+        twd.a = a;
+        twd.j = j;
+        twd.g_ref = g_ref;
         twd.active = true;
         self.scenario_state = crate::ScenarioState::WilsonDirac3d(Box::new(twd));
         self.t = 0;

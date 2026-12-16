@@ -10,27 +10,59 @@ use std::sync::Arc;
 
 const MAX_CACHED_PLANS: usize = 64;
 
+struct CachedPlans {
+    len: usize,
+    fwd: Option<Arc<dyn Fft<f64>>>,
+    inv: Option<Arc<dyn Fft<f64>>>,
+}
+
 struct BoundedPlannerF64 {
-    planner: FftPlanner<f64>,
-    seen_lens: Vec<usize>,
+    /// Orden LRU: el menos reciente está en `0` y el más reciente al final.
+    entries: Vec<CachedPlans>,
 }
 
 impl BoundedPlannerF64 {
     fn new() -> Self {
         Self {
-            planner: FftPlanner::new(),
-            seen_lens: Vec::with_capacity(16),
+            entries: Vec::with_capacity(16),
         }
     }
 
-    fn touch(&mut self, len: usize) {
-        if !self.seen_lens.contains(&len) {
-            if self.seen_lens.len() >= MAX_CACHED_PLANS {
-                self.planner = FftPlanner::new();
-                self.seen_lens.clear();
+    fn plan(&mut self, len: usize, inverse: bool) -> Arc<dyn Fft<f64>> {
+        if let Some(pos) = self.entries.iter().position(|e| e.len == len) {
+            if pos + 1 < self.entries.len() {
+                self.entries[pos..].rotate_left(1);
             }
-            self.seen_lens.push(len);
+            let entry = self.entries.last_mut().expect("non-empty LRU entry");
+            let slot = if inverse { &mut entry.inv } else { &mut entry.fwd };
+            if let Some(existing) = slot.as_ref() {
+                return Arc::clone(existing);
+            }
+            let mut planner = FftPlanner::<f64>::new();
+            let built = if inverse {
+                planner.plan_fft_inverse(len)
+            } else {
+                planner.plan_fft_forward(len)
+            };
+            *slot = Some(Arc::clone(&built));
+            return built;
         }
+        if self.entries.len() >= MAX_CACHED_PLANS {
+            self.entries.remove(0);
+        }
+        let mut planner = FftPlanner::<f64>::new();
+        let built = if inverse {
+            planner.plan_fft_inverse(len)
+        } else {
+            planner.plan_fft_forward(len)
+        };
+        let (fwd, inv) = if inverse {
+            (None, Some(Arc::clone(&built)))
+        } else {
+            (Some(Arc::clone(&built)), None)
+        };
+        self.entries.push(CachedPlans { len, fwd, inv });
+        built
     }
 }
 
@@ -38,25 +70,17 @@ thread_local! {
     static PLANNER_F64: RefCell<BoundedPlannerF64> = RefCell::new(BoundedPlannerF64::new());
 }
 
-/// Planifica y cachea en hilo local una FFT directa 1D en `f64` (con cota de 64 longitudes
-/// distintas para evitar crecimiento indefinido de memoria TLS).
+/// Planifica y cachea en hilo local una FFT directa 1D en `f64` (LRU acotada a 64 longitudes
+/// distintas para evitar tanto crecimiento indefinido como purgas masivas de caché).
 pub(crate) fn plan_fft_forward_f64(len: usize) -> Arc<dyn Fft<f64>> {
     let n = len.max(1);
-    PLANNER_F64.with(|p| {
-        let mut b = p.borrow_mut();
-        b.touch(n);
-        b.planner.plan_fft_forward(n)
-    })
+    PLANNER_F64.with(|p| p.borrow_mut().plan(n, false))
 }
 
-/// Planifica y cachea en hilo local una FFT inversa 1D en `f64` (acotada en TLS).
+/// Planifica y cachea en hilo local una FFT inversa 1D en `f64` (LRU acotada en TLS).
 pub(crate) fn plan_fft_inverse_f64(len: usize) -> Arc<dyn Fft<f64>> {
     let n = len.max(1);
-    PLANNER_F64.with(|p| {
-        let mut b = p.borrow_mut();
-        b.touch(n);
-        b.planner.plan_fft_inverse(n)
-    })
+    PLANNER_F64.with(|p| p.borrow_mut().plan(n, true))
 }
 
 /// Libera los planes 1D cacheados en `PLANNER_F64` del hilo actual para evitar retención indefinida.
@@ -64,6 +88,16 @@ pub(crate) fn clear_planner_cache() {
     PLANNER_F64.with(|p| {
         *p.borrow_mut() = BoundedPlannerF64::new();
     });
+}
+
+#[cfg(test)]
+pub(crate) fn cached_plan_contains(len: usize) -> bool {
+    PLANNER_F64.with(|p| p.borrow().entries.iter().any(|e| e.len == len))
+}
+
+#[cfg(test)]
+pub(crate) fn cached_plan_count() -> usize {
+    PLANNER_F64.with(|p| p.borrow().entries.len())
 }
 
 #[inline(always)]

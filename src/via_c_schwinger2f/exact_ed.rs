@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 // ================================================================== 1. Diagonalización exacta en sector (N_A, N_B)
 
 /// Sector exacto U(1)_A × U(1)_B de una cadena escalonada de dos sabores de `n_rungs` peldaños
-/// con N_A = N_B = n_rungs / 2 (base producto cartesiano compartida: O(1) indexación, hasta N_r = 16).
+/// con N_A = N_B = n_rungs / 2 (base producto cartesiano compartida con diagonal eléctrica precalculada).
 pub(super) struct Schwinger2fSector {
     n_rungs: usize,
     states: Vec<u16>,
@@ -16,16 +16,23 @@ pub(super) struct Schwinger2fSector {
     hops: Vec<Vec<usize>>,
     /// Ocupaciones por peldaño de cada estado de 1 especie: occs[i][r] ∈ {0, 1}.
     occs: Vec<Vec<i8>>,
+    /// Energía eléctrica adimensional precalculada Σ_{r=0}^{N_r-2} E_r² por estado (ia * d + ib).
+    diag_e2: Vec<f64>,
 }
 
 impl Schwinger2fSector {
     pub(super) fn new(n_rungs: usize) -> Self {
-        if n_rungs == 0 || n_rungs > 16 || !n_rungs.is_multiple_of(2) {
+        #[cfg(target_arch = "wasm32")]
+        const MAX_EXACT_RUNGS: usize = 10;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_EXACT_RUNGS: usize = 12;
+        if n_rungs == 0 || n_rungs > MAX_EXACT_RUNGS || !n_rungs.is_multiple_of(2) {
             return Schwinger2fSector {
                 n_rungs: 0,
                 states: Vec::new(),
                 hops: Vec::new(),
                 occs: Vec::new(),
+                diag_e2: Vec::new(),
             };
         }
         let half = n_rungs / 2;
@@ -54,7 +61,39 @@ impl Schwinger2fSector {
                 }
             }
         }
-        Schwinger2fSector { n_rungs, states, hops, occs }
+        // Precalcula la diagonal estática Σ E_r² una sola vez (evita recalcularla en cada matvec Lanczos).
+        let Some(dim) = d.checked_mul(d) else {
+            return Schwinger2fSector {
+                n_rungs: 0,
+                states: Vec::new(),
+                hops: Vec::new(),
+                occs: Vec::new(),
+                diag_e2: Vec::new(),
+            };
+        };
+        let Some(mut diag_e2) = crate::util::try_alloc_vec(dim, 0.0f64) else {
+            return Schwinger2fSector {
+                n_rungs: 0,
+                states: Vec::new(),
+                hops: Vec::new(),
+                occs: Vec::new(),
+                diag_e2: Vec::new(),
+            };
+        };
+        let links = n_rungs.saturating_sub(1);
+        for (ia, na) in occs.iter().enumerate() {
+            let row_base = ia * d;
+            for (ib, nb) in occs.iter().enumerate() {
+                let mut e_acc = 0i32;
+                let mut e2_sum = 0i32;
+                for r in 0..links {
+                    e_acc += na[r] as i32 - nb[r] as i32;
+                    e2_sum += e_acc * e_acc;
+                }
+                diag_e2[row_base + ib] = e2_sum as f64;
+            }
+        }
+        Schwinger2fSector { n_rungs, states, hops, occs, diag_e2 }
     }
 
     #[inline(always)]
@@ -62,47 +101,49 @@ impl Schwinger2fSector {
         self.states.len().saturating_mul(self.states.len())
     }
 
-    /// Aplica H_Schwinger-2f sobre un vector real en O(dim · n_rungs):
+    /// Aplica H_Schwinger-2f sobre un vector real usando `diag_e2` precalculado y SAXPY contiguo por especie:
     ///   H = (v_A/2) Σ (c†_{A,r} c_{A,r+1} + h.c.) + (v_B/2) Σ (c†_{B,r} c_{B,r+1} + h.c.)
-    ///     + J Σ_{r=0}^{N_r-2} E_r²,   E_r = Σ_{j≤r} [n_{A,j} + n_{B,j} − (1 − (−1)^j)].
+    ///     + J Σ_{r=0}^{N_r-2} E_r²,   E_r = Σ_{j≤r} [n_{A,j} − n_{B,j}].
     fn matvec(&self, v: &[f64], out: &mut [f64], v_a: f64, v_b: f64, j_gauge: f64) {
         let d = self.states.len();
-        let nr = self.n_rungs;
         let wa = 0.5 * v_a;
         let wb = 0.5 * v_b;
-        out.fill(0.0);
+        // 1. Energía eléctrica exacta J Σ E_r² con cargas opuestas q_A = +1, q_B = −1
+        if j_gauge != 0.0 {
+            for ((dst, &e2), &val) in out.iter_mut().zip(&self.diag_e2).zip(v) {
+                *dst = (j_gauge * e2) * val;
+            }
+        } else {
+            out.fill(0.0);
+        }
 
-        for ia in 0..d {
-            let na = &self.occs[ia];
-            let ha = &self.hops[ia];
-            let row_base = ia * d;
-            for ib in 0..d {
-                let idx = row_base + ib;
-                let val = v[idx];
-                if val == 0.0 {
-                    continue;
-                }
-                // 1. Energía eléctrica exacta J Σ E_r² con cargas opuestas q_A = +1, q_B = −1:
-                //    Q_r = n_{A,r} − n_{B,r} ⇒ el estado neutro |1_A, 1_B⟩ / |0_A, 0_B⟩ tiene E_r = 0
-                //    y mantiene el pión neutro exactamente sin masa (c_CFT = 1) mientras el modo
-                //    cargado (n_A − n_B) adquiere la masa del bosón de Schwinger!
-                if j_gauge != 0.0 {
-                    let nb = &self.occs[ib];
-                    let mut e_acc = 0i32;
-                    let mut e2_sum = 0i32;
-                    for r in 0..(nr - 1) {
-                        e_acc += na[r] as i32 - nb[r] as i32;
-                        e2_sum += e_acc * e_acc;
-                    }
-                    out[idx] += (j_gauge * e2_sum as f64) * val;
-                }
-                // 2. Saltos especie A (cambia solo ia)
+        // 2. Saltos especie A (cambia solo ia): suma contigua por fila (vectorizable)
+        if wa != 0.0 {
+            for (ia, ha) in self.hops.iter().enumerate() {
+                let src = &v[ia * d..(ia + 1) * d];
                 for &ia2 in ha {
-                    out[ia2 * d + ib] += wa * val;
+                    let dst = &mut out[ia2 * d..(ia2 + 1) * d];
+                    for (o, &s) in dst.iter_mut().zip(src) {
+                        *o += wa * s;
+                    }
                 }
-                // 3. Saltos especie B (cambia solo ib)
-                for &ib2 in &self.hops[ib] {
-                    out[row_base + ib2] += wb * val;
+            }
+        }
+
+        // 3. Saltos especie B (cambia solo ib dentro de cada fila ia)
+        if wb != 0.0 {
+            for ia in 0..d {
+                let row_base = ia * d;
+                let src = &v[row_base..row_base + d];
+                let dst = &mut out[row_base..row_base + d];
+                for (ib, &val) in src.iter().enumerate() {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let wv = wb * val;
+                    for &ib2 in &self.hops[ib] {
+                        dst[ib2] += wv;
+                    }
                 }
             }
         }

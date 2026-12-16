@@ -11,7 +11,7 @@
 use crate::QuantumSpacetimeUniverse;
 
 #[test]
-fn t205_scenario6_early_rejection_and_render_mode_guard() {
+fn t258_scenario6_early_rejection_and_render_mode_guard() {
     // 1. Malla 3D > 64³ (80³ = 512_000 celdas) debe rechazar escenario 6 ANTES de mutar scenario/nc.
     let mut u = QuantumSpacetimeUniverse::new(80, 80, 80, 0.5, 0.0, 1.0);
     assert_eq!(u.scenario(), 0);
@@ -339,17 +339,16 @@ fn t231_p0_dmrg_u1mpo_validation_par_map_and_parallel_io() {
     });
     assert!(caught.is_err(), "par_map_indexed debe propagar panics en vez de truncar la salida");
 
-    // 4. write_research_file soporta creación paralela de subdirectorios sin carrera AlreadyExists
-    let sub = format!("_p0_par_io_test_{}", std::process::id());
-    let dir_path = std::path::Path::new("datos_investigacion").join(&sub);
-    let _ = std::fs::remove_dir_all(&dir_path);
-    let _guard = crate::tests::common::TempPathGuard(dir_path);
+    // 4. write_research_file_in_dir soporta creación paralela de subdirectorios en temp_dir sin carrera AlreadyExists
+    let base_tmp = std::env::temp_dir().join(format!("qca_p0_par_io_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    let _guard = crate::tests::common::TempPathGuard(base_tmp.clone());
     let jobs: Vec<usize> = (0..8).collect();
     let errs: Vec<bool> = crate::util::par_map_indexed(&jobs, |i, _| {
-        let rel = format!("{sub}/f_{i}.txt");
-        crate::research_io::write_research_file(&rel, "ok\n").is_err()
+        let rel = format!("sub/f_{i}.txt");
+        crate::research_io::write_research_file_in_dir(&base_tmp, &rel, "ok\n").is_err()
     });
-    assert!(errs.iter().all(|&e| !e), "write_research_file falló en carrera paralela: {errs:?}");
+    assert!(errs.iter().all(|&e| !e), "write_research_file_in_dir falló en carrera paralela: {errs:?}");
 }
 
 #[test]
@@ -686,7 +685,7 @@ fn t246_p0_krylov_invariant_and_spinor_gravity_step_n() {
 }
 
 #[test]
-fn t239_p0_audit_round4_via_b_via_c_and_step_n() {
+fn t270_p0_audit_round4_via_b_via_c_and_step_n() {
     use rustfft::num_complex::Complex;
     use crate::via_b_causal_pt::{
         pack_via_b_adaptive_fss, pt_nan_result, run_via_b_multichain_rhat,
@@ -783,4 +782,156 @@ fn t239_p0_audit_round4_via_b_via_c_and_step_n() {
     assert_eq!(u.step_n(0), 0);
     assert_eq!(u.step_n(7), 7);
     assert_eq!(u.time_step(), 7);
+}
+
+#[test]
+fn t252_p0_copy_em_from_after_scenario_switch_no_panic() {
+    // 1. EM estático (mode = 1) -> cambio a Dirac 2D -> copy_em_from no debe entrar en pánico
+    let mut a = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    let mut b = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    a.set_em(1, 0.2, 0.25);
+    a.set_uniform_magnetic_field(1);
+    a.set_scenario(2);
+    assert!(a.em.rho_ext.is_empty(), "EM estático no debe reservar búferes dinámicos");
+    b.copy_em_from(&a);
+    assert_eq!(b.em.a, a.em.a);
+
+    // 2. EM dinámico (mode = 2) -> set_scenario_bare(6) -> reset_scenario_subsystems preserva longitudes y copy_em_from no hace pánico
+    let mut c = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    let mut d = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    c.set_em(2, 0.2, 0.25);
+    c.set_scenario_bare(6);
+    assert_eq!(c.em.rho_ext.len(), c.n);
+    assert_eq!(c.em.j_ext.len(), c.dim * c.n);
+    assert_eq!(c.em.absorb.len(), c.n);
+    d.copy_em_from(&c);
+    assert_eq!(d.em.a.len(), c.dim * c.n);
+
+    // 3. Defensa explícita en copy_em_from ante búferes auxiliares recortados en EM dinámico
+    c.em.rho_ext.clear();
+    c.em.j_ext.clear();
+    c.em.absorb.clear();
+    d.copy_em_from(&c);
+    assert_eq!(d.em.rho_ext.len(), d.n);
+    assert!(d.em.rho_ext.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn t253_p0_subnormal_scale_invariance_linalg_stats_and_mps() {
+    use crate::linalg::{
+        hermitian_eig, jacobi_symmetric, lanczos_real_ground_into, orthonormalize_columns, qr_complex_thin,
+        qr_real_thin, LanczosWorkspace,
+    };
+    use crate::research_io::{gelman_rubin_rhat, integrated_autocorr_time, susceptibility_cv_binder};
+    use crate::util::fit_linear_r2;
+    use crate::via_c_schwinger2f::{
+        krylov_expm_complex, run_u1_dmrg, schwinger_2f_exact_mpo, U1Cmps,
+    };
+    use rustfft::num_complex::Complex;
+
+    let sub = 1e-315_f64;
+    assert!(sub > 0.0 && sub.is_subnormal(), "1e-315 debe ser subnormal en f64");
+
+    // 1. Lanczos real en autovector casi exacto con componente subnormal
+    let mut ws = LanczosWorkspace::new();
+    let mut out = Vec::new();
+    let e0 = lanczos_real_ground_into(2, &[1.0, sub], 4, &mut ws, &mut out, |v, w| {
+        w[0] = v[0];
+        w[1] = 2.0 * v[1];
+    });
+    assert!(e0.is_finite() && (e0 - 1.0).abs() < 1e-12, "e0={e0}");
+    assert!(out.iter().all(|v| v.is_finite()) && (out[0].abs() - 1.0).abs() < 1e-12);
+
+    // 2. Krylov complejo en vector con entrada subnormal y vector puramente subnormal
+    let v_sub = [Complex::new(1.0, 0.0), Complex::new(sub, 0.0)];
+    let ev1 = krylov_expm_complex(&v_sub, 0.25, 4, |v, w| {
+        w[0] = v[0];
+        w[1] = v[1] * 2.0;
+    });
+    assert!(ev1.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!((ev1[0] - Complex::from_polar(1.0, -0.25)).norm() < 1e-10);
+
+    let v_pure_sub = [Complex::new(0.0, 0.0), Complex::new(sub, 0.0)];
+    let ev2 = krylov_expm_complex(&v_pure_sub, 0.25, 4, |v, w| {
+        w[0] = v[0];
+        w[1] = v[1] * 2.0;
+    });
+    assert!(ev2.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!((ev2[1].norm() - sub).abs() <= 1e-320);
+
+    // 3. jacobi_symmetric y hermitian_eig con acoplamiento subnormal en matriz de escala O(1)
+    let a_sym = vec![1.0, 0.0, 0.0, 0.0, 1.0, sub, 0.0, sub, 1.0];
+    let (ev_s, vecs_s) = jacobi_symmetric(&a_sym, 3);
+    assert!(ev_s.iter().all(|v| v.is_finite() && (*v - 1.0).abs() < 1e-12), "ev_s={ev_s:?}");
+    assert!(vecs_s.iter().flatten().all(|v| v.is_finite()));
+
+    let a_herm = vec![
+        Complex::new(1.0, 0.0), Complex::new(0.0, 0.0), Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0), Complex::new(1.0, 0.0), Complex::new(sub, 0.0),
+        Complex::new(0.0, 0.0), Complex::new(sub, 0.0), Complex::new(1.0, 0.0),
+    ];
+    let (ev_h, _) = hermitian_eig(a_herm, 3);
+    assert!(ev_h.iter().all(|v| v.is_finite() && (*v - 1.0).abs() < 1e-12), "ev_h={ev_h:?}");
+
+    // 4. QR Householder real y complejo con columna mixta (1.0, subnormal, 1e-150) y subnormal puro
+    let a_qr = vec![1.0, 0.0, 0.0, sub, 0.0, 1e-150];
+    let (qr_q, qr_r) = qr_real_thin(&a_qr, 3, 2);
+    assert!(qr_q.iter().all(|v| v.is_finite()) && qr_r.iter().all(|v| v.is_finite()));
+    let q0_norm = (qr_q[0] * qr_q[0] + qr_q[2] * qr_q[2] + qr_q[4] * qr_q[4]).sqrt();
+    let q1_norm = (qr_q[1] * qr_q[1] + qr_q[3] * qr_q[3] + qr_q[5] * qr_q[5]).sqrt();
+    assert!((q0_norm - 1.0).abs() < 1e-12 && (q1_norm - 1.0).abs() < 1e-12);
+
+    let a_qrc = vec![
+        Complex::new(1.0, 0.0), Complex::new(0.0, 0.0),
+        Complex::new(0.0, 0.0), Complex::new(sub, sub),
+        Complex::new(0.0, 0.0), Complex::new(0.0, 1e-150),
+    ];
+    let (qc, rc) = qr_complex_thin(&a_qrc, 3, 2);
+    assert!(qc.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!(rc.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+
+    let ortho = orthonormalize_columns(&[vec![Complex::new(0.0, 0.0), Complex::new(sub, 0.0)]], 0.0);
+    assert_eq!(ortho.len(), 1);
+    assert!((ortho[0][1].norm() - 1.0).abs() < 1e-12);
+
+    // 5. fit_linear_r2 y estadística de research_io con entradas subnormales y dispersión subnormal
+    let (ia, ib, ir2) = fit_linear_r2(&[sub, 2.0 * sub, 3.0 * sub], &[2.0 * sub, 4.0 * sub, 6.0 * sub]);
+    assert!(ia.is_finite() && (ib - 2.0).abs() < 1e-10 && (ir2 - 1.0).abs() < 1e-10, "({ia}, {ib}, {ir2})");
+
+    let xs_sub: Vec<f64> = (0..32).map(|i| if i % 2 == 0 { sub } else { 3.0 * sub }).collect();
+    let tau_sub = integrated_autocorr_time(&xs_sub);
+    assert!(tau_sub.is_finite() && tau_sub >= 0.5, "tau_sub={tau_sub}");
+    let (chi_sub, cv_sub, b4_sub) = susceptibility_cv_binder(&xs_sub, 1.0, 16);
+    assert!(chi_sub.is_finite() && cv_sub.is_finite() && b4_sub.is_finite());
+    let c1: Vec<f64> = (0..20).map(|i| (1 + (i % 3)) as f64 * sub).collect();
+    let c2: Vec<f64> = (0..20).map(|i| (1 + ((i + 1) % 3)) as f64 * sub).collect();
+    let rhat_sub = gelman_rubin_rhat(&[&c1, &c2]);
+    assert!(rhat_sub.is_finite() && rhat_sub >= 1.0, "rhat_sub={rhat_sub}");
+
+    // 6. U1MpsGen::right_canonicalize en tensor subnormal y en tensor todo-NaN
+    let mpo = schwinger_2f_exact_mpo(2, 1.0, 0.5, 0.5);
+    let (_, gs_base) = run_u1_dmrg(&mpo, 8, 3);
+    let mut mps_sub = U1Cmps::from_real(&gs_base);
+    mps_sub.right_canonicalize();
+    for z in &mut mps_sub.tensors[0] {
+        *z *= sub;
+    }
+    let n_sub = mps_sub.right_canonicalize();
+    assert!(n_sub.is_finite() && n_sub > 0.0 && (n_sub - sub).abs() <= 1e-320, "n_sub={n_sub:e}");
+    // En 1e-315 un subnormal f64 conserva ~29 bits de mantisa (precisión relativa ~5e-9)
+    let n_after: f64 = mps_sub.tensors[0].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+    assert!((n_after - 1.0).abs() < 1e-7, "n_after={n_after}");
+
+    let mut mps_nan = U1Cmps::from_real(&gs_base);
+    for z in &mut mps_nan.tensors[0] {
+        *z = Complex::new(f64::NAN, f64::NAN);
+    }
+    assert!(mps_nan.right_canonicalize().is_nan(), "tensor todo-NaN debe devolver NaN, no 0.0");
+
+    // 7. Equivalencia de parametric_rate_grid optimizado (k0 = 0 y k0 != 0)
+    let u_an = QuantumSpacetimeUniverse::new(16, 1, 1, 0.5, 0.0, 1.0);
+    let pr1 = u_an.parametric_resonance(0.5, -0.01, 0.5, 1, 512, 0.0);
+    let pr2 = u_an.parametric_resonance(0.5, -0.01, 0.5, 1, 512, 0.12);
+    assert!(pr1.iter().all(|v| v.is_finite()) && pr1[4] > 0.25 && pr1[4] < 0.32, "pr1={pr1:?}");
+    assert!(pr2.iter().all(|v| v.is_finite()) && pr2[0] > 0.0, "pr2={pr2:?}");
 }

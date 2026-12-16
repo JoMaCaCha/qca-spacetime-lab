@@ -1,4 +1,7 @@
 {
+  "schema_version": "1.1",
+  "crate_version": "1.1.2",
+  "git_sha": "bae5beb",
   "via": "C-scaling",
   "v_geom": 0.670820,
   "v_inf_lin": 0.628130,

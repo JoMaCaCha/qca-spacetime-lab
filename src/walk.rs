@@ -60,18 +60,20 @@ impl QuantumSpacetimeUniverse {
     /// Paso 1: E_eff = E/(1 + E/E_max) de todas las celdas, antes de la moneda (que conserva E).
     pub(crate) fn compute_e_eff<const NC: usize>(&mut self) {
         let n = self.n;
+        let stride = 2 * NC;
+        if self.e_eff.len() < n || self.buffer_read.len() < n.saturating_mul(stride) {
+            return;
+        }
         if !self.e_max.is_finite() || self.e_max <= 0.0 {
             self.e_eff[..n].fill(0.0);
             return;
         }
-        let stride = 2 * NC;
         let psi = &self.buffer_read;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::*;
             const _: () = assert!(core::mem::size_of::<[f32; 4]>() == 16);
             let inv = 1.0 / self.e_max;
-            assert!(self.e_eff.len() >= n && psi.len() >= n * stride);
             let v_one = f32x4_splat(1.0);
             let v_zero = f32x4_splat(0.0);
             let v_emax = f32x4_splat(self.e_max);
@@ -179,18 +181,19 @@ impl QuantumSpacetimeUniverse {
         let alpha_zero = alpha == 0.0;
         let has_walls = self.has_walls;
         let has_pot = self.has_potential;
+        if self.e_eff.len() < self.n
+            || (has_pot && self.potential.len() < self.n)
+            || self.buffer_read.len() < self.n.saturating_mul(stride)
+            || (has_walls && self.wall.len() < self.n)
+        {
+            return;
+        }
 
         // Ruta SIMD vertical (4 celdas contiguas en paralelo): vectoriza omega_nl, potential y
         // fast_cos_sin_x4 en cada bloque de 4 celdas sin muros (incluso si hay muros en otras partes de la malla).
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if w >= 6 {
+        if w >= 6 && self.potential.len() >= self.n {
             use core::arch::wasm32::*;
-            assert!(
-                self.e_eff.len() >= self.n
-                    && self.potential.len() >= self.n
-                    && self.buffer_read.len() >= self.n * stride
-                    && (!has_walls || self.wall.len() >= self.n)
-            );
             let g_v = f32x4_splat(g);
             let c_own = f32x4_splat(g * (1.0 - alpha));
             let c_nb = f32x4_splat(g * alpha / NC as f32);
@@ -402,10 +405,7 @@ impl QuantumSpacetimeUniverse {
         let (w, h, d) = (self.w, self.h, self.d);
         let cap = self.e_cap;
         let cap_hi = cap * (1.0 + CAP_TOLERANCE);
-        let cap_active = cap > 0.0 && cap_hi.is_finite();
-        if cap_active {
-            self.ensure_cap_buffers();
-        }
+        let cap_active = cap > 0.0 && cap_hi.is_finite() && self.ensure_cap_buffers();
         let has_walls = self.has_walls;
         self.cap_stack.clear();
         {
@@ -497,29 +497,67 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Reserva los búferes auxiliares del tope (`cap_flag`, `cap_touched`, colas) bajo demanda.
-    pub(crate) fn ensure_cap_buffers(&mut self) {
+    pub(crate) fn ensure_cap_buffers(&mut self) -> bool {
         let n = self.n;
         if self.cap_flag.len() < n {
-            self.cap_flag.resize(n, 0);
+            let Some(v) = crate::util::try_alloc_vec(n, 0u8) else {
+                self.release_cap_buffers();
+                self.set_message("Memoria insuficiente para asignar los búferes del tope de capacidad.");
+                return false;
+            };
+            self.cap_flag = v;
         }
         if self.cap_touched.len() < n {
-            self.cap_touched.resize(n, 0);
+            let Some(v) = crate::util::try_alloc_vec(n, 0u8) else {
+                self.release_cap_buffers();
+                self.set_message("Memoria insuficiente para asignar los búferes del tope de capacidad.");
+                return false;
+            };
+            self.cap_touched = v;
         }
-        if self.cap_stack.capacity() < n.min(256) {
-            self.cap_stack.reserve(n.min(256));
+        let init_cap = n.min(256);
+        if self.cap_stack.capacity() < init_cap && self.cap_stack.try_reserve(init_cap - self.cap_stack.len()).is_err() {
+            self.release_cap_buffers();
+            self.set_message("Memoria insuficiente para asignar los búferes del tope de capacidad.");
+            return false;
         }
-        if self.cap_touched_list.capacity() < n.min(256) {
-            self.cap_touched_list.reserve(n.min(256));
+        if self.cap_touched_list.capacity() < init_cap
+            && self.cap_touched_list.try_reserve(init_cap - self.cap_touched_list.len()).is_err()
+        {
+            self.release_cap_buffers();
+            self.set_message("Memoria insuficiente para asignar los búferes del tope de capacidad.");
+            return false;
         }
+        true
     }
 
-    /// Reserva la sombra f64 y los búferes auxiliares del tope (fuera de `step`).
-    pub(crate) fn ensure_cap_shadow(&mut self) {
-        self.ensure_cap_buffers();
-        let len = self.n * 2 * self.nc_max;
-        if self.cap_shadow.len() < len {
-            self.cap_shadow = vec![0.0; len];
+    /// Reserva la sombra f64 y los búferes auxiliares del tope con comprobación de presupuesto y OOM.
+    pub(crate) fn ensure_cap_shadow(&mut self) -> bool {
+        let Some(len) = self.n.checked_mul(2).and_then(|v| v.checked_mul(self.nc_max)) else {
+            self.release_cap_buffers();
+            self.set_message("Malla demasiado grande para el tope de capacidad.");
+            return false;
+        };
+        let est = len
+            .checked_mul(std::mem::size_of::<f64>())
+            .and_then(|b| b.checked_add(self.n.checked_mul(2)?));
+        if !self.check_mode_budget(est, "el tope de capacidad") {
+            self.release_cap_buffers();
+            return false;
         }
+        if !self.ensure_cap_buffers() {
+            return false;
+        }
+        if self.cap_shadow.len() < len {
+            self.cap_shadow = Vec::new();
+            let Some(v) = crate::util::try_alloc_vec(len, 0.0f64) else {
+                self.release_cap_buffers();
+                self.set_message("Memoria insuficiente para asignar la sombra del tope de capacidad.");
+                return false;
+            };
+            self.cap_shadow = v;
+        }
+        true
     }
 
     /// Libera la memoria reservada para el tope (`cap_shadow` y colas) al desactivarlo.
@@ -541,6 +579,7 @@ impl QuantumSpacetimeUniverse {
     /// pierden o se duplican al redondear y el montón de arena no converge.
     pub(crate) fn capacity_pass<const NC: usize>(&mut self) {
         if self.e_cap <= 0.0 || !self.e_cap.is_finite() || self.cap_stack.is_empty() {
+            self.cap_last_iters = 0;
             return;
         }
         let cap = self.e_cap as f64;
@@ -553,12 +592,25 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             self.cap_stack.clear();
+            self.cap_last_iters = 0;
             return;
         }
-        self.ensure_cap_shadow();
+        if !self.ensure_cap_shadow() {
+            if self.cap_flag.len() >= self.n {
+                for &c in &self.cap_stack {
+                    self.cap_flag[c as usize] = 0;
+                }
+            }
+            self.cap_stack.clear();
+            self.cap_last_iters = 0;
+            return;
+        }
         let stride = 2 * NC;
         let (w, h, d) = (self.w, self.h, self.d);
         let mut iters = 0usize;
+        #[cfg(target_arch = "wasm32")]
+        let mut iter_limit = self.cap_max_iters.min(8_000);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut iter_limit = self.cap_max_iters;
         let book_u1 = self.u1_books_capacity();
         while let Some(ci) = self.cap_stack.pop_front() {

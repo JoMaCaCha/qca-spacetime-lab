@@ -6,7 +6,7 @@ import {
 import {
   S,
   markDirty,
-  showToast,
+  consumeWasmMessage,
   resetHistory,
 } from './state.js';
 import {
@@ -117,7 +117,7 @@ export function scenarioSeed(sc) {
 export function applyScenario(sc, keepGrid = false) {
   if (!S.u) return false;
   if (sc === 4 && S.dim !== 2) { createUniverse('2d-700x400x1'); $('grid').value = S.grid; }
-  if (sc === 6 && (S.dim !== 3 || S.W > 32)) { createUniverse('3d-24'); $('grid').value = S.grid; }
+  if (sc === 6 && (S.dim !== 3 || S.W * S.H * S.D > 65536)) { createUniverse('3d-24'); $('grid').value = S.grid; }
   if (sc === 7 && (S.dim !== 3 || S.W % 2 || S.H % 2 || S.D % 2 || S.W * S.H * S.D > 262144)) { createUniverse('3d-24'); $('grid').value = S.grid; }
   if (sc === 10 && !keepGrid) analogEnsureGrid();
   if (sc >= 5 && sc <= 10 && typeof S.u.set_scenario_bare === 'function') {
@@ -125,10 +125,15 @@ export function applyScenario(sc, keepGrid = false) {
   } else {
     S.u.set_scenario(sc);
   }
-  const msg = S.u.take_message();
-  if (msg) {
-    showToast(msg, 'w-warn');
-    $('scenario').value = String(S.scenario);
+  const msg = consumeWasmMessage(S.u, 'w-warn');
+  const actualSc = typeof S.u.scenario === 'function' ? S.u.scenario() : S.scenario;
+  if (msg || actualSc !== sc) {
+    S.scenario = actualSc;
+    $('scenario').value = String(actualSc);
+    if (typeof S.u.width === 'function') {
+      syncControlsFromUniverse();
+    }
+    markDirty();
     return false;
   }
   if (sc !== 10) {

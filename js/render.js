@@ -4,6 +4,7 @@ import {
   safeDpr,
 } from './utils.js';
 import {
+  bi,
   tr,
 } from './i18n.js';
 import {
@@ -137,6 +138,13 @@ export function drawDiag() {
     return;
   }
   drawAxes(dctx, x1, pad, half, ph, tr('diag_pk_title'));
+  const supportsPowerSpectrum = S.scenario === 0 || S.scenario === 1
+    || (S.scenario === 10 && (!S.an || S.an.setup === 2 || S.an.setup === 3));
+  if (!supportsPowerSpectrum) {
+    dctx.fillStyle = '#8b95a7';
+    dctx.fillText(bi('— (no aplica en este escenario)', '— (N/A in this scenario)'), x1 + 6 * dpr, pad + 28 * dpr);
+    return;
+  }
   const specStep = S.u.time_step();
   if (S.spectrumDirty || specStep !== S.lastSpectrumStep) {
     S.u.compute_power_spectrum();

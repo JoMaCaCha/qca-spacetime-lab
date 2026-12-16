@@ -158,7 +158,6 @@ impl QuantumSpacetimeUniverse {
             self.vort.imprinted += q_clamped.unsigned_abs() as usize;
             return;
         }
-        let q = q_clamped as f64;
         let (w, h) = (self.w as f64, self.h as f64);
         let xw = (x as f64).rem_euclid(w);
         let yw = (y as f64).rem_euclid(h);
@@ -172,17 +171,11 @@ impl QuantumSpacetimeUniverse {
             let dy = min_image(py - yw, h);
             for cx in 0..self.w {
                 let px = cx as f64;
-                let mut th = 0.0f64;
-                for jy in -4..=4 {
-                    let yj = py - yw - jy as f64 * h;
-                    for ix in -4..=4 {
-                        th += yj.atan2(px - xw - ix as f64 * w);
-                    }
-                }
+                let (pr, pi) = crate::util::periodic_vortex_phase_unit(px - xw, py - yw, w, h, 4);
                 let dx = min_image(px - xw, w);
                 let r = (dx * dx + dy * dy).sqrt();
                 let prof = r / (r * r + xi * xi).sqrt();
-                let (sn, cs) = (q * th).sin_cos();
+                let (cs, sn) = crate::util::complex_powi_unit(pr, pi, q_clamped);
                 let (c, s) = (cs * prof, sn * prof);
                 for cz in 0..self.d {
                     let i = self.idx(cx, cy, cz);

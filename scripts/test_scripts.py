@@ -271,5 +271,75 @@ class TestPhysicsVerifiersAndDeps(unittest.TestCase):
             self.assertIn("143 experimentos", montar_src)
 
 
+class TestOla3PythonFixes(unittest.TestCase):
+    def test_lin_fit_r2_scale_invariant(self) -> None:
+        # Escala diminuta (1e-18): antes caía bajo el corte sxx <= 1e-30 y devolvía R^2 = 0
+        xs_tiny = [1e-18 * i for i in range(1, 6)]
+        ys_tiny = [2.5 * x + 1e-18 for x in xs_tiny]
+        a, b, r2 = common.lin_fit_r2(xs_tiny, ys_tiny)
+        self.assertAlmostEqual(b, 2.5, places=10)
+        self.assertAlmostEqual(a, 1e-18, places=26)
+        self.assertAlmostEqual(r2, 1.0, places=12)
+
+        # Escala enorme (1e180): antes desbordaba sxx * syy a inf -> NaN
+        xs_huge = [1e180 * i for i in range(1, 6)]
+        ys_huge = [0.5 * x for x in xs_huge]
+        a2, b2, r2_2 = common.lin_fit_r2(xs_huge, ys_huge)
+        self.assertTrue(math.isfinite(a2) and math.isfinite(b2) and math.isfinite(r2_2))
+        self.assertAlmostEqual(b2, 0.5, places=10)
+        self.assertAlmostEqual(r2_2, 1.0, places=12)
+
+    def test_load_csv_rejects_ragged_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_short = pathlib.Path(td) / "short.csv"
+            p_short.write_text("a,b,c\n1,2\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                common.load_csv(p_short)
+
+            p_extra = pathlib.Path(td) / "extra.csv"
+            p_extra.write_text("a,b\n1,2,3\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                common.load_csv(p_extra)
+
+    def test_myrheim_meyer_dim_nan_and_small_r(self) -> None:
+        self.assertTrue(math.isnan(via_b.myrheim_meyer_dim(float("nan"))))
+        d_small = via_b.myrheim_meyer_dim(1e-8)
+        self.assertTrue(d_small > 20.0)
+        self.assertAlmostEqual(via_b.myrheim_meyer_r(d_small), 1e-8, delta=1e-12)
+
+    def test_verify_real_field_rotation_wraps_phase(self) -> None:
+        _, _, err = via_a.verify_real_field_rotation(np.array([0.4, 0.3, 0.2]), steps=500)
+        self.assertLess(err, 1e-12)
+
+    def test_require_nonneg_floor_rejects_negative(self) -> None:
+        import scripts.generate_publication_assets as gpa
+
+        self.assertEqual(gpa.require_nonneg_floor(0.0, "err", 1e-16), 1e-16)
+        self.assertEqual(gpa.require_nonneg_floor(1e-5, "err", 1e-16), 1e-5)
+        with self.assertRaises(ValueError):
+            gpa.require_nonneg_floor(-1e-3, "err", 1e-16)
+
+
+class TestOla4ProvenanceAndDocs(unittest.TestCase):
+    def test_published_jsons_carry_v11_provenance(self) -> None:
+        json_files = sorted(common.DATA_DIR.glob("*.json"))
+        self.assertGreaterEqual(len(json_files), 6)
+        for jf in json_files:
+            payload = common.load_json(jf)
+            self.assertEqual(payload.get("schema_version"), "1.1", f"{jf.name} missing schema_version=1.1")
+            self.assertEqual(payload.get("crate_version"), "1.1.2", f"{jf.name} missing crate_version=1.1.2")
+
+    def test_docs_and_citation_in_sync(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        contrib = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertIn("143 interactive experiments", readme)
+        self.assertNotIn("src/via_c_schwinger2f.rs", readme)
+        self.assertIn("src/via_c_schwinger2f/", readme)
+        self.assertIn("--require-hashes --no-deps -r requirements-ci.txt", contrib)
+        self.assertIn("node scripts/build_wasm.mjs --require-wasm-opt", contrib)
+        self.assertIn('date-released: "2026-12-16"', citation)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

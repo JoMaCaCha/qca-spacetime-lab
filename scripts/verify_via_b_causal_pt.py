@@ -33,7 +33,6 @@ import pathlib
 import sys
 import numpy as np
 from scipy.optimize import brentq
-from scipy.special import gamma as gamma_fn
 
 try:
     from scripts._common import (
@@ -60,15 +59,24 @@ except ImportError:
 
 
 def myrheim_meyer_r(d: float) -> float:
-    return float(gamma_fn(d + 1.0) * gamma_fn(0.5 * d) / (2.0 * gamma_fn(1.5 * d)))
+    log_r = math.lgamma(d + 1.0) + math.lgamma(0.5 * d) - math.log(2.0) - math.lgamma(1.5 * d)
+    return math.exp(log_r)
 
 
 def myrheim_meyer_dim(r: float) -> float:
+    if not isinstance(r, (int, float)) or isinstance(r, bool) or math.isnan(r):
+        return math.nan
     if r <= 0.0:
         return math.inf
     if r >= 1.0:
         return 1.0
-    return brentq(lambda d: myrheim_meyer_r(d) - r, 1.0, 20.0, xtol=1e-12)
+    lo, hi = 1.0, 20.0
+    while myrheim_meyer_r(hi) > r and hi < 1.0e4:
+        lo = hi
+        hi *= 2.0
+    if myrheim_meyer_r(hi) > r:
+        return hi
+    return brentq(lambda d: myrheim_meyer_r(d) - r, lo, hi, xtol=1e-12)
 
 
 def causal_matrix_from_perm(perm: tuple[int, ...]) -> np.ndarray:
@@ -304,12 +312,27 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
         check(df > 0.5, f"WL N={n} Nf={nf}: expected positive barrier Delta F > 0.5, got {df}")
         check(1.90 < dmm0 < 2.10, f"WL N={n} Nf={nf}: expected dmm0 near 2.0, got {dmm0}")
 
-    # Verify finite-size screening of large-Nf (Nf = 8) crumpling: dmm drops monotonically with N
+    # Verify ALL rows of via_b_large_nf_fss.csv (Nf in {0, 2, 4, 6, 8}) and monotone screening at Nf = 8
+    large_nf_rows = load_csv(large_nf_path)
+    check(len(large_nf_rows) >= 15, f"Expected >= 15 rows in {large_nf_path}, got {len(large_nf_rows)}")
+    seen_lnf: set[tuple[int, int]] = set()
     nf8: dict[int, float] = {}
-    for r in load_csv(large_nf_path):
-        if parse_int(r["Nf"], "large_nf.Nf") == 8:
-            n_val = parse_int(r["N"], "large_nf.N")
-            nf8[n_val] = require_finite(r["dmm_mean"], f"large_nf(N={n_val}).dmm_mean")
+    for r in large_nf_rows:
+        n_val = parse_int(r["N"], "large_nf.N")
+        nf_val = parse_int(r["Nf"], "large_nf.Nf")
+        check((n_val, nf_val) not in seen_lnf, f"Duplicate (N={n_val}, Nf={nf_val}) in {large_nf_path}")
+        seen_lnf.add((n_val, nf_val))
+        m_sc = require_finite(r["m_scalar"], f"large_nf(N={n_val},Nf={nf_val}).m_scalar")
+        dmm_m = require_finite(r["dmm_mean"], f"large_nf(N={n_val},Nf={nf_val}).dmm_mean")
+        dmm_e = require_finite(r["dmm_err"], f"large_nf(N={n_val},Nf={nf_val}).dmm_err")
+        tau = require_finite(r["tau_int"], f"large_nf(N={n_val},Nf={nf_val}).tau_int")
+        check(m_sc >= 0.0 and dmm_e >= 0.0 and tau >= 0.5, f"Invalid large_nf diagnostics: {r}")
+        if nf_val == 0:
+            check(1.95 < dmm_m < 2.08, f"Expected d_MM ~ 2.0 at Nf=0, N={n_val}, got {dmm_m}")
+        else:
+            check(1.95 < dmm_m < 4.50, f"Unexpected d_MM at Nf={nf_val}, N={n_val}: {dmm_m}")
+        if nf_val == 8:
+            nf8[n_val] = dmm_m
     check(24 in nf8 and 36 in nf8 and 48 in nf8, f"Missing Nf=8 sizes in {large_nf_path}: {nf8}")
     check(nf8[24] > nf8[36] > nf8[48],
           f"Expected monotone finite-size screening at Nf=8 (24 > 36 > 48), got {nf8}")

@@ -67,6 +67,7 @@ self.addEventListener('message', (ev) => {
     }
     let fatal = false;
     let bootError = false;
+    let keepBuffers = false;
     try {
       try {
         await ensureWasm();
@@ -84,7 +85,8 @@ self.addEventListener('message', (ev) => {
         });
         return;
       }
-      const { out, transfer } = executeAllowedTask(labU, wasmMod.memory, method, args, opts);
+      const { out, transfer, keepBuffers: keep } = executeAllowedTask(labU, wasmMod.memory, method, args, opts);
+      keepBuffers = Boolean(keep);
       safePostMessage({ id, ok: true, result: out }, transfer);
     } catch (err) {
       fatal = err instanceof WebAssembly.RuntimeError;
@@ -103,7 +105,7 @@ self.addEventListener('message', (ev) => {
         self.close();
       }
     } finally {
-      if (!fatal && !dead && labU && typeof labU.reset_lab_buffers === 'function') {
+      if (!fatal && !dead && !keepBuffers && labU && typeof labU.reset_lab_buffers === 'function') {
         try {
           labU.reset_lab_buffers();
         } catch (resetErr) {

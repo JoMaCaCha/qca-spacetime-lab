@@ -23,16 +23,15 @@ impl QuantumSpacetimeUniverse {
         let n = winding as f64;
         let mut th = vec![0.0f64; w * h];
         for y in 0..h {
+            let yf = y as f64;
             for x in 0..w {
-                let mut s = 0.0;
-                for i in -m..=m {
-                    for j in -m..=m {
-                        let (ox, oy) = (i as f64 * wf, j as f64 * hf);
-                        s += (y as f64 - cores[0][1] - oy).atan2(x as f64 - cores[0][0] - ox);
-                        s -= (y as f64 - cores[1][1] - oy).atan2(x as f64 - cores[1][0] - ox);
-                    }
-                }
-                th[y * w + x] = n * s;
+                let xf = x as f64;
+                let (c0r, c0i) = crate::util::periodic_vortex_phase_unit(xf - cores[0][0], yf - cores[0][1], wf, hf, m);
+                let (c1r, c1i) = crate::util::periodic_vortex_phase_unit(xf - cores[1][0], yf - cores[1][1], wf, hf, m);
+                // e^{i(s0 − s1)} = (c0r + i c0i)·(c1r − i c1i): 1 atan2 por celda en vez de 578.
+                let dr = c0r * c1r + c0i * c1i;
+                let di = c0i * c1r - c0r * c1i;
+                th[y * w + x] = n * di.atan2(dr);
             }
         }
         // salto de la costura y: exceso del salto sobre el de las celdas vecinas, promediado en x
@@ -211,8 +210,17 @@ impl QuantumSpacetimeUniverse {
             ([big.sin() * ph.cos(), big.sin() * ph.sin(), big.cos()], (n1 / xi).tanh() * (n2 / xi).tanh())
         };
         let n = self.n;
-        let mut mc = vec![0.0f64; 4 * n];
-        let mut dirs = vec![[0.0f64; 3]; n];
+        let est = n.checked_mul(4 * std::mem::size_of::<f64>() + std::mem::size_of::<[f64; 3]>());
+        if !self.check_mode_budget(est, "el fondo de monopolos") {
+            return;
+        }
+        let (Some(mut mc), Some(mut dirs)) = (
+            crate::util::try_alloc_vec(4 * n, 0.0f64),
+            crate::util::try_alloc_vec(n, [0.0f64; 3]),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el fondo de monopolos.");
+            return;
+        };
         for i in 0..n {
             let (x, y, z) = self.coords(i);
             let (dir, h) = hat([x as f64, y as f64, z as f64]);

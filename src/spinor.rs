@@ -558,12 +558,16 @@ impl QuantumSpacetimeUniverse {
 
     pub(crate) fn sw_refresh_phases(&mut self) {
         let links = self.dim * self.n;
-        if self.em.a.len() < links {
-            self.ensure_em_buffers();
+        if self.em.a.len() < links && !self.ensure_em_static_buffers() {
+            return;
         }
         let q = self.em.q;
         if self.sw.ph.len() != 2 * links {
-            self.sw.ph = vec![0.0; 2 * links];
+            let Some(v) = crate::util::try_alloc_vec(2 * links, 0.0f64) else {
+                self.set_message("Memoria insuficiente para las fases gauge del espinor.");
+                return;
+            };
+            self.sw.ph = v;
         }
         for l in 0..links {
             let (s, c) = (q * self.em.a[l]).sin_cos();
@@ -581,9 +585,20 @@ impl QuantumSpacetimeUniverse {
         let st_ = 2 * ns * nc;
         let parity = if self.sw.alternating() { (self.t & 1) as usize } else { 0 };
         let gauge = self.em.mode != 0;
-        let dynamic = self.em.mode == 2;
-        if gauge && nc == 1 && (!self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n) {
-            self.sw_refresh_phases();
+        let mut dynamic = self.em.mode == 2;
+        if gauge && nc == 1 {
+            if (!self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n)
+                && self.em.a.len() < self.dim * self.n
+                && !self.ensure_em_static_buffers()
+            {
+                return;
+            }
+            if !self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n {
+                self.sw_refresh_phases();
+            }
+            if dynamic && self.em.j.len() < self.dim * self.n && !self.ensure_em_full_buffers() {
+                dynamic = false;
+            }
         }
         let mut psi = std::mem::take(&mut self.sw.psi);
         let mut tmp = std::mem::take(&mut self.sw.tmp);
@@ -1866,7 +1881,12 @@ impl QuantumSpacetimeUniverse {
         if !self.sw.active {
             return 0.0;
         }
-        if self.em.mode != 0 && self.ncol == 1 {
+        if self.em.mode != 0
+            && self.ncol == 1
+            && (!self.sw.ph_valid
+                || self.sw.ph_gen != self.em.phase_gen
+                || self.sw.ph.len() != 2 * self.dim * self.n)
+        {
             self.sw_refresh_phases();
         }
         let len = self.sw.psi.len();

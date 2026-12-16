@@ -536,6 +536,7 @@ const WASM_MSG_EN = Object.freeze({
   'El escenario luz es solo 2D (§2.19).': 'Light scenario is 2D only (§2.19).',
   'El escenario del modelo estándar es 3D (§2.21).': 'The Standard Model scenario requires 3D (§2.21).',
   'El escenario del modelo estándar es 3D.': 'The Standard Model scenario requires 3D.',
+  'En WebAssembly el modelo estándar está limitado a 65 536 celdas para evitar agotar memoria.': 'In WebAssembly, the Standard Model is capped at 65,536 cells to avoid exhausting memory.',
   'En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.': 'In WebAssembly, the Standard Model is capped at 32³ cells to avoid exhausting memory.',
   'El modelo estándar de 1 generación está limitado a 64³ celdas.': 'The 1-generation Standard Model is capped at 64³ cells.',
   'Con tres generaciones la malla está limitada a 24³ (§2.22).': 'With three generations the grid is limited to 24³ (§2.22).',

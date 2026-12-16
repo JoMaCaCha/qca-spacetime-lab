@@ -196,20 +196,27 @@ export async function plCompute() {
   } else if (p === 'str') {
     const q = readFinite('pl-q', 0.4, 0.01, 2);
     const d = readInt('pl-d', 48, 2, 100);
+    let finishedStr = false;
     await runInWorker('string_breaking_start', [128, m, th, q, d]);
-    checkStop();
-    // 1200 pasos totales repartidos en tramos progresivos dentro del Worker (evita bloquear el hilo principal).
-    const chunks = [4];
-    for (let k = 0; k < 59; k++) chunks.push(20);
-    chunks.push(16);
-    let doneSteps = 0;
-    for (const chunk of chunks) {
+    try {
       checkStop();
-      const { out: o, profiles: pr } = await runInWorker('string_breaking_step', [chunk]);
-      checkStop();
-      doneSteps += chunk;
-      const half = Math.floor(pr.length / 2);
-      if (half > 0) {
+      // 1200 pasos totales repartidos en tramos progresivos dentro del Worker (evita bloquear el hilo principal).
+      const chunks = [4];
+      for (let k = 0; k < 59; k++) chunks.push(20);
+      chunks.push(16);
+      let doneSteps = 0;
+      for (const chunk of chunks) {
+        checkStop();
+        const { out: o, profiles: pr } = await runInWorker('string_breaking_step', [chunk]);
+        checkStop();
+        if (!o || o.length < 5 || !pr || pr.length < 2) {
+          throw new Error(bi(
+            'El estado del anillo de rotura de cuerda se reinició antes de terminar el cálculo.',
+            'String-breaking ring state was reset before computation completed.',
+          ));
+        }
+        doneSteps += chunk;
+        const half = Math.floor(pr.length / 2);
         const eArr = Array.from(pr.subarray(0, half));
         const nArr = Array.from(pr.subarray(half, 2 * half), (v) => 5 * v);
         const xs = eArr.map((_, idx) => idx);
@@ -221,20 +228,25 @@ export async function plCompute() {
             { x: xs, y: nArr, label: '5·(n(x) − 1)', color: '#f0883e' },
           ],
         });
+        st.textContent = bi(
+          `paso ${doneSteps}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
+          `step ${doneSteps}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
+        );
+        await nextFrame();
+        checkStop();
       }
-      st.textContent = bi(
-        `paso ${doneSteps}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
-        `step ${doneSteps}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
-      );
-      await nextFrame();
+      const pe = await runInWorker('string_breaking_pairs', []);
+      finishedStr = true;
       checkStop();
+      st.textContent += bi(
+        `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`,
+        `; pairs (diagonalizing 256×256 operator) = ${fmt(pe[0], 3)}`,
+      );
+    } finally {
+      if (!finishedStr && !S.crashed && !S.plStop && !S.cancelRequested) {
+        try { await runInWorker('reset_lab_buffers', []); } catch (_) { /* ignore */ }
+      }
     }
-    const pe = await runInWorker('string_breaking_pairs', []);
-    checkStop();
-    st.textContent += bi(
-      `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`,
-      `; pairs (diagonalizing 256×256 operator) = ${fmt(pe[0], 3)}`,
-    );
   } else if (p === 'unr') {
     const sets = [];
     for (const dt of [0, 0.25]) {

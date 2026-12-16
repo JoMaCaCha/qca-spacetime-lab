@@ -224,7 +224,9 @@ def main() -> int:
         csv_cont,
         missing_hint="Run `cargo run --release --bin qsu_cli -- phase19` to regenerate it.",
     ):
-        rust_cont[int(float(row["N_r"]))] = {k: float(v) for k, v in row.items()}
+        nr_k = parse_int(row["N_r"], "cont.N_r")
+        check(nr_k not in rust_cont, f"Duplicate N_r={nr_k} in {csv_cont}")
+        rust_cont[nr_k] = {k: require_finite(v, f"cont(N_r={nr_k}).{k}") for k, v in row.items()}
 
     rng = np.random.default_rng(20250620)
     max_abs_err = 0.0
@@ -258,6 +260,16 @@ def main() -> int:
         cmp_msg = f"  | Rust diff: d_vA={err_a:.2e}, d_vB={err_b:.2e}"
         print(f"  N_r={nr:2d} (dim={H.shape[0]:5d}), J={jg:.6f}: E0={e0:+.6f}, vA_IR={va_ir:.6f}, vB_IR={vb_ir:.6f}, mis={mis:.2e}{cmp_msg}")
     check(checked_count == 2, f"Expected 2 Rust continuum trajectory checks, ran {checked_count}")
+    check(10 in rust_cont, f"Missing N_r=10 row in {csv_cont}")
+    r10 = rust_cont[10]
+    check(
+        abs(r10["J"] - 0.08) < 1e-6
+        and 0.55 < r10["vA_IR"] < v_geom
+        and 0.55 < r10["vB_IR"] < v_geom
+        and 0.0 <= r10["mismatch"] < 1e-4
+        and rust_cont[6]["vA_IR"] < rust_cont[8]["vA_IR"] < r10["vA_IR"] < v_geom,
+        f"Unexpected continuum trajectory bounds at N_r=10 in {csv_cont}: {r10}",
+    )
 
     # 1b. Independent exact Peschel free-fermion entanglement cross-check against via_c_cft_scaling.csv (mandatory)
     csv_cft = data_dir / "via_c_cft_scaling.csv"
@@ -266,15 +278,23 @@ def main() -> int:
     max_peschel_err = 0.0
     peschel_rows = 0
     for row in load_csv(csv_cft):
-        nr_cft = round(float(row["N_r"]))
-        s_rust = float(row["S_J0_exact"])
-        check(math.isfinite(s_rust), f"Non-finite S_J0_exact at N_r={nr_cft}: {s_rust!r}")
+        nr_cft = parse_int(row["N_r"], "cft.N_r")
+        l_sites = parse_int(row["L_sites"], f"cft(N_r={nr_cft}).L_sites")
+        check(l_sites == 2 * nr_cft and l_sites > 0, f"Inconsistent L_sites={l_sites} for N_r={nr_cft}")
+        s_rust = require_finite(row["S_J0_exact"], f"cft(N_r={nr_cft}).S_J0_exact")
+        s_j25_sym = require_finite(row["S_J25_sym_c1"], f"cft(N_r={nr_cft}).S_J25_sym_c1")
+        s_j1_asym = require_finite(row["S_J1_asym"], f"cft(N_r={nr_cft}).S_J1_asym")
+        s_j25_neel = require_finite(row["S_J25_asym_neel"], f"cft(N_r={nr_cft}).S_J25_asym_neel")
+        check(
+            s_rust > s_j1_asym > s_j25_sym > 0.0 and s_j25_neel > 0.0,
+            f"Unexpected CFT entropy ordering at N_r={nr_cft}: {row}",
+        )
         s_py = exact_peschel_free_entropy(nr_cft)
         check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
         err_s = abs(s_py - s_rust)
         max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
         peschel_rows += 1
-        print(f"  N_r={nr_cft:2d} (L={2 * nr_cft:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
+        print(f"  N_r={nr_cft:2d} (L={l_sites:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
     check(peschel_rows >= 4, f"Expected at least 4 rows in {csv_cft}, got {peschel_rows}")
     check(
         math.isfinite(max_peschel_err) and max_peschel_err < 1e-5,
@@ -341,6 +361,7 @@ def main() -> int:
     neel_bkt: dict[tuple[float, float], float] = {}
     for row in bkt_rows:
         rv = require_finite(row["vB_over_vA"], "bkt.vB_over_vA")
+        check(rv > 0.0, f"Non-positive vB_over_vA in {csv_bkt}: {rv}")
         jg = require_finite(row["J"], "bkt.J")
         d_eff = require_finite(row["Delta_eff"], "bkt.Delta_eff")
         s16 = require_finite(row["S16"], "bkt.S16")

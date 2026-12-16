@@ -19,7 +19,7 @@
 //!    - Medida proyectiva no selectiva (regla de Lüders con degeneración) como equilibración de
 //!      Lindblad frente al control unitario reversible de entropía constante.
 
-use crate::linalg::{expm_c64, hermitian_eigvals, jacobi_symmetric};
+use crate::linalg::{diag_sym_tridiag, expm_c64, hermitian_eigvals, jacobi_symmetric};
 use crate::util::{clamp_finite, cx};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -818,30 +818,17 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
     };
     let v_barrier = double_well_v(phi_b, lambda, v, eps);
 
-    // Hamiltoniano 1D simétrico (diferencias finitas de 2º orden con Dirichlet en ±L)
+    // Hamiltoniano 1D simétrico tridiagonal (diferencias finitas de 2º orden con Dirichlet en ±L):
+    // diagonalización directa O(N²) con `diag_sym_tridiag` en vez de Jacobi denso O(N³).
     let kin = hbar * hbar / (2.0 * dx * dx);
-    let mut h_full = vec![0.0f64; n_grid * n_grid];
-    for i in 0..n_grid {
-        h_full[i * n_grid + i] = 2.0 * kin + double_well_v(xs[i], lambda, v, eps);
-        if i + 1 < n_grid {
-            h_full[i * n_grid + (i + 1)] = -kin;
-            h_full[(i + 1) * n_grid + i] = -kin;
-        }
-    }
-    let (evals, evecs) = jacobi_symmetric(&h_full, n_grid);
+    let diag_full: Vec<f64> = xs.iter().map(|&x| 2.0 * kin + double_well_v(x, lambda, v, eps)).collect();
+    let sub_full = vec![-kin; n_grid.saturating_sub(1)];
+    let (evals, evecs) = diag_sym_tridiag(&diag_full, &sub_full);
     let m = m_trunc.min(n_grid);
 
     // Estado inicial: estado fundamental del pozo falso aislado (φ <= φ_B)
     let n_left = xs.iter().take_while(|&&x| x <= phi_b).count().clamp(4, n_grid);
-    let mut h_left = vec![0.0f64; n_left * n_left];
-    for i in 0..n_left {
-        h_left[i * n_left + i] = 2.0 * kin + double_well_v(xs[i], lambda, v, eps);
-        if i + 1 < n_left {
-            h_left[i * n_left + (i + 1)] = -kin;
-            h_left[(i + 1) * n_left + i] = -kin;
-        }
-    }
-    let (_, left_vecs) = jacobi_symmetric(&h_left, n_left);
+    let (_, left_vecs) = diag_sym_tridiag(&diag_full[..n_left], &sub_full[..n_left.saturating_sub(1)]);
     let psi0_grid = &left_vecs[0];
 
     // Proyección sobre los M primeros autoestados globales
@@ -1073,36 +1060,93 @@ pub(crate) fn von_neumann_entropy_hermitian(rho: &[C], n: usize) -> f64 {
 }
 
 /// Evalúa la función de Wigner exacta W(q, p) de una matriz densidad ρ en base de Fock (n × n)
-/// mediante la recurrencia escalada sin desbordamiento de polinomios de Laguerre asociados.
+/// mediante la recurrencia escalada sin desbordamiento de polinomios de Laguerre asociados,
+/// precalculando raíces/factores y explotando la simetría radial D₄ (8×) para cualquier ρ compleja.
 /// Devuelve `(grid, w_neg, w_min, int_w, s_wig_pos)` donde `s_wig_pos = −∬_{W>0} W ln(2π W) dq dp`
 /// coincide con la entropía diferencial clásica de espacio de fases (en celdas de Planck 2πħ)
 /// cuando W(q, p) ≥ 0.
-fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f64>, f64, f64, f64, f64) {
+pub(crate) fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f64>, f64, f64, f64, f64) {
     let grid_n = grid_n.max(2);
-    let mut log_fact = vec![0.0f64; n_fock + 1];
-    for k in 1..=n_fock {
-        log_fact[k] = log_fact[k - 1] + (k as f64).ln();
-    }
-    let dq = 2.0 * lim / (grid_n - 1) as f64;
-    if n_fock == 0 || grid_n == 0 || rho.len() < n_fock.saturating_mul(n_fock) {
+    if n_fock == 0 || rho.len() < n_fock.saturating_mul(n_fock) {
         return (vec![0.0f64; grid_n.saturating_mul(grid_n)], 0.0, 0.0, 0.0, 0.0);
     }
+    let dq = 2.0 * lim / (grid_n - 1) as f64;
+    let mut log_fact = vec![0.0f64; n_fock + 1];
+    let mut sqrt_tab = vec![0.0f64; n_fock + 1];
+    let mut inv_sqrt = vec![0.0f64; n_fock + 1];
+    for k in 1..=n_fock {
+        let kf = k as f64;
+        log_fact[k] = log_fact[k - 1] + kf.ln();
+        sqrt_tab[k] = kf.sqrt();
+        inv_sqrt[k] = 1.0 / sqrt_tab[k];
+    }
     let mut grid = vec![0.0f64; grid_n * grid_n];
-    let mut w_min = f64::INFINITY;
-    let mut int_w = 0.0;
-    let mut int_abs = 0.0;
-    let mut s_wig_pos = 0.0;
-    let two_pi = 2.0 * PI;
     let mut cos_k = vec![0.0f64; n_fock];
     let mut sin_k = vec![0.0f64; n_fock];
+    let mut a_rad = vec![0.0f64; n_fock];
+    let mut b_rad = vec![0.0f64; n_fock];
+    let inv_pi = 1.0 / PI;
+    let half = grid_n.div_ceil(2);
 
-    for iy in 0..grid_n {
+    // Recorre solo el octante fundamental 0 ≤ iy ≤ ix < ceil(grid_n/2): los hasta 8 puntos de la
+    // órbita D₄ comparten exactamente el mismo radio r² = q² + p², así que las sumas radiales O(n_fock²)
+    // (a_rad[k], b_rad[k]) se evalúan una única vez y las 8 fases angulares se reconstruyen en O(n_fock).
+    for iy in 0..half {
         let p = -lim + iy as f64 * dq;
-        for ix in 0..grid_n {
+        let my = grid_n - 1 - iy;
+        for ix in iy..half {
             let q = -lim + ix as f64 * dq;
+            let mx = grid_n - 1 - ix;
             let r2 = q * q + p * p;
             let x = 2.0 * r2;
             let u = x.sqrt();
+            let ex = (-0.5 * x).exp();
+            let use_mul_rec = ex > 1e-250;
+            let ln_u = if !use_mul_rec && u >= 1e-30 { u.ln() } else { 0.0 };
+
+            let mut f0_rec = ex;
+            for k in 0..n_fock {
+                let f0 = if k == 0 {
+                    ex
+                } else if u < 1e-30 {
+                    0.0
+                } else if use_mul_rec {
+                    f0_rec *= u * inv_sqrt[k];
+                    f0_rec
+                } else {
+                    (-0.5 * x + (k as f64) * ln_u - 0.5 * log_fact[k]).exp()
+                };
+                let mut f_prev2 = 0.0;
+                let mut f_prev1 = f0;
+                let mut ak = 0.0;
+                let mut bk = 0.0;
+                let mut sign = 1.0;
+                let kf = k as f64;
+                for m in 0..(n_fock - k) {
+                    let fm = if m == 0 {
+                        f0
+                    } else if m == 1 {
+                        (1.0 + kf - x) * inv_sqrt[1 + k] * f0
+                    } else {
+                        let mf = m as f64;
+                        let inv_d = inv_sqrt[m] * inv_sqrt[m + k];
+                        let prev2_c = sqrt_tab[m - 1] * sqrt_tab[m - 1 + k];
+                        ((2.0 * mf - 1.0 + kf - x) * f_prev1 - prev2_c * f_prev2) * inv_d
+                    };
+                    if m >= 1 {
+                        f_prev2 = f_prev1;
+                        f_prev1 = fm;
+                    }
+                    let r_mn = rho[m * n_fock + (m + k)];
+                    let sfm = sign * fm;
+                    ak += sfm * r_mn.re;
+                    bk += sfm * r_mn.im;
+                    sign = -sign;
+                }
+                a_rad[k] = ak;
+                b_rad[k] = bk;
+            }
+
             let (ct, st) = if r2 > 1e-30 {
                 let r = r2.sqrt();
                 (q / r, p / r)
@@ -1116,52 +1160,87 @@ fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64) -> (Vec<f
                 sin_k[k] = sin_k[k - 1] * ct + cos_k[k - 1] * st;
             }
 
-            let mut w_val = 0.0;
-            let ex = (-0.5 * x).exp();
-            // k = n - m >= 0
-            for k in 0..n_fock {
-                let f0 = if k == 0 {
-                    ex
-                } else if u < 1e-30 {
-                    0.0
+            // Reconstrucción exacta de los 8 puntos de la órbita D₄:
+            //   w0:(q,p)  w1:(q,-p)  w2:(-q,p)  w3:(-q,-p)
+            //   w4:(p,q)  w5:(-p,q)  w6:(p,-q)  w7:(-p,-q)
+            let mut w = [a_rad[0]; 8];
+            for k in 1..n_fock {
+                let ak = 2.0 * a_rad[k];
+                let bk = 2.0 * b_rad[k];
+                let c = cos_k[k];
+                let s = sin_k[k];
+                let t_plus = ak * c - bk * s;
+                let t_minus = ak * c + bk * s;
+                w[0] += t_plus;
+                w[1] += t_minus;
+                if (k & 1) == 0 {
+                    w[2] += t_minus;
+                    w[3] += t_plus;
                 } else {
-                    (-0.5 * x + (k as f64) * u.ln() - 0.5 * log_fact[k]).exp()
-                };
-                let mut f_prev2 = 0.0;
-                let mut f_prev1 = f0;
-                for m in 0..(n_fock - k) {
-                    let fm = if m == 0 {
-                        f0
-                    } else if m == 1 {
-                        (1.0 + k as f64 - x) / ((1 + k) as f64).sqrt() * f0
-                    } else {
-                        let mf = m as f64;
-                        let kf = k as f64;
-                        let num = (2.0 * mf - 1.0 + kf - x) * f_prev1 - ((mf - 1.0) * (mf - 1.0 + kf)).sqrt() * f_prev2;
-                        num / (mf * (mf + kf)).sqrt()
-                    };
-                    if m >= 1 {
-                        f_prev2 = f_prev1;
-                        f_prev1 = fm;
+                    w[2] -= t_minus;
+                    w[3] -= t_plus;
+                }
+                match k & 3 {
+                    0 => {
+                        w[4] += t_minus;
+                        w[5] += t_plus;
+                        w[6] += t_plus;
+                        w[7] += t_minus;
                     }
-                    let sign = if m & 1 == 0 { 1.0 } else { -1.0 };
-                    let n_idx = m + k;
-                    let r_mn = rho[m * n_fock + n_idx];
-                    if k == 0 {
-                        w_val += sign * fm * r_mn.re;
-                    } else {
-                        // 2 * Re(ρ_{m, m+k} * e^{i k θ})
-                        let re_term = r_mn.re * cos_k[k] - r_mn.im * sin_k[k];
-                        w_val += 2.0 * sign * fm * re_term;
+                    1 => {
+                        let u_plus = ak * s - bk * c;
+                        let u_minus = ak * s + bk * c;
+                        w[4] += u_plus;
+                        w[5] -= u_minus;
+                        w[6] += u_minus;
+                        w[7] -= u_plus;
+                    }
+                    2 => {
+                        w[4] -= t_minus;
+                        w[5] -= t_plus;
+                        w[6] -= t_plus;
+                        w[7] -= t_minus;
+                    }
+                    _ => {
+                        let u_plus = ak * s - bk * c;
+                        let u_minus = ak * s + bk * c;
+                        w[4] -= u_plus;
+                        w[5] += u_minus;
+                        w[6] -= u_minus;
+                        w[7] += u_plus;
                     }
                 }
             }
-            w_val /= PI;
-            grid[iy * grid_n + ix] = w_val;
-            w_min = w_min.min(w_val);
+            for v in &mut w {
+                *v *= inv_pi;
+            }
+            grid[iy * grid_n + ix] = w[0];
+            grid[my * grid_n + ix] = w[1];
+            grid[iy * grid_n + mx] = w[2];
+            grid[my * grid_n + mx] = w[3];
+            grid[ix * grid_n + iy] = w[4];
+            grid[ix * grid_n + my] = w[5];
+            grid[mx * grid_n + iy] = w[6];
+            grid[mx * grid_n + my] = w[7];
+        }
+    }
+
+    let mut w_min = f64::INFINITY;
+    let mut int_w = 0.0;
+    let mut int_abs = 0.0;
+    let mut s_wig_pos = 0.0;
+    let two_pi = 2.0 * PI;
+    let dq2 = dq * dq;
+    for iy in 0..grid_n {
+        let wy = if iy == 0 || iy + 1 == grid_n { 0.5 } else { 1.0 } * dq2;
+        let row = iy * grid_n;
+        for ix in 0..grid_n {
+            let w_val = grid[row + ix];
+            if w_val < w_min {
+                w_min = w_val;
+            }
             let wx = if ix == 0 || ix + 1 == grid_n { 0.5 } else { 1.0 };
-            let wy = if iy == 0 || iy + 1 == grid_n { 0.5 } else { 1.0 };
-            let wt = wx * wy * dq * dq;
+            let wt = wx * wy;
             int_w += wt * w_val;
             int_abs += wt * w_val.abs();
             if w_val > 1e-15 {
@@ -2175,18 +2254,16 @@ pub(crate) fn two_branch_lorentz_p_exc(
 
 /// Baño unitario microscópico discreto en red 1D (cadena tight-binding de `m_bath` sitios con
 /// salto `j_hop` ⇒ espectro estrictamente acotado `|E| ≤ 2 J_hop`, acoplado al átomo con fuerza `g`).
-/// Devuelve `(autovalores E_ν, pesos |⟨e,0|E_ν⟩|²)` mediante diagonalización exacta de Jacobi.
+/// Devuelve `(autovalores E_ν, pesos |⟨e,0|E_ν⟩|²)` mediante `diag_sym_tridiag` O(N²).
 pub(crate) fn build_bounded_lattice_bath_spectrum(m_bath: usize, j_hop: f64, g_coup: f64) -> (Vec<f64>, Vec<f64>) {
     let dim = m_bath + 1;
-    let mut h = vec![0.0f64; dim * dim];
-    // Sitio 0 = átomo excitado |e, 0⟩; sitios 1..=m_bath = modos de red del campo de radiación
-    h[1] = g_coup;
-    h[dim] = g_coup;
-    for s in 1..m_bath {
-        h[s * dim + (s + 1)] = -j_hop;
-        h[(s + 1) * dim + s] = -j_hop;
+    let alphas = vec![0.0f64; dim];
+    let mut betas = vec![-j_hop; m_bath];
+    if m_bath > 0 {
+        // Sitio 0 = átomo excitado |e, 0⟩; sitios 1..=m_bath = modos de red del campo de radiación
+        betas[0] = g_coup;
     }
-    let (evals, evecs) = jacobi_symmetric(&h, dim);
+    let (evals, evecs) = diag_sym_tridiag(&alphas, &betas);
     let mut weights = Vec::with_capacity(dim);
     for vec in evecs.iter().take(dim) {
         let c0 = vec[0];

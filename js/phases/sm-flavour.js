@@ -6,6 +6,7 @@ import {
   readInt,
   fmt,
   e3,
+  pushCapped,
 } from '../utils.js';
 import {
   bi,
@@ -121,8 +122,7 @@ export function phase8Drag(d, kx, ky) {
 export function phase8Analysis(stepChanged) {
   if (S.scenario !== 6) return false;
   if (stepChanged) {
-    S.hist.push({ t: S.u.time_step(), ipr: 0, n: 0 });
-    if (S.hist.length > 600) S.hist.shift();
+    pushCapped(S.hist, { t: S.u.time_step(), ipr: 0, n: 0 }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
       S.solCount = 0;

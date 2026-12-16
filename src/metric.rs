@@ -209,6 +209,9 @@ impl QuantumSpacetimeUniverse {
         let mut norm = 0.0;
         let mut vals = vec![c(0.0, 0.0); n];
         for (i, val) in vals.iter_mut().enumerate() {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             let dx = min_image((i % self.w) as f64 - x0, self.w as f64);
             let e = (-dx * dx / (2.0 * s * s)).exp();
             *val = crate::dirac2d::C64::from_polar(e, ky * (i / self.w) as f64);
@@ -219,6 +222,9 @@ impl QuantumSpacetimeUniverse {
         }
         let a = 1.0 / norm.sqrt();
         for (i, &val) in vals.iter().enumerate() {
+            if self.has_walls && self.wall[i] != 0 {
+                continue;
+            }
             for (comp, &sp_c) in sp.iter().enumerate() {
                 let v = val * sp_c * a;
                 let o = i * stride + 2 * (comp * nco);

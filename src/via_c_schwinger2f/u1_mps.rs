@@ -201,6 +201,7 @@ pub trait MpsScalar: Copy + PartialEq + Add<Output = Self> + AddAssign + Sub<Out
     fn scale_real(self, s: f64) -> Self;
     fn div_real(self, s: f64) -> Self;
     fn real_part(self) -> f64;
+    fn abs_max(self) -> f64;
     fn norm_sqr(self) -> f64;
     fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>);
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>);
@@ -234,6 +235,10 @@ impl MpsScalar for f64 {
     #[inline(always)]
     fn real_part(self) -> f64 {
         self
+    }
+    #[inline(always)]
+    fn abs_max(self) -> f64 {
+        self.abs()
     }
     #[inline(always)]
     fn norm_sqr(self) -> f64 {
@@ -277,6 +282,10 @@ impl MpsScalar for C {
         self.re
     }
     #[inline(always)]
+    fn abs_max(self) -> f64 {
+        self.re.abs().max(self.im.abs())
+    }
+    #[inline(always)]
     fn norm_sqr(self) -> f64 {
         C::norm_sqr(&self)
     }
@@ -291,6 +300,7 @@ impl MpsScalar for C {
 /// MPS genérico con conservación explícita de carga U(1) por bloques en cada enlace (2·S^z ∈ ℤ):
 /// cada estado de enlace `a` lleva su carga exacta `q_bonds[site][a]`, y el SVD de dos sitios
 /// factoriza bloque por bloque dentro de cada sector de carga `q_mid`.
+#[derive(Clone)]
 pub struct U1MpsGen<T> {
     pub l: usize,
     pub q_bonds: Vec<Vec<i32>>, // l + 1 vectores de cargas de enlace (2·S^z acumulado)
@@ -422,11 +432,25 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
 
         // Índices válidos U(1) reutilizando `self.valid`
         self.valid.clear();
+        if dl == 0 || dr == 0 || wl_dl == 0 || wr_dr == 0 {
+            return 0;
+        }
+        let Some(le_need) = dl.checked_mul(wl_dl).and_then(|v| v.checked_mul(dl)) else {
+            return 0;
+        };
+        let Some(re_need) = dr.checked_mul(wr_dr).and_then(|v| v.checked_mul(dr)) else {
+            return 0;
+        };
+        if le.len() < le_need || re.len() < re_need {
+            return 0;
+        }
         for (s1, &q1) in PHYS_Q.iter().enumerate() {
             for (s2, &q2) in PHYS_Q.iter().enumerate() {
                 let dq = q1 + q2;
                 for (a, &qla) in ql.iter().enumerate() {
-                    let qa = qla + dq;
+                    let Some(qa) = qla.checked_add(dq) else {
+                        continue;
+                    };
                     for (b, &qrb) in qr.iter().enumerate() {
                         if qa == qrb {
                             let idx = ((s1 * 2 + s2) * dl + a) * dr + b;
@@ -436,7 +460,49 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
                 }
             }
         }
-        if self.valid.is_empty() || dl == 0 || dr == 0 {
+        if self.valid.is_empty() {
+            return 0;
+        }
+
+        // Comprobar rango de cargas U(1) con aritmética segura antes de construir tablas indexadas
+        const MAX_Q_SPAN: usize = 65_536;
+        let mut ql_min = ql[0];
+        let mut ql_max = ql[0];
+        for &q in &ql[1..] {
+            ql_min = ql_min.min(q);
+            ql_max = ql_max.max(q);
+        }
+        let mut qr_min = qr[0];
+        let mut qr_max = qr[0];
+        for &q in &qr[1..] {
+            qr_min = qr_min.min(q);
+            qr_max = qr_max.max(q);
+        }
+        let Some(ql_diff) = ql_max.checked_sub(ql_min) else {
+            self.valid.clear();
+            return 0;
+        };
+        let Some(qr_diff) = qr_max.checked_sub(qr_min) else {
+            self.valid.clear();
+            return 0;
+        };
+        let Some(dq_min) = qr_min.checked_sub(ql_max) else {
+            self.valid.clear();
+            return 0;
+        };
+        let Some(dq_max) = qr_max.checked_sub(ql_min) else {
+            self.valid.clear();
+            return 0;
+        };
+        let Some(dq_diff) = dq_max.checked_sub(dq_min) else {
+            self.valid.clear();
+            return 0;
+        };
+        let ql_span = ql_diff as usize + 1;
+        let qr_span = qr_diff as usize + 1;
+        let dq_span = dq_diff as usize + 1;
+        if ql_span > MAX_Q_SPAN || qr_span > MAX_Q_SPAN || dq_span > MAX_Q_SPAN {
+            self.valid.clear();
             return 0;
         }
 
@@ -458,9 +524,10 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
                     let lv = le[l_off + bl];
                     if !lv.is_zero() {
                         self.le_by_wl_bl[w_l * dl + bl].push((al, lv));
-                        let dq = ql[bl] - q_al;
-                        if !dqs.contains(&dq) {
-                            dqs.push(dq);
+                        if let Some(dq) = ql[bl].checked_sub(q_al) {
+                            if !dqs.contains(&dq) {
+                                dqs.push(dq);
+                            }
                         }
                     }
                 }
@@ -516,9 +583,10 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
                     let phys_dq = q1 + q2;
                     let slot = &mut self.lt_dq[w_l * 4 + s12];
                     for &dql in dqs {
-                        let dq = dql + phys_dq;
-                        if !slot.contains(&dq) {
-                            slot.push(dq);
+                        if let Some(dq) = dql.checked_add(phys_dq) {
+                            if !slot.contains(&dq) {
+                                slot.push(dq);
+                            }
                         }
                     }
                 }
@@ -550,24 +618,6 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
         }
 
         // Tablas directas indexadas por carga (sin BTreeMap) para materializar al*dr + br por dq
-        let mut ql_min = ql[0];
-        let mut ql_max = ql[0];
-        for &q in &ql[1..] {
-            ql_min = ql_min.min(q);
-            ql_max = ql_max.max(q);
-        }
-        let mut qr_min = qr[0];
-        let mut qr_max = qr[0];
-        for &q in &qr[1..] {
-            qr_min = qr_min.min(q);
-            qr_max = qr_max.max(q);
-        }
-        let ql_span = (ql_max - ql_min) as usize + 1;
-        let qr_span = (qr_max - qr_min) as usize + 1;
-        let dq_min = qr_min - ql_max;
-        let dq_max = qr_max - ql_min;
-        let dq_span = (dq_max - dq_min) as usize + 1;
-
         reset_buckets(&mut self.al_by_q, ql_span);
         for (al, &q) in ql.iter().enumerate() {
             self.al_by_q[(q - ql_min) as usize].push(al);
@@ -599,7 +649,9 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
                             if als.is_empty() {
                                 continue;
                             }
-                            let q_r = ql_min + q_off as i32 + dq;
+                            let Some(q_r) = ql_min.checked_add(q_off as i32).and_then(|v| v.checked_add(dq)) else {
+                                continue;
+                            };
                             if q_r < qr_min || q_r > qr_max {
                                 continue;
                             }
@@ -1095,12 +1147,12 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
             } else if !going_right && !new_b.is_empty() {
                 new_b[0] = T::one();
             }
-            return (
-                vec![ql.first().copied().unwrap_or(0) + PHYS_Q[0]],
-                new_a,
-                new_b,
-                vec![0.0],
-            );
+            let q_iso = if going_right {
+                ql.first().copied().unwrap_or(0).saturating_add(PHYS_Q[0])
+            } else {
+                qr.first().copied().unwrap_or(0).saturating_sub(PHYS_Q[0])
+            };
+            return (vec![q_iso], new_a, new_b, vec![0.0]);
         }
     }
     entries.sort_by(|a, b| b.sig.total_cmp(&a.sig));
@@ -1110,8 +1162,7 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     let k_new = entries.len();
     let s_top = entries.first().map_or(0.0, |e| e.sig);
     let s_norm = if s_top > 0.0 && s_top.is_finite() {
-        let inv_top = 1.0 / s_top;
-        s_top * entries.iter().map(|e| (e.sig * inv_top).powi(2)).sum::<f64>().sqrt()
+        s_top * entries.iter().map(|e| (e.sig / s_top).powi(2)).sum::<f64>().sqrt()
     } else {
         0.0
     };
@@ -1142,6 +1193,24 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     (new_q, new_a, new_b, s_vec)
 }
 
+/// Norma Euclídea escalada de un slice `MpsScalar`, propagando `NaN` sin overflow ni underflow.
+fn slice_norm_scaled<T: MpsScalar>(v: &[T]) -> f64 {
+    let mut max_a = 0.0f64;
+    for &z in v {
+        let a = z.abs_max();
+        if !a.is_finite() {
+            return f64::NAN;
+        }
+        if a > max_a {
+            max_a = a;
+        }
+    }
+    if max_a == 0.0 {
+        return 0.0;
+    }
+    max_a * v.iter().map(|z| z.div_real(max_a).norm_sqr()).sum::<f64>().sqrt()
+}
+
 impl<T: MpsScalar> U1MpsGen<T> {
     /// Ortogonaliza a la derecha el enlace `i` (absorbiendo `L` o `U·S` en `i-1`).
     /// - Si `record_bond == false` (p. ej. `seed_u1`), usa factorización LQ delgada de Householder
@@ -1150,8 +1219,21 @@ impl<T: MpsScalar> U1MpsGen<T> {
     ///   `center_s` con el espectro de Schmidt normalizado del corte `i`.
     /// - Si `renorm_left == true`, renormaliza `tensors[i-1]` y devuelve `false` si colapsa a cero.
     fn right_canonicalize_bond(&mut self, i: usize, renorm_left: bool, record_bond: bool) -> bool {
+        if i == 0 || i >= self.l || self.q_bonds.len() <= i + 1 || self.tensors.len() <= i {
+            return false;
+        }
         let dl = self.q_bonds[i].len();
         let dr = self.q_bonds[i + 1].len();
+        let dl_prev = self.q_bonds[i - 1].len();
+        if dl == 0
+            || dr == 0
+            || dl_prev == 0
+            || self.tensors[i].len() < 2 * dl * dr
+            || self.tensors[i - 1].len() < 2 * dl_prev * dl
+            || self.tensors[i].iter().any(|z| !z.abs_max().is_finite())
+        {
+            return false;
+        }
         let mut left_entries: Vec<(i32, usize)> = Vec::with_capacity(dl);
         for (a, &qa) in self.q_bonds[i].iter().enumerate() {
             left_entries.push((qa, a));
@@ -1166,7 +1248,6 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         right_entries.sort_by_key(|&(q, _, _)| q);
 
-        let dl_prev = self.q_bonds[i - 1].len();
         let mut mat: Vec<T> = Vec::new();
 
         if !record_bond {
@@ -1275,7 +1356,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 col_off += k;
             }
             if renorm_left {
-                let lnrm = new_left.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
+                let lnrm = slice_norm_scaled(&new_left);
                 if !lnrm.is_finite() || lnrm < 1e-15 {
                     return false;
                 }
@@ -1408,7 +1489,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
             }
         }
         if renorm_left {
-            let lnrm = new_left.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
+            let lnrm = slice_norm_scaled(&new_left);
             if !lnrm.is_finite() || lnrm < 1e-15 {
                 return false;
             }
@@ -1420,8 +1501,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
         kept_s.sort_by(|a, b| b.total_cmp(a));
         let s_top = kept_s.first().copied().unwrap_or(0.0);
         let s_norm = if s_top > 0.0 && s_top.is_finite() {
-            let inv_top = 1.0 / s_top;
-            s_top * kept_s.iter().map(|&v| (v * inv_top).powi(2)).sum::<f64>().sqrt()
+            s_top * kept_s.iter().map(|&v| (v / s_top).powi(2)).sum::<f64>().sqrt()
         } else {
             0.0
         };
@@ -1444,32 +1524,21 @@ impl<T: MpsScalar> U1MpsGen<T> {
 
     /// Ortogonaliza a la derecha (forma canónica derecha con centro en el sitio 0) y devuelve la norma.
     pub fn right_canonicalize(&mut self) -> f64 {
-        if self.l == 0 {
+        if self.l == 0 || self.tensors.len() < self.l || self.q_bonds.len() <= self.l {
             return 0.0;
         }
         for i in (1..self.l).rev() {
-            self.right_canonicalize_bond(i, false, true);
+            if !self.right_canonicalize_bond(i, false, true) {
+                return f64::NAN;
+            }
         }
-        let max_a = self.tensors[0]
-            .iter()
-            .fold(0.0f64, |acc, z| acc.max(z.norm_sqr().sqrt()));
-        if !max_a.is_finite() {
+        let nrm = slice_norm_scaled(&self.tensors[0]);
+        if !nrm.is_finite() {
             return f64::NAN;
         }
-        if max_a == 0.0 {
-            return 0.0;
-        }
-        let inv_m = 1.0 / max_a;
-        let nrm = max_a
-            * self.tensors[0]
-                .iter()
-                .map(|z| z.scale_real(inv_m).norm_sqr())
-                .sum::<f64>()
-                .sqrt();
-        if nrm > 0.0 && nrm.is_finite() {
-            let inv = 1.0 / nrm;
+        if nrm > 0.0 {
             for z in &mut self.tensors[0] {
-                *z = z.scale_real(inv);
+                *z = z.div_real(nrm);
             }
         }
         nrm
@@ -1727,24 +1796,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
         } else {
             return 0.0;
         };
-        if svs.iter().any(|s| !s.is_finite()) {
-            return f64::NAN;
-        }
-        let norm2: f64 = svs.iter().map(|s| s * s).sum();
-        if !norm2.is_finite() {
-            return f64::NAN;
-        }
-        if norm2 <= 1e-30 {
-            return 0.0;
-        }
-        let mut ent = 0.0;
-        for &s in svs {
-            let p = (s * s) / norm2;
-            if p > 1e-15 {
-                ent -= p * p.ln();
-            }
-        }
-        ent.max(0.0)
+        crate::util::von_neumann_entropy_from_sv(svs, true)
     }
 }
 

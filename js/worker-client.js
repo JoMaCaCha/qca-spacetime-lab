@@ -281,8 +281,10 @@ export function createWorkerClient({
     const wasm = getWasm();
     const u = getPlLab();
     let fatal = false;
+    let keepBuffers = false;
     try {
-      const { out } = executeAllowedTask(u, wasm.memory, method, args, opts);
+      const { out, keepBuffers: keep } = executeAllowedTask(u, wasm.memory, method, args, opts);
+      keepBuffers = Boolean(keep);
       return out;
     } catch (err) {
       if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
@@ -291,7 +293,7 @@ export function createWorkerClient({
       }
       throw err;
     } finally {
-      if (!fatal) resetPlLabBuffers();
+      if (!fatal && !keepBuffers) resetPlLabBuffers();
     }
   }
 

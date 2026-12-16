@@ -216,7 +216,8 @@ impl Skyrme {
         b / (2.0 * PI * PI)
     }
 
-    /// Densidad de energía por punto coherente con `self.centered` (derivada centrada o media de las dos laterales).
+    /// Densidad de energía por punto coherente con `self.centered` (reutilizando `self.phi_buf`
+    /// para normalizar ψ una sola vez por sitio en vez de 6–7 veces).
     pub fn refresh_density(&mut self) {
         let n = self.n;
         if n < 5 || self.psi.len() < 4 * n * n * n {
@@ -225,42 +226,48 @@ impl Skyrme {
         }
         let h = self.h;
         let np = n * n * n;
+        self.phi_buf.resize(np, [0.0; 4]);
+        for (i, slot) in self.phi_buf.iter_mut().enumerate() {
+            let p = &self.psi[4 * i..4 * i + 4];
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt().max(1e-300);
+            *slot = [p[0] / r, p[1] / r, p[2] / r, p[3] / r];
+        }
         self.dens.resize(np, 0.0f32);
         self.dens.fill(0.0f32);
+        let strides = [1usize, n, n * n];
+        let inv_h = 1.0 / h;
+        let inv_2h = 0.5 * inv_h;
+        let phi = &self.phi_buf;
         for z in 1..n - 1 {
             for y in 1..n - 1 {
+                let row = (z * n + y) * n;
                 for x in 1..n - 1 {
-                    let i = self.idx(x, y, z);
+                    let i = row + x;
                     let acc = if self.centered {
                         let mut d = [[0.0f64; 4]; 3];
                         for a in 0..3 {
-                            let mut cp = [x, y, z];
-                            let mut cm = [x, y, z];
-                            cp[a] += 1;
-                            cm[a] -= 1;
-                            let pp = self.phi_at(self.idx(cp[0], cp[1], cp[2]));
-                            let pm = self.phi_at(self.idx(cm[0], cm[1], cm[2]));
+                            let st = strides[a];
+                            let pp = &phi[i + st];
+                            let pm = &phi[i - st];
                             for k in 0..4 {
-                                d[a][k] = (pp[k] - pm[k]) / (2.0 * h);
+                                d[a][k] = (pp[k] - pm[k]) * inv_2h;
                             }
                         }
                         skyrme_density(&d, None)
                     } else {
-                        let f = self.phi_at(i);
-                        let mut sum = 0.0;
-                        for s in [1i64, -1] {
-                            let mut d = [[0.0f64; 4]; 3];
-                            for a in 0..3 {
-                                let mut c = [x as i64, y as i64, z as i64];
-                                c[a] += s;
-                                let p = self.phi_at(self.idx(c[0] as usize, c[1] as usize, c[2] as usize));
-                                for k in 0..4 {
-                                    d[a][k] = (p[k] - f[k]) / (s as f64 * h);
-                                }
+                        let f = &phi[i];
+                        let mut dp = [[0.0f64; 4]; 3];
+                        let mut dm = [[0.0f64; 4]; 3];
+                        for a in 0..3 {
+                            let st = strides[a];
+                            let pp = &phi[i + st];
+                            let pm = &phi[i - st];
+                            for k in 0..4 {
+                                dp[a][k] = (pp[k] - f[k]) * inv_h;
+                                dm[a][k] = (f[k] - pm[k]) * inv_h;
                             }
-                            sum += 0.5 * skyrme_density(&d, None);
                         }
-                        sum
+                        0.5 * (skyrme_density(&dp, None) + skyrme_density(&dm, None))
                     };
                     self.dens[i] = acc as f32;
                 }

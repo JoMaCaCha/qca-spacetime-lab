@@ -247,7 +247,7 @@ fn t228_ising_adj_cache_and_weyl_boson_hotloops() {
 }
 
 #[test]
-fn t234_p2_render_scratch_phase_cache_and_sm_parity() {
+fn t264_p2_render_scratch_phase_cache_and_sm_parity() {
     // 1. RenderScratch::ensure_gauge_b solo asigna gauge_b en 2D modo 4 (ahorro de ~22 MiB en 1024²)
     let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
     u.set_em(1, 0.5, 0.25);
@@ -598,20 +598,20 @@ fn t236_p2_audit_sm_scratch_openq_linalg_render_and_io() {
         assert!(u_ren.image.iter().step_by(4).any(|&r| r > 0), "M-12 render_rgba vacío con gamma={g}");
     }
 
-    // 5. M-03: write_research_file rechaza escribir sobre un directorio existente (con guarda RAII)
+    // 5. M-03: write_research_file_in_dir rechaza escribir sobre un directorio existente en temp_dir (con guarda RAII)
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let rel_dir = format!("_p2_dir_guard_test_{}", std::process::id());
-        let dir_path = std::path::Path::new("datos_investigacion").join(&rel_dir);
+        let base_tmp = std::env::temp_dir().join(format!("qca_p2_dir_guard_{}", std::process::id()));
+        let dir_path = base_tmp.join("existing_dir");
         let _ = std::fs::create_dir_all(&dir_path);
-        let _guard = crate::tests::common::TempPathGuard(dir_path);
-        let res = crate::research_io::write_research_file(&rel_dir, "should_fail");
-        assert!(res.is_err(), "M-03: write_research_file debe rechazar sobrescribir un directorio");
+        let _guard = crate::tests::common::TempPathGuard(base_tmp.clone());
+        let res = crate::research_io::write_research_file_in_dir(&base_tmp, "existing_dir", "should_fail");
+        assert!(res.is_err(), "M-03: write_research_file_in_dir debe rechazar sobrescribir un directorio");
     }
 }
 
 #[test]
-fn t248_p2_audit_round3_fixes() {
+fn t275_p2_audit_round3_fixes() {
     use crate::fftn::FftN;
     use crate::linalg::{lanczos_real_ground, lanczos_real_tridiag};
     use crate::mps::Mps;
@@ -708,8 +708,8 @@ fn t248_p2_audit_round3_fixes() {
     // 6. P2-6: parse_pt_checkpoint_json valida schema_version si está presente
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let ok_sv = r#"{"schema_version":"1.1","n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
-        let bad_sv = r#"{"schema_version":"9.9","n_elem":2,"matter_mode":0,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        let ok_sv = r#"{"schema_version":"1.1","n_elem":2,"matter_mode":0,"rng_seed":42,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        let bad_sv = r#"{"schema_version":"9.9","n_elem":2,"matter_mode":0,"rng_seed":42,"betas":[0.0,0.5],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
         assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(ok_sv, 2, 0, 2).is_some());
         assert!(
             crate::via_b_causal_pt::parse_pt_checkpoint_json(bad_sv, 2, 0, 2).is_none(),
@@ -1099,4 +1099,242 @@ fn t250_p2_round4_hotloops_linalg_and_render() {
     assert!(pt.replicas.iter().all(|r| r.s_mean.is_finite() && r.dmm_mean.is_finite()));
     let topo = crate::qgravity::run_su2_4d_topological_mc(3, 2.2, 6, 2, 0x1234);
     assert!(topo.len() >= 6 && topo.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn t257_ola3_p2_io_checkpoints_and_perf_invariants() {
+    use crate::fftn::{cached_plan_contains, cached_plan_count, clear_planner_cache, plan_fft_forward_f64};
+    use crate::linalg::C;
+    use crate::open_quantum::{build_bounded_lattice_bath_spectrum, eval_wigner_grid};
+    use crate::research_io::escape_csv_field;
+    use crate::via_b_causal_pt::PtRunResult;
+    use crate::via_b_checkpoint_json::{parse_pt_checkpoint_json, save_pt_checkpoint_result, PtCheckpointMeta};
+    use std::f64::consts::PI;
+
+    // 1. P2-1: escape_csv_field neutraliza fórmulas Excel/Calc y escapa RFC 4180 preservando números finitos
+    assert_eq!(escape_csv_field("-1.25"), "-1.25");
+    assert_eq!(escape_csv_field("+3.5e-4"), "+3.5e-4");
+    assert_eq!(escape_csv_field("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+    assert_eq!(escape_csv_field("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+    assert_eq!(escape_csv_field("-1+1"), "'-1+1");
+    assert_eq!(escape_csv_field("@HYPERLINK(\"x\")"), "\"'@HYPERLINK(\"\"x\"\")\"");
+    assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
+    assert_eq!(escape_csv_field("\t=1+1"), "'\t=1+1");
+    assert_eq!(escape_csv_field("a\nb"), "\"a\nb\"");
+
+    // 2. P2-2: parse_pt_checkpoint_json rechaza m_rep=0, claves >4096 B y v1.1 sin rng_seed; admite legado
+    assert!(parse_pt_checkpoint_json(r#"{"n_elem":4,"matter_mode":0,"betas":[],"perms":[],"spins":[]}"#, 4, 0, 0).is_none());
+    let huge_key = format!(r#"{{"{}":1}}"#, "a".repeat(5000));
+    assert!(parse_pt_checkpoint_json(&huge_key, 2, 0, 1).is_none(), "cadenas > 4096 B deben rechazarse");
+    let v11_no_seed = r#"{"schema_version":"1.1","n_elem":2,"matter_mode":0,"betas":[0.0],"perms":[[0,1]],"spins":[[1,-1]]}"#;
+    assert!(parse_pt_checkpoint_json(v11_no_seed, 2, 0, 1).is_none(), "v1.1 sin rng_seed debe rechazarse");
+    let legacy_ok = r#"{"n_elem":2,"matter_mode":0,"betas":[0.0],"perms":[[0,1]],"spins":[[1,-1]]}"#;
+    let ck_legacy = parse_pt_checkpoint_json(legacy_ok, 2, 0, 1).expect("checkpoint legado sin schema_version debe seguir siendo válido");
+    assert_eq!(ck_legacy.rng_seed, None);
+    // save_pt_checkpoint_result rechaza etiquetas y longitudes incoherentes sin entrar en pánico
+    let dummy_res = PtRunResult {
+        n_elem: 2,
+        matter_mode: 0,
+        swap_acceptance: 0.5,
+        min_pair_swap: 0.4,
+        beta_c_est: 0.1,
+        chi_peak: 1.0,
+        beta_c_main: 0.1,
+        chi_peak_main: 1.0,
+        binder_min_main: 0.5,
+        beta_zero_idx: 0,
+        replicas: Vec::new(),
+    };
+    let bad_tag_meta = PtCheckpointMeta { tag: "bad/tag", n_elem: 2, matter_mode: 0, sweeps: 1, rng_seed: 42 };
+    assert!(save_pt_checkpoint_result(bad_tag_meta, &[0.0], &[vec![0, 1]], &[vec![1, -1]], &dummy_res).is_err());
+    let bad_len_meta = PtCheckpointMeta { tag: "ok_tag", n_elem: 2, matter_mode: 0, sweeps: 1, rng_seed: 42 };
+    assert!(save_pt_checkpoint_result(bad_len_meta, &[0.0, 0.1], &[vec![0, 1]], &[vec![1, -1]], &dummy_res).is_err());
+
+    // 3. §4.5: ensure_matter_buffers y resize_colour dimensionan por self.nc (no self.nc_max)
+    let mut ud2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    ud2.set_scenario(2);
+    assert_eq!(ud2.nc, 2);
+    assert_eq!(ud2.nc_max, 4);
+    assert_eq!(ud2.buffer_read.len(), 16 * 16 * 2 * 2, "Dirac 2D debe dimensionar buffer_read con nc=2");
+    assert_eq!(ud2.buffer_write.len(), 16 * 16 * 2 * 2, "Dirac 2D debe dimensionar buffer_write con nc=2");
+    ud2.set_dirac_colour(3);
+    assert_eq!(ud2.buffer_read.len(), 16 * 16 * 2 * 2 * 3, "Dirac 2D SU(3) debe ahorrar 50% usando nc=2");
+    let mut uw3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    uw3.set_scenario(3);
+    assert_eq!(uw3.nc, 2);
+    assert_eq!(uw3.nc_max, 6);
+    assert_eq!(uw3.buffer_read.len(), 8 * 8 * 8 * 2 * 2, "Weyl 3D debe ahorrar 67% usando nc=2");
+    assert!(uw3.buffer_write.is_empty(), "Weyl 3D (Spinor) no debe reservar buffer_write");
+
+    // 4. §4.6: total_momentum 1D FFT (Parseval) coincide a <1e-12 con FFT 3D completa en los 3 ejes y SU(2) sin asignar cbuf
+    let mut um3 = QuantumSpacetimeUniverse::new(16, 12, 8, 0.4, 0.0, 1.0);
+    um3.set_gauge_group(2);
+    um3.seed_random_soup(1.5, 77);
+    um3.boost_field(std::f32::consts::FRAC_PI_8, -std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_4);
+    let p_1d = [um3.total_momentum(0), um3.total_momentum(1), um3.total_momentum(2)];
+    assert!(um3.cbuf.is_empty(), "total_momentum 1D no debe reservar self.cbuf");
+    let mut fft3 = crate::fftn::FftN::<f64>::new(um3.w, um3.h, um3.d);
+    let mut buf3 = vec![C::new(0.0, 0.0); um3.n];
+    let stride3 = um3.stride();
+    let namp3 = um3.nc * um3.ncol;
+    let kx_tab: Vec<f64> = (0..um3.w).map(|i| crate::fftn::wavenumber(i, um3.w)).collect();
+    let ky_tab: Vec<f64> = (0..um3.h).map(|i| crate::fftn::wavenumber(i, um3.h)).collect();
+    let kz_tab: Vec<f64> = (0..um3.d).map(|i| crate::fftn::wavenumber(i, um3.d)).collect();
+    let mut p_3d = [0.0f64; 3];
+    for ch in 0..namp3 {
+        for (i, slot) in buf3.iter_mut().enumerate() {
+            *slot = C::new(um3.buffer_read[i * stride3 + 2 * ch] as f64, um3.buffer_read[i * stride3 + 2 * ch + 1] as f64);
+        }
+        fft3.forward(&mut buf3);
+        for (z, &kz) in kz_tab.iter().enumerate() {
+            for (y, &ky) in ky_tab.iter().enumerate() {
+                let row = (z * um3.h + y) * um3.w;
+                for (x, &kx) in kx_tab.iter().enumerate() {
+                    let ns = buf3[row + x].norm_sqr();
+                    p_3d[0] += kx * ns;
+                    p_3d[1] += ky * ns;
+                    p_3d[2] += kz * ns;
+                }
+            }
+        }
+    }
+    for ax in 0..3 {
+        let p_ref = p_3d[ax] / um3.n as f64;
+        assert!(
+            (p_1d[ax] - p_ref).abs() <= 1e-12 * p_ref.abs().max(1.0),
+            "eje {ax}: P_1D={} vs P_3D={p_ref}",
+            p_1d[ax]
+        );
+    }
+
+    // 5. §4.7: match_solitons con un filamento gigante (outlier prev_rg=200) preserva el emparejamiento de solitones pequeños
+    let mut usol = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.1, 1.0);
+    usol.inject_energy_blob(12, 12, 0, 2.0, 6.0);
+    usol.inject_energy_blob(44, 40, 0, 2.0, 6.0);
+    let c0 = usol.analyze_solitons();
+    assert_eq!(c0, 2);
+    let id0_a = usol.sol.stats[0] as u32;
+    let id0_b = usol.sol.stats[crate::SOLITON_FIELDS] as u32;
+    // Simular un outlier gigante adicional en el estado previo
+    usol.sol.inject_prev_outlier([32.0, 32.0, 0.0], 200.0, 9999);
+    let c1 = usol.analyze_solitons();
+    assert_eq!(c1, 2);
+    let id1_a = usol.sol.stats[0] as u32;
+    let id1_b = usol.sol.stats[crate::SOLITON_FIELDS] as u32;
+    assert_eq!((id1_a, id1_b), (id0_a, id0_b), "outlier prev_rg no debe romper el emparejamiento");
+
+    // 6. §4.8: BoundedPlannerF64 LRU conserva longitudes calientes al pasar de 64 entradas
+    clear_planner_cache();
+    for len in 2usize..=65 {
+        let _ = plan_fft_forward_f64(len);
+    }
+    assert_eq!(cached_plan_count(), 64);
+    let _ = plan_fft_forward_f64(2); // refresca len=2 como más reciente; len=3 pasa a ser LRU
+    let _ = plan_fft_forward_f64(66); // debe expulsar len=3, NO vaciar toda la caché
+    assert_eq!(cached_plan_count(), 64);
+    assert!(cached_plan_contains(2), "LRU debe conservar len=2 recién usada");
+    assert!(cached_plan_contains(64), "LRU debe conservar len=64 caliente");
+    assert!(!cached_plan_contains(3), "LRU debe expulsar solo la entrada menos reciente (len=3)");
+    clear_planner_cache();
+
+    // 7. §4.9: planck momentos cartesianos, open_quantum Wigner D₄ + tridiag, frontier 1D, skyrme y spinor
+    let mut dirs = Vec::with_capacity(64);
+    let mut a1 = Vec::with_capacity(64);
+    let golden = PI * (3.0 - 5.0f64.sqrt());
+    for i in 0..64 {
+        let y = 1.0 - (i as f64 + 0.5) * 2.0 / 64.0;
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let th = golden * i as f64;
+        let d = [r * th.cos(), y, r * th.sin()];
+        dirs.push(d);
+        a1.push(-d[0] * d[1] * d[2] + 0.15 * d[0] - 0.07 * d[2] * d[2] + 0.03);
+    }
+    let b_err = crate::planck::verify_birefringence_moments_parity(&dirs, &a1);
+    assert!(b_err < 1e-13, "YlmMoments3 divergió de proyección directa Y_lm: {b_err:e}");
+
+    // Wigner D₄ exacto para una matriz densidad hermítica compleja asimétrica (grid par e impar)
+    let nf = 5usize;
+    let psi_c = [
+        C::new(0.60, 0.10),
+        C::new(-0.35, 0.42),
+        C::new(0.28, -0.31),
+        C::new(-0.19, 0.22),
+        C::new(0.11, 0.17),
+    ];
+    let n2: f64 = psi_c.iter().map(|z| z.norm_sqr()).sum();
+    let mut rho = vec![C::new(0.0, 0.0); nf * nf];
+    for m in 0..nf {
+        for n in 0..nf {
+            rho[m * nf + n] = psi_c[m] * psi_c[n].conj() / n2;
+        }
+    }
+    for &gn in &[11usize, 12usize] {
+        let lim = 3.5;
+        let (grid, neg, _, int_w, _) = eval_wigner_grid(&rho, nf, gn, lim);
+        assert!((int_w - 1.0).abs() < 2e-2 && neg > 0.0, "Wigner integral/negatividad inválida: int_w={int_w}, neg={neg}");
+        // Verificación puntual contra evaluación directa de Laguerre sin simetría en 4 cuadrantes y diagonal
+        let dq = 2.0 * lim / (gn - 1) as f64;
+        let mut log_f = vec![0.0; nf + 1];
+        for k in 1..=nf {
+            log_f[k] = log_f[k - 1] + (k as f64).ln();
+        }
+        let mut max_w_err = 0.0f64;
+        for iy in 0..gn {
+            let p = -lim + iy as f64 * dq;
+            for ix in 0..gn {
+                let q = -lim + ix as f64 * dq;
+                let r2 = q * q + p * p;
+                let x = 2.0 * r2;
+                let u = x.sqrt();
+                let th = if r2 > 1e-30 { p.atan2(q) } else { 0.0 };
+                let mut ref_w = 0.0;
+                for k in 0..nf {
+                    let f0 = if k == 0 { (-0.5 * x).exp() } else if u < 1e-30 { 0.0 } else { (-0.5 * x + k as f64 * u.ln() - 0.5 * log_f[k]).exp() };
+                    let (mut p2, mut p1) = (0.0, f0);
+                    for m in 0..(nf - k) {
+                        let fm = if m == 0 { f0 } else if m == 1 { (1.0 + k as f64 - x) / ((1 + k) as f64).sqrt() * f0 } else {
+                            let (mf, kf) = (m as f64, k as f64);
+                            ((2.0 * mf - 1.0 + kf - x) * p1 - ((mf - 1.0) * (mf - 1.0 + kf)).sqrt() * p2) / (mf * (mf + kf)).sqrt()
+                        };
+                        if m >= 1 { p2 = p1; p1 = fm; }
+                        let sgn = if m & 1 == 0 { 1.0 } else { -1.0 };
+                        let r_mn = rho[m * nf + (m + k)];
+                        if k == 0 { ref_w += sgn * fm * r_mn.re; } else {
+                            let eik = C::from_polar(1.0, k as f64 * th);
+                            ref_w += 2.0 * sgn * fm * (r_mn * eik).re;
+                        }
+                    }
+                }
+                ref_w /= PI;
+                max_w_err = max_w_err.max((grid[iy * gn + ix] - ref_w).abs());
+            }
+        }
+        assert!(max_w_err < 1e-13, "eval_wigner_grid D₄ (gn={gn}) divergió de evaluación directa: {max_w_err:e}");
+    }
+
+    let (bevals, bweights) = build_bounded_lattice_bath_spectrum(24, 1.0, 0.25);
+    assert_eq!(bevals.len(), 25);
+    let w_sum: f64 = bweights.iter().sum();
+    assert!((w_sum - 1.0).abs() < 1e-12, "pesos de baño tridiagonal deben sumar 1: {w_sum}");
+
+    let f_alt = crate::frontier::scan_3d_lightlike_walk_impl(0.3, 0.2, 0.1, true, 14);
+    assert!(f_alt.len() == 6 && f_alt.iter().all(|v| v.is_finite()) && f_alt[4] > 0.2);
+
+    // Skyrme step_n agrupado + refresh_density con phi_buf y spinor_matter_energy respetando ph_valid
+    let mut usky = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    usky.set_scenario(8);
+    usky.skyrme_init(1, 0.5, 2.5);
+    let e_before = usky.skyrme_energy();
+    let ran = usky.step_n(3);
+    assert_eq!(ran, 3);
+    assert!(usky.skyrme_energy() <= e_before + 1e-9 && usky.skyrme_moments()[4] > 0.0);
+
+    let mut usp = QuantumSpacetimeUniverse::new(8, 8, 8, 0.25, 0.0, 1.0);
+    usp.set_scenario(2);
+    usp.set_em(1, 0.3, 0.25);
+    usp.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.4, 0.2, 0.0, 0.0, 1, 0);
+    let em0 = usp.spinor_matter_energy();
+    assert!(usp.sw.ph_valid && em0.is_finite());
+    let em1 = usp.spinor_matter_energy();
+    assert!((em0 - em1).abs() < 1e-13, "spinor_matter_energy con ph_valid cacheado debe coincidir: {em0} vs {em1}");
 }

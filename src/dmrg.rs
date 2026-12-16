@@ -269,17 +269,7 @@ impl RealMps {
         if self.bond_s.is_empty() {
             return 0.0;
         }
-        let mut ent = 0.0;
-        for &sv in &self.bond_s[cut.min(self.bond_s.len() - 1)] {
-            if !sv.is_finite() {
-                return f64::NAN;
-            }
-            let p = sv * sv;
-            if p > 1e-15 {
-                ent -= p * p.ln();
-            }
-        }
-        if ent.is_finite() { ent.max(0.0) } else { f64::NAN }
+        crate::util::von_neumann_entropy_from_sv(&self.bond_s[cut.min(self.bond_s.len() - 1)], false)
     }
 }
 
@@ -785,7 +775,8 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
                             continue;
                         }
                         for rp in 0..dr {
-                            tmp[ll * dr + rp] += av * rn[r * dr + rp];
+                            // R[i+1] sigue el orden [bra = rp, ket = r], coherente con cur[lp, ll] y mps.rs.
+                            tmp[ll * dr + rp] += av * rn[rp * dr + r];
                         }
                     }
                 }
@@ -862,7 +853,7 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
                             for rp in 0..dr1 {
                                 let b = t[lp * dr1 + rp];
                                 for r in 0..dr1 {
-                                    acc += b * lt[lp * dr1 + r] * rn[r * dr1 + rp];
+                                    acc += b * lt[lp * dr1 + r] * rn[rp * dr1 + r];
                                 }
                             }
                         }

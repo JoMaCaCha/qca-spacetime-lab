@@ -40,12 +40,11 @@ fn vec_complex_norm(v: &[C]) -> f64 {
     if scale == 0.0 {
         return 0.0;
     }
-    let inv = 1.0 / scale;
     let sum: f64 = v
         .iter()
         .map(|&z| {
-            let r = z.re * inv;
-            let im = z.im * inv;
+            let r = z.re / scale;
+            let im = z.im / scale;
             r * r + im * im
         })
         .sum();
@@ -67,8 +66,13 @@ fn slice_real_norm(v: &[f64]) -> f64 {
     if scale == 0.0 {
         return 0.0;
     }
-    let inv = 1.0 / scale;
-    let sum: f64 = v.iter().map(|&x| (x * inv) * (x * inv)).sum();
+    let sum: f64 = v
+        .iter()
+        .map(|&x| {
+            let d = x / scale;
+            d * d
+        })
+        .sum();
     scale * sum.sqrt()
 }
 
@@ -383,10 +387,10 @@ impl Mps {
         } else {
             self.bond_s[i].resize(chi, 0.0);
         }
-        let s_scale = if renormalize && s_norm > 0.0 && s_norm.is_finite() {
-            1.0 / s_norm
+        let norm_div = if renormalize && s_norm > 0.0 && s_norm.is_finite() {
+            Some(s_norm)
         } else {
-            1.0
+            None
         };
         self.a[i].resize(dl * 2 * chi, cx(0.0, 0.0));
         self.a[i + 1].resize(chi * 2 * dr, cx(0.0, 0.0));
@@ -400,7 +404,10 @@ impl Mps {
                 }
             }
             for c in 0..chi {
-                let sv = svals[c] * s_scale;
+                let sv = match norm_div {
+                    Some(d) => svals[c] / d,
+                    None => svals[c],
+                };
                 for col in 0..cols {
                     na1[c * cols + col] = vt[c * cols + col] * sv;
                 }
@@ -408,7 +415,11 @@ impl Mps {
         } else {
             for row in 0..rows {
                 for c in 0..chi {
-                    na0[row * chi + c] = umat[row * k_full + c] * (svals[c] * s_scale);
+                    let sv = match norm_div {
+                        Some(d) => svals[c] / d,
+                        None => svals[c],
+                    };
+                    na0[row * chi + c] = umat[row * k_full + c] * sv;
                 }
             }
             for c in 0..chi {
@@ -475,9 +486,8 @@ impl Mps {
         let last = self.l - 1;
         let norm = vec_complex_norm(&self.a[last]);
         if norm > 0.0 && norm.is_finite() {
-            let inv = 1.0 / norm;
             for z in &mut self.a[last] {
-                *z *= inv;
+                *z /= norm;
             }
         }
         for i in (1..self.l).rev() {
@@ -485,9 +495,8 @@ impl Mps {
         }
         let n0 = vec_complex_norm(&self.a[0]);
         if n0 > 0.0 && n0.is_finite() {
-            let inv0 = 1.0 / n0;
             for z in &mut self.a[0] {
-                *z *= inv0;
+                *z /= n0;
             }
         }
         self.right_canonical = true;
@@ -503,9 +512,8 @@ impl Mps {
         if self.l == 1 {
             let norm = vec_complex_norm(&self.a[0]);
             if norm > 0.0 && norm.is_finite() {
-                let inv = 1.0 / norm;
                 for z in &mut self.a[0] {
-                    *z *= inv;
+                    *z /= norm;
                 }
             }
             self.right_canonical = true;
@@ -519,9 +527,8 @@ impl Mps {
         let last = self.l - 1;
         let norm = vec_complex_norm(&self.a[last]);
         if norm > 0.0 && norm.is_finite() {
-            let inv = 1.0 / norm;
             for z in &mut self.a[last] {
-                *z *= inv;
+                *z /= norm;
             }
         }
         // Barrido derecha → izquierda: obtiene los valores singulares exactos de Schmidt en cada enlace
@@ -531,9 +538,8 @@ impl Mps {
         // Normalizar sitio 0
         let n0 = vec_complex_norm(&self.a[0]);
         if n0 > 0.0 && n0.is_finite() {
-            let inv0 = 1.0 / n0;
             for z in &mut self.a[0] {
-                *z *= inv0;
+                *z /= n0;
             }
         }
         self.right_canonical = true;
@@ -677,9 +683,8 @@ impl Mps {
                 if is_imag {
                     let t_nrm = vec_complex_norm(&self.scratch.tmat);
                     if t_nrm > 0.0 && t_nrm.is_finite() {
-                        let inv = 1.0 / t_nrm;
                         for z in &mut self.scratch.tmat {
-                            *z *= inv;
+                            *z /= t_nrm;
                         }
                     }
                 }
@@ -720,16 +725,19 @@ impl Mps {
                     }
                     // En tiempo imaginario normalizamos el remanente por enlace para evitar subdesbordamiento
                     // exponencial acumulado e^{-J dτ Σ E²} en cadenas largas con J grande.
-                    let s_scale = if is_imag {
+                    let s_div = if is_imag {
                         let s_nrm = slice_real_norm(&svals[..chi]);
-                        if s_nrm > 0.0 && s_nrm.is_finite() { 1.0 / s_nrm } else { 1.0 }
+                        if s_nrm > 0.0 && s_nrm.is_finite() { Some(s_nrm) } else { None }
                     } else {
-                        1.0
+                        None
                     };
                     self.scratch.next_rem.resize(chi * cols, cx(0.0, 0.0));
                     let next_rem = &mut self.scratch.next_rem;
                     for c in 0..chi {
-                        let sv = svals[c] * s_scale;
+                        let sv = match s_div {
+                            Some(d) => svals[c] / d,
+                            None => svals[c],
+                        };
                         for col in 0..cols {
                             next_rem[c * cols + col] = vt[c * cols + col] * sv;
                         }
@@ -755,18 +763,7 @@ impl Mps {
         if self.bond_s.is_empty() {
             return 0.0;
         }
-        let s = &self.bond_s[cut.min(self.bond_s.len() - 1)];
-        let mut ent = 0.0;
-        for &sv in s {
-            if !sv.is_finite() {
-                return f64::NAN;
-            }
-            let p = sv * sv;
-            if p > 1e-15 {
-                ent -= p * p.ln();
-            }
-        }
-        if ent.is_finite() { ent.max(0.0) } else { f64::NAN }
+        crate::util::von_neumann_entropy_from_sv(&self.bond_s[cut.min(self.bond_s.len() - 1)], false)
     }
 
     /// Construye la cadena de entornos derechos `R[0..=L]` (compartida por `expect_sz` y `expect_xy_sum`).

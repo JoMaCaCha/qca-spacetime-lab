@@ -2,7 +2,7 @@
 /target/
 **/*.rs.bk
 
-# WebAssembly & static site build output (reproducible via `wasm-pack build --target web --release` and built in CI)
+# WebAssembly & static site build output (reproducible via `node scripts/build_wasm.mjs` and built in CI)
 /pkg/
 /_site/
 
@@ -35,6 +35,7 @@ Thumbs.db
 .vscode/
 .idea/
 .claude/
+.licenses/
 
 # Rendered Media (regenerable from video pipeline scripts)
 *.mp4

@@ -169,7 +169,9 @@ impl QuantumSpacetimeUniverse {
         if !amp.is_finite() || self.w == 0 {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let a = (axis as usize).clamp(1, self.dim - 1);
         let n = self.n;
         let w = self.w;

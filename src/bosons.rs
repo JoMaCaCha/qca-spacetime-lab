@@ -645,6 +645,7 @@ impl QuantumSpacetimeUniverse {
     /// (B·L_x·L_y = 4π·m, costura retorcida) y rotaciones aleatorias de los enlaces de amplitud
     /// `seed_amplitude` con Ẽ = 0 (la ley de Gauss se cumple exactamente).
     pub fn set_uniform_colour_b(&mut self, flux_quanta: u32, seed_amplitude: f32) {
+        self.message.clear();
         if self.scenario != 0 || self.dim != 3 {
             self.set_message("El campo de color uniforme es del escenario materia en 3D (SU(N) puro).");
             return;
@@ -700,6 +701,7 @@ impl QuantumSpacetimeUniverse {
     /// la U(1)_Y compacta (c = g′/2) y rotaciones aleatorias de los enlaces SU(2) de amplitud
     /// `seed_amplitude`.
     pub fn set_uniform_em_b(&mut self, flux_quanta: u32, seed_amplitude: f32) {
+        self.message.clear();
         if !self.bos_require_ew() {
             return;
         }
@@ -710,7 +712,9 @@ impl QuantumSpacetimeUniverse {
         let amp = clamp_finite(seed_amplitude as f64, 0.0, 10.0, 0.0);
         let v = self.higgs.v;
         self.bos_reset_ew(v);
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         self.em.compact = true;
         let (ax, ay, _) = self.bos_uniform_angles(flux_quanta);
         let n = self.n;

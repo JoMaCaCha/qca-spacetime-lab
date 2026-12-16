@@ -1034,8 +1034,8 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        if self.n > 32 * 32 * 32 {
-            self.set_message("En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.");
+        if self.n > 65_536 {
+            self.set_message("En WebAssembly el modelo estándar está limitado a 65 536 celdas para evitar agotar memoria.");
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1059,7 +1059,8 @@ impl QuantumSpacetimeUniverse {
                 0
             };
             let higgs = self.estimate_higgs_bytes(4)?;
-            ferm.checked_add(ym2)?.checked_add(ym3)?.checked_add(higgs)
+            let em = links.checked_mul(6)?.checked_add(n.checked_mul(2)?)?.checked_mul(f64_sz)?;
+            ferm.checked_add(ym2)?.checked_add(ym3)?.checked_add(higgs)?.checked_add(em)
         })();
         if !self.check_mode_budget(est_sm, "el Modelo Estándar") {
             return;

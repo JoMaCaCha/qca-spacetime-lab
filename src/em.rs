@@ -105,15 +105,23 @@ impl EmField {
 }
 
 impl QuantumSpacetimeUniverse {
-    /// Construye de forma diferida las tablas de vecinos `nbp`/`nbm` (r ± â).
-    pub(crate) fn ensure_nb_tables(&mut self) {
-        let links = self.dim * self.n;
+    /// Construye de forma diferida y falible las tablas de vecinos `nbp`/`nbm` (r ± â).
+    pub(crate) fn ensure_nb_tables(&mut self) -> bool {
+        let Some(links) = self.dim.checked_mul(self.n) else {
+            return false;
+        };
         if self.em.nbp.len() == links && self.em.nbm.len() == links {
-            return;
+            return true;
         }
         let (w, h, d, dim, n) = (self.w, self.h, self.d, self.dim, self.n);
-        let mut nbp = vec![0u32; links];
-        let mut nbm = vec![0u32; links];
+        let (Some(mut nbp), Some(mut nbm)) =
+            (crate::util::try_alloc_vec(links, 0u32), crate::util::try_alloc_vec(links, 0u32))
+        else {
+            self.em.nbp = Vec::new();
+            self.em.nbm = Vec::new();
+            self.set_message("Memoria insuficiente para asignar las tablas de vecinos del campo EM.");
+            return false;
+        };
         for z in 0..d {
             for y in 0..h {
                 for x in 0..w {
@@ -132,37 +140,152 @@ impl QuantumSpacetimeUniverse {
         }
         self.em.nbp = nbp;
         self.em.nbm = nbm;
+        true
     }
 
-    /// Reserva de forma diferida los búferes del campo electromagnético U(1).
-    pub(crate) fn ensure_em_buffers(&mut self) {
-        self.ensure_nb_tables();
-        let links = self.dim * self.n;
+    /// Reserva de forma diferida y falible los búferes mínimos del campo U(1) estático (`a`, `ph`, `nbp`/`nbm`, `energy_density`).
+    pub(crate) fn ensure_em_static_buffers(&mut self) -> bool {
+        let Some(links) = self.dim.checked_mul(self.n) else {
+            return false;
+        };
         let n = self.n;
+        let already = self.em.nbp.len() == links
+            && self.em.nbm.len() == links
+            && self.em.a.len() == links
+            && self.em.ph.len() == 2 * links
+            && self.em.energy_density.len() == n;
+        if already {
+            return true;
+        }
+        let est = links
+            .checked_mul(
+                2 * std::mem::size_of::<u32>()
+                    + std::mem::size_of::<f64>()
+                    + 2 * std::mem::size_of::<f32>(),
+            )
+            .and_then(|b| b.checked_add(n.checked_mul(std::mem::size_of::<f32>())?));
+        if !self.check_mode_budget(est, "el campo electromagnético U(1)") {
+            return false;
+        }
+        if !self.ensure_nb_tables() {
+            return false;
+        }
         if self.em.a.len() != links {
-            self.em.a.resize(links, 0.0);
-        }
-        if self.em.e.len() != links {
-            self.em.e.resize(links, 0.0);
-        }
-        if self.em.j.len() != links {
-            self.em.j.resize(links, 0.0);
-        }
-        if self.em.j_ext.len() != links {
-            self.em.j_ext.resize(links, 0.0);
-        }
-        if self.em.rho_ext.len() != n {
-            self.em.rho_ext.resize(n, 0.0);
+            let Some(v) = crate::util::try_alloc_vec(links, 0.0f64) else {
+                self.release_em_buffers();
+                self.set_message("Memoria insuficiente para asignar el campo electromagnético U(1).");
+                return false;
+            };
+            self.em.a = v;
         }
         if self.em.ph.len() != 2 * links {
-            self.em.ph.resize(2 * links, 0.0);
+            let Some(v) = crate::util::try_alloc_vec(2 * links, 0.0f32) else {
+                self.release_em_buffers();
+                self.set_message("Memoria insuficiente para asignar las fases del campo U(1).");
+                return false;
+            };
+            self.em.ph = v;
             self.em.invalidate_phases();
         }
-        if self.em.absorb.len() != n {
-            self.em.absorb.resize(n, 0.0);
-        }
         if self.em.energy_density.len() != n {
-            self.em.energy_density.resize(n, 0.0);
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                self.release_em_buffers();
+                self.set_message("Memoria insuficiente para asignar la densidad de energía U(1).");
+                return false;
+            };
+            self.em.energy_density = v;
+        }
+        true
+    }
+
+    /// Reserva los búferes completos (incluyendo `e`, `j`, `j_ext`, `rho_ext`, `absorb`) de U(1) dinámico.
+    pub(crate) fn ensure_em_full_buffers(&mut self) -> bool {
+        let Some(links) = self.dim.checked_mul(self.n) else {
+            return false;
+        };
+        let n = self.n;
+        let already = self.em.nbp.len() == links
+            && self.em.nbm.len() == links
+            && self.em.a.len() == links
+            && self.em.e.len() == links
+            && self.em.j.len() == links
+            && self.em.j_ext.len() == links
+            && self.em.rho_ext.len() == n
+            && self.em.ph.len() == 2 * links
+            && self.em.absorb.len() == n
+            && self.em.energy_density.len() == n;
+        if already {
+            return true;
+        }
+        let est = links
+            .checked_mul(
+                2 * std::mem::size_of::<u32>()
+                    + 4 * std::mem::size_of::<f64>()
+                    + 2 * std::mem::size_of::<f32>(),
+            )
+            .and_then(|b| {
+                b.checked_add(n.checked_mul(std::mem::size_of::<f64>() + 2 * std::mem::size_of::<f32>())?)
+            });
+        if !self.check_mode_budget(est, "el campo electromagnético U(1) dinámico") {
+            return false;
+        }
+        if !self.ensure_em_static_buffers() {
+            return false;
+        }
+        let fail = |this: &mut Self| {
+            this.em.e = Vec::new();
+            this.em.j = Vec::new();
+            this.em.j_ext = Vec::new();
+            this.em.rho_ext = Vec::new();
+            this.em.absorb = Vec::new();
+            this.set_message("Memoria insuficiente para asignar los búferes dinámicos de U(1).");
+        };
+        if self.em.e.len() != links {
+            let Some(v) = crate::util::try_alloc_vec(links, 0.0f64) else {
+                fail(self);
+                return false;
+            };
+            self.em.e = v;
+        }
+        if self.em.j.len() != links {
+            let Some(v) = crate::util::try_alloc_vec(links, 0.0f64) else {
+                fail(self);
+                return false;
+            };
+            self.em.j = v;
+        }
+        if self.em.j_ext.len() != links {
+            let Some(v) = crate::util::try_alloc_vec(links, 0.0f64) else {
+                fail(self);
+                return false;
+            };
+            self.em.j_ext = v;
+        }
+        if self.em.rho_ext.len() != n {
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f64) else {
+                fail(self);
+                return false;
+            };
+            self.em.rho_ext = v;
+        }
+        if self.em.absorb.len() != n {
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                fail(self);
+                return false;
+            };
+            self.em.absorb = v;
+        }
+        true
+    }
+
+    /// Reserva de forma diferida los búferes del campo electromagnético U(1) según el modo activo:
+    /// en `em.mode == 1` (estático sin Higgs/SM/fotón oscuro) evita reservar los búferes dinámicos.
+    pub(crate) fn ensure_em_buffers(&mut self) -> bool {
+        let need_dynamic = self.em.mode == 2 || self.higgs.mode > 0 || self.sm.active || self.em.dp_active;
+        if need_dynamic {
+            self.ensure_em_full_buffers()
+        } else {
+            self.ensure_em_static_buffers()
         }
     }
 
@@ -273,7 +396,9 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub(crate) fn em_refresh_phases(&mut self) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let q = self.em.q;
         let links = self.dim * self.n;
         for l in 0..links {
@@ -352,7 +477,7 @@ impl QuantumSpacetimeUniverse {
                             mul(dst, b + 10, src, ((zm * h + y) * w + x) * stride + 10, ph[2 * l], ph[2 * l + 1]);
                         }
                         let cap_hi = cap * (1.0 + crate::walk::CAP_TOLERANCE);
-                        if cap > 0.0 && cap_hi.is_finite() && !(self.has_walls && self.wall[i] != 0) {
+                        if cap > 0.0 && cap_hi.is_finite() && self.cap_flag.len() >= n && !(self.has_walls && self.wall[i] != 0) {
                             let e = crate::walk::pair_sum_sq::<NC>(&dst[b..b + stride]);
                             if e > cap_hi {
                                 self.cap_stack.push_back(i as u32);
@@ -369,12 +494,17 @@ impl QuantumSpacetimeUniverse {
 
     /// Paso de la materia de Grover con U(1): corrientes, desplazamiento con fases.
     pub(crate) fn grover_u1_step<const NC: usize>(&mut self) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_buffers() {
+            return;
+        }
         if self.em.mode == 2 {
             self.grover_currents::<NC>();
         }
         if !self.em.ph_valid {
             self.em_refresh_phases();
+        }
+        if self.em.ph.len() < 2 * self.dim * self.n {
+            return;
         }
         self.shift_pass_u1::<NC>();
     }
@@ -384,7 +514,9 @@ impl QuantumSpacetimeUniverse {
         if self.em.mode == 0 {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_buffers() {
+            return;
+        }
         let n = self.n;
         let dim = self.dim;
         match self.em.mode {
@@ -425,7 +557,9 @@ impl QuantumSpacetimeUniverse {
     /// Si el fotón oscuro U(1)_D está activo (Fase 14), evoluciona el hamiltoniano exacto acoplado
     /// con mezcla cinética ε y masa m_A', conservando exactamente la ley de Gauss visible.
     pub(crate) fn maxwell_substeps(&mut self) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         if self.em.dp_active {
             self.maxwell_dark_photon_substeps();
             return;
@@ -586,7 +720,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Anota un reparto del tope como corriente en el enlace por el que pasa (§2.5).
     pub(crate) fn em_book(&mut self, from: usize, to: usize, axis: usize, dir: i32, amount: f64) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let n = self.n;
         let q = self.em.q;
         if dir > 0 {
@@ -630,11 +766,18 @@ impl QuantumSpacetimeUniverse {
 
     /// Resuelve −∇²_red φ = src (media nula) y suma −∇φ a E (diferencias hacia delante en los enlaces).
     pub(crate) fn em_add_gradient_field(&mut self, src: &[f64]) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let n = self.n;
         let mut fft = self.em_fft();
         if self.em.cbuf.len() != n {
-            self.em.cbuf = vec![Complex::new(0.0, 0.0); n];
+            let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                self.em.fft = Some(fft);
+                self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+                return;
+            };
+            self.em.cbuf = v;
         }
         let mut buf = std::mem::take(&mut self.em.cbuf);
         for (dst, &s) in buf.iter_mut().zip(src).take(n) {
@@ -671,12 +814,20 @@ impl QuantumSpacetimeUniverse {
 
     /// Inicializa E con la ley de Gauss de la materia (y de las cargas externas) y pone A = 0.
     pub(crate) fn em_init_gauss(&mut self) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let n = self.n;
         self.em.e.fill(0.0);
         self.em.a.fill(0.0);
         let q = self.em.q;
-        let mut src: Vec<f64> = (0..n).map(|i| q * self.matter_density_f64(i)).collect();
+        let Some(mut src) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+            return;
+        };
+        for (i, dst) in src.iter_mut().enumerate() {
+            *dst = q * self.matter_density_f64(i);
+        }
         if self.em.has_ext {
             for (s, &r) in src.iter_mut().zip(&self.em.rho_ext).take(n) {
                 *s += r;
@@ -828,8 +979,24 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Con el campo de Higgs activo el campo gauge debe permanecer dinámico (modo 2).");
             return;
         }
-        if mode != 0 {
-            self.ensure_em_buffers();
+        if mode == 2 {
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
+        } else if mode == 1 {
+            if !self.ensure_em_static_buffers() {
+                return;
+            }
+            if self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active {
+                self.em.e = Vec::new();
+                self.em.j = Vec::new();
+                self.em.j_ext = Vec::new();
+                self.em.has_j_ext = false;
+                self.em.rho_ext = Vec::new();
+                self.em.has_ext = false;
+                self.em.absorb = Vec::new();
+                self.em.has_absorb = false;
+            }
         }
         let q_old = self.em.q;
         if q.is_finite() {
@@ -924,7 +1091,9 @@ impl QuantumSpacetimeUniverse {
         if !flux.is_finite() || self.h < 2 {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let x0 = crate::util::wrap_i(x, self.w);
         let y0 = crate::util::wrap_i(y, self.h);
         let q = if self.em.q != 0.0 { self.em.q } else { 1.0 };
@@ -951,7 +1120,9 @@ impl QuantumSpacetimeUniverse {
     /// B uniforme con n cuantos de flujo: q·B = 2πn/(W·H) por plaqueta, gauge de Landau
     /// A_y = B·x más A_x = −B·W·y en la costura x = W − 1 → 0. En 3D, en cada plano z.
     pub fn set_uniform_magnetic_field(&mut self, n_flux: i32) {
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let n = self.n;
         let (w, h) = (self.w, self.h);
         let q = if self.em.q != 0.0 { self.em.q } else { 1.0 };
@@ -989,7 +1160,9 @@ impl QuantumSpacetimeUniverse {
             if self.dim == 3 { (ez as f64).clamp(-1e6, 1e6) } else { 0.0 },
         ];
         if self.em.mode == 2 {
-            self.ensure_em_buffers();
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
             for (a, &va) in v.iter().enumerate().take(self.dim) {
                 for slot in &mut self.em.e[a * n..(a + 1) * n] {
                     *slot += va;
@@ -1007,13 +1180,18 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let charge = charge.clamp(-1e6, 1e6);
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let n = self.n;
         let sigma = (radius as f64).max(0.3);
         let c = self.wrap_cell(x, y, z);
         let (cx, cy, cz) = self.coords(c);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let mut src = vec![0.0f64; n];
+        let Some(mut src) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para asignar el perfil de carga externa.");
+            return;
+        };
         let mut tot = 0.0;
         for (i, dst) in src.iter_mut().enumerate().take(n) {
             let (px, py, pz) = self.coords(i);
@@ -1154,15 +1332,20 @@ impl QuantumSpacetimeUniverse {
             self.compute_colour_field_densities();
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let n = self.n;
         let q = self.em.q;
         let compact = self.em.compact && q.abs() >= 1e-15;
         let q2 = q * q;
+        let has_e = self.em.e.len() >= self.dim * n;
         for i in 0..n {
             let mut s = 0.0;
             for a in 0..self.dim {
-                s += 0.5 * self.em.e[a * n + i].powi(2);
+                if has_e {
+                    s += 0.5 * self.em.e[a * n + i].powi(2);
+                }
                 for b in (a + 1)..self.dim {
                     let bb = self.plaquette_b(i, a, b);
                     s += if compact {
@@ -1211,10 +1394,18 @@ impl QuantumSpacetimeUniverse {
             self.ym_random_gauge(amplitude, seed);
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let n = self.n;
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x6A06E);
-        let chi: Vec<f64> = (0..n).map(|_| amplitude as f64 * rng.gauss()).collect();
+        let Some(mut chi) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para la transformación gauge.");
+            return;
+        };
+        for v in &mut chi {
+            *v = amplitude as f64 * rng.gauss();
+        }
         let q = self.em.q;
         if self.higgs.mode == 1 && self.higgs.phi.len() >= 2 * n && self.higgs.pi.len() >= 2 * n {
             // φ → e^{iqχ}φ y π → e^{iqχ}π (la ley de Gauss y |φ| no cambian)
@@ -1276,7 +1467,9 @@ impl QuantumSpacetimeUniverse {
         if !current.is_finite() {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let a = (axis as usize).min(self.dim - 1);
         let i = self.wrap_cell(x, y, z);
         self.em.j_ext[a * self.n + i] += (current as f64).clamp(-1e6, 1e6);
@@ -1307,7 +1500,9 @@ impl QuantumSpacetimeUniverse {
             self.em.has_absorb = false;
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_full_buffers() {
+            return;
+        }
         let wd = width as f64;
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
@@ -1360,7 +1555,9 @@ impl QuantumSpacetimeUniverse {
         if !value.is_finite() {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let a = (axis as usize).min(self.dim - 1);
         let i = self.wrap_cell(x, y, z);
         self.em.a[a * self.n + i] = value.clamp(-1e6, 1e6);
@@ -1372,7 +1569,9 @@ impl QuantumSpacetimeUniverse {
         if !(x0.is_finite() && sigma.is_finite() && amp.is_finite()) || sigma <= 0.0 {
             return;
         }
-        self.ensure_em_buffers();
+        if !self.ensure_em_static_buffers() {
+            return;
+        }
         let a = (axis as usize).min(self.dim - 1);
         let amp = (amp as f64).clamp(-1e6, 1e6);
         let w = self.w as f64;
@@ -1390,6 +1589,39 @@ impl QuantumSpacetimeUniverse {
         if (other.w, other.h, other.d) != (self.w, self.h, self.d) {
             return;
         }
+        let links = self.dim * self.n;
+        let n = self.n;
+        let need_full = other.em.mode == 2
+            || other.em.e.len() == links
+            || other.em.has_ext
+            || other.em.has_j_ext
+            || other.em.has_absorb
+            || other.em.dp_active;
+        if other.em.a.len() == links {
+            let ok = if need_full {
+                self.ensure_em_full_buffers()
+            } else {
+                self.ensure_em_static_buffers()
+            };
+            if !ok {
+                return;
+            }
+        }
+        let (dp_a, dp_e, dp_force) = if other.em.dp_active {
+            match (
+                crate::util::try_clone_slice(&other.em.dp_a),
+                crate::util::try_clone_slice(&other.em.dp_e),
+                crate::util::try_alloc_vec(other.em.dp_force.len(), 0.0f64),
+            ) {
+                (Some(a), Some(e), Some(f)) => (a, e, f),
+                _ => {
+                    self.set_message("Memoria insuficiente para copiar el campo de fotón oscuro.");
+                    return;
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         self.em.mode = other.em.mode;
         self.em.q = other.em.q;
         self.em.kappa = other.em.kappa;
@@ -1407,17 +1639,39 @@ impl QuantumSpacetimeUniverse {
         self.em.dp_active = other.em.dp_active;
         self.em.dp_eps = other.em.dp_eps;
         self.em.dp_mass = other.em.dp_mass;
-        self.em.dp_a = other.em.dp_a.clone();
-        self.em.dp_e = other.em.dp_e.clone();
-        self.em.dp_force = vec![0.0; other.em.dp_force.len()];
-        let links = self.dim * self.n;
+        self.em.dp_a = dp_a;
+        self.em.dp_e = dp_e;
+        self.em.dp_force = dp_force;
         if other.em.a.len() == links {
-            self.ensure_em_buffers();
             self.em.a.copy_from_slice(&other.em.a);
-            self.em.e.copy_from_slice(&other.em.e);
-            self.em.rho_ext.copy_from_slice(&other.em.rho_ext);
-            self.em.j_ext.copy_from_slice(&other.em.j_ext);
-            self.em.absorb.copy_from_slice(&other.em.absorb);
+            if self.em.e.len() == links {
+                if other.em.e.len() == links {
+                    self.em.e.copy_from_slice(&other.em.e);
+                } else {
+                    self.em.e.fill(0.0);
+                }
+            }
+            if self.em.rho_ext.len() == n {
+                if other.em.rho_ext.len() == n {
+                    self.em.rho_ext.copy_from_slice(&other.em.rho_ext);
+                } else {
+                    self.em.rho_ext.fill(0.0);
+                }
+            }
+            if self.em.j_ext.len() == links {
+                if other.em.j_ext.len() == links {
+                    self.em.j_ext.copy_from_slice(&other.em.j_ext);
+                } else {
+                    self.em.j_ext.fill(0.0);
+                }
+            }
+            if self.em.absorb.len() == n {
+                if other.em.absorb.len() == n {
+                    self.em.absorb.copy_from_slice(&other.em.absorb);
+                } else {
+                    self.em.absorb.fill(0.0);
+                }
+            }
         } else {
             self.em.a.iter_mut().for_each(|v| *v = 0.0);
             self.em.e.iter_mut().for_each(|v| *v = 0.0);
@@ -1441,19 +1695,40 @@ impl QuantumSpacetimeUniverse {
     /// (|ε| ≤ 0,99) y masa `mass` en la dinámica de Maxwell (modo EM 2), acotando por estabilidad
     /// CFL del leapfrog. Pone a cero A_D y E_D.
     pub fn set_dark_photon(&mut self, on: bool, eps: f32, mass: f32) {
-        self.em.dp_active = on;
-        self.em.dp_eps = if eps.is_finite() { (eps as f64).clamp(-0.99, 0.99) } else { 0.0 };
-        self.em.dp_mass = if mass.is_finite() { (mass as f64).max(0.0) } else { 0.0 };
+        let eps_v = if eps.is_finite() { (eps as f64).clamp(-0.99, 0.99) } else { 0.0 };
+        let mass_v = if mass.is_finite() { (mass as f64).max(0.0) } else { 0.0 };
         let links = self.dim * self.n;
         if on {
-            self.ensure_em_buffers();
+            let est = links.checked_mul(
+                2 * std::mem::size_of::<u32>()
+                    + 7 * std::mem::size_of::<f64>()
+                    + 2 * std::mem::size_of::<f32>(),
+            );
+            if !self.check_mode_budget(est, "el fotón oscuro U(1)_D") {
+                return;
+            }
+            if !self.ensure_em_full_buffers() {
+                return;
+            }
+            let (Some(dp_a), Some(dp_e), Some(dp_force)) = (
+                crate::util::try_alloc_vec(links, 0.0f64),
+                crate::util::try_alloc_vec(links, 0.0f64),
+                crate::util::try_alloc_vec(links, 0.0f64),
+            ) else {
+                self.set_message("Memoria insuficiente para asignar el campo de fotón oscuro.");
+                return;
+            };
+            self.em.dp_active = true;
+            self.em.dp_eps = eps_v;
+            self.em.dp_mass = mass_v;
+            self.em.dp_a = dp_a;
+            self.em.dp_e = dp_e;
+            self.em.dp_force = dp_force;
             self.enforce_dark_photon_cfl();
-            self.em.dp_a.resize(links, 0.0);
-            self.em.dp_e.resize(links, 0.0);
-            self.em.dp_force.resize(links, 0.0);
-            self.em.dp_a.fill(0.0);
-            self.em.dp_e.fill(0.0);
         } else {
+            self.em.dp_active = false;
+            self.em.dp_eps = eps_v;
+            self.em.dp_mass = mass_v;
             self.em.dp_a = Vec::new();
             self.em.dp_e = Vec::new();
             self.em.dp_force = Vec::new();

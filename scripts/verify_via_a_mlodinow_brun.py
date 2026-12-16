@@ -238,7 +238,8 @@ def verify_real_field_rotation(k: np.ndarray, steps: int = 10) -> tuple[float, f
     c2 = sgn * float(np.dot(E_T, e2_bis)) / cos_tilt
     theta_meas = math.atan2(c2, c1)
     theta_pred = steps * 0.5 * (om_p - om_m)
-    return theta_meas, theta_pred, abs(theta_meas - theta_pred)
+    diff_wrapped = math.atan2(math.sin(theta_meas - theta_pred), math.cos(theta_meas - theta_pred))
+    return theta_meas, theta_pred, abs(diff_wrapped)
 
 
 def main() -> int:
@@ -360,9 +361,32 @@ def main() -> int:
     check(json_resumen.exists(), f"Missing Pathway A summary JSON: {json_resumen}")
     check(csv_chiral.exists(), f"Missing Pathway A chiral CSV dataset: {csv_chiral}")
     print("\n[4] Cross-checking Rust datasets (via_a_qca_n4.csv, via_a_coupled_yee4.json, via_a_resumen.json & via_a_chiral_kaplan_sen_n4.csv):")
-    qca_rows = {row["modelo"]: row for row in load_csv(csv_qca)}
-    check("Mlodinow-Brun-2025" in qca_rows and "Yee4-S4-Nuevo" in qca_rows,
-          f"Missing required rows in {csv_qca}: {list(qca_rows.keys())}")
+    qca_rows: dict[str, dict[str, str]] = {}
+    for row in load_csv(csv_qca):
+        m_name = row["modelo"]
+        check(m_name not in qca_rows, f"Duplicate model key {m_name!r} in {csv_qca}")
+        qca_rows[m_name] = row
+        r_asym = require_finite(row["cpt_asym"], f"{m_name}.cpt_asym")
+        r_spr = require_finite(row["a2_spread"], f"{m_name}.a2_spread")
+        require_finite(row["a2_mean"], f"{m_name}.a2_mean")
+        r_gap = require_finite(row["corner_gap"], f"{m_name}.corner_gap")
+        r_pass = parse_int(row["pass_n4"], f"{m_name}.pass_n4")
+        check(r_asym >= 0.0 and r_spr >= 0.0 and r_gap >= 0.0 and r_pass in (0, 1),
+              f"Invalid QCA audit bounds for {m_name}: {row}")
+    expected_models = {
+        "Fermion-IsoSCFCC-S2",
+        "Fermion-IsoSCFCC-S4",
+        "Mlodinow-Brun-2025",
+        "Bisio-DAriano-Perinotti-2016",
+        "Eon-et-al-Fijo-2023",
+        "Eon-et-al-Palindromico-2023",
+        "Yee4-S4-Nuevo",
+    }
+    check(expected_models.issubset(qca_rows.keys()),
+          f"Missing required rows in {csv_qca}: {sorted(expected_models - set(qca_rows.keys()))}")
+    passing_models = {m for m, r in qca_rows.items() if parse_int(r["pass_n4"], f"{m}.pass_n4") == 1}
+    check(passing_models == {"Fermion-IsoSCFCC-S4", "Yee4-S4-Nuevo"},
+          f"Unexpected n=4 passing model set in {csv_qca}: {sorted(passing_models)}")
     _, om_ref_p, om_ref_m = mlodinow_brun_matrix_and_omega(k_ref)
     mb_asym_py = abs(om_ref_p - om_ref_m)
     mb_asym_rust = require_finite(qca_rows["Mlodinow-Brun-2025"]["cpt_asym"], "MB.cpt_asym")
@@ -375,7 +399,7 @@ def main() -> int:
     y4_pass = parse_int(y4_row["pass_n4"], "Yee4.pass_n4")
     check(0.0 <= y4_asym < 1e-12 and 0.0 <= y4_spr < 5e-4 and y4_gap > 2.0 and y4_pass == 1,
           f"Yee-4 CSV audit bounds failed: {y4_row}")
-    print(f"  via_a_qca_n4.csv: MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}, pass_n4={y4_pass}")
+    print(f"  via_a_qca_n4.csv: all {len(qca_rows)} models verified; MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}")
 
     y4_json = load_json(json_yee4)
     for k_num in ("norm_drift", "gauss_residual", "gauge_dens_err", "gauge_e_err", "pol_rot_mlodinow_brun",
@@ -384,8 +408,18 @@ def main() -> int:
         require_finite(y4_json[k_num], f"via_a_coupled_yee4.{k_num}")
     mb_rot_rust = require_finite(y4_json["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
     check(abs(mb_rot_rust - rot_T10) < 1e-4, f"MB T=10 oblique rotation mismatch: Rust={mb_rot_rust} vs Py={rot_T10}")
+    y4_norm = require_finite(y4_json["norm_drift"], "norm_drift")
     y4_gauss = require_finite(y4_json["gauss_residual"], "gauss_residual")
-    check(0.0 <= y4_gauss < 1e-12
+    y4_gd = require_finite(y4_json["gauge_dens_err"], "gauge_dens_err")
+    y4_ge = require_finite(y4_json["gauge_e_err"], "gauge_e_err")
+    y4_leak = require_finite(y4_json["pol_leak_yee4_45deg"], "pol_leak_yee4_45deg")
+    y4_edrift = require_finite(y4_json["max_energy_drift_yee4"], "max_energy_drift_yee4")
+    check(0.0 <= y4_norm < 1e-11
+          and 0.0 <= y4_gauss < 1e-12
+          and 0.0 <= y4_gd < 1e-12
+          and 0.0 <= y4_ge < 1e-12
+          and 0.0 <= y4_leak < 1e-3
+          and 0.0 <= y4_edrift < 1e-4
           and require_finite(y4_json["biref_suppression_ratio"], "biref_suppression_ratio") > 200.0
           and require_finite(y4_json["aniso_improvement_yee2_over_yee4"], "aniso_improvement") > 40.0,
           f"Unexpected Yee-4 real-space bounds in {json_yee4}: {y4_json}")
@@ -411,7 +445,11 @@ def main() -> int:
           f"S4 isotropy/gap bounds failed in {json_resumen}: {res_json}")
     print(f"  via_a_resumen.json: gauss={res_gauss:.2e}, s4_spread={res_s4_spr:.2e}, s4_gap={res_s4_gap:.4f}")
 
-    chiral_rows = {row["modelo"]: row for row in load_csv(csv_chiral)}
+    chiral_rows: dict[str, dict[str, str]] = {}
+    for row in load_csv(csv_chiral):
+        m_name = row["modelo"]
+        check(m_name not in chiral_rows, f"Duplicate chiral model key {m_name!r} in {csv_chiral}")
+        chiral_rows[m_name] = row
     for req_m in ("SC-Kaplan-Sen", "Iso-SC+FCC-Kaplan-Sen", "Symanzik4-Kaplan-Sen"):
         check(req_m in chiral_rows, f"Missing chiral model {req_m!r} in {csv_chiral}")
         cr = chiral_rows[req_m]

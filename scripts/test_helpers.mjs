@@ -230,21 +230,55 @@ export async function withRestoredGlobals(overrides, fn) {
   }
 }
 
+function cloneStateValue(val, depth = 0) {
+  if (val === null || typeof val !== 'object' || depth > 2) return val;
+  if (Array.isArray(val)) return val.map((item) => cloneStateValue(item, depth + 1));
+  if (val instanceof Map) {
+    const out = new Map();
+    for (const [k, v] of val.entries()) out.set(k, cloneStateValue(v, depth + 1));
+    return out;
+  }
+  if (val instanceof Set) {
+    const out = new Set();
+    for (const v of val.values()) out.add(cloneStateValue(v, depth + 1));
+    return out;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto === Object.prototype || proto === null) {
+    const out = proto === null ? Object.create(null) : {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = cloneStateValue(v, depth + 1);
+    }
+    return out;
+  }
+  // Preserve WASM handles, TypedArrays, ArrayBuffers, ImageData, Workers, DOM elements by reference
+  return val;
+}
+
 /**
- * Snapshots `stateMod.S` and `stateMod.getWasm()` and restores them cleanly in `finally`.
+ * Deeply snapshots collection/plain-object fields of `stateMod.S` and `stateMod.getWasm()`
+ * and restores them cleanly in `finally` without leaking mutations between tests.
  * @template T
  * @param {any} stateMod
  * @param {() => T | Promise<T>} fn
  * @returns {Promise<T>}
  */
 export async function withRestoredState(stateMod, fn) {
-  const prevS = { ...stateMod.S };
+  const prevS = {};
+  for (const [k, v] of Object.entries(stateMod.S)) {
+    prevS[k] = cloneStateValue(v, 0);
+  }
   const prevWasm = typeof stateMod.getWasm === 'function' ? stateMod.getWasm() : undefined;
   try {
     return await fn();
   } finally {
     if (typeof stateMod.setWasm === 'function' && prevWasm !== undefined) {
       stateMod.setWasm(prevWasm);
+    }
+    for (const k of Object.keys(stateMod.S)) {
+      if (!Object.prototype.hasOwnProperty.call(prevS, k)) {
+        delete stateMod.S[k];
+      }
     }
     Object.assign(stateMod.S, prevS);
   }

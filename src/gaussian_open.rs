@@ -15,55 +15,44 @@ pub fn run_gaussian_same_purity_comparison(lambda_a: f64, lambda_b: f64, gamma_a
     let lb = clamp_finite(lambda_b, 0.0, 10.0, 0.2);
     let ga = clamp_finite(gamma_a, 1e-4, 1e3, 0.1);
     let nt = clamp_finite(n_th, 0.0, 1e6, 0.0);
-    let tm_cap = (15.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
+    // Rango dinámico compatible con `gaussian_invariants` (r_max ≤ 8.0 ⇒ e^{-32} ≫ 4·ε_mach)
+    let tm_cap = (8.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
     let tm = clamp_finite(t_max, 0.2, tm_cap, 2.0_f64.min(tm_cap));
-    let steps = 400usize;
-    let sig_a = gaussian_two_mode_final(0.0, la, ga, nt, 0.0, tm, steps);
+    let sig_a = gaussian_two_mode_state(0.0, la, ga, nt, 0.0, tm);
     let inv_a = gaussian_invariants(&sig_a);
     let target_pur = inv_a.0;
-    if !target_pur.is_finite() {
+    if !target_pur.is_finite() || target_pur <= 0.0 {
         return vec![f64::NAN; 9];
     }
-    // Bisección en γ_diff para que el estado B (con compresión lb) tenga exactamente pureza target_pur
-    let mut lo = 0.0f64;
-    let mut hi = 50.0f64;
-    let mut bracketed = false;
-    while hi < 1e9 {
-        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
-        let pur = gaussian_invariants(&s).0;
-        if !pur.is_finite() {
-            return vec![f64::NAN; 9];
-        }
-        if pur <= target_pur {
-            bracketed = true;
-            break;
-        }
-        lo = hi;
-        hi *= 2.0;
-    }
-    if !bracketed {
-        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, hi, tm, steps);
-        let pur = gaussian_invariants(&s).0;
-        if !pur.is_finite() || pur > target_pur + 1e-12 {
-            return vec![f64::NAN; 9];
-        }
-    }
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        let s = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, mid, tm, steps);
-        let pur = gaussian_invariants(&s).0;
-        if !pur.is_finite() {
-            hi = mid;
-            continue;
-        }
-        if pur > target_pur {
-            lo = mid;
+    // Solución cerrada exacta en O(1) para γ_diff del estado B (ω = 0, γ_damp = 0):
+    //   s±(t) = ½ e^{±2 lb t} + γ_diff · t · φ₁(±2 lb t),   pureza = 1 / (4 s_+ s_-) = target_pur
+    //   ⇒ (α_+ α_-) g² + (p₀ α_- + m₀ α_+) g - (1 - target_pur) / (4 target_pur) = 0.
+    let z = 2.0 * lb * tm;
+    let p0 = 0.5 * z.exp();
+    let m0 = 0.5 * (-z).exp();
+    let ap = tm * phi1(z);
+    let am = tm * phi1(-z);
+    let aq = ap * am;
+    let bq = p0 * am + m0 * ap;
+    let cq = ((1.0 - target_pur) / (4.0 * target_pur)).max(0.0);
+    let gdiff = if cq == 0.0 {
+        0.0
+    } else if aq.is_finite() && bq.is_finite() && cq.is_finite() && aq > 0.0 && bq > 0.0 {
+        // Fórmula sin cancelación (Citardauq) con escalado ante números grandes
+        let disc = bq.hypot(2.0 * (aq * cq).sqrt());
+        let denom = bq + disc;
+        if denom.is_finite() && denom > 0.0 {
+            (2.0 * cq) / denom
         } else {
-            hi = mid;
+            f64::NAN
         }
+    } else {
+        f64::NAN
+    };
+    if !gdiff.is_finite() {
+        return vec![f64::NAN; 9];
     }
-    let gdiff = 0.5 * (lo + hi);
-    let sig_b = gaussian_two_mode_final(0.0, lb, 0.0, 0.0, gdiff, tm, steps);
+    let sig_b = gaussian_two_mode_state(0.0, lb, 0.0, 0.0, gdiff, tm);
     let inv_b = gaussian_invariants(&sig_b);
     vec![inv_a.0, inv_a.1, inv_a.3, inv_a.4, inv_b.0, inv_b.1, inv_b.3, inv_b.4, gdiff]
 }
@@ -216,113 +205,194 @@ fn gaussian_invariants(sig: &[f64; 16]) -> (f64, f64, f64, f64, f64) {
     (purity, r_eff, nu_minus, nu_tilde, log_neg)
 }
 
-/// Ecuación de Lyapunov RK4 para dΣ/dt = A Σ + Σ Aᵀ + D sobre 4 × 4 simétrica.
-fn gaussian_lyapunov_rhs(sig: &[f64; 16], a: &[f64; 16], d: &[f64; 16]) -> [f64; 16] {
+/// Función entera φ₁(z) = (e^z − 1) / z evaluada sin cancelación cerca de z = 0.
+#[inline]
+fn phi1(z: f64) -> f64 {
+    if z.abs() < 1e-4 {
+        1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 + z / 120.0)))
+    } else {
+        z.exp_m1() / z
+    }
+}
+
+/// Reconstruye la matriz de covarianza simétrica 4 × 4 desde las coordenadas exactas `(c0, c2, c3)`
+/// en la base cerrada `{I₄, σ_x ⊗ σ_z, -(σ_x ⊗ σ_x)}`.
+#[inline]
+fn cov_from_coords(c0: f64, c2: f64, c3: f64) -> [f64; 16] {
+    [
+        c0, 0.0, c2, -c3,
+        0.0, c0, -c3, -c2,
+        c2, -c3, c0, 0.0,
+        -c3, -c2, 0.0, c0,
+    ]
+}
+
+#[inline]
+fn mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     let mut out = [0.0f64; 16];
     for i in 0..4 {
-        for j in 0..4 {
-            let mut s = d[i * 4 + j];
-            for k in 0..4 {
-                s += a[i * 4 + k] * sig[k * 4 + j] + sig[i * 4 + k] * a[j * 4 + k];
+        for k in 0..4 {
+            let aik = a[i * 4 + k];
+            for j in 0..4 {
+                out[i * 4 + j] += aik * b[k * 4 + j];
             }
-            out[i * 4 + j] = s;
         }
     }
     out
 }
 
-fn gaussian_two_mode_matrices(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64) -> ([f64; 16], [f64; 16]) {
-    let g2 = -0.5 * gamma_damp;
-    let a = [
-        g2, omega, lambda_sq, 0.0,
-        -omega, g2, 0.0, -lambda_sq,
-        lambda_sq, 0.0, g2, omega,
-        0.0, -lambda_sq, -omega, g2,
-    ];
-    let d_th = gamma_damp * (n_th + 0.5) + gamma_diff;
-    let d = [
-        d_th, 0.0, 0.0, 0.0,
-        0.0, d_th, 0.0, 0.0,
-        0.0, 0.0, d_th, 0.0,
-        0.0, 0.0, 0.0, d_th,
-    ];
-    (a, d)
-}
-
-fn gaussian_rk4_step(sig: &mut [f64; 16], a: &[f64; 16], d: &[f64; 16], dt: f64, n_sub: usize) {
-    let h = dt / n_sub as f64;
-    for _ in 0..n_sub {
-        let k1 = gaussian_lyapunov_rhs(sig, a, d);
-        let mut t2 = [0.0; 16];
-        for i in 0..16 {
-            t2[i] = sig[i] + 0.5 * h * k1[i];
+/// Resuelve `D · X = N` para matrices reales 4 × 4 con pivoteo parcial.
+fn solve_4x4_mat(mut d: [f64; 16], mut n: [f64; 16]) -> Option<[f64; 16]> {
+    for col in 0..4 {
+        let mut piv = col;
+        let mut best = d[col * 4 + col].abs();
+        for r in (col + 1)..4 {
+            let a = d[r * 4 + col].abs();
+            if a > best {
+                best = a;
+                piv = r;
+            }
         }
-        let k2 = gaussian_lyapunov_rhs(&t2, a, d);
-        let mut t3 = [0.0; 16];
-        for i in 0..16 {
-            t3[i] = sig[i] + 0.5 * h * k2[i];
+        if !best.is_finite() || best <= 1e-300 {
+            return None;
         }
-        let k3 = gaussian_lyapunov_rhs(&t3, a, d);
-        let mut t4 = [0.0; 16];
-        for i in 0..16 {
-            t4[i] = sig[i] + h * k3[i];
+        if piv != col {
+            for j in 0..4 {
+                d.swap(col * 4 + j, piv * 4 + j);
+                n.swap(col * 4 + j, piv * 4 + j);
+            }
         }
-        let k4 = gaussian_lyapunov_rhs(&t4, a, d);
-        for i in 0..16 {
-            sig[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-        }
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                let m = 0.5 * (sig[i * 4 + j] + sig[j * 4 + i]);
-                sig[i * 4 + j] = m;
-                sig[j * 4 + i] = m;
+        let diag = d[col * 4 + col];
+        for r in (col + 1)..4 {
+            let fac = d[r * 4 + col] / diag;
+            d[r * 4 + col] = 0.0;
+            for j in (col + 1)..4 {
+                d[r * 4 + j] -= fac * d[col * 4 + j];
+            }
+            for j in 0..4 {
+                n[r * 4 + j] -= fac * n[col * 4 + j];
             }
         }
     }
-}
-
-fn gaussian_lyapunov_substeps(omega: f64, lambda_sq: f64, gamma_damp: f64, dt: f64) -> usize {
-    let l_norm = 2.0 * (0.5 * gamma_damp.abs() + omega.abs() + lambda_sq.abs());
-    ((l_norm * dt) / 1.5).ceil().clamp(1.0, 4096.0) as usize
-}
-
-fn gaussian_two_mode_final(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t_max: f64, steps: usize) -> [f64; 16] {
-    let (a, d) = gaussian_two_mode_matrices(omega, lambda_sq, gamma_damp, n_th, gamma_diff);
-    let mut sig = [0.0f64; 16];
-    sig[0] = 0.5;
-    sig[5] = 0.5;
-    sig[10] = 0.5;
-    sig[15] = 0.5;
-    let dt = t_max / steps as f64;
-    let n_sub = gaussian_lyapunov_substeps(omega, lambda_sq, gamma_damp, dt);
-    for _ in 0..steps {
-        gaussian_rk4_step(&mut sig, &a, &d, dt, n_sub);
+    let mut x = [0.0f64; 16];
+    for col in 0..4 {
+        for r in (0..4).rev() {
+            let mut s = n[r * 4 + col];
+            for j in (r + 1)..4 {
+                s -= d[r * 4 + j] * x[j * 4 + col];
+            }
+            let val = s / d[r * 4 + r];
+            if !val.is_finite() {
+                return None;
+            }
+            x[r * 4 + col] = val;
+        }
     }
-    sig
+    Some(x)
+}
+
+/// Exponencial matricial 4 × 4 exacta (Padé diagonal [6/6] con escalado y cuadratura).
+/// Preserva la unitariedad / estructura simpléctica incluso para ω ≫ 1 con γ = 0.
+fn expm4(m: &[f64; 16]) -> [f64; 16] {
+    let mut norm_inf = 0.0f64;
+    for i in 0..4 {
+        let row: f64 = (0..4).map(|j| m[i * 4 + j].abs()).sum();
+        if !row.is_finite() {
+            return [f64::NAN; 16];
+        }
+        if row > norm_inf {
+            norm_inf = row;
+        }
+    }
+    let s: u32 = if norm_inf > 0.25 {
+        ((norm_inf / 0.25).log2().ceil().max(0.0) as u32).min(40)
+    } else {
+        0
+    };
+    let scale = 2.0_f64.powi(-(s as i32));
+    let mut a = [0.0f64; 16];
+    for i in 0..16 {
+        a[i] = m[i] * scale;
+    }
+    let a2 = mat4_mul(&a, &a);
+    let a4 = mat4_mul(&a2, &a2);
+    let a6 = mat4_mul(&a4, &a2);
+    const B: [f64; 7] = [665_280.0, 332_640.0, 75_600.0, 10_080.0, 840.0, 42.0, 1.0];
+    let mut u_inner = [0.0f64; 16];
+    let mut v = [0.0f64; 16];
+    for i in 0..16 {
+        let id = if i % 5 == 0 { 1.0 } else { 0.0 };
+        u_inner[i] = B[1] * id + B[3] * a2[i] + B[5] * a4[i];
+        v[i] = B[0] * id + B[2] * a2[i] + B[4] * a4[i] + B[6] * a6[i];
+    }
+    let u = mat4_mul(&a, &u_inner);
+    let mut num = [0.0f64; 16];
+    let mut den = [0.0f64; 16];
+    for i in 0..16 {
+        num[i] = v[i] + u[i];
+        den[i] = v[i] - u[i];
+    }
+    let Some(mut e) = solve_4x4_mat(den, num) else {
+        return [f64::NAN; 16];
+    };
+    for _ in 0..s {
+        e = mat4_mul(&e, &e);
+        if e.iter().any(|x| !x.is_finite()) {
+            return [f64::NAN; 16];
+        }
+    }
+    e
+}
+
+/// Estado exacto `Σ(t)` de la ecuación de Lyapunov `dΣ/dt = A Σ + Σ Aᵀ + D` con `Σ(0) = ½ I₄`.
+///
+/// En el subespacio cerrado `{I₄, σ_x ⊗ σ_z, -(σ_x ⊗ σ_x)}`, la dinámica se reduce exactamente a
+///   c0' = -γ c0 + 2λ c2 + d_th,   c2' = 2λ c0 - γ c2 - 2ω c3,   c3' = 2ω c2 - γ c3.
+/// Para ω = 0 se evalúa en forma cerrada analítica O(1); para ω ≠ 0 mediante `expm4` exacto
+/// del sistema lineal aumentado 4 × 4 (unitario/simpléctico sin amortiguamiento artificial RK4).
+fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t: f64) -> [f64; 16] {
+    if t <= 0.0 {
+        return cov_from_coords(0.5, 0.0, 0.0);
+    }
+    let d_th = gamma_damp * (n_th + 0.5) + gamma_diff;
+    if omega == 0.0 {
+        let ap = -gamma_damp + 2.0 * lambda_sq;
+        let am = -gamma_damp - 2.0 * lambda_sq;
+        let sp = 0.5 * (ap * t).exp() + d_th * t * phi1(ap * t);
+        let sm = 0.5 * (am * t).exp() + d_th * t * phi1(am * t);
+        return cov_from_coords(0.5 * (sp + sm), 0.5 * (sp - sm), 0.0);
+    }
+    let m = [
+        -gamma_damp * t, 2.0 * lambda_sq * t, 0.0, d_th * t,
+        2.0 * lambda_sq * t, -gamma_damp * t, -2.0 * omega * t, 0.0,
+        0.0, 2.0 * omega * t, -gamma_damp * t, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let e = expm4(&m);
+    let c0 = 0.5 * e[0] + e[3];
+    let c2 = 0.5 * e[4] + e[7];
+    let c3 = 0.5 * e[8] + e[11];
+    cov_from_coords(c0, c2, c3)
 }
 
 fn gaussian_two_mode_evolve(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t_max: f64, steps: usize) -> Vec<f64> {
-    let (a, d) = gaussian_two_mode_matrices(omega, lambda_sq, gamma_damp, n_th, gamma_diff);
-    let mut sig = [0.0f64; 16];
-    sig[0] = 0.5;
-    sig[5] = 0.5;
-    sig[10] = 0.5;
-    sig[15] = 0.5;
     let dt = t_max / steps as f64;
-    let n_sub = gaussian_lyapunov_substeps(omega, lambda_sq, gamma_damp, dt);
     let sample_every = (steps / 60).max(1);
     let mut series = Vec::new();
-    let i0 = gaussian_invariants(&sig);
+    let sig0 = cov_from_coords(0.5, 0.0, 0.0);
+    let i0 = gaussian_invariants(&sig0);
     series.extend_from_slice(&[0.0, i0.0, i0.1, i0.4]);
+    let mut sig = sig0;
     for step in 1..=steps {
-        gaussian_rk4_step(&mut sig, &a, &d, dt, n_sub);
         if step % sample_every == 0 || step == steps {
+            let t = step as f64 * dt;
+            sig = gaussian_two_mode_state(omega, lambda_sq, gamma_damp, n_th, gamma_diff, t);
             let inv = gaussian_invariants(&sig);
-            series.extend_from_slice(&[step as f64 * dt, inv.0, inv.1, inv.4]);
+            series.extend_from_slice(&[t, inv.0, inv.1, inv.4]);
         }
     }
     let fin = gaussian_invariants(&sig);
-    let sig_free = gaussian_two_mode_final(omega, lambda_sq, 0.0, 0.0, 0.0, t_max, steps);
+    let sig_free = gaussian_two_mode_state(omega, lambda_sq, 0.0, 0.0, 0.0, t_max);
     let r_free = gaussian_invariants(&sig_free).1;
     let n_pts = (series.len() / 4) as f64;
     let mut out = vec![fin.0, fin.1, r_free, fin.2, fin.3, fin.4, n_pts];

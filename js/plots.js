@@ -3,6 +3,43 @@
 import { fmt, safeDpr } from './utils.js';
 import { tr } from './i18n.js';
 
+const HIST_RECT_CACHE = new WeakMap();
+let histObserved = new WeakSet();
+let histResizeObserver = null;
+let histResizeObserverCtor = null;
+
+function getCanvasCssRect(c) {
+  if (typeof ResizeObserver !== 'undefined') {
+    if (histResizeObserverCtor !== ResizeObserver) {
+      histResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const cr = entry && entry.contentRect;
+          if (cr && entry.target) {
+            HIST_RECT_CACHE.set(entry.target, { width: cr.width, height: cr.height });
+          }
+        }
+      });
+      histResizeObserverCtor = ResizeObserver;
+      histObserved = new WeakSet();
+    }
+    if (!histObserved.has(c)) {
+      try {
+        histResizeObserver.observe(c);
+        histObserved.add(c);
+      } catch {
+        // Plain mock objects in non-DOM tests fall back to getBoundingClientRect().
+      }
+    }
+    const cached = HIST_RECT_CACHE.get(c);
+    if (cached) return cached;
+  }
+  const r = c.getBoundingClientRect();
+  if (histObserved.has(c) && r.width > 0 && r.height > 0) {
+    HIST_RECT_CACHE.set(c, { width: r.width, height: r.height });
+  }
+  return r;
+}
+
 export function drawAxes(ctx, x0, y0, w, h, title) {
   const dpr = safeDpr();
   ctx.strokeStyle = '#2a3240';
@@ -237,7 +274,7 @@ export function drawPlot(c, plot) {
 
 export function drawHistogram(c, sol) {
   if (!c) return;
-  const r = c.getBoundingClientRect();
+  const r = getCanvasCssRect(c);
   if (!(r.width > 0 && r.height > 0)) return;
   const dpr = safeDpr();
   const cw = Math.max(100, Math.round(r.width * dpr));

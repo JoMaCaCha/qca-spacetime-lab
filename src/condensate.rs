@@ -91,13 +91,28 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let cap = self.modes.max_frames.min(MAX_CAPTURE_FLOATS / links);
+        let projected_frames = self.modes.frames.len().min(cap.saturating_sub(1)) + 1;
+        let est = projected_frames
+            .checked_mul(links)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()));
+        if !self.check_mode_budget(est, "las instantáneas del campo") {
+            return;
+        }
         while self.modes.frames.len() >= cap {
             self.modes.frames.pop_front();
         }
         let frame = if self.em.e.len() == self.dim * self.n {
-            self.em.e.clone()
+            let Some(v) = crate::util::try_clone_slice(&self.em.e) else {
+                self.set_message("Memoria insuficiente para capturar una instantánea del campo.");
+                return;
+            };
+            v
         } else {
-            vec![0.0; self.dim * self.n]
+            let Some(v) = crate::util::try_alloc_vec(self.dim * self.n, 0.0f64) else {
+                self.set_message("Memoria insuficiente para capturar una instantánea del campo.");
+                return;
+            };
+            v
         };
         self.modes.frames.push_back(frame);
     }
@@ -114,25 +129,37 @@ impl QuantumSpacetimeUniverse {
         if self.modes.frames.iter().any(|f| f.len() < 2 * n) {
             return vec![f64::NAN; 7];
         }
-        // Solo FFT espacial de la última instantánea (donde el modo ya ha crecido) para ubicar (k_x, k_y)
+        // Solo una FFT espacial 2D sobre Z = Ex + i·Ey (ambos reales): por simetría hermítica,
+        // |Êx(k)|² + |Êy(k)|² = ½(|Ẑ(k)|² + |Ẑ(−k)|²), reduciendo memoria y CPU a la mitad.
         let last_f = &self.modes.frames[nt - 1];
         let mut fft = crate::fftn::FftN::<f64>::new(w, h, 1);
-        let mut bx: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(last_f[i], 0.0)).collect();
-        let mut by: Vec<Complex<f64>> = (0..n).map(|i| Complex::new(last_f[n + i], 0.0)).collect();
-        fft.forward(&mut bx);
-        fft.forward(&mut by);
-        let mut best = (0.0f64, 1usize);
+        let Some(mut bz) = crate::util::try_alloc_vec(n, Complex::new(0.0f64, 0.0)) else {
+            return vec![f64::NAN; 7];
+        };
+        for (i, slot) in bz.iter_mut().enumerate() {
+            *slot = Complex::new(last_f[i], last_f[n + i]);
+        }
+        fft.forward(&mut bz);
+        let mut best = (0.0f64, 1usize, true);
         for i in 1..n {
-            let p = bx[i].norm_sqr() + by[i].norm_sqr();
+            let (ix, iy) = (i % w, i / w);
+            let mx = if ix == 0 { 0 } else { w - ix };
+            let my = if iy == 0 { 0 } else { h - iy };
+            let neg_i = my * w + mx;
+            let a = bz[i];
+            let b = bz[neg_i].conj();
+            let px = 0.25 * (a + b).norm_sqr();
+            let py = 0.25 * (a - b).norm_sqr();
+            let p = px + py;
             if p > best.0 {
-                best = (p, i);
+                best = (p, i, px > py);
             }
         }
         if !best.0.is_finite() || best.0 <= 0.0 {
             return vec![f64::NAN; 7];
         }
         let i = best.1;
-        let use_x = bx[i].norm_sqr() > by[i].norm_sqr();
+        let use_x = best.2;
         let (ix, iy) = (i % w, i / w);
         let kx = crate::fftn::wavenumber(ix, w);
         let ky = crate::fftn::wavenumber(iy, h);

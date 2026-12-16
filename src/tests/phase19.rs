@@ -13,7 +13,7 @@ use crate::QuantumSpacetimeUniverse;
 
 #[test]
 fn t189_via_a_chiral_kaplan_sen_n4() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_a_chiral_kaplan_sen_n4(14, 0.55);
     let names = ["SC Kaplan–Sen (estándar)", "Iso-SC+FCC Kaplan–Sen", "Symanzik-4 Kaplan–Sen (n=4)"];
     println!("t189 Vía A — Extensión quiral 4+1D (losa abierta L_s = 14, m = 0,55):");
@@ -42,7 +42,7 @@ fn t189_via_a_chiral_kaplan_sen_n4() {
 
 #[test]
 fn t190_via_b_adaptive_20rep_fss() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_b_adaptive_fss(380);
     let n_fits = out[0] as usize;
     let n_runs = out[1] as usize;
@@ -77,7 +77,7 @@ fn t190_via_b_adaptive_20rep_fss() {
 
 #[test]
 fn t191_via_c_continuum_cft_and_coulomb3d() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_c_continuum_and_scaling(false, 44);
     let v_geom = out[0];
     let n_sz = out[13] as usize;

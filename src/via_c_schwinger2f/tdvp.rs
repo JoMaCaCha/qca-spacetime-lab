@@ -12,7 +12,7 @@ use crate::linalg::{diag_sym_tridiag, reorth_complex_dgks_flat};
 use crate::research_io::lin_fit_r2;
 use crate::spinor::cx;
 use crate::sun::C;
-use crate::util::{clamp_finite, par_map};
+use crate::util::par_map;
 
 // ================================================================== 3. Fase 20: 2-site U(1)-TDVP en tiempo real + diagrama de fases BKT (J, v_B/v_A)
 
@@ -115,8 +115,7 @@ where
         if max_a == 0.0 {
             return vec![cx(0.0, 0.0); n];
         }
-        let inv_m = 1.0 / max_a;
-        let norm0 = max_a * v0.iter().map(|&z| (z * inv_m).norm_sqr()).sum::<f64>().sqrt();
+        let norm0 = max_a * v0.iter().map(|&z| (z / max_a).norm_sqr()).sum::<f64>().sqrt();
         if !norm0.is_finite() {
             return vec![cx(f64::NAN, f64::NAN); n];
         }
@@ -135,9 +134,8 @@ where
         ws.alphas.clear();
         ws.betas.clear();
 
-        let inv_n0 = 1.0 / norm0;
         for (dst, &z) in ws.vs[..n].iter_mut().zip(v0) {
-            *dst = z * inv_n0;
+            *dst = z / norm0;
         }
         let mut n_basis = 1usize;
         let mut converged_coeffs: Option<Vec<C>> = None;
@@ -197,10 +195,9 @@ where
                 }
             }
             ws.betas.push(b);
-            let inv_b = 1.0 / b;
             let next_off = n_basis * n;
             for (dst, &z) in ws.vs[next_off..next_off + n].iter_mut().zip(&ws.w) {
-                *dst = z * inv_b;
+                *dst = z / b;
             }
             n_basis += 1;
         }
@@ -254,10 +251,13 @@ pub fn tdvp_2site_step(
     let l = mps.l;
     if l < 2
         || chi_max == 0
+        || !dt.is_finite()
         || !validate_u1_mpo(mpo)
         || mpo.sites.len() != l
         || mps.q_bonds.len() != l + 1
         || mps.tensors.len() != l
+        || mps.q_bonds[0].len() != 1
+        || mps.q_bonds[l].len() != 1
         || l_env.len() <= l
         || r_env.len() <= l
         || l_env[0].len() != 1
@@ -277,9 +277,15 @@ pub fn tdvp_2site_step(
         }
     }
     let chi_max = chi_max.clamp(1, 256);
-    let dt = clamp_finite(dt, -10.0, 10.0, 0.25);
+    let dt = dt.clamp(-10.0, 10.0);
     let n_sub = if dt.abs() > 0.5 { (dt.abs() / 0.5).ceil() as usize } else { 1 };
     let half_dt = 0.5 * (dt / n_sub as f64);
+
+    // Copias de trabajo para garantizar atomicidad: si algún subpaso falla a mitad del barrido,
+    // `(mps, l_env, r_env)` permanecen intactos en lugar de quedar parcialmente mutados.
+    let mut mps_w = mps.clone();
+    let mut l_w: Vec<Vec<C>> = l_env.to_vec();
+    let mut r_w: Vec<Vec<C>> = r_env.to_vec();
 
     struct OneSiteScratch {
         valid1: Vec<(usize, usize, usize, usize)>,
@@ -440,21 +446,21 @@ pub fn tdvp_2site_step(
 
     for _ in 0..n_sub {
         for &(i, going_right) in &sweep_order {
-            let dl = mps.q_bonds[i].len();
-            let dm = mps.q_bonds[i + 1].len();
-            let dr = mps.q_bonds[i + 2].len();
+            let dl = mps_w.q_bonds[i].len();
+            let dm = mps_w.q_bonds[i + 1].len();
+            let dr = mps_w.q_bonds[i + 2].len();
             let n_val = ctx.prepare(
-                &mps.q_bonds[i],
-                &mps.q_bonds[i + 2],
-                &l_env[i],
-                &r_env[i + 2],
+                &mps_w.q_bonds[i],
+                &mps_w.q_bonds[i + 2],
+                &l_w[i],
+                &r_w[i + 2],
                 &mpo.sites[i],
                 &mpo.sites[i + 1],
             );
             if n_val == 0 {
                 return false;
             }
-            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid);
+            let v0 = u1_contract_two_site(&mps_w.tensors[i], &mps_w.tensors[i + 1], dl, dm, dr, &ctx.valid);
             let psi_next = krylov_expm_complex_ws(&v0, half_dt, 10, &mut krylov_ws, |x, y| {
                 u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
             });
@@ -462,8 +468,8 @@ pub fn tdvp_2site_step(
                 return false;
             }
             let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
-                &mps.q_bonds[i],
-                &mps.q_bonds[i + 2],
+                &mps_w.q_bonds[i],
+                &mps_w.q_bonds[i + 2],
                 &ctx.valid,
                 &psi_next,
                 chi_max,
@@ -471,28 +477,28 @@ pub fn tdvp_2site_step(
                 &mut scratch.theta_full,
             );
             let k_new = new_q.len();
-            mps.q_bonds[i + 1] = new_q;
-            mps.tensors[i] = new_a;
-            mps.tensors[i + 1] = new_b;
-            if i + 1 < mps.bond_s.len() {
-                mps.bond_s[i + 1] = s_vec.clone();
+            mps_w.q_bonds[i + 1] = new_q;
+            mps_w.tensors[i] = new_a;
+            mps_w.tensors[i + 1] = new_b;
+            if i + 1 < mps_w.bond_s.len() {
+                mps_w.bond_s[i + 1] = s_vec.clone();
             }
             if i + 1 == l / 2 {
-                mps.center_s = s_vec;
+                mps_w.center_s = s_vec;
             }
 
             if going_right {
-                let (left_part, right_part) = l_env.split_at_mut(i + 1);
-                u1_update_left_into(&left_part[i], &mps.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch, &mut right_part[0]);
+                let (left_part, right_part) = l_w.split_at_mut(i + 1);
+                u1_update_left_into(&left_part[i], &mps_w.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch, &mut right_part[0]);
                 if i + 2 < l
                     && !evolve_1site_back(
-                        &mut mps.tensors[i + 1],
+                        &mut mps_w.tensors[i + 1],
                         k_new,
                         dr,
-                        &mps.q_bonds[i + 1],
-                        &mps.q_bonds[i + 2],
-                        &l_env[i + 1],
-                        &r_env[i + 2],
+                        &mps_w.q_bonds[i + 1],
+                        &mps_w.q_bonds[i + 2],
+                        &l_w[i + 1],
+                        &r_w[i + 2],
                         &mpo.sites[i + 1],
                         &mut s1_sc,
                         &mut krylov_ws,
@@ -501,17 +507,17 @@ pub fn tdvp_2site_step(
                     return false;
                 }
             } else {
-                let (left_part, right_part) = r_env.split_at_mut(i + 2);
-                u1_update_right_into(&right_part[0], &mps.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch, &mut left_part[i + 1]);
+                let (left_part, right_part) = r_w.split_at_mut(i + 2);
+                u1_update_right_into(&right_part[0], &mps_w.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch, &mut left_part[i + 1]);
                 if i > 0
                     && !evolve_1site_back(
-                        &mut mps.tensors[i],
+                        &mut mps_w.tensors[i],
                         dl,
                         k_new,
-                        &mps.q_bonds[i],
-                        &mps.q_bonds[i + 1],
-                        &l_env[i],
-                        &r_env[i + 1],
+                        &mps_w.q_bonds[i],
+                        &mps_w.q_bonds[i + 1],
+                        &l_w[i],
+                        &r_w[i + 1],
                         &mpo.sites[i],
                         &mut s1_sc,
                         &mut krylov_ws,
@@ -522,6 +528,9 @@ pub fn tdvp_2site_step(
             }
         }
     }
+    *mps = mps_w;
+    l_env.clone_from_slice(&l_w);
+    r_env.clone_from_slice(&r_w);
     true
 }
 

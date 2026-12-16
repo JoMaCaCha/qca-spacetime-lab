@@ -55,21 +55,32 @@ pub(crate) enum CkptLoadOutcome {
     Corrupt(String),
 }
 
-/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
-/// incluyendo metadatos (`n_elem`, `matter_mode`), `rng_seed` y la escalera adaptada `betas`.
-pub(crate) fn save_pt_checkpoint(
+/// Serializa y valida un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
+/// devolviendo `Result` explícito ante etiquetas, dimensiones o E/S inválidos.
+pub(crate) fn save_pt_checkpoint_result(
     meta: PtCheckpointMeta<'_>,
     betas: &[f64],
     perms: &[Vec<usize>],
     spins: &[Vec<i8>],
     res: &PtRunResult,
-) {
+) -> Result<(), String> {
     let PtCheckpointMeta { tag, n_elem, matter_mode, sweeps, rng_seed } = meta;
-    let Some(clean_tag) = sanitize_ckpt_tag(tag) else {
-        record_pt_checkpoint_io_error();
-        eprintln!("[via_b] etiqueta de checkpoint inválida rechazada: {:?}", tag);
-        return;
-    };
+    let clean_tag = sanitize_ckpt_tag(tag)
+        .ok_or_else(|| format!("etiqueta de checkpoint inválida rechazada: {tag:?}"))?;
+    if n_elem == 0 || betas.is_empty() || perms.len() != betas.len() || spins.len() != betas.len() {
+        return Err(format!(
+            "dimensiones inconsistentes en checkpoint {clean_tag}: n_elem={n_elem}, betas={}, perms={}, spins={}",
+            betas.len(),
+            perms.len(),
+            spins.len()
+        ));
+    }
+    if !betas.iter().all(|b| b.is_finite())
+        || perms.iter().any(|p| p.len() != n_elem)
+        || spins.iter().any(|sp| sp.len() != n_elem)
+    {
+        return Err(format!("datos de réplicas inválidos o no finitos en checkpoint {clean_tag}"));
+    }
     let mut s = String::with_capacity(512 + perms.len().saturating_mul(n_elem.saturating_mul(6) + 24));
     s.push_str("{\n");
     s.push_str(&crate::research_io::build_provenance_json_fields());
@@ -116,14 +127,28 @@ pub(crate) fn save_pt_checkpoint(
         s.push_str(if r + 1 < spins.len() { "],\n" } else { "]\n" });
     }
     s.push_str("  ]\n}\n");
-    if let Err(e) = write_research_file(&format!("checkpoints/{}.json", clean_tag), &s) {
+    write_research_file(&format!("checkpoints/{clean_tag}.json"), &s)
+        .map_err(|e| format!("error guardando checkpoint {clean_tag}: {e}"))
+}
+
+/// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
+/// registrando cualquier fallo de validación o E/S en el contador CLI.
+pub(crate) fn save_pt_checkpoint(
+    meta: PtCheckpointMeta<'_>,
+    betas: &[f64],
+    perms: &[Vec<usize>],
+    spins: &[Vec<i8>],
+    res: &PtRunResult,
+) {
+    if let Err(err) = save_pt_checkpoint_result(meta, betas, perms, spins, res) {
         record_pt_checkpoint_io_error();
-        eprintln!("[via_b] error guardando checkpoint {}: {}", clean_tag, e);
+        eprintln!("[via_b] {err}");
     }
 }
 
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_KEYS: usize = 128;
+const MAX_JSON_STRING_BYTES: usize = 4096;
 
 struct JsonCursor<'a> {
     src: &'a str,
@@ -180,14 +205,25 @@ impl<'a> JsonCursor<'a> {
         let mut out = String::new();
         let mut chunk_start = self.pos;
         while let Some(b) = self.peek() {
+            if out.len().saturating_add(self.pos.saturating_sub(chunk_start)) > MAX_JSON_STRING_BYTES {
+                return None;
+            }
             match b {
                 b'"' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
+                    let seg = &self.src[chunk_start..self.pos];
+                    if out.len().saturating_add(seg.len()) > MAX_JSON_STRING_BYTES {
+                        return None;
+                    }
+                    out.push_str(seg);
                     self.pos += 1;
                     return Some(out);
                 }
                 b'\\' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
+                    let seg = &self.src[chunk_start..self.pos];
+                    if out.len().saturating_add(seg.len()) > MAX_JSON_STRING_BYTES {
+                        return None;
+                    }
+                    out.push_str(seg);
                     self.pos += 1;
                     let esc = self.peek()?;
                     self.pos += 1;
@@ -514,6 +550,9 @@ pub(crate) fn parse_pt_checkpoint_json(
     matter_mode: i32,
     m_rep: usize,
 ) -> Option<LoadedPtCheckpoint> {
+    if n_elem == 0 || m_rep == 0 {
+        return None;
+    }
     let expected_n = i64::try_from(n_elem).ok()?;
     let expected_mode = i64::from(matter_mode);
 
@@ -537,7 +576,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     loop {
         cur.skip_ws();
         let key = cur.parse_string()?;
-        if root_keys.len() >= MAX_JSON_KEYS || !root_keys.insert(key.clone()) {
+        if root_keys.len() >= MAX_JSON_KEYS || root_keys.contains(&key) {
             return None;
         }
         cur.skip_ws();
@@ -553,6 +592,7 @@ pub(crate) fn parse_pt_checkpoint_json(
             "spins" => s_rows = Some(cur.parse_int_matrix(m_rep, n_elem)?),
             _ => cur.skip_value(1)?,
         }
+        root_keys.insert(key);
         cur.skip_ws();
         match cur.peek()? {
             b',' => {
@@ -571,7 +611,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     }
 
     if let Some(sv) = parsed_schema {
-        if sv != crate::research_io::RESEARCH_SCHEMA_VERSION {
+        if sv != crate::research_io::RESEARCH_SCHEMA_VERSION || rng_seed.is_none() {
             return None;
         }
     }

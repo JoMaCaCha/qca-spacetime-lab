@@ -31,6 +31,7 @@ import {
   resetPlLabBuffers,
   readHiggsVortices,
   showToast,
+  consumeWasmMessage,
   runInWorker,
   cancelActiveWork,
   U,
@@ -268,7 +269,9 @@ export function bindPreBootUI() {
   const labDetEl = document.querySelector('#lab > details');
   if (labDetEl) {
     labDetEl.addEventListener('toggle', () => {
-      if (labDetEl.open) redrawVisibleExperimentPlots();
+      if (!labDetEl.open) return;
+      redrawVisibleExperimentPlots();
+      if (S.u && !S.crashed) updatePopulation(true);
     });
   }
 
@@ -323,18 +326,24 @@ function bindBusyButton({ id, tag, statusId, busyText, guard, onBefore, fn, onFi
     if (!S.u || S.crashed || isBusy()) return;
     if (guard && !guard()) return;
     const statusEl = statusId ? $(statusId) : null;
-    const state = onBefore ? onBefore() : undefined;
+    let state;
     setBusy(true, tag);
-    if (statusEl && busyText !== undefined) {
-      statusEl.textContent = typeof busyText === 'function' ? busyText() : busyText;
-    }
     try {
+      if (onBefore) state = onBefore();
+      if (statusEl && busyText !== undefined) {
+        statusEl.textContent = typeof busyText === 'function' ? busyText() : busyText;
+      }
       await fn(statusEl, state);
     } catch (err) {
       reportBusyError(statusEl, err);
     } finally {
-      if (onFinally) onFinally(state);
-      setBusy(false);
+      try {
+        if (onFinally) onFinally(state);
+      } catch (finallyErr) {
+        reportBusyError(statusEl, finallyErr);
+      } finally {
+        setBusy(false);
+      }
     }
   });
 }
@@ -384,15 +393,14 @@ function bindEmAndGaugeControls(setPlacement) {
   $('gauge-group').addEventListener('change', () => {
     if (!S.u || S.crashed || isBusy()) return;
     const n = readInt('gauge-group', 1, 1, 3);
-    if (S.dim === 3 && n > 1 && S.W > 48) {
+    if (S.dim === 3 && n > 1 && S.W * S.H * S.D > 48 ** 3) {
       createUniverse('3d-32');
       $('grid').value = '3d-32';
       $('gauge-group').value = String(n);
       showToast(bi('Con SU(N) en 3D la malla baja a 32³ (memoria, §4.2).', 'With SU(N) in 3D the grid drops to 32³ (memory, §4.2).'));
     }
     S.u.set_gauge_group(n);
-    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
-    if (msg) showToast(msg, 'w-warn');
+    consumeWasmMessage(S.u, 'w-warn');
     const actual = S.u.gauge_group();
     $('gauge-group').value = String(actual);
     const hm = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0;
@@ -407,7 +415,7 @@ function bindEmAndGaugeControls(setPlacement) {
   $('dirac-colour').addEventListener('change', () => {
     if (!S.u || S.crashed || isBusy()) return;
     const n = readInt('dirac-colour', 1, 1, 3);
-    if (S.dim === 3 && n > 1 && S.W > 32) {
+    if (S.dim === 3 && n > 1 && S.W * S.H * S.D > 32 ** 3) {
       createUniverse('3d-32');
       $('grid').value = '3d-32';
       applyScenario(2);
@@ -415,8 +423,7 @@ function bindEmAndGaugeControls(setPlacement) {
       showToast(bi('Con SU(N) los quarks en 3D usan 32³ como máximo (§2.16).', 'With SU(N), 3D quarks use at most 32³ (§2.16).'));
     }
     S.u.set_dirac_colour(n);
-    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
-    if (msg) showToast(msg, 'w-warn');
+    consumeWasmMessage(S.u, 'w-warn');
     const actual = S.u.gauge_group();
     $('dirac-colour').value = String(actual);
     S.flavourOn = false;
@@ -525,8 +532,7 @@ function bindHiggsAndWallsControls() {
   });
   $('btn-hedgehog').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
-    const c = S.W / 2 - 0.5;
-    S.u.seed_thooft_polyakov(c, c, c);
+    S.u.seed_thooft_polyakov(S.W / 2 - 0.5, S.H / 2 - 0.5, S.D / 2 - 0.5);
     markDirty();
     showToast(bi(
       'Erizo con una capa de borde congelada en los campos asintóticos. Relaja ~300 pasos.',
@@ -617,10 +623,6 @@ function bindGravityAndSimControls() {
       markDirty();
     }
   });
-  $('lab')?.querySelector('details')?.addEventListener('toggle', (e) => {
-    if (e.target.open && S.u && !S.crashed) updatePopulation(true);
-  });
-
   // Main simulation controls
   $('grid').addEventListener('change', (e) => {
     if (!S.u || S.crashed || isBusy()) return;
@@ -824,7 +826,7 @@ function bindPhase8Controls() {
   // Phase 8 controls
   $('btn-sm-apply').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6) return;
-    if (readInt('sm-gen', 1, 1, 3) === 3 && S.W > 24) {
+    if (readInt('sm-gen', 1, 1, 3) === 3 && S.W * S.H * S.D > 24 ** 3) {
       createUniverse('3d-24');
       $('grid').value = '3d-24';
       applyScenario(6);
@@ -883,6 +885,14 @@ function bindPhase8Controls() {
       return;
     }
     S.u.set_flavour_mixing(new Float32Array(m), new Float32Array(a.slice(0, reqA)), readFinite('fl-d', 0, -2 * Math.PI, 2 * Math.PI));
+    if (consumeWasmMessage(S.u, 'w-warn')) {
+      const activeN = typeof S.u.flavour_norms === 'function' ? S.u.flavour_norms().length : 0;
+      S.flavourOn = activeN > 0;
+      S.flavourN = activeN;
+      if ($('fl-n')) $('fl-n').value = String(activeN);
+      markDirty();
+      return;
+    }
     S.flavourOn = true;
     S.flavourN = nf;
     flavourInject(S.W / 4, readFinite('fl-k', 0.5, -Math.PI, Math.PI));
@@ -943,8 +953,11 @@ function bindPhase9To11Controls() {
     if (!S.u || S.crashed || isBusy()) return;
     if (S.dim !== 3) { showToast(bi('El campo cromomagnético uniforme es 3D.', 'The uniform chromomagnetic field requires 3D.'), 'w-warn'); return; }
     S.u.set_uniform_colour_b(readInt('cmbq', 1, 1, 64), 1e-6);
-    const msg = S.u.take_message();
-    if (msg) { showToast(msg, 'w-warn'); return; }
+    if (consumeWasmMessage(S.u, 'w-warn')) {
+      syncControlsFromUniverse();
+      markDirty();
+      return;
+    }
     syncControlsFromUniverse();
     S.diagSeries = { kind: 'cmb', title: bi('Nielsen–Olesen: energía de los gluones cargados (log)', 'Nielsen–Olesen instability: charged gluon energy (log)'), t: [], y: [] };
     markDirty();

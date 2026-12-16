@@ -291,6 +291,31 @@ pub(crate) fn eval_2order_bd_and_sj(
         return Causal2OrderMetrics { s_bd, s_mat: f64::NAN, n_rel };
     }
 
+    // Helper SVD: ½ ln det(I + ΔᵀΔ) = ½ Σ ln(1 + σ_i(Δ)²) sin cuadrar κ(Δ).
+    // Se usa cuando `d_max > 1e7` (donde `1.0 + d²` pierde precisión en f64) o como respaldo si Cholesky falla.
+    let half_log_det_svd = |delta_col: &[f64], dim: usize| -> f64 {
+        let (_, svals, _) = crate::linalg::svd_real_tall(delta_col, dim, dim);
+        if svals.len() != dim || svals.iter().any(|v| !v.is_finite()) {
+            return f64::NAN;
+        }
+        let mut acc = 0.0f64;
+        for &s in &svals {
+            let sa = s.abs();
+            if sa > 1e8 {
+                let inv_s = 1.0 / sa;
+                acc += sa.ln() + 0.5 * (inv_s * inv_s).ln_1p();
+            } else {
+                acc += 0.5 * (sa * sa).ln_1p();
+            }
+        }
+        acc
+    };
+
+    if d_max > 1e7 {
+        let log_det_half = half_log_det_svd(d_col, n);
+        return Causal2OrderMetrics { s_bd, s_mat: log_det_half, n_rel };
+    }
+
     // M = I + Δ^T Δ (triángulo inferior) y factorización de Cholesky compartida
     for i in 0..n {
         let ci = &d_col[(i * n)..((i + 1) * n)];
@@ -301,12 +326,16 @@ pub(crate) fn eval_2order_bd_and_sj(
                 sum += ci[k] * cj[k];
             }
             if !sum.is_finite() {
-                return Causal2OrderMetrics { s_bd, s_mat: f64::NAN, n_rel };
+                let log_det_half = half_log_det_svd(d_col, n);
+                return Causal2OrderMetrics { s_bd, s_mat: log_det_half, n_rel };
             }
             mat[i * n + j] = sum;
         }
     }
-    let log_det_half = crate::linalg::cholesky_half_log_det_lower(mat, n);
+    let mut log_det_half = crate::linalg::cholesky_half_log_det_lower(mat, n);
+    if !log_det_half.is_finite() {
+        log_det_half = half_log_det_svd(d_col, n);
+    }
     Causal2OrderMetrics { s_bd, s_mat: log_det_half, n_rel }
 }
 
@@ -953,6 +982,21 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                         betas = ck.betas.into_iter().map(|b| clamp_finite(b, -10.0, 10.0, 0.0)).collect();
                         if let Some(rs) = ck.rng_seed {
                             rng = SplitMix64::from_state(rs);
+                        } else {
+                            // Checkpoint heredado sin `rng_seed`: derivar una semilla determinista del estado
+                            // reanudado para evitar repetir exactamente la secuencia PRNG del sweep 0.
+                            let mut h = rng.state() ^ 0xA5A5_5A5A_D1B5_4A32;
+                            for p in &ck.perms {
+                                for &v in p {
+                                    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(v as u64 + 1);
+                                }
+                            }
+                            for sp in &ck.spins {
+                                for &s in sp {
+                                    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add((s as i64 + 2) as u64);
+                                }
+                            }
+                            rng = SplitMix64::new(h);
                         }
                         resumed = true;
                         (ck.perms, ck.spins)
@@ -1437,8 +1481,8 @@ pub fn run_via_b_wang_landau_2d(
     if !m_scalar.is_finite() {
         return nan_wl(m_scalar);
     }
-    // Acotar `m_scalar` a un rango físicamente seguro donde `G_R` y `I + Δ^T Δ` no desbordan f64.
-    let m_scalar = m_scalar.clamp(-4.0, 4.0);
+    // Acotar `m_scalar` al régimen de estabilidad discreta de Johnston (|1 − m²/2| ≤ 1 ⇔ |m| ≤ 2).
+    let m_scalar = m_scalar.clamp(-2.0, 2.0);
     #[cfg(target_arch = "wasm32")]
     let steps_per_stage = steps_per_stage.clamp(100, 10_000);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1861,7 +1905,7 @@ pub fn run_via_b_large_nf_point(
     if !m_scalar.is_finite() {
         return [n as f64, nf as f64, f64::NAN, f64::NAN, f64::NAN];
     }
-    let m_scalar = m_scalar.clamp(-4.0, 4.0);
+    let m_scalar = m_scalar.clamp(-2.0, 2.0);
     #[cfg(target_arch = "wasm32")]
     let sweeps = sweeps.clamp(12, 20_000);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1948,58 +1992,82 @@ pub fn run_via_b_wl_and_matter_sweep(steps_per_stage: usize) -> Vec<f64> {
     out
 }
 
+/// Exportación WASM libre (sin estado) de Vía B Fase 18 (`via_b_causal_pt_scaling`).
+#[wasm_bindgen]
+pub fn batch_via_b_causal_pt_scaling(n_small: u32, n_large: u32, sweeps: u32) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let (ns, nl, sw) = ((n_small as usize).clamp(14, 24), (n_large as usize).clamp(16, 28), (sweeps as usize).clamp(150, 600));
+    #[cfg(not(target_arch = "wasm32"))]
+    let (ns, nl, sw) = (n_small as usize, n_large as usize, (sweeps as usize).clamp(150, 2000));
+    run_via_b_causal_pt_scaling(ns, nl, sw)
+}
+
+/// Exportación WASM libre (sin estado) de Vía B Fase 19 (`via_b_adaptive_fss`).
+#[wasm_bindgen]
+pub fn batch_via_b_adaptive_fss(sweeps: u32) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let sw = (sweeps as usize).clamp(120, 600);
+    #[cfg(not(target_arch = "wasm32"))]
+    let sw = sweeps as usize;
+    run_via_b_adaptive_fss_compact(sw)
+}
+
+/// Exportación WASM libre (sin estado) de Vía B Fase 20 (`via_b_wl_and_matter_sweep`).
+#[wasm_bindgen]
+pub fn batch_via_b_wl_and_matter_sweep(steps_per_stage: u32) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let st = (steps_per_stage as usize).clamp(1200, 3600);
+    #[cfg(not(target_arch = "wasm32"))]
+    let st = steps_per_stage as usize;
+    run_via_b_wl_and_matter_sweep(st)
+}
+
+/// Exportación WASM libre (sin estado) de convergencia multi-cadena R̂ (`via_b_multichain_rhat`).
+#[wasm_bindgen]
+pub fn batch_via_b_multichain_rhat(n_elem: u32, nf: u32, sweeps: u32, n_chains: u32) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let (n, sw, nc) = (
+        (n_elem as usize).clamp(16, 32),
+        (sweeps as usize).clamp(120, 1200),
+        (n_chains as usize).clamp(2, 6),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let (n, sw, nc) = (
+        (n_elem as usize).clamp(16, 48),
+        (sweeps as usize).clamp(120, 6000),
+        (n_chains as usize).clamp(2, 8),
+    );
+    run_via_b_multichain_rhat(n, (nf as usize).min(4), 0.80, sw, nc, 0x2606_B001)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 18 (Vía B): Parallel Tempering sobre conjuntos causales 2D acoplados a materia cuántica
     /// de Sorkin–Johnston (N_f = 0, 1, 2) e Ising sobre enlaces en dos tamaños (escalado finito,
     /// susceptibilidad χ_S, Binder, block bootstrap y τ_int de Madras–Sokal).
-    pub fn via_b_causal_pt_scaling(&mut self, n_small: u32, n_large: u32, sweeps: u32) -> Vec<f64> {
-        #[cfg(target_arch = "wasm32")]
-        let (ns, nl, sw) = ((n_small as usize).clamp(14, 24), (n_large as usize).clamp(16, 28), (sweeps as usize).clamp(150, 600));
-        #[cfg(not(target_arch = "wasm32"))]
-        let (ns, nl, sw) = (n_small as usize, n_large as usize, (sweeps as usize).clamp(150, 2000));
-        run_via_b_causal_pt_scaling(ns, nl, sw)
+    pub fn via_b_causal_pt_scaling(&self, n_small: u32, n_large: u32, sweeps: u32) -> Vec<f64> {
+        batch_via_b_causal_pt_scaling(n_small, n_large, sweeps)
     }
 
     /// Fase 19 (Vía B): escalado de tamaño finito (FSS) con escalera adaptativa de 20 réplicas
     /// (Katzgraber–Trebst) en N ∈ {16, 22, 28} × 4 modelos de materia: ajusta χ_pico ∝ N^γ,
     /// extrapola d_MM(β=0, N → ∞) y β_c(∞), y mantiene alta tasa de intercambio de réplicas.
-    pub fn via_b_adaptive_fss(&mut self, sweeps: u32) -> Vec<f64> {
-        #[cfg(target_arch = "wasm32")]
-        let sw = (sweeps as usize).clamp(120, 600);
-        #[cfg(not(target_arch = "wasm32"))]
-        let sw = sweeps as usize;
-        run_via_b_adaptive_fss_compact(sw)
+    pub fn via_b_adaptive_fss(&self, sweeps: u32) -> Vec<f64> {
+        batch_via_b_adaptive_fss(sweeps)
     }
 
     /// Fase 20 (Vía B — Wang–Landau multicanónico + barrido de masa m y N_f = 0..8):
     /// supera el cuello de botella sobre la barrera de primer orden midiendo β_c continuo, calor
     /// latente Δs y barrera de energía libre ΔF, y comprueba la estabilidad de d_MM en m → 0 y N_f = 8.
-    pub fn via_b_wl_and_matter_sweep(&mut self, steps_per_stage: u32) -> Vec<f64> {
-        #[cfg(target_arch = "wasm32")]
-        let st = (steps_per_stage as usize).clamp(1200, 3600);
-        #[cfg(not(target_arch = "wasm32"))]
-        let st = steps_per_stage as usize;
-        run_via_b_wl_and_matter_sweep(st)
+    pub fn via_b_wl_and_matter_sweep(&self, steps_per_stage: u32) -> Vec<f64> {
+        batch_via_b_wl_and_matter_sweep(steps_per_stage)
     }
 
     /// Prioridad 1 (Vía B — convergencia MCMC multi-cadena): ejecuta `n_chains` cadenas
     /// independientes en β = 0 (conjuntos causales 2D + N_f campos de Sorkin–Johnston) y calcula
     /// R̂ de Gelman–Rubin, split-R̂, d_MM medio, SEM y τ_int medio.
     pub fn via_b_multichain_rhat(&self, n_elem: u32, nf: u32, sweeps: u32, n_chains: u32) -> Vec<f64> {
-        #[cfg(target_arch = "wasm32")]
-        let (n, sw, nc) = (
-            (n_elem as usize).clamp(16, 32),
-            (sweeps as usize).clamp(120, 1200),
-            (n_chains as usize).clamp(2, 6),
-        );
-        #[cfg(not(target_arch = "wasm32"))]
-        let (n, sw, nc) = (
-            (n_elem as usize).clamp(16, 48),
-            (sweeps as usize).clamp(120, 6000),
-            (n_chains as usize).clamp(2, 8),
-        );
-        run_via_b_multichain_rhat(n, (nf as usize).min(4), 0.80, sw, nc, 0x2606_B001)
+        batch_via_b_multichain_rhat(n_elem, nf, sweeps, n_chains)
     }
 }
 
@@ -2037,7 +2105,7 @@ pub fn run_via_b_multichain_rhat(
     if !m_scalar.is_finite() {
         return nan_out();
     }
-    let ms = m_scalar.clamp(-4.0, 4.0);
+    let ms = m_scalar.clamp(-2.0, 2.0);
 
     type ChainSample = (Vec<f64>, Vec<f64>, f64);
     let chain_ids: Vec<usize> = (0..nc).collect();

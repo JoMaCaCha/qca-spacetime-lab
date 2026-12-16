@@ -663,9 +663,8 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
             if row_scale == 0.0 {
                 e[l] = a[i * n + l];
             } else {
-                let inv_rs = 1.0 / row_scale;
                 for k in 0..=l {
-                    let v = a[i * n + k] * inv_rs;
+                    let v = a[i * n + k] / row_scale;
                     a[i * n + k] = v;
                     h += v * v;
                 }

@@ -1,4 +1,7 @@
 {
+  "schema_version": "1.1",
+  "crate_version": "1.1.2",
+  "git_sha": "bae5beb",
   "via": "C",
   "n_rungs_exact": 10,
   "v_a": 1.0,

@@ -125,12 +125,21 @@ impl QuantumSpacetimeUniverse {
         let (w, h) = (self.w, self.h);
         let n = self.n;
         let s = FRAC_1_SQRT_2 as f32;
-        let gauge = self.em.mode != 0;
-        let dynamic = self.em.mode == 2;
+        let mut gauge = self.em.mode != 0;
+        let mut dynamic = self.em.mode == 2;
         if gauge {
-            self.ensure_em_buffers();
+            if !self.ensure_em_buffers() {
+                return;
+            }
             if !self.em.ph_valid {
                 self.em_refresh_phases();
+            }
+            let links = self.dim * n;
+            if self.em.ph.len() < 2 * links {
+                gauge = false;
+                dynamic = false;
+            } else if dynamic && self.em.j.len() < links {
+                dynamic = false;
             }
         }
         let ph = std::mem::take(&mut self.em.ph);

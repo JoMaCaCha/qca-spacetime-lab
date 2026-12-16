@@ -17,7 +17,7 @@ use crate::QuantumSpacetimeUniverse;
 
 #[test]
 fn t192_via_a_coupled_yee4_3d() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_a_coupled_yee4_3d(0.25);
     println!("t192 Vía A — Espacio real 3D acoplado Iso-SC+FCC S₄ + Yee-4 S₄:");
     println!(
@@ -52,7 +52,7 @@ fn t192_via_a_coupled_yee4_3d() {
 
 #[test]
 fn t193_via_b_wang_landau_and_matter_sweep() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_b_wl_and_matter_sweep(4200);
     let n_wl = out[0] as usize;
     let n_sw = out[1] as usize;
@@ -103,7 +103,7 @@ fn t193_via_b_wang_landau_and_matter_sweep() {
 
 #[test]
 fn t194_via_c_tdvp_and_bkt_diagram() {
-    let mut u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    let u = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
     let out = u.via_c_tdvp_and_bkt_diagram(12, 28);
     println!(
         "t194 Vía C — 2-site U(1)-TDVP en tiempo real (N_r = {:.0}, L = {:.0} sitios, 2^{:.0} estados):",

@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import tempfile
+import time
 from typing import Any
 
 ROOT: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent
@@ -45,7 +46,7 @@ def max_propagating_nan(a: float, b: float) -> float:
 
 
 def lin_fit_r2(xs: Any, ys: Any) -> tuple[float, float, float]:
-    """Ordinary least-squares fit y = a + b*x returning (intercept, slope, R^2); NaN-safe."""
+    """Ordinary least-squares fit y = a + b*x returning (intercept, slope, R^2); scale-invariant and NaN-safe."""
     x_list = [float(v) for v in xs]
     y_list = [float(v) for v in ys]
     n = len(x_list)
@@ -55,14 +56,24 @@ def lin_fit_r2(xs: Any, ys: Any) -> tuple[float, float, float]:
         return math.nan, math.nan, math.nan
     mx = sum(x_list) / n
     my = sum(y_list) / n
-    sxx = sum((x - mx) ** 2 for x in x_list)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(x_list, y_list))
-    syy = sum((y - my) ** 2 for y in y_list)
-    if not (math.isfinite(sxx) and math.isfinite(sxy) and math.isfinite(syy)) or sxx <= 1e-30:
+    dx = [x - mx for x in x_list]
+    dy = [y - my for y in y_list]
+    sx_scale = max(abs(d) for d in dx)
+    sy_scale = max(abs(d) for d in dy)
+    if not (math.isfinite(sx_scale) and math.isfinite(sy_scale)) or sx_scale == 0.0:
         return math.nan, math.nan, math.nan
-    slope = sxy / sxx
+    if sy_scale == 0.0:
+        return my, 0.0, 1.0
+    sxx_s = sum((d / sx_scale) ** 2 for d in dx)
+    syy_s = sum((d / sy_scale) ** 2 for d in dy)
+    sxy_s = sum((a / sx_scale) * (b / sy_scale) for a, b in zip(dx, dy))
+    if not (math.isfinite(sxx_s) and math.isfinite(syy_s) and math.isfinite(sxy_s)) or sxx_s <= 0.0:
+        return math.nan, math.nan, math.nan
+    slope = (sxy_s / sxx_s) * (sy_scale / sx_scale)
     intercept = my - slope * mx
-    r2 = (sxy * sxy) / (sxx * syy) if syy > 1e-30 else 1.0
+    denom = math.sqrt(sxx_s * syy_s)
+    r = (sxy_s / denom) if denom > 0.0 else 0.0
+    r2 = r * r
     if not (math.isfinite(intercept) and math.isfinite(slope) and math.isfinite(r2)):
         return math.nan, math.nan, math.nan
     return intercept, slope, max(0.0, min(1.0, r2))
@@ -107,12 +118,20 @@ def fmt_latex_sci(val: float, prec: int = 2, signed: bool = False) -> str:
 
 
 def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]:
-    """Read a UTF-8 CSV file into a list of dicts, raising FileNotFoundError if absent."""
+    """Read a UTF-8 CSV file into a list of dicts, rejecting missing or extra columns."""
     if not path.exists():
         suffix = f" {missing_hint}" if missing_hint else ""
         raise FileNotFoundError(f"Missing dataset {path}.{suffix}")
     with path.open("r", encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            raise ValueError(f"CSV {path} is missing a header row.")
+        rows: list[dict[str, str]] = []
+        for idx, row in enumerate(reader, start=2):
+            if None in row or any(v is None for v in row.values()):
+                raise ValueError(f"Malformed CSV row {idx} in {path}: column count mismatch ({row!r})")
+            rows.append(row)
+        return rows
 
 
 def load_json(path: pathlib.Path) -> dict[str, Any]:
@@ -170,6 +189,18 @@ def _default_file_mode() -> int:
     return 0o644
 
 
+def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows/OneDrive PermissionError."""
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.02 * (1 << attempt))
+
+
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 LF text via a sibling temporary file + fsync + os.replace."""
     if path.is_symlink():
@@ -177,15 +208,23 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = False
+        with f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         if os.name != "nt":
             os.chmod(tmp_path, _default_file_mode())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -199,14 +238,22 @@ def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> N
     suffix = target.suffix or f".{out_fmt}"
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=suffix)
     tmp_path = pathlib.Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "wb") as f:
+        f = os.fdopen(fd, "wb")
+        fd_owned = False
+        with f:
             fig.savefig(f, format=out_fmt)
             f.flush()
             os.fsync(f.fileno())
         if os.name != "nt":
             os.chmod(tmp_path, _default_file_mode())
-        os.replace(tmp_path, target)
+        _replace_with_retry(tmp_path, target)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp_path.unlink(missing_ok=True)
         raise

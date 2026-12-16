@@ -1339,13 +1339,43 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             v2
         };
 
+        let [nx, ny, nz] = dims;
+        // Tablas trigonométricas 1D precalculadas para eliminar millones de `cos()` y divisiones `coords(i)`
+        let ex: Vec<(f64, f64)> = (0..nx).map(|x| { let (s, c) = (kv[0] * x as f64).sin_cos(); (c, s) }).collect();
+        let ey: Vec<(f64, f64)> = (0..ny).map(|y| { let (s, c) = (kv[1] * y as f64).sin_cos(); (c, s) }).collect();
+        let ez: Vec<(f64, f64)> = (0..nz).map(|z| { let (s, c) = (kv[2] * z as f64).sin_cos(); (c, s) }).collect();
+        let half_cs: [(f64, f64); 3] = [
+            { let (s, c) = (0.5 * kv[0]).sin_cos(); (c, s) },
+            { let (s, c) = (0.5 * kv[1]).sin_cos(); (c, s) },
+            { let (s, c) = (0.5 * kv[2]).sin_cos(); (c, s) },
+        ];
+        let amp_init = [
+            m_op[0].sqrt() * v_init[0],
+            m_op[1].sqrt() * v_init[1],
+            m_op[2].sqrt() * v_init[2],
+        ];
+        let inv_sqrt_m = [
+            1.0 / m_op[0].sqrt(),
+            1.0 / m_op[1].sqrt(),
+            1.0 / m_op[2].sqrt(),
+        ];
+
         let mut a = vec![0.0; 3 * nm];
         let mut e = vec![0.0; 3 * nm];
-        for i in 0..nm {
-            let c = bx_m.coords(i);
-            let base_ph = kv[0] * c[0] as f64 + kv[1] * c[1] as f64 + kv[2] * c[2] as f64;
-            for ax in 0..3 {
-                a[ax * nm + i] = m_op[ax].sqrt() * v_init[ax] * (base_ph + 0.5 * kv[ax]).cos();
+        for (z, &(cz, sz)) in ez.iter().enumerate() {
+            let z_off = z * ny * nx;
+            for (y, &(cy, sy)) in ey.iter().enumerate() {
+                let cyz = cy * cz - sy * sz;
+                let syz = sy * cz + cy * sz;
+                let row = z_off + y * nx;
+                for (x, &(cx_, sx_)) in ex.iter().enumerate() {
+                    let c0 = cx_ * cyz - sx_ * syz;
+                    let s0 = sx_ * cyz + cx_ * syz;
+                    let i = row + x;
+                    for ax in 0..3 {
+                        a[ax * nm + i] = amp_init[ax] * (c0 * half_cs[ax].0 - s0 * half_cs[ax].1);
+                    }
+                }
             }
         }
         let mut sc_m = if use_yee4 { Some(Yee4Scratch::new(nm)) } else { None };
@@ -1354,18 +1384,44 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             Some(sc) => yee4_total_energy_scratch(&bx_m, &a, &e, sc),
             None => 1.0,
         };
-        let proj = |a_arr: &[f64], v_vec: [f64; 3]| -> f64 {
-            let mut s = 0.0;
-            for i in 0..nm {
-                let c = bx_m.coords(i);
-                let base_ph = kv[0] * c[0] as f64 + kv[1] * c[1] as f64 + kv[2] * c[2] as f64;
-                for ax in 0..3 {
-                    s += (v_vec[ax] / m_op[ax].sqrt()) * a_arr[ax * nm + i] * (base_ph + 0.5 * kv[ax]).cos();
+        // Proyección simultánea de las 3 componentes sobre el modo `kv` en una sola pasada sin `cos()`.
+        let proj_mode = |a_arr: &[f64]| -> [f64; 3] {
+            let mut sum_c = [0.0f64; 3];
+            let mut sum_s = [0.0f64; 3];
+            let a0 = &a_arr[0..nm];
+            let a1 = &a_arr[nm..2 * nm];
+            let a2 = &a_arr[2 * nm..3 * nm];
+            for (z, &(cz, sz)) in ez.iter().enumerate() {
+                let z_off = z * ny * nx;
+                for (y, &(cy, sy)) in ey.iter().enumerate() {
+                    let cyz = cy * cz - sy * sz;
+                    let syz = sy * cz + cy * sz;
+                    let row = z_off + y * nx;
+                    for (x, &(cx_, sx_)) in ex.iter().enumerate() {
+                        let c0 = cx_ * cyz - sx_ * syz;
+                        let s0 = sx_ * cyz + cx_ * syz;
+                        let i = row + x;
+                        let v0 = a0[i];
+                        let v1 = a1[i];
+                        let v2 = a2[i];
+                        sum_c[0] += v0 * c0;
+                        sum_s[0] += v0 * s0;
+                        sum_c[1] += v1 * c0;
+                        sum_s[1] += v1 * s0;
+                        sum_c[2] += v2 * c0;
+                        sum_s[2] += v2 * s0;
+                    }
                 }
             }
-            2.0 * s / nm as f64
+            let scale = 2.0 / nm as f64;
+            [
+                scale * inv_sqrt_m[0] * (sum_c[0] * half_cs[0].0 - sum_s[0] * half_cs[0].1),
+                scale * inv_sqrt_m[1] * (sum_c[1] * half_cs[1].0 - sum_s[1] * half_cs[1].1),
+                scale * inv_sqrt_m[2] * (sum_c[2] * half_cs[2].0 - sum_s[2] * half_cs[2].1),
+            ]
         };
-        let c1_0 = proj(&a, v_init);
+        let dot3 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        let c1_0 = dot3(proj_mode(&a), v_init);
         let n_steps = if mix_45 { 40usize } else { 16usize };
         let h_step = if mix_45 { 0.25f64 } else { 0.20f64 }; // T = 10,0 para birrefringencia 45°!
         let mut max_pol_leak = 0.0f64;
@@ -1376,8 +1432,9 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             } else {
                 maxwell_3d_substeps_scratch(&bx_m, &mut a, &mut e, h_step, 4, &mut curl_sc);
             }
-            let c1 = proj(&a, v_init);
-            let c2 = proj(&a, v_orth);
+            let pm = proj_mode(&a);
+            let c1 = dot3(pm, v_init);
+            let c2 = dot3(pm, v_orth);
             c1_hist.push(c1);
             max_pol_leak = crate::util::max_propagating_nan(max_pol_leak, (c2 / c1_0.abs().max(1e-12)).abs());
         }
@@ -1446,27 +1503,45 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
     ]
 }
 
+/// Exportación WASM libre (sin estado) de Vía A Fase 18 (`via_a_realspace_n4_qca`).
+#[wasm_bindgen]
+pub fn batch_via_a_realspace_n4_qca(dt: f64) -> Vec<f64> {
+    run_via_a_realspace_n4_qca(dt)
+}
+
+/// Exportación WASM libre (sin estado) de Vía A Fase 19 (`via_a_chiral_kaplan_sen_n4`).
+#[wasm_bindgen]
+pub fn batch_via_a_chiral_kaplan_sen_n4(l_slab: u32, m_bulk: f64) -> Vec<f64> {
+    run_via_a_chiral_kaplan_sen_n4(l_slab as usize, m_bulk)
+}
+
+/// Exportación WASM libre (sin estado) de Vía A Fase 20 (`via_a_coupled_yee4_3d`).
+#[wasm_bindgen]
+pub fn batch_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
+    run_via_a_coupled_yee4_3d(dt)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Fase 18 (Vía A): QCA 3+1D isotrópico de orden n = 4 en espacio real con acoplamiento U(1)
     /// dinámico y ley de Gauss exacta, contraste S₂ vs S₄ Yoshida–Suzuki y auditoría de 5 fotones 3+1D
     /// (Mlodinow–Brun 2025, Bisio et al. 2016, Eon et al. 2023 fijo/palindrómico y nuevo Yee-4 S₄).
-    pub fn via_a_realspace_n4_qca(&mut self, dt: f64) -> Vec<f64> {
-        run_via_a_realspace_n4_qca(dt)
+    pub fn via_a_realspace_n4_qca(&self, dt: f64) -> Vec<f64> {
+        batch_via_a_realspace_n4_qca(dt)
     }
 
     /// Fase 19 (Vía A — extensión quiral 4+1D): frontera quiral de Kaplan–Sen (2024) en losa finita
     /// comparando núcleo cúbico estándar vs Iso-SC+FCC (isotropía direccional exacta) vs Symanzik-4
     /// (cono de Weyl de orden n = 4 exacto sin dobladores, preservando la cancelación de Golterman–Shamir).
-    pub fn via_a_chiral_kaplan_sen_n4(&mut self, l_slab: u32, m_bulk: f64) -> Vec<f64> {
-        run_via_a_chiral_kaplan_sen_n4(l_slab as usize, m_bulk)
+    pub fn via_a_chiral_kaplan_sen_n4(&self, l_slab: u32, m_bulk: f64) -> Vec<f64> {
+        batch_via_a_chiral_kaplan_sen_n4(l_slab, m_bulk)
     }
 
     /// Fase 20 (Vía A — acoplamiento 3D completo en espacio real): une el fermión Iso-SC+FCC S₄ con
     /// el fotón real simpléctico `Yee-4 S₄` en la misma malla 6³ (Gauss e invariancia gauge exactas)
     /// y propaga ondas polarizadas en 16³ (isotropía axial vs diagonal y cero rotación de polarización
     /// frente a la birrefringencia directa de Mlodinow–Brun 2025).
-    pub fn via_a_coupled_yee4_3d(&mut self, dt: f64) -> Vec<f64> {
-        run_via_a_coupled_yee4_3d(dt)
+    pub fn via_a_coupled_yee4_3d(&self, dt: f64) -> Vec<f64> {
+        batch_via_a_coupled_yee4_3d(dt)
     }
 }

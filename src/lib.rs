@@ -60,11 +60,15 @@ mod unruh;
 mod util;
 pub use util::{max_propagating_nan, par_map, par_map_indexed};
 
-/// Fachada pública de estudios por lotes sin estado (Fases 14–17).
-/// Permite a `qsu_cli` y consumidores nativos ejecutar estudios directamente sin instanciar un
-/// `QuantumSpacetimeUniverse` ficticio, manteniendo la ABI `#[wasm_bindgen]` intacta para el navegador.
+/// Fachada pública de estudios por lotes sin estado (Fases 12–20).
+/// Permite a `qsu_cli`, consumidores nativos y llamadas WASM libres ejecutar estudios directamente
+/// sin instanciar un `QuantumSpacetimeUniverse` ficticio, manteniendo la ABI de métodos intacta.
 pub mod batch {
     pub use crate::dmrg::{run_dmrg_xxz_cft_scaling, run_two_species_lorentz_rg};
+    pub use crate::envelope::{
+        batch_discover_envelope_equation, batch_envelope_eft_complexity, run_discover_envelope_equation,
+        run_envelope_eft_complexity,
+    };
     pub use crate::frontier::{
         compute_collins_one_loop_lv, fermion_cpt_cohen_glashow_bounds, run_discover_discrete_floquet_map,
         search_3d_lightlike_obstruction,
@@ -88,8 +92,23 @@ pub mod batch {
     };
     pub use crate::spacetime::{run_causal_set_analysis, run_dynamic_graph_walk};
     pub use crate::studies::{
-        run_study1_two_species_lorentz_phases, run_study2_3d_qca_triple_classification,
-        run_study3_causal_set_matter_backreaction,
+        batch_study1_two_species_lorentz_phases, batch_study2_3d_qca_triple_classification,
+        batch_study3_causal_set_matter_backreaction, run_study1_two_species_lorentz_phases,
+        run_study2_3d_qca_triple_classification, run_study3_causal_set_matter_backreaction,
+    };
+    pub use crate::via_a_qca4::{
+        batch_via_a_chiral_kaplan_sen_n4, batch_via_a_coupled_yee4_3d, batch_via_a_realspace_n4_qca,
+        run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_realspace_n4_qca,
+    };
+    pub use crate::via_b_causal_pt::{
+        batch_via_b_adaptive_fss, batch_via_b_causal_pt_scaling, batch_via_b_multichain_rhat,
+        batch_via_b_wl_and_matter_sweep, run_via_b_adaptive_fss_compact, run_via_b_causal_pt_scaling,
+        run_via_b_multichain_rhat, run_via_b_wl_and_matter_sweep,
+    };
+    pub use crate::via_c_schwinger2f::{
+        batch_schwinger_theta_vacuum_study, batch_via_c_continuum_and_scaling,
+        batch_via_c_schwinger2f_lorentz, batch_via_c_tdvp_and_bkt_diagram, run_schwinger_theta_vacuum_study,
+        run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz, run_via_c_tdvp_and_bkt_diagram,
     };
 }
 pub mod via_a_qca4;
@@ -531,7 +550,7 @@ impl QuantumSpacetimeUniverse {
         let Some(len) = self
             .n
             .checked_mul(2)
-            .and_then(|v| v.checked_mul(self.nc_max))
+            .and_then(|v| v.checked_mul(self.nc.max(1)))
             .and_then(|v| v.checked_mul(self.ncol.max(1)))
         else {
             self.buffer_read = Vec::new();
@@ -553,18 +572,14 @@ impl QuantumSpacetimeUniverse {
                 return;
             }
         }
-        let alloc_zeros = |count: usize| -> Option<Vec<f32>> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(count).ok()?;
-            v.resize(count, 0.0);
-            Some(v)
-        };
         if need_read {
             if self.buffer_read.len() != len {
                 self.buffer_read = Vec::new();
-                if let Some(v) = alloc_zeros(len) {
+                if let Some(v) = util::try_alloc_vec(len, 0.0f32) {
                     self.buffer_read = v;
                 } else {
+                    self.buffer_write = Vec::new();
+                    self.e_eff = Vec::new();
                     self.set_message("Memoria insuficiente para asignar los búferes de materia.");
                     return;
                 }
@@ -575,7 +590,7 @@ impl QuantumSpacetimeUniverse {
         if need_write {
             if self.buffer_write.len() != len {
                 self.buffer_write = Vec::new();
-                if let Some(v) = alloc_zeros(len) {
+                if let Some(v) = util::try_alloc_vec(len, 0.0f32) {
                     self.buffer_write = v;
                 } else {
                     self.buffer_read = Vec::new();
@@ -590,7 +605,7 @@ impl QuantumSpacetimeUniverse {
         if need_e_eff {
             if self.e_eff.len() != self.n {
                 self.e_eff = Vec::new();
-                if let Some(v) = alloc_zeros(self.n) {
+                if let Some(v) = util::try_alloc_vec(self.n, 0.0f32) {
                     self.e_eff = v;
                 } else {
                     self.buffer_read = Vec::new();
@@ -664,8 +679,8 @@ impl QuantumSpacetimeUniverse {
                 return;
             }
             #[cfg(target_arch = "wasm32")]
-            6 if self.n > 32 * 32 * 32 => {
-                self.set_message("En WebAssembly el modelo estándar está limitado a 32³ celdas para evitar agotar memoria.");
+            6 if self.n > 65_536 => {
+                self.set_message("En WebAssembly el modelo estándar está limitado a 65 536 celdas para evitar agotar memoria.");
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -743,14 +758,20 @@ impl QuantumSpacetimeUniverse {
         } else {
             self.em.compact = false;
             self.em.has_ext = false;
-            self.em.rho_ext.clear();
             self.em.has_j_ext = false;
-            self.em.j_ext.clear();
             self.em.j_ext_omega = 0.0;
             self.em.j_ext_ramp = 0;
             self.em.uniform_e = [0.0; 3];
             self.em.has_absorb = false;
-            self.em.absorb.clear();
+            if self.em.a.is_empty() {
+                self.em.rho_ext.clear();
+                self.em.j_ext.clear();
+                self.em.absorb.clear();
+            } else {
+                self.em.rho_ext.fill(0.0);
+                self.em.j_ext.fill(0.0);
+                self.em.absorb.fill(0.0);
+            }
             self.em.markers.clear();
             self.em.dp_active = false;
             self.em.dp_eps = 0.0;
@@ -806,7 +827,11 @@ impl QuantumSpacetimeUniverse {
                 self.e_cap = 0.0;
                 self.render_mode = 0;
                 self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
-                self.light_alloc();
+                if !self.light_alloc() {
+                    self.scenario_state = ScenarioState::Base;
+                    self.scenario = 0;
+                    self.nc = self.nc_max;
+                }
             }
             5 => {
                 self.set_gravity(0, self.grav.gamma);
@@ -959,6 +984,22 @@ impl QuantumSpacetimeUniverse {
         let kmax = std::f64::consts::PI * (dim as f64).sqrt();
         let dk = 2.0 * std::f64::consts::PI / l_min as f64;
         let spectrum_len = (kmax / dk).round() as usize + 1;
+        let matter_len = n.saturating_mul(2).saturating_mul(nc_max);
+        let mut init_msg = String::new();
+        let (buffer_read, buffer_write, e_eff, potential, wall, image) = match (
+            util::try_alloc_vec(matter_len, 0.0f32),
+            util::try_alloc_vec(matter_len, 0.0f32),
+            util::try_alloc_vec(n, 0.0f32),
+            util::try_alloc_vec(n, 0.0f32),
+            util::try_alloc_vec(n, 0u8),
+            util::try_alloc_vec(w.saturating_mul(h).saturating_mul(4), 0u8),
+        ) {
+            (Some(br), Some(bw), Some(ee), Some(pot), Some(wl), Some(img)) => (br, bw, ee, pot, wl, img),
+            _ => {
+                init_msg = "Memoria insuficiente para asignar los búferes de materia.".to_string();
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+        };
         let mut u = QuantumSpacetimeUniverse {
             engine: ActiveEngine::Grover,
             w,
@@ -975,11 +1016,11 @@ impl QuantumSpacetimeUniverse {
             e_max,
             alpha: 0.5,
             e_cap: (Self::default_capacity_ratio(dim) * e_max).clamp(0.0, 1e15),
-            buffer_read: vec![0.0; n * 2 * nc_max],
-            buffer_write: vec![0.0; n * 2 * nc_max],
-            e_eff: vec![0.0; n],
-            potential: vec![0.0; n],
-            wall: vec![0; n],
+            buffer_read,
+            buffer_write,
+            e_eff,
+            potential,
+            wall,
             has_walls: false,
             has_potential: false,
             cap_stack: std::collections::VecDeque::new(),
@@ -987,6 +1028,9 @@ impl QuantumSpacetimeUniverse {
             cap_shadow: Vec::new(),
             cap_touched: Vec::new(),
             cap_touched_list: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            cap_max_iters: 8_000,
+            #[cfg(not(target_arch = "wasm32"))]
             cap_max_iters: 200_000,
             cap_steps_active: 0,
             cap_last_iters: 0,
@@ -998,9 +1042,9 @@ impl QuantumSpacetimeUniverse {
             view: 0,
             slice: d / 2,
             brightness_gamma: 0.5,
-            image: vec![0; w * h * 4],
+            image,
             render_scratch: render::RenderScratch::new(),
-            message: String::new(),
+            message: init_msg,
             fft: None,
             cbuf: Vec::new(),
             spectrum: vec![0.0; spectrum_len],
@@ -1091,6 +1135,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             ActiveEngine::Dirac2d => {
+                if !self.has_matter_read() || self.buffer_write.len() < self.n.saturating_mul(self.stride()) {
+                    return;
+                }
                 if self.ncol > 1 {
                     self.dirac2d_colour_step();
                 } else {
@@ -1105,7 +1152,11 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             ActiveEngine::Grover => {
-                if self.nc != self.nc_max || !self.has_matter_read() || self.buffer_write.len() < self.n * self.stride() {
+                if self.nc != self.nc_max
+                    || !self.has_matter_read()
+                    || self.buffer_write.len() < self.n.saturating_mul(self.stride())
+                    || self.e_eff.len() < self.n
+                {
                     return;
                 }
                 if self.ncol > 1 {
@@ -1141,7 +1192,12 @@ impl QuantumSpacetimeUniverse {
         const MAX_WASM_SITE_OPS: usize = 64_000_000;
         let dim_factor = if self.dim == 3 { 2usize } else { 1usize };
         let substeps = self.em.substeps.max(1) as usize;
-        let grav_cost = if self.grav.mode == 1 { 6usize } else { 0usize };
+        let grav_cost = match self.grav.mode {
+            1 => 6usize,
+            2 => 8usize,
+            _ => 0usize,
+        }
+        .saturating_add(if self.grav.exp_on { 2usize } else { 0usize });
         let em_cost = if self.em.mode == 2 {
             substeps.saturating_mul(if self.ncol > 1 { 4 } else { 2 })
         } else {
@@ -1167,14 +1223,29 @@ impl QuantumSpacetimeUniverse {
                 let s = self.scenario_state.kaplan().map(|k| k.ls).unwrap_or(self.n).max(1);
                 (s, 1usize, 50_000usize)
             }
-            ActiveEngine::StandardModel => (self.n.max(1), 8usize.saturating_mul(substeps), 50_000usize),
+            ActiveEngine::StandardModel => {
+                let sm_ng = self.sm.ng.max(1);
+                let sm_col = if self.sm.colour_dynamic { 2usize } else { 1usize };
+                (
+                    self.n.max(1),
+                    8usize.saturating_mul(sm_ng).saturating_mul(sm_col).saturating_mul(substeps),
+                    50_000usize,
+                )
+            }
             ActiveEngine::Higgs => (self.n.max(1), 4usize.saturating_mul(substeps), 50_000usize),
             ActiveEngine::WilsonDirac3d => (self.n.max(1), 4usize, 50_000usize),
-            ActiveEngine::Spinor => (
-                self.n.max(1),
-                2usize.saturating_add(grav_cost).saturating_add(em_cost),
-                50_000usize,
-            ),
+            ActiveEngine::Spinor => {
+                let ns_factor = (self.sw.ns / 2).max(1);
+                let parts_factor = 1usize.saturating_add(self.sw.parts.len());
+                let sw_base = ns_factor
+                    .saturating_mul(self.ncol.max(1))
+                    .saturating_mul(parts_factor);
+                (
+                    self.n.max(1),
+                    sw_base.saturating_add(grav_cost).saturating_add(em_cost),
+                    50_000usize,
+                )
+            }
             ActiveEngine::Grover => (
                 self.n.max(1),
                 self.ncol
@@ -1190,10 +1261,19 @@ impl QuantumSpacetimeUniverse {
                 self.ncol.max(1).saturating_add(grav_cost).saturating_add(em_cost),
                 50_000usize,
             ),
-            ActiveEngine::Flavour
-            | ActiveEngine::Light
-            | ActiveEngine::AnalogBatch
-            | ActiveEngine::Floquet => (self.n.max(1), 1usize, 50_000usize),
+            ActiveEngine::Flavour => (
+                self.n.max(1),
+                self.fl
+                    .nf
+                    .max(1)
+                    .saturating_mul(self.ncol.max(1))
+                    .saturating_add(grav_cost)
+                    .saturating_add(em_cost),
+                50_000usize,
+            ),
+            ActiveEngine::Light | ActiveEngine::AnalogBatch | ActiveEngine::Floquet => {
+                (self.n.max(1), 1usize, 50_000usize)
+            }
         };
         let work_per_step = sites.saturating_mul(cost_per_site).max(1);
         let cap = (MAX_WASM_SITE_OPS / work_per_step).clamp(1, max_cap) as u32;
@@ -1214,18 +1294,43 @@ impl QuantumSpacetimeUniverse {
         } else {
             n.min(100_000)
         };
+        // En Skyrme, agrupar las iteraciones en `skyrme_relax` evita recalcular `refresh_density()`
+        // en cada subpaso intermedio de `step_n`.
+        if self.engine == ActiveEngine::Skyrme {
+            if self.scenario_state.skyrme().is_some_and(|s| s.active) {
+                let mut rem = n;
+                while rem > 0 {
+                    let batch = rem.min(2000);
+                    self.skyrme_relax(batch);
+                    rem -= batch;
+                }
+            }
+            self.t = self.t.wrapping_add(n);
+            return n;
+        }
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
         // (salvo si la autocorrelación o la gravedad dinámica necesitan la densidad paso a paso).
         let defer = self.sw.active && !self.autocorr.active && self.grav.mode == 0;
         self.sw.defer_mirror = defer;
+        let mut done = 0u32;
+        #[cfg(target_arch = "wasm32")]
+        let mut cap_iters_acc = 0u32;
         for _ in 0..n {
             self.step();
+            done += 1;
+            #[cfg(target_arch = "wasm32")]
+            if self.cap_last_iters > 0 {
+                cap_iters_acc = cap_iters_acc.saturating_add(self.cap_last_iters);
+                if self.cap_last_iters as usize >= self.cap_max_iters.min(8_000) || cap_iters_acc >= 16_000 {
+                    break;
+                }
+            }
         }
         if defer {
             self.sw.defer_mirror = false;
             self.sw_mirror();
         }
-        n
+        done
     }
 
     /// Último mensaje de aviso o rechazo (por ejemplo, de `set_scenario`).
@@ -1249,6 +1354,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.modes = condensate::ModeCapture::new();
         self.autocorr = spectral::AutoCorr::new();
+        self.release_cap_buffers();
         self.release_scratch_caches(false);
         fftn::clear_planner_cache();
         self.grav.gbuf = Vec::new();

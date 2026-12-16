@@ -1,4 +1,7 @@
 {
+  "schema_version": "1.1",
+  "crate_version": "1.1.2",
+  "git_sha": "bae5beb",
   "via": "B-FSS",
   "replicas": 20,
   "sizes": [20, 28, 36, 48, 64],

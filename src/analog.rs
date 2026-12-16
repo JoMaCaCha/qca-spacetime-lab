@@ -127,16 +127,10 @@ pub(crate) fn band_group_velocity(m: f64, dim: u32, kx: f64) -> f64 {
     -(l1 / l0).arg() / (2.0 * h)
 }
 
-/// Bloque de Floquet–Bogoliubov 2n_c × 2n_c del fondo ψ₀ = u·e^{ik₀x} en el marco rotante, con
-/// δψ = e^{ik₀x}·(a·e^{iqx} + b̄·e^{−iqx}):
-/// a′ = e^{iω₀}·S(k₀ + q)·C·[a + iΘ′·u·(u†a + uᵀb)],
-/// b′ = e^{−iω₀}·S̄(k₀ − q)·C̄·[b − iΘ′·ū·(u†a + uᵀb)],
-/// con Θ′ = g·f′(ρ̄) (f′ sin |g|) y |u|² = ρ̄. La parte local es exp(iΘ′·P) = 1 + iΘ′·P (P² = 0).
-pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 3], km: [f64; 3], dim: u32) -> Vec<C> {
+/// Parte independiente de `q` del bloque de Floquet–Bogoliubov: `diag(e^{iω₀} C, e^{−iω₀} C̄) · (I + iΘ′ P)`.
+fn bogoliubov_base(coin: &[C], u: &[C], w0: f64, th: f64) -> Vec<C> {
     let nc = u.len();
     let n2 = 2 * nc;
-    let sp = shift_phases(kp, dim);
-    let sm = shift_phases(km, dim);
     let (ep, em) = (cis(w0), cis(-w0));
     let ith = C::new(0.0, th);
     let mut inner = vec![cz(); n2 * n2];
@@ -149,9 +143,8 @@ pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 
             inner[(nc + r) * n2 + nc + c] = d - ith * u[r].conj() * u[c];
         }
     }
-    let mut m = vec![cz(); n2 * n2];
+    let mut base = vec![cz(); n2 * n2];
     for r in 0..nc {
-        let (fa, fb) = (ep * sp[r], em * sm[r].conj());
         for c in 0..n2 {
             let mut s1 = cz();
             let mut s2 = cz();
@@ -159,11 +152,40 @@ pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 
                 s1 += coin[r * nc + k] * inner[k * n2 + c];
                 s2 += coin[r * nc + k].conj() * inner[(nc + k) * n2 + c];
             }
-            m[r * n2 + c] = fa * s1;
-            m[(nc + r) * n2 + c] = fb * s2;
+            base[r * n2 + c] = ep * s1;
+            base[(nc + r) * n2 + c] = em * s2;
+        }
+    }
+    base
+}
+
+fn bogoliubov_apply_shifts(base: &[C], sp: &[C], sm_conj: &[C], nc: usize) -> Vec<C> {
+    let n2 = 2 * nc;
+    let mut m = vec![cz(); n2 * n2];
+    for r in 0..nc {
+        let fa = sp[r];
+        let fb = sm_conj[r];
+        let ra = r * n2;
+        let rb = (nc + r) * n2;
+        for c in 0..n2 {
+            m[ra + c] = fa * base[ra + c];
+            m[rb + c] = fb * base[rb + c];
         }
     }
     m
+}
+
+/// Bloque de Floquet–Bogoliubov 2n_c × 2n_c del fondo ψ₀ = u·e^{ik₀x} en el marco rotante, con
+/// δψ = e^{ik₀x}·(a·e^{iqx} + b̄·e^{−iqx}):
+/// a′ = e^{iω₀}·S(k₀ + q)·C·[a + iΘ′·u·(u†a + uᵀb)],
+/// b′ = e^{−iω₀}·S̄(k₀ − q)·C̄·[b − iΘ′·ū·(u†a + uᵀb)],
+/// con Θ′ = g·f′(ρ̄) (f′ sin |g|) y |u|² = ρ̄. La parte local es exp(iΘ′·P) = 1 + iΘ′·P (P² = 0).
+pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 3], km: [f64; 3], dim: u32) -> Vec<C> {
+    let nc = u.len();
+    let base = bogoliubov_base(coin, u, w0, th);
+    let sp = shift_phases(kp, dim);
+    let sm_conj: Vec<C> = shift_phases(km, dim).into_iter().map(|z| z.conj()).collect();
+    bogoliubov_apply_shifts(&base, &sp, &sm_conj, nc)
 }
 
 /// Parámetros de la rejilla de Floquet–Bogoliubov sobre un fondo uniforme.
@@ -202,11 +224,12 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
     let u: Vec<C> = u1.iter().map(|c| c * rho.sqrt()).collect();
     let w0 = -lam.arg();
     let th = g / (1.0 + rho / emax).powi(2);
+    let base = bogoliubov_base(&coin, &u, w0, th);
     #[cfg(target_arch = "wasm32")]
     let nq = match dim {
         1 => nq.clamp(2, 16_384),
-        2 => nq.clamp(2, 256),
-        _ => nq.clamp(2, 48),
+        2 => nq.clamp(2, 1024),
+        _ => nq.clamp(2, 96),
     };
     #[cfg(not(target_arch = "wasm32"))]
     let nq = match dim {
@@ -216,13 +239,36 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
     };
     // Incluir el modo de Nyquist j = nq/2 (q = π) cuando nq es par y offset == 0
     let half = if offset == 0.0 { nq / 2 + 1 } else { nq.div_ceil(2) };
-    let qv = |j: usize| 2.0 * PI * (j as f64 + offset) / nq as f64;
+    let qs: Vec<f64> = (0..half).map(|j| 2.0 * PI * (j as f64 + offset) / nq as f64).collect();
+    let ep_q: Vec<C> = qs.iter().map(|&q| cis(q)).collect();
+    let ek0 = cis(k0);
+    let ek0_c = ek0.conj();
+    let one = C::new(1.0, 0.0);
     let mut best = (0.0f64, [0.0f64; 3]);
-    let mut eval = |q: [f64; 3]| {
+    let mut eval_idx = |jx: usize, jy: usize, jz: usize| {
+        let q = [qs[jx], if dim >= 2 { qs[jy] } else { 0.0 }, if dim == 3 { qs[jz] } else { 0.0 }];
         if q.iter().all(|v| v.abs() < 1e-15) {
             return;
         }
-        let blk = bogoliubov_block(&coin, &u, w0, th, [k0 + q[0], q[1], q[2]], [k0 - q[0], -q[1], -q[2]], dim);
+        let ex = ep_q[jx];
+        let pxp = ek0 * ex;
+        let mx_c = ek0_c * ex;
+        let (sp, sm_conj) = match dim {
+            1 => ([one, one, pxp, pxp.conj(), one, one], [one, one, mx_c, mx_c.conj(), one, one]),
+            2 => {
+                let ey = ep_q[jy];
+                let ey_c = ey.conj();
+                ([ey, ey_c, pxp, pxp.conj(), one, one], [ey, ey_c, mx_c, mx_c.conj(), one, one])
+            }
+            _ => {
+                let ey = ep_q[jy];
+                let ey_c = ey.conj();
+                let ez = ep_q[jz];
+                let ez_c = ez.conj();
+                ([ey, ey_c, pxp, pxp.conj(), ez, ez_c], [ey, ey_c, mx_c, mx_c.conj(), ez, ez_c])
+            }
+        };
+        let blk = bogoliubov_apply_shifts(&base, &sp[..nc], &sm_conj[..nc], nc);
         let ev = linalg::eigvals(blk, 2 * nc);
         let r = ev.iter().map(|l| l.norm().ln()).fold(f64::NEG_INFINITY, f64::max);
         if r > best.0 {
@@ -232,20 +278,20 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
     match dim {
         1 => {
             for j in 0..half {
-                eval([qv(j), 0.0, 0.0]);
+                eval_idx(j, 0, 0);
             }
         }
         2 => {
             if k0 == 0.0 {
                 for jy in 0..half {
                     for jx in 0..=jy {
-                        eval([qv(jx), qv(jy), 0.0]);
+                        eval_idx(jx, jy, 0);
                     }
                 }
             } else {
                 for jy in 0..half {
                     for jx in 0..half {
-                        eval([qv(jx), qv(jy), 0.0]);
+                        eval_idx(jx, jy, 0);
                     }
                 }
             }
@@ -255,7 +301,7 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
                 for jz in 0..half {
                     for jy in 0..=jz {
                         for jx in 0..=jy {
-                            eval([qv(jx), qv(jy), qv(jz)]);
+                            eval_idx(jx, jy, jz);
                         }
                     }
                 }
@@ -263,7 +309,7 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
                 for jx in 0..half {
                     for jz in 0..half {
                         for jy in 0..=jz {
-                            eval([qv(jx), qv(jy), qv(jz)]);
+                            eval_idx(jx, jy, jz);
                         }
                     }
                 }

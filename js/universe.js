@@ -19,6 +19,7 @@ import {
   haltWithFatalError,
   cancelBackgroundWork,
   showToast,
+  consumeWasmMessage,
   U,
   setCanvasAspect,
   clearAnalogTimer,
@@ -295,7 +296,7 @@ export function createUniverse(grid, opts = {}) {
   S.u.set_render_mode(readInt('color-mode', 0, 0, 6));
   autoGamma();
   gravityDefaults();
-  S.scenario = 0;
+  S.scenario = typeof S.u.scenario === 'function' ? S.u.scenario() : 0;
   emDefaults();
   $('gauge-group').value = '1';
   $('dirac-colour').value = '1';
@@ -304,10 +305,11 @@ export function createUniverse(grid, opts = {}) {
   $('higgs-mode').value = '0';
   higgsUI(0);
   S.relaxLeft = 0;
-  $('scenario').value = '0';
+  $('scenario').value = String(S.scenario);
   resetHistory();
   resizeOverlay();
-  scenarioPanels(0);
+  scenarioPanels(S.scenario);
+  consumeWasmMessage(S.u, 'w-warn');
   if (fellBack) {
     showToast(bi(
       'No se pudo asignar la malla solicitada (memoria insuficiente); se restauró 128².',
@@ -319,9 +321,19 @@ export function createUniverse(grid, opts = {}) {
 
 /** Creates a universe and enters a scenario with default parameters, without seeding. */
 export function scenarioUniverse(grid, sc, opts = {}) {
-  createUniverse(grid, { ...opts, strict: opts.strict ?? Boolean(S.labRunning) });
+  const strict = opts.strict ?? Boolean(S.labRunning);
+  createUniverse(grid, { ...opts, strict });
   S.u.set_scenario(sc);
+  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
   const actualSc = S.u.scenario();
+  if (actualSc !== sc) {
+    if (strict) {
+      throw new Error(msg || `No se pudo activar el escenario ${sc} en ${grid}.`);
+    }
+    if (msg) showToast(msg, 'w-warn');
+  } else if (msg) {
+    showToast(msg, 'w-warn');
+  }
   S.scenario = actualSc;
   S.nc = S.u.channels();
   $('scenario').value = String(actualSc);
@@ -366,6 +378,7 @@ export function applyCap() {
   let r = readFinite('s-cap', 20, 0, 60);
   if (r > 0 && r < 10) r = 10;
   S.u.set_capacity(r === 0 ? 0 : r * readFinite('s-emax', 1, 0.1, 4));
+  consumeWasmMessage(S.u, 'w-warn');
   markDirty();
 }
 
@@ -396,8 +409,7 @@ export function applyEM() {
   }
   const mode = readInt('em-mode', 0, 0, 2);
   S.u.set_em(mode, readFinite('s-q', 0.004, 0, 2), emKappa());
-  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
-  if (msg) showToast(msg, 'w-warn');
+  consumeWasmMessage(S.u, 'w-warn');
   if (typeof S.u.em_mode === 'function' && $('em-mode')) {
     $('em-mode').value = String(S.u.em_mode());
   }
@@ -452,6 +464,15 @@ export function colourOptions(n) {
     : n === 3
       ? [bi('rojo', 'red'), bi('verde', 'green'), bi('azul', 'blue')]
       : ['—'];
+  const prevVal = sel.value;
+  const existing = sel.options || sel.children;
+  if (
+    existing
+    && existing.length === names.length
+    && Array.from(existing).every((o, i) => o.value === String(i) && o.textContent === names[i])
+  ) {
+    return;
+  }
   const opts = names.map((t, i) => {
     const o = document.createElement('option');
     o.value = String(i);
@@ -459,6 +480,12 @@ export function colourOptions(n) {
     return o;
   });
   sel.replaceChildren(...opts);
+  const prevIdx = Number(prevVal);
+  if (prevVal !== '' && Number.isInteger(prevIdx) && prevIdx >= 0 && prevIdx < names.length) {
+    sel.value = String(prevIdx);
+  } else {
+    sel.value = '0';
+  }
 }
 
 /** Pure UI synchronization for gauge group state (does not mutate S.u). */
@@ -534,8 +561,7 @@ export function applyHiggs(mode) {
   S.diagSeries = null;
   if (mode === 0) {
     S.u.set_higgs(0, v, lam);
-    const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
-    if (msg) showToast(msg, 'w-warn');
+    consumeWasmMessage(S.u, 'w-warn');
     const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0;
     if ($('higgs-mode')) $('higgs-mode').value = String(actual);
     if (actual !== 0) {
@@ -573,8 +599,7 @@ export function applyHiggs(mode) {
     S.u.set_em(2, 0, 0.25);
     S.u.set_adjoint_higgs(readFinite('s-hg', 0.5, 0.05, 1), v, lam);
   }
-  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
-  if (msg) showToast(msg, 'w-warn');
+  consumeWasmMessage(S.u, 'w-warn');
   const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : mode;
   if ($('higgs-mode')) $('higgs-mode').value = String(actual);
   if (typeof S.u.em_mode === 'function' && $('em-mode')) {
@@ -602,6 +627,7 @@ export function applyYukawa() {
   if (!S.u) return;
   const mode = readInt('mass-mode', 0, 0, 2);
   S.u.set_yukawa(mode, readFinite('s-yy', 0.3, 0.05, 0.8), readFinite('s-yv', 1, 0.2, 2), readFinite('s-ymh', 0.3, 0.05, 1));
+  consumeWasmMessage(S.u, 'w-warn');
   markDirty();
 }
 
@@ -616,6 +642,7 @@ export function applyGravity() {
   if (!S.u) return;
   const mode = readInt('grav-mode', 0, 0, 2);
   S.u.set_gravity(mode, gravGamma());
+  consumeWasmMessage(S.u, 'w-warn');
   if (mode !== 1 && $('chk-exp').checked) $('chk-exp').checked = false;
   markDirty();
 }

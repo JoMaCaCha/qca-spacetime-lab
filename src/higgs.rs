@@ -874,12 +874,14 @@ impl QuantumSpacetimeUniverse {
             self.set_message("El campo de Higgs se usa en el escenario materia (la materia queda en pausa).");
             return;
         }
-        self.higgs.v = crate::util::clamp_finite(v as f64, 0.0, 10.0, 1.0);
-        self.higgs.lambda = crate::util::clamp_finite(lambda as f64, 0.0, 10.0, 0.0);
+        let v_new = crate::util::clamp_finite(v as f64, 0.0, 10.0, 1.0);
+        let lam_new = crate::util::clamp_finite(lambda as f64, 0.0, 10.0, 0.0);
         match mode {
             0 => {
                 let was_su2 = self.higgs.mode >= 2 || self.ncol > 1;
                 self.higgs = HiggsField::new();
+                self.higgs.v = v_new;
+                self.higgs.lambda = lam_new;
                 self.bos.record = false;
                 if was_su2 {
                     self.resize_colour(1);
@@ -896,6 +898,8 @@ impl QuantumSpacetimeUniverse {
                 if self.ncol > 1 {
                     self.resize_colour_gauge_only(1);
                 }
+                self.higgs.v = v_new;
+                self.higgs.lambda = lam_new;
                 self.higgs.mode = 1;
                 self.higgs.bias = 0.0;
                 self.higgs_alloc(2);
@@ -919,6 +923,8 @@ impl QuantumSpacetimeUniverse {
                     self.ym = crate::yangmills::YmField::new(2, self.dim, self.n);
                 }
                 self.e_cap = 0.0;
+                self.higgs.v = v_new;
+                self.higgs.lambda = lam_new;
                 self.higgs.mode = 2;
                 self.higgs_alloc(4);
                 self.em.q = 0.5 * self.higgs.gp;
@@ -1266,17 +1272,12 @@ impl QuantumSpacetimeUniverse {
         let core2 = (core as f64).powi(2).max(1e-6);
         for i in 0..self.n {
             let (px, py, _) = self.coords(i);
-            let mut th = 0.0;
-            for a in -4i32..=4 {
-                for b in -4i32..=4 {
-                    th += (py as f64 - yw - b as f64 * h).atan2(px as f64 - xw - a as f64 * w);
-                }
-            }
+            let (pr, pi) = crate::util::periodic_vortex_phase_unit(px as f64 - xw, py as f64 - yw, w, h, 4);
             let dx = min_image(px as f64 - xw, w);
             let dy = min_image(py as f64 - yw, h);
             let r2 = dx * dx + dy * dy;
             let f = (r2 / (r2 + core2)).sqrt();
-            let (s, c) = (winding as f64 * th).sin_cos();
+            let (c, s) = crate::util::complex_powi_unit(pr, pi, winding);
             let (re, im) = (self.higgs.phi[2 * i], self.higgs.phi[2 * i + 1]);
             self.higgs.phi[2 * i] = f * (re * c - im * s);
             self.higgs.phi[2 * i + 1] = f * (re * s + im * c);
@@ -1431,10 +1432,18 @@ impl QuantumSpacetimeUniverse {
             let p = -(d[0] * vx + d[1] * vy);
             self.higgs.pi[2 * i] = p.re;
             self.higgs.pi[2 * i + 1] = p.im;
-            // E = −v × B con B = B_xy (media de las plaquetas que tocan el enlace)
-            let b_here = self.plaquette_b(i, 0, 1);
-            let b_y = 0.5 * (b_here + self.plaquette_b(self.nb(i, 1, -1), 0, 1));
-            let b_x = 0.5 * (b_here + self.plaquette_b(self.nb(i, 0, -1), 0, 1));
+            // E = −v × B con B = B_xy envuelto módulo 2π/q en modo compacto (evita pico de costura de Landau)
+            let wrapped_b = |cell: usize| -> f64 {
+                let bb = self.plaquette_b(cell, 0, 1);
+                if self.em.compact && q != 0.0 {
+                    crate::util::wrap_angle(q * bb) / q
+                } else {
+                    bb
+                }
+            };
+            let b_here = wrapped_b(i);
+            let b_y = 0.5 * (b_here + wrapped_b(self.nb(i, 1, -1)));
+            let b_x = 0.5 * (b_here + wrapped_b(self.nb(i, 0, -1)));
             self.em.e[i] = -vy * b_y;
             self.em.e[n + i] = vx * b_x;
         }

@@ -22,6 +22,7 @@ import {
   S,
   f32view,
   registerHudUpdater,
+  consumeWasmMessage,
   U,
   refreshVortices,
   readHiggsVortices,
@@ -124,6 +125,9 @@ export function refreshAnalysis(force = false) {
 export function updateHUD() {
   const u = S.u;
   if (!u) return;
+  if (!S.crashed && !S.labRunning) {
+    consumeWasmMessage(u, 'w-warn');
+  }
   const curStep = u.time_step();
   const m = u.mass();
   const g = u.g();
@@ -224,11 +228,14 @@ export function updateHUD() {
         `M_W = ${fmt(ms[0], 4)}   M_Z = ${fmt(ms[1], 4)}   cos θ_W = M_W/M_Z = ${fmt(ms[2], 4)}   m_H = ${fmt(ms[3], 4)}   photon is massless`,
       );
     } else {
-      const c = S.W / 2 - 0.5;
-      const R = Math.max(4, Math.floor(S.W / 2) - 5);
+      const cx = S.W / 2 - 0.5;
+      const cy = S.H / 2 - 0.5;
+      const cz = S.D / 2 - 0.5;
+      const minSide = Math.min(S.W, S.H, S.D);
+      const R = Math.max(4, Math.floor(minSide / 2) - 5);
       const hg = (typeof u.higgs_g === 'function' && u.higgs_g() > 0) ? u.higgs_g() : readFinite('s-hg', 0.5, 0.05, 1);
-      const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(c, c, c, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
-      const mFlux = fmt(u.monopole_flux(c, c, c, R), 4);
+      const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(cx, cy, cz, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
+      const mFlux = fmt(u.monopole_flux(cx, cy, cz, R), 4);
       lines[2] = bi(
         `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${mFlux} × 4π/g`,
         `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${mFlux} × 4π/g`,
@@ -285,8 +292,7 @@ export function updateHUD() {
     if (curStep !== S.lastEmRmsStep) {
       S.lastEmRmsStep = curStep;
       S.emRmsHist = S.emRmsHist || [];
-      S.emRmsHist.push(rms);
-      if (S.emRmsHist.length > 30) S.emRmsHist.shift();
+      pushCapped(S.emRmsHist, rms, 30);
     }
   }
   const gmode = u.gravity_mode();
@@ -551,9 +557,9 @@ export function updatePopulation(force = false) {
     }
     frag.append(trEl);
   }
+  drawHistogram($('hist'), S.sol);
   table.querySelector('tbody').replaceChildren(frag);
   $('pop-count').textContent = `(${S.sol.length})`;
-  drawHistogram($('hist'), S.sol);
 }
 
 
