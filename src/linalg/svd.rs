@@ -360,7 +360,8 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
         })
         .collect();
 
-    for _ in 0..60 {
+    let mut did_converge = false;
+    for _ in 0..100 {
         let mut converged = true;
         for p in 0..n {
             for q in p + 1..n {
@@ -413,8 +414,12 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
             }
         }
         if converged {
+            did_converge = true;
             break;
         }
+    }
+    if !did_converge {
+        return (vec![f64::NAN; mn], vec![f64::NAN; n], vec![f64::NAN; n * n]);
     }
 
     let norms = col_norm;
@@ -517,7 +522,8 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
         })
         .collect();
 
-    for _ in 0..60 {
+    let mut did_converge = false;
+    for _ in 0..100 {
         let mut converged = true;
         for p in 0..n {
             for q in p + 1..n {
@@ -574,8 +580,16 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
             }
         }
         if converged {
+            did_converge = true;
             break;
         }
+    }
+    if !did_converge {
+        return (
+            vec![Complex::new(f64::NAN, f64::NAN); mn],
+            vec![f64::NAN; n],
+            vec![Complex::new(f64::NAN, f64::NAN); n * n],
+        );
     }
 
     let norms = col_norm;

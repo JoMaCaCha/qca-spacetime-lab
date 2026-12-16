@@ -649,26 +649,37 @@ impl QuantumSpacetimeUniverse {
         }
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
         let sg = clamp_finite(sigma as f64, 0.5, 1e4, 1.0);
-        let mut amps = vec![cx(0.0, 0.0); self.n];
+        let inv_2sg2 = 1.0 / (2.0 * sg * sg);
+        // Dos pasadas sin heap (evita asignar `Vec<C>` de hasta 4 MiB en 64³ y omite sin/cos en pasada 1, B-5).
         let mut norm = 0.0;
-        for (i, amp) in amps.iter_mut().enumerate() {
+        for i in 0..self.n {
             let (px, py, pz) = self.coords(i);
             let (dx, dy, dz) = (min_image(px as f64 - x, w), min_image(py as f64 - y, h), min_image(pz as f64 - z, d));
-            let arg = (dx * dx + dy * dy + dz * dz) / (2.0 * sg * sg);
+            let arg = (dx * dx + dy * dy + dz * dz) * inv_2sg2;
             if arg > 40.0 {
                 continue;
             }
-            *amp = C::from_polar((-arg).exp(), k[0] * dx + k[1] * dy + k[2] * dz);
-            norm += amp.norm_sqr();
+            norm += (-2.0 * arg).exp();
         }
         if norm <= 1e-300 {
             return;
         }
         let sc = amount.sqrt() / norm.sqrt() / s2;
+        let sp_sc = [sp[0] * sc, sp[1] * sc, sp[2] * sc, sp[3] * sc];
+        let (wu, hu, n_cells) = (self.w, self.h, self.n);
         if let Some(twd) = self.scenario_state.twd_mut() {
-            for (i, &amp) in amps.iter().enumerate() {
-                for (a, &spa) in sp.iter().enumerate() {
-                    twd.psi[4 * i + a] += amp * spa * sc;
+            for i in 0..n_cells {
+                let px = i % wu;
+                let py = (i / wu) % hu;
+                let pz = i / (wu * hu);
+                let (dx, dy, dz) = (min_image(px as f64 - x, w), min_image(py as f64 - y, h), min_image(pz as f64 - z, d));
+                let arg = (dx * dx + dy * dy + dz * dz) * inv_2sg2;
+                if arg > 40.0 {
+                    continue;
+                }
+                let amp = C::from_polar((-arg).exp(), k[0] * dx + k[1] * dy + k[2] * dz);
+                for (a, &spa) in sp_sc.iter().enumerate() {
+                    twd.psi[4 * i + a] += amp * spa;
                 }
             }
         }

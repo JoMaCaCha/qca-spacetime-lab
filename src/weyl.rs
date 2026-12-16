@@ -179,18 +179,26 @@ impl QuantumSpacetimeUniverse {
             amount: 1.0,
         });
         let namp = 2;
-        // FFT en z de cada (x, y, componente)
+        // FFT en z de cada (x, y, componente) sobre un único búfer plano contiguo (sin `plane*namp` reservas)
         let fwd = crate::fftn::plan_fft_forward_f64(d);
         let inv = crate::fftn::plan_fft_inverse_f64(d);
-        let mut spec: Vec<Vec<Complex<f64>>> = vec![vec![cx(0.0, 0.0); d]; plane * namp];
+        let Some(spec_len) = plane.checked_mul(namp).and_then(|pn| pn.checked_mul(d)) else {
+            return (Vec::new(), 0.0);
+        };
+        let Some(mut spec) = crate::util::try_alloc_vec(spec_len, cx(0.0, 0.0)) else {
+            return (Vec::new(), 0.0);
+        };
+        let fft_sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+        let mut fft_sc = vec![cx(0.0, 0.0); fft_sc_len];
         for p in 0..plane {
             for c in 0..namp {
-                let line = &mut spec[p * namp + c];
+                let base = (p * namp + c) * d;
+                let line = &mut spec[base..base + d];
                 for (z, slot) in line.iter_mut().enumerate() {
                     let i = z * plane + p;
                     *slot = cx(raw[i * 2 * namp + 2 * c], raw[i * 2 * namp + 2 * c + 1]);
                 }
-                fwd.process(line);
+                fwd.process_with_scratch(line, &mut fft_sc);
             }
         }
         // universo auxiliar 2D (corte con k_z fijo) con el mismo campo
@@ -201,14 +209,18 @@ impl QuantumSpacetimeUniverse {
         if self.em.mode != 0 && self.em.a.len() >= self.dim * self.n {
             aux.em.mode = 1;
             aux.em.q = self.em.q;
-            aux.ensure_em_buffers();
+            if !aux.ensure_em_buffers() || aux.em.a.len() < 2 * plane {
+                return (Vec::new(), 0.0);
+            }
             for a in 0..2 {
                 for p in 0..plane {
                     aux.em.a[a * plane + p] = self.em.a[a * self.n + p];
                 }
             }
             aux.em.invalidate_phases();
-            aux.sw_refresh_phases();
+            if !aux.sw_refresh_phases() {
+                return (Vec::new(), 0.0);
+            }
         }
         let ht: Vec<f64> = (0..=t_max)
             .map(|t| {
@@ -227,7 +239,7 @@ impl QuantumSpacetimeUniverse {
             let mut nonzero = false;
             for p in 0..plane {
                 for c in 0..namp {
-                    let v = spec[p * namp + c][j];
+                    let v = spec[(p * namp + c) * d + j];
                     let re = v.re;
                     let im = v.im;
                     psi[p * 2 * namp + 2 * c] = re;
@@ -262,15 +274,16 @@ impl QuantumSpacetimeUniverse {
             }
             for p in 0..plane {
                 for c in 0..namp {
-                    spec[p * namp + c][j] = cx(acc[p * 2 * namp + 2 * c], acc[p * 2 * namp + 2 * c + 1]);
+                    spec[(p * namp + c) * d + j] = cx(acc[p * 2 * namp + 2 * c], acc[p * 2 * namp + 2 * c + 1]);
                 }
             }
         }
         let mut out = vec![0.0f64; self.n * 2 * namp];
         for p in 0..plane {
             for c in 0..namp {
-                let line = &mut spec[p * namp + c];
-                inv.process(line);
+                let base = (p * namp + c) * d;
+                let line = &mut spec[base..base + d];
+                inv.process_with_scratch(line, &mut fft_sc);
                 for (z, val) in line.iter().enumerate() {
                     let i = z * plane + p;
                     out[i * 2 * namp + 2 * c] = val.re;
@@ -382,6 +395,18 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
+#[inline]
+fn weyl_max_n2() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        512
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        1024
+    }
+}
+
 impl QuantumSpacetimeUniverse {
     /// Rama adiabática exacta del escenario Weyl en 2D (k_z fijo, con el campo estático actual): se
     /// diagonaliza el operador del corte en k_z creciente y se sigue el estado por máximo solapamiento
@@ -399,16 +424,13 @@ impl QuantumSpacetimeUniverse {
         let Some(n2) = self.n.checked_mul(2) else {
             return Vec::new();
         };
-        #[cfg(target_arch = "wasm32")]
-        let max_n2 = 512usize;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_n2 = 1024usize;
+        let max_n2 = weyl_max_n2();
         if n2 == 0 || n2 > max_n2 || n2.checked_mul(n2).is_none() {
             return Vec::new();
         }
         let saved = self.sw.kz;
-        if self.em.mode != 0 {
-            self.sw_refresh_phases();
+        if self.em.mode != 0 && !self.sw_refresh_phases() {
+            return Vec::new();
         }
         let mut tmp = vec![0.0f64; 2 * n2];
         let mut v = vec![0.0f64; 2 * n2];
@@ -524,7 +546,7 @@ impl QuantumSpacetimeUniverse {
         let Some(n2) = self.n.checked_mul(2) else {
             return Vec::new();
         };
-        if n2 == 0 || n2 > 1024 || n2.checked_mul(n2).is_none() || self.sw.psi.len() < 2 * n2 {
+        if n2 == 0 || n2 > weyl_max_n2() || n2.checked_mul(n2).is_none() || self.sw.psi.len() < 2 * n2 {
             return Vec::new();
         }
         let saved_kz = self.sw.kz;
@@ -533,8 +555,8 @@ impl QuantumSpacetimeUniverse {
         let steps = steps.min(20_000);
         #[cfg(not(target_arch = "wasm32"))]
         let steps = steps.min(200_000);
-        if self.em.mode != 0 {
-            self.sw_refresh_phases();
+        if self.em.mode != 0 && !self.sw_refresh_phases() {
+            return Vec::new();
         }
         self.sw.kz = kz0 as f64;
         let mut tmp = vec![0.0f64; 2 * n2];
@@ -619,34 +641,46 @@ impl QuantumSpacetimeUniverse {
 
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
-    /// Anchura en el eje: √⟨(x − x̄)²⟩ con x̄ la media circular (el paquete puede cruzar la costura).
+    /// Anchura en el eje: √⟨(x − x̄)²⟩ con x̄ la media circular (marginal 1D O(L) sin asignar O(N)).
     pub fn spinor_width(&self, axis: u32) -> f64 {
         if !self.sw.active {
             return 0.0;
         }
         let a = (axis as usize).min(2);
-        let l = [self.w as f64, self.h as f64, self.d as f64][a];
-        let dens: Vec<f64> = (0..self.n).map(|i| self.sw_density(i)).collect();
-        let pos = |i: usize| -> f64 {
+        let l_len = [self.w, self.h, self.d][a];
+        if l_len == 0 {
+            return 0.0;
+        }
+        let l = l_len as f64;
+        let mut marg = vec![0.0f64; l_len];
+        let mut tot = 0.0;
+        for i in 0..self.n {
             let (x, y, z) = self.coords(i);
-            [x as f64, y as f64, z as f64][a]
-        };
-        let (mut cs, mut sn, mut tot) = (0.0, 0.0, 0.0);
-        for (i, &di) in dens.iter().enumerate() {
-            let th = 2.0 * PI * pos(i) / l;
-            let (s_th, c_th) = th.sin_cos();
-            cs += di * c_th;
-            sn += di * s_th;
+            let di = self.sw_density(i);
+            marg[[x, y, z][a]] += di;
             tot += di;
         }
-        if tot <= 0.0 {
+        if tot <= 0.0 || !tot.is_finite() {
             return 0.0;
+        }
+        let (mut cs, mut sn) = (0.0, 0.0);
+        let step = 2.0 * PI / l;
+        for (k, &mk) in marg.iter().enumerate() {
+            if mk == 0.0 {
+                continue;
+            }
+            let (s_th, c_th) = (step * k as f64).sin_cos();
+            cs += mk * c_th;
+            sn += mk * s_th;
         }
         let c = sn.atan2(cs) * l / (2.0 * PI);
         let mut acc = 0.0;
-        for (i, &di) in dens.iter().enumerate() {
-            let dx = crate::util::min_image(pos(i) - c, l);
-            acc += di * dx * dx;
+        for (k, &mk) in marg.iter().enumerate() {
+            if mk == 0.0 {
+                continue;
+            }
+            let dx = crate::util::min_image(k as f64 - c, l);
+            acc += mk * dx * dx;
         }
         (acc / tot).sqrt()
     }
@@ -694,6 +728,9 @@ impl QuantumSpacetimeUniverse {
     pub fn weyl_adiabatic_branch_2d(&self, w: u32, h: u32, variant: u32, n_flux: i32, kz0: f32, kz1: f32, dk: f32, eps0: f32) -> Vec<f64> {
         let ww = w.clamp(4, 32) as usize;
         let hh = h.clamp(4, 32) as usize;
+        if ww.saturating_mul(hh).saturating_mul(2) > weyl_max_n2() {
+            return Vec::new();
+        }
         let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
         u.set_scenario(3);
         u.set_weyl_variant(variant);
@@ -707,6 +744,9 @@ impl QuantumSpacetimeUniverse {
     pub fn weyl_pump_run_2d(&self, w: u32, h: u32, variant: u32, n_flux: i32, kz0: f32, rate: f32, steps: u32, every: u32) -> Vec<f64> {
         let ww = w.clamp(4, 32) as usize;
         let hh = h.clamp(4, 32) as usize;
+        if ww.saturating_mul(hh).saturating_mul(2) > weyl_max_n2() {
+            return Vec::new();
+        }
         let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
         u.set_scenario(3);
         u.set_weyl_variant(variant);

@@ -37,6 +37,79 @@ struct KrylovComplexWorkspace {
     betas: Vec<f64>,
 }
 
+#[derive(Default)]
+struct OneSiteScratch {
+    valid1: Vec<(usize, usize, usize, usize)>,
+    v0: Vec<C>,
+    le_by_wl_bl: Vec<Vec<(usize, C)>>,
+    re_by_ar_wr: Vec<Vec<(usize, C)>>,
+    w_ops: Vec<(usize, usize, usize, usize, f64)>,
+    lt: Vec<C>,
+    wt: Vec<C>,
+}
+
+/// Workspace persistente con doble búfer para `tdvp_2site_step_ws` (A-9).
+/// Elimina clonaciones profundas de `U1Cmps`/entornos y reinstanciación de scratch en cada paso temporal,
+/// manteniendo atomicidad exacta mediante `swap` en el commit final.
+pub(crate) struct TdvpWorkspace {
+    mps_w: U1Cmps,
+    l_w: Vec<Vec<C>>,
+    r_w: Vec<Vec<C>>,
+    s1_sc: OneSiteScratch,
+    krylov_ws: KrylovComplexWorkspace,
+    scratch: U1HeffScratch<C>,
+    ctx: U1TwoSiteCtx<C>,
+    sweep_order: Vec<(usize, bool)>,
+}
+
+impl Default for TdvpWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TdvpWorkspace {
+    pub(crate) fn new() -> Self {
+        TdvpWorkspace {
+            mps_w: U1MpsGen {
+                l: 0,
+                q_bonds: Vec::new(),
+                tensors: Vec::new(),
+                center_s: Vec::new(),
+                bond_s: Vec::new(),
+            },
+            l_w: Vec::new(),
+            r_w: Vec::new(),
+            s1_sc: OneSiteScratch::default(),
+            krylov_ws: KrylovComplexWorkspace::default(),
+            scratch: U1HeffScratch::new(),
+            ctx: U1TwoSiteCtx::new(),
+            sweep_order: Vec::new(),
+        }
+    }
+}
+
+fn copy_vec_slice_into<T: Copy>(src: &[Vec<T>], dst: &mut Vec<Vec<T>>) {
+    if dst.len() < src.len() {
+        dst.resize_with(src.len(), Vec::new);
+    } else {
+        dst.truncate(src.len());
+    }
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        d.clear();
+        d.extend_from_slice(s);
+    }
+}
+
+fn copy_u1cmps_into(src: &U1Cmps, dst: &mut U1Cmps) {
+    dst.l = src.l;
+    copy_vec_slice_into(&src.q_bonds, &mut dst.q_bonds);
+    copy_vec_slice_into(&src.tensors, &mut dst.tensors);
+    dst.center_s.clear();
+    dst.center_s.extend_from_slice(&src.center_s);
+    copy_vec_slice_into(&src.bond_s, &mut dst.bond_s);
+}
+
 /// Exponencial de Krylov compleja adaptativa `exp(−i τ H) v` mediante Lanczos hermítico con
 /// doble pasada DGKS, base contigua reutilizable y control de error a posteriori de Saad / Hochbruck–Lubich:
 ///   `err ≈ |β_m · τ · [exp(−i τ T_m) e_1]_{m-1}|`.
@@ -140,6 +213,7 @@ where
         let mut n_basis = 1usize;
         let mut converged_coeffs: Option<Vec<C>> = None;
         let mut last_err = f64::INFINITY;
+        let mut op_scale = 0.0f64;
 
         for j in 0..k_limit {
             ws.w.fill(cx(0.0, 0.0));
@@ -171,8 +245,9 @@ where
             if !b.is_finite() {
                 return vec![cx(f64::NAN, f64::NAN); n];
             }
+            op_scale = op_scale.max(a.abs()).max(b);
             let m = ws.alphas.len();
-            let invariant = b < 1e-12 || m == n;
+            let invariant = b <= 1e-12 * op_scale.max(1e-30) || m == n;
             let at_check = invariant || m == k_limit || (m >= k_check0 && (m - k_check0).is_multiple_of(4));
             if at_check {
                 let Some(coeffs) = eval_tridiag_expm(&ws.alphas, &ws.betas, tau) else {
@@ -206,6 +281,9 @@ where
         if last_err > tol && depth < 6 {
             let mid = run_step(v0, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, matvec);
             return run_step(&mid, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, matvec);
+        }
+        if !last_err.is_finite() || last_err > tol {
+            return vec![cx(f64::NAN, f64::NAN); n];
         }
 
         let Some(coeffs) = converged_coeffs else {
@@ -248,6 +326,21 @@ pub fn tdvp_2site_step(
     dt: f64,
     chi_max: usize,
 ) -> bool {
+    let mut ws = TdvpWorkspace::new();
+    tdvp_2site_step_ws(mps, mpo, l_env, r_env, dt, chi_max, &mut ws)
+}
+
+/// Variante reutilizable de `tdvp_2site_step` con `TdvpWorkspace` persistente (cero clonaciones
+/// en régimen estacionario y commit atómico vía `swap`).
+pub(crate) fn tdvp_2site_step_ws(
+    mps: &mut U1Cmps,
+    mpo: &U1Mpo,
+    l_env: &mut [Vec<C>],
+    r_env: &mut [Vec<C>],
+    dt: f64,
+    chi_max: usize,
+    ws: &mut TdvpWorkspace,
+) -> bool {
     let l = mps.l;
     if l < 2
         || chi_max == 0
@@ -281,32 +374,22 @@ pub fn tdvp_2site_step(
     let n_sub = if dt.abs() > 0.5 { (dt.abs() / 0.5).ceil() as usize } else { 1 };
     let half_dt = 0.5 * (dt / n_sub as f64);
 
-    // Copias de trabajo para garantizar atomicidad: si algún subpaso falla a mitad del barrido,
-    // `(mps, l_env, r_env)` permanecen intactos en lugar de quedar parcialmente mutados.
-    let mut mps_w = mps.clone();
-    let mut l_w: Vec<Vec<C>> = l_env.to_vec();
-    let mut r_w: Vec<Vec<C>> = r_env.to_vec();
+    // Doble búfer persistente para garantizar atomicidad: si algún subpaso falla a mitad del barrido,
+    // `(mps, l_env, r_env)` permanecen intactos sin nuevas reservas de heap en régimen estacionario.
+    copy_u1cmps_into(mps, &mut ws.mps_w);
+    copy_vec_slice_into(&l_env[..=l], &mut ws.l_w);
+    copy_vec_slice_into(&r_env[..=l], &mut ws.r_w);
 
-    struct OneSiteScratch {
-        valid1: Vec<(usize, usize, usize, usize)>,
-        v0: Vec<C>,
-        le_by_wl_bl: Vec<Vec<(usize, C)>>,
-        re_by_ar_wr: Vec<Vec<(usize, C)>>,
-        w_ops: Vec<(usize, usize, usize, usize, f64)>,
-        lt: Vec<C>,
-        wt: Vec<C>,
-    }
-    let mut s1_sc = OneSiteScratch {
-        valid1: Vec::new(),
-        v0: Vec::new(),
-        le_by_wl_bl: Vec::new(),
-        re_by_ar_wr: Vec::new(),
-        w_ops: Vec::new(),
-        lt: Vec::new(),
-        wt: Vec::new(),
-    };
-
-    let mut krylov_ws = KrylovComplexWorkspace::default();
+    let TdvpWorkspace {
+        mps_w,
+        l_w,
+        r_w,
+        s1_sc,
+        krylov_ws,
+        scratch,
+        ctx,
+        sweep_order,
+    } = ws;
 
     #[allow(clippy::too_many_arguments)]
     let evolve_1site_back = |site_t: &mut [C],
@@ -439,13 +522,12 @@ pub fn tdvp_2site_step(
         true
     };
 
-    let mut sweep_order: Vec<(usize, bool)> = (0..(l - 1)).map(|i| (i, true)).collect();
+    sweep_order.clear();
+    sweep_order.extend((0..(l - 1)).map(|i| (i, true)));
     sweep_order.extend((0..(l - 1)).rev().map(|i| (i, false)));
-    let mut scratch = U1HeffScratch::<C>::new();
-    let mut ctx = U1TwoSiteCtx::<C>::new();
 
     for _ in 0..n_sub {
-        for &(i, going_right) in &sweep_order {
+        for &(i, going_right) in sweep_order.iter() {
             let dl = mps_w.q_bonds[i].len();
             let dm = mps_w.q_bonds[i + 1].len();
             let dr = mps_w.q_bonds[i + 2].len();
@@ -461,8 +543,8 @@ pub fn tdvp_2site_step(
                 return false;
             }
             let v0 = u1_contract_two_site(&mps_w.tensors[i], &mps_w.tensors[i + 1], dl, dm, dr, &ctx.valid);
-            let psi_next = krylov_expm_complex_ws(&v0, half_dt, 10, &mut krylov_ws, |x, y| {
-                u1_apply_two_site_heff(&ctx, x, y, &mut scratch);
+            let psi_next = krylov_expm_complex_ws(&v0, half_dt, 10, krylov_ws, |x, y| {
+                u1_apply_two_site_heff(ctx, x, y, scratch);
             });
             if !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
                 return false;
@@ -481,7 +563,8 @@ pub fn tdvp_2site_step(
             mps_w.tensors[i] = new_a;
             mps_w.tensors[i + 1] = new_b;
             if i + 1 < mps_w.bond_s.len() {
-                mps_w.bond_s[i + 1] = s_vec.clone();
+                mps_w.bond_s[i + 1].clear();
+                mps_w.bond_s[i + 1].extend_from_slice(&s_vec);
             }
             if i + 1 == l / 2 {
                 mps_w.center_s = s_vec;
@@ -489,7 +572,7 @@ pub fn tdvp_2site_step(
 
             if going_right {
                 let (left_part, right_part) = l_w.split_at_mut(i + 1);
-                u1_update_left_into(&left_part[i], &mps_w.tensors[i], dl, k_new, &mpo.sites[i], &mut scratch, &mut right_part[0]);
+                u1_update_left_into(&left_part[i], &mps_w.tensors[i], dl, k_new, &mpo.sites[i], scratch, &mut right_part[0]);
                 if i + 2 < l
                     && !evolve_1site_back(
                         &mut mps_w.tensors[i + 1],
@@ -500,15 +583,15 @@ pub fn tdvp_2site_step(
                         &l_w[i + 1],
                         &r_w[i + 2],
                         &mpo.sites[i + 1],
-                        &mut s1_sc,
-                        &mut krylov_ws,
+                        s1_sc,
+                        krylov_ws,
                     )
                 {
                     return false;
                 }
             } else {
                 let (left_part, right_part) = r_w.split_at_mut(i + 2);
-                u1_update_right_into(&right_part[0], &mps_w.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], &mut scratch, &mut left_part[i + 1]);
+                u1_update_right_into(&right_part[0], &mps_w.tensors[i + 1], k_new, dr, &mpo.sites[i + 1], scratch, &mut left_part[i + 1]);
                 if i > 0
                     && !evolve_1site_back(
                         &mut mps_w.tensors[i],
@@ -519,8 +602,8 @@ pub fn tdvp_2site_step(
                         &l_w[i],
                         &r_w[i + 1],
                         &mpo.sites[i],
-                        &mut s1_sc,
-                        &mut krylov_ws,
+                        s1_sc,
+                        krylov_ws,
                     )
                 {
                     return false;
@@ -528,9 +611,9 @@ pub fn tdvp_2site_step(
             }
         }
     }
-    *mps = mps_w;
-    l_env.clone_from_slice(&l_w);
-    r_env.clone_from_slice(&r_w);
+    std::mem::swap(mps, mps_w);
+    l_env[..=l].swap_with_slice(&mut l_w[..=l]);
+    r_env[..=l].swap_with_slice(&mut r_w[..=l]);
     true
 }
 
@@ -588,8 +671,9 @@ fn measure_tdvp_front_speed(
     let mut r_rms = Vec::with_capacity(n_steps + 1);
     ts.push(0.0);
     r_rms.push(0.0);
+    let mut tdvp_ws = TdvpWorkspace::new();
     for st in 1..=n_steps {
-        if !tdvp_2site_step(&mut gs_c, &mpo, &mut l_env, &mut r_env, dt, chi) {
+        if !tdvp_2site_step_ws(&mut gs_c, &mpo, &mut l_env, &mut r_env, dt, chi, &mut tdvp_ws) {
             return (f64::NAN, f64::NAN);
         }
         let occ = gs_c.local_occupations_right_canonical();

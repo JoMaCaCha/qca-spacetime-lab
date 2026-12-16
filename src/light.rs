@@ -520,11 +520,19 @@ impl QuantumSpacetimeUniverse {
         let (tx, ty) = l.metric_thetas(l.rounds as f64);
         let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { (tx, ty) };
         let (_, v) = light_upper(tx, ty, k);
+        // Factorización separable O(W + H) en trigonométricas en lugar de O(W·H).
+        let ph_x: Vec<C> = (0..w).map(|x| C::from_polar(1.0, -k[0] * x as f64)).collect();
         let (mut a, mut b) = (cx(0.0, 0.0), cx(0.0, 0.0));
-        for i in 0..n {
-            let ph = C::from_polar(1.0, -(k[0] * (i % w) as f64 + k[1] * (i / w) as f64));
-            a += l.psi[i] * ph;
-            b += l.psi[n + i] * ph;
+        for y in 0..h {
+            let phy = C::from_polar(1.0, -k[1] * y as f64);
+            let row = y * w;
+            let (mut ra, mut rb) = (cx(0.0, 0.0), cx(0.0, 0.0));
+            for (x, &phx) in ph_x.iter().enumerate() {
+                ra += l.psi[row + x] * phx;
+                rb += l.psi[n + row + x] * phx;
+            }
+            a += ra * phy;
+            b += rb * phy;
         }
         v[0].conj() * a + v[1].conj() * b
     }
@@ -700,7 +708,7 @@ impl QuantumSpacetimeUniverse {
         let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { l.metric_thetas(l.rounds as f64) };
         let mut a: Vec<C> = l.psi[..n].to_vec();
         let mut b: Vec<C> = l.psi[n..].to_vec();
-        let mut fft = FftN::<f64>::new(w, h, 1);
+        let mut fft = FftN::new(w, h, 1);
         fft.forward(&mut a);
         fft.forward(&mut b);
         let (mut up, mut tot) = (0.0, 0.0);

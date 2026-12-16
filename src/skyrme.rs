@@ -188,28 +188,40 @@ impl Skyrme {
     }
 
     /// B = (1/2π²)·Σ det[φ, ∂₁φ, ∂₂φ, ∂₃φ]·h³ con derivadas centradas de cuarto orden (error O(h⁴)).
+    /// Pre-normaliza φ una sola vez por sitio en vez de 13 veces por celda interior (M-12).
     pub fn charge(&self) -> f64 {
         let n = self.n;
         if n < 5 || self.psi.len() < 4 * n * n * n {
             return 0.0;
         }
+        let np = n * n * n;
+        let phi: Vec<[f64; 4]> = (0..np).map(|i| self.phi_at(i)).collect();
         let h = self.h;
+        let inv_12h = 1.0 / (12.0 * h);
+        let h3 = h * h * h;
+        let sy = n;
+        let sz = n * n;
         let mut b = 0.0;
         for z in 2..n - 2 {
             for y in 2..n - 2 {
+                let row_base = z * sz + y * sy;
                 for x in 2..n - 2 {
-                    let f = self.phi_at(self.idx(x, y, z));
-                    let dd = |a: usize| -> [f64; 4] {
-                        let at = |s: i64| {
-                            let mut c = [x as i64, y as i64, z as i64];
-                            c[a] += s;
-                            self.phi_at(self.idx(c[0] as usize, c[1] as usize, c[2] as usize))
-                        };
-                        let (p1, p2, m1, m2) = (at(1), at(2), at(-1), at(-2));
-                        [0, 1, 2, 3].map(|c| (-p2[c] + 8.0 * p1[c] - 8.0 * m1[c] + m2[c]) / (12.0 * h))
+                    let i = row_base + x;
+                    let f = phi[i];
+                    let dx = {
+                        let (p1, p2, m1, m2) = (phi[i + 1], phi[i + 2], phi[i - 1], phi[i - 2]);
+                        [0, 1, 2, 3].map(|c| (-p2[c] + 8.0 * p1[c] - 8.0 * m1[c] + m2[c]) * inv_12h)
                     };
-                    let rows = [f, dd(0), dd(1), dd(2)];
-                    b += det4(&rows) * h * h * h;
+                    let dy = {
+                        let (p1, p2, m1, m2) = (phi[i + sy], phi[i + 2 * sy], phi[i - sy], phi[i - 2 * sy]);
+                        [0, 1, 2, 3].map(|c| (-p2[c] + 8.0 * p1[c] - 8.0 * m1[c] + m2[c]) * inv_12h)
+                    };
+                    let dz = {
+                        let (p1, p2, m1, m2) = (phi[i + sz], phi[i + 2 * sz], phi[i - sz], phi[i - 2 * sz]);
+                        [0, 1, 2, 3].map(|c| (-p2[c] + 8.0 * p1[c] - 8.0 * m1[c] + m2[c]) * inv_12h)
+                    };
+                    let rows = [f, dx, dy, dz];
+                    b += det4(&rows) * h3;
                 }
             }
         }
@@ -520,7 +532,7 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
     let mut dx = vec![0.0; n];
     for _ in 0..60 {
         fun(&f, &mut g);
-        let gmax = g[1..].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let gmax = g[1..].iter().fold(0.0f64, |m, v| crate::util::max_propagating_nan(m, v.abs()));
         if !gmax.is_finite() || gmax < 1e-13 {
             break;
         }
@@ -806,7 +818,7 @@ impl QuantumSpacetimeUniverse {
                     for a in 0..3 {
                         cen[a] += d * c[a];
                     }
-                    dmax = dmax.max(d);
+                    dmax = crate::util::max_propagating_nan(dmax, d);
                 }
             }
         }

@@ -71,15 +71,15 @@ pub fn schwarzschild_omega(xs: f64, m: f64) -> f64 {
 impl QuantumSpacetimeUniverse {
     /// Ω(x, y) del potencial conforme actual.
     pub(crate) fn conformal_omega(&self, x: f64, y: f64) -> f64 {
-        let (kind, a) = (self.conf_kind, self.conf_amp);
+        let (kind, a) = (self.conf.kind, self.conf.amp);
         match kind {
             1 => 1.0 + a * (2.0 * PI * x / self.w as f64).cos(),
             2 => {
-                let dx = min_image(x - self.conf_pos[0], self.w as f64);
-                let dy = min_image(y - self.conf_pos[1], self.h as f64);
-                1.0 + a * (-(dx * dx + dy * dy) / (2.0 * self.conf_width * self.conf_width)).exp()
+                let dx = min_image(x - self.conf.pos[0], self.w as f64);
+                let dy = min_image(y - self.conf.pos[1], self.h as f64);
+                1.0 + a * (-(dx * dx + dy * dy) / (2.0 * self.conf.width * self.conf.width)).exp()
             }
-            3 => schwarzschild_omega(x - self.conf_pos[0], a),
+            3 => schwarzschild_omega(x - self.conf.pos[0], a),
             _ => 1.0,
         }
     }
@@ -99,23 +99,32 @@ impl QuantumSpacetimeUniverse {
         if !(amplitude.is_finite() && x.is_finite() && y.is_finite() && width.is_finite()) {
             return;
         }
-        self.conf_kind = kind.min(3);
-        self.conf_amp = if self.conf_kind == 3 { (amplitude as f64).max(0.5) } else { (amplitude as f64).clamp(-0.5, 0.5) };
-        self.conf_pos = [x as f64, y as f64];
-        self.conf_width = (width as f64).max(0.5);
-        if self.conf_kind == 0 {
+        self.conf.kind = kind.min(3);
+        self.conf.amp = if self.conf.kind == 3 { (amplitude as f64).max(0.5) } else { (amplitude as f64).clamp(-0.5, 0.5) };
+        self.conf.pos = [x as f64, y as f64];
+        self.conf.width = (width as f64).max(0.5);
+        if self.conf.kind == 0 {
             self.dmass.active = false;
             return;
         }
-        self.conf_m0 = self.mass as f64;
+        self.conf.m0 = self.mass as f64;
         let n = self.w * self.h;
         if self.dmass.m.len() != n {
-            self.dmass.m = vec![0.0; n];
-            self.dmass.cs = vec![0.0; 2 * n];
+            let (Some(m_buf), Some(cs_buf)) = (
+                crate::util::try_alloc_vec(n, 0.0f32),
+                crate::util::try_alloc_vec(2 * n, 0.0f32),
+            ) else {
+                self.conf.clear();
+                self.dmass.active = false;
+                self.set_message("Memoria insuficiente para asignar el potencial conforme.");
+                return;
+            };
+            self.dmass.m = m_buf;
+            self.dmass.cs = cs_buf;
         }
         for i in 0..n {
             let (px, py) = ((i % self.w) as f64, (i / self.w) as f64);
-            self.dmass.m[i] = (self.conf_m0 * self.conformal_omega(px, py)) as f32;
+            self.dmass.m[i] = (self.conf.m0 * self.conformal_omega(px, py)) as f32;
         }
         self.dmass.active = true;
         self.dmass.yukawa = 0;

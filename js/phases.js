@@ -4,10 +4,14 @@ import {
   $,
 } from './utils.js';
 import {
+  bi,
+} from './i18n.js';
+import {
   S,
   markDirty,
   consumeWasmMessage,
   resetHistory,
+  showToast,
 } from './state.js';
 import {
   DEF,
@@ -116,9 +120,21 @@ export function scenarioSeed(sc) {
 
 export function applyScenario(sc, keepGrid = false) {
   if (!S.u) return false;
-  if (sc === 4 && S.dim !== 2) { createUniverse('2d-700x400x1'); $('grid').value = S.grid; }
-  if (sc === 6 && (S.dim !== 3 || S.W * S.H * S.D > 65536)) { createUniverse('3d-24'); $('grid').value = S.grid; }
-  if (sc === 7 && (S.dim !== 3 || S.W % 2 || S.H % 2 || S.D % 2 || S.W * S.H * S.D > 262144)) { createUniverse('3d-24'); $('grid').value = S.grid; }
+  if (sc === 4 && S.dim !== 2) {
+    createUniverse('2d-700x400x1');
+    $('grid').value = S.grid;
+    showToast(bi('Escenario luz requiere malla 2D: ajustada a 700×400.', 'Light scenario requires a 2D grid: switched to 700×400.'), 'w-info');
+  }
+  if (sc === 6 && (S.dim !== 3 || S.W * S.H * S.D > 65536)) {
+    createUniverse('3d-24');
+    $('grid').value = S.grid;
+    showToast(bi('Modelo estándar requiere malla 3D ≤ 65 536 celdas: ajustada a 24³.', 'Standard Model requires a 3D grid ≤ 65,536 cells: switched to 24³.'), 'w-info');
+  }
+  if (sc === 7 && (S.dim !== 3 || S.W % 2 || S.H % 2 || S.D % 2 || S.W * S.H * S.D > 262144)) {
+    createUniverse('3d-24');
+    $('grid').value = S.grid;
+    showToast(bi('Motor sin dobladores requiere malla 3D par ≤ 64³: ajustada a 24³.', 'Doubler-free engine requires an even 3D grid ≤ 64³: switched to 24³.'), 'w-info');
+  }
   if (sc === 10 && !keepGrid) analogEnsureGrid();
   if (sc >= 5 && sc <= 10 && typeof S.u.set_scenario_bare === 'function') {
     S.u.set_scenario_bare(sc);

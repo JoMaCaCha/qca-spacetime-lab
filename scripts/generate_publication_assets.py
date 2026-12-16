@@ -12,6 +12,7 @@ Outputs in `figuras_publicacion/`:
 """
 
 from __future__ import annotations
+import math
 import sys
 import numpy as np
 import matplotlib
@@ -24,8 +25,10 @@ try:
         ROOT,
         atomic_save_fig,
         atomic_write_text,
+        check,
         escape_latex,
         fmt_latex_sci,
+        lin_fit_r2,
         load_csv as _load_csv_path,
         load_json as _load_json_path,
         parse_int,
@@ -38,8 +41,10 @@ except ImportError:
         ROOT,
         atomic_save_fig,
         atomic_write_text,
+        check,
         escape_latex,
         fmt_latex_sci,
+        lin_fit_r2,
         load_csv as _load_csv_path,
         load_json as _load_json_path,
         parse_int,
@@ -285,12 +290,12 @@ def make_fig_via_c() -> dict:
         v_geom = require_finite(sc_res["v_geom"], "v_geom")
         ax.plot(inv_nr, v_ir, "o-", color="#2b6cb0", ms=6.5, lw=1.8, label=r"Lanczos exacto $v_A^{\mathrm{IR}} = v_B^{\mathrm{IR}}$")
         xs = np.linspace(0.0, 0.18, 50)
-        slope, intercept = np.polyfit(inv_nr, v_ir, 1)
+        intercept, slope, _ = lin_fit_r2(inv_nr, v_ir)
         v_inf_ref = require_finite(sc_res["v_inf_lin"], "v_inf_lin")
-        if abs(intercept - v_inf_ref) >= 1e-5:
-            raise AssertionError(
-                f"OLS intercept {intercept:.6f} disagrees with via_c_scaling_resumen.json v_inf_lin={v_inf_ref:.6f}"
-            )
+        check(
+            math.isfinite(intercept) and math.isfinite(slope) and abs(intercept - v_inf_ref) < 1e-5,
+            f"OLS intercept {intercept!r} disagrees with via_c_scaling_resumen.json v_inf_lin={v_inf_ref:.6f}",
+        )
         ax.plot(xs, intercept + slope * xs, "--", color="#2b6cb0", lw=1.2, alpha=0.8,
                 label=f"Extrapolacion OLS $v_\\infty = {intercept:.4f}$")
         ax.axhline(v_geom, color="#2f855a", ls=":", lw=1.6, label=rf"Media geometrica $\sqrt{{v_A v_B}} = {v_geom:.4f}$")

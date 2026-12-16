@@ -3,13 +3,14 @@
 use crate::common::CliCtx;
 use qca_spacetime_lab::par_map_indexed;
 use qca_spacetime_lab::research_io::{
-    build_provenance_json_fields, escape_json_str, format_json_f64, mean_and_sem,
+    build_provenance_json_fields, escape_csv_field, escape_json_str, format_json_f64, mean_and_sem,
 };
 use qca_spacetime_lab::via_b_causal_pt::{
     pt_checkpoint_io_error_count, run_parallel_tempering_2d, run_via_b_fss_suite_ex,
     run_via_b_large_nf_point, run_via_b_matter_mass_nf_sweep, run_via_b_wang_landau_2d,
     validate_via_b_fss_checkpoints, VIA_B_BETAS,
 };
+use std::fmt::Write as _;
 use std::time::Instant;
 
 fn find_replica_near(
@@ -94,11 +95,13 @@ pub fn run_via_b(ctx: &mut CliCtx) {
             run.n_elem, mode_lbl, run.swap_acceptance, run.beta_c_est, run.chi_peak,
             r0.dmm_mean, r0.dmm_err, r0.tau_int, rhi.s_mean, rhi.s_err, rneg.s_mean, rneg.s_err
         );
-        summary.push_str(&format!(
-            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
-            run.n_elem, mode_lbl, run.swap_acceptance, run.beta_c_est, run.chi_peak,
+        let mode_csv = escape_csv_field(mode_lbl);
+        let _ = writeln!(
+            summary,
+            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            run.n_elem, mode_csv, run.swap_acceptance, run.beta_c_est, run.chi_peak,
             r0.dmm_mean, r0.dmm_err, rhi.s_mean, rhi.s_err, rneg.s_mean, rneg.s_err
-        ));
+        );
         for rep in &run.replicas {
             let rep_vals = [
                 rep.beta, rep.s_mean, rep.s_err, rep.dmm_mean, rep.dmm_err,
@@ -108,11 +111,12 @@ pub fn run_via_b(ctx: &mut CliCtx) {
                 ok = false;
                 break;
             }
-            csv.push_str(&format!(
-                "{},{},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}\n",
-                run.n_elem, mode_lbl, run.swap_acceptance, rep.beta, rep.s_mean, rep.s_err,
+            let _ = writeln!(
+                csv,
+                "{},{},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}",
+                run.n_elem, mode_csv, run.swap_acceptance, rep.beta, rep.s_mean, rep.s_err,
                 rep.dmm_mean, rep.dmm_err, rep.chi_s, rep.cv, rep.binder, rep.tau_int, rep.mat_mean
-            ));
+            );
         }
     }
     if !ok {
@@ -149,7 +153,8 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
     }
     let ckpt_errs_before = pt_checkpoint_io_error_count();
     let (runs, fits) = run_via_b_fss_suite_ex(&sizes, &sweeps, true, resume);
-    let ckpt_errs_new = pt_checkpoint_io_error_count().saturating_sub(ckpt_errs_before);
+    let ckpt_errs_runs: usize = runs.iter().map(|r| r.checkpoint_io_errors).sum();
+    let ckpt_errs_new = ckpt_errs_runs.max(pt_checkpoint_io_error_count().saturating_sub(ckpt_errs_before));
     let mut csv_full = String::from("N,matter_mode,swap_acc,min_pair_swap,beta,s_mean,s_err,dmm_mean,dmm_err,chi_s,cv,binder,tau_int,mat_mean\n");
     let mut csv_sum = String::from("N,matter_mode,swap_acc,min_pair_swap,beta_c_main,chi_peak_main,binder_min_main,dmm_b0,dmm_b0_err,tau_b0,s_bhi,s_bneg\n");
     let mut ok = true;
@@ -192,11 +197,13 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
             run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, run.beta_c_main, run.chi_peak_main,
             run.binder_min_main, r0.dmm_mean, r0.dmm_err, r0.tau_int
         );
-        csv_sum.push_str(&format!(
-            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.4},{:.4}\n",
-            run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, run.beta_c_main, run.chi_peak_main,
+        let lbl_csv = escape_csv_field(lbl);
+        let _ = writeln!(
+            csv_sum,
+            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.4},{:.4}",
+            run.n_elem, lbl_csv, run.swap_acceptance, run.min_pair_swap, run.beta_c_main, run.chi_peak_main,
             run.binder_min_main, r0.dmm_mean, r0.dmm_err, r0.tau_int, rhi.s_mean, rneg.s_mean
-        ));
+        );
         for rep in &run.replicas {
             let rep_vals = [
                 rep.beta, rep.s_mean, rep.s_err, rep.dmm_mean, rep.dmm_err,
@@ -206,11 +213,12 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
                 ok = false;
                 break;
             }
-            csv_full.push_str(&format!(
-                "{},{},{:.4},{:.4},{:.5},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}\n",
-                run.n_elem, lbl, run.swap_acceptance, run.min_pair_swap, rep.beta, rep.s_mean, rep.s_err,
+            let _ = writeln!(
+                csv_full,
+                "{},{},{:.4},{:.4},{:.5},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6}",
+                run.n_elem, lbl_csv, run.swap_acceptance, run.min_pair_swap, rep.beta, rep.s_mean, rep.s_err,
                 rep.dmm_mean, rep.dmm_err, rep.chi_s, rep.cv, rep.binder, rep.tau_int, rep.mat_mean
-            ));
+            );
         }
     }
     let prov = build_provenance_json_fields();
@@ -232,8 +240,9 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
             "  {:<13}: χ_pk ∝ N^{:.3} (R²={:.3}) | d_MM(∞)={:.4} (b={:+.2}/N) | β_c(∞)={:.4} | min_swap={:.2} | B4_min(64)={:+.3}",
             lbl, f.gamma_chi, f.r2_chi, f.dmm_inf, f.dmm_slope, f.beta_c_inf, f.min_swap_all_n, f.binder_min_largest
         );
-        json.push_str(&format!(
-            "    {{\"mode\": {}, \"gamma_chi\": {}, \"r2_chi\": {}, \"dmm_inf\": {}, \"dmm_slope\": {}, \"beta_c_inf\": {}, \"min_swap\": {}, \"binder_min_64\": {}}}{}\n",
+        let _ = writeln!(
+            json,
+            "    {{\"mode\": {}, \"gamma_chi\": {}, \"r2_chi\": {}, \"dmm_inf\": {}, \"dmm_slope\": {}, \"beta_c_inf\": {}, \"min_swap\": {}, \"binder_min_64\": {}}}{}",
             escape_json_str(lbl),
             format_json_f64(f.gamma_chi, 4),
             format_json_f64(f.r2_chi, 4),
@@ -243,7 +252,7 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
             format_json_f64(f.min_swap_all_n, 4),
             format_json_f64(f.binder_min_largest, 4),
             if idx + 1 < fits.len() { "," } else { "" }
-        ));
+        );
     }
     json.push_str("  ]\n}\n");
     if !ok || fits.is_empty() {
@@ -312,10 +321,11 @@ pub fn run_via_b_wl(ctx: &mut CliCtx) {
             "  WL N={:2}, Nf={}: β_c={:.3}, χ_pk={:6.1}, B4_min={:+.3}, Δs={:.2}, ΔF={:.2}, d_MM(0)={:.3}, vis={:.2}",
             w.n_elem, w.nf, w.beta_c_wl, w.chi_peak_wl, w.binder_min_wl, w.latent_heat, w.barrier_df, w.dmm_b0, w.visited_frac
         );
-        csv_wl.push_str(&format!(
-            "{},{},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+        let _ = writeln!(
+            csv_wl,
+            "{},{},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
             w.n_elem, w.nf, w.m_scalar, w.beta_c_wl, w.chi_peak_wl, w.binder_min_wl, w.latent_heat, w.barrier_df, w.dmm_b0, w.visited_frac
-        ));
+        );
     }
     let sweep = run_via_b_matter_mass_nf_sweep(36, 900, 0x20B0_9999);
     let mut sw_ok = !sweep.is_empty();
@@ -336,7 +346,7 @@ pub fn run_via_b_wl(ctx: &mut CliCtx) {
             "  Nf={:.0}, m={:.2}: d_MM={:.4}±{:.4} (τ_int={:.2})",
             r[0], r[1], r[2], r[3], r[4]
         );
-        csv_sw.push_str(&format!("36,{:.0},{:.2},{:.6},{:.6},{:.4}\n", r[0], r[1], r[2], r[3], r[4]));
+        let _ = writeln!(csv_sw, "36,{:.0},{:.2},{:.6},{:.6},{:.4}", r[0], r[1], r[2], r[3], r[4]);
     }
     let saved_wl = if wl_ok {
         ctx.save_research("via_b_wl_multicanonical.csv", &csv_wl)
@@ -434,10 +444,11 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
             "  WL {}-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%, R̂(β=0)={:.4}",
             sub.len(), n, nf, bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, 100.0 * vs_m, rhat_d0
         );
-        csv_ms.push_str(&format!(
-            "{},{},{},{:.5},{:.5},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+        let _ = writeln!(
+            csv_ms,
+            "{},{},{},{:.5},{:.5},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
             n, nf, sub.len(), bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m
-        ));
+        );
     }
 
     let mut nf_jobs = Vec::new();
@@ -474,7 +485,7 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
             continue;
         }
         println!("  N={:2.0}, Nf={:.0}: d_MM={:.4}±{:.4} (τ_int={:.2})", r[0], r[1], r[2], r[3], r[4]);
-        csv_nf.push_str(&format!("{:.0},{:.0},0.80,{:.6},{:.6},{:.4}\n", r[0], r[1], r[2], r[3], r[4]));
+        let _ = writeln!(csv_nf, "{:.0},{:.0},0.80,{:.6},{:.6},{:.4}", r[0], r[1], r[2], r[3], r[4]);
     }
     let saved_ms = if wl_ok {
         ctx.save_research("via_b_wl_multiseed.csv", &csv_ms)

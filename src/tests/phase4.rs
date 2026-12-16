@@ -577,7 +577,7 @@ fn t107_biot_savart() {
     u.step_n(3000);
     // solución exacta de κ·rot B = J en la red: −∇²_⊥ A_z = J_z/κ (2D, FFT)
     let n2 = w * h;
-    let mut fft = crate::fftn::FftN::<f64>::new(w, h, 1);
+    let mut fft = crate::fftn::FftN::new(w, h, 1);
     let mut buf = vec![rustfft::num_complex::Complex::new(0.0, 0.0); n2];
     buf[(y0 as usize) * w + x1 as usize].re = 1e-3;
     buf[(y0 as usize) * w + x2 as usize].re = -1e-3;

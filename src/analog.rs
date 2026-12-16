@@ -270,8 +270,13 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
         };
         let blk = bogoliubov_apply_shifts(&base, &sp[..nc], &sm_conj[..nc], nc);
         let ev = linalg::eigvals(blk, 2 * nc);
-        let r = ev.iter().map(|l| l.norm().ln()).fold(f64::NEG_INFINITY, f64::max);
-        if r > best.0 {
+        let r = ev
+            .iter()
+            .map(|l| l.norm().ln())
+            .fold(f64::NEG_INFINITY, crate::util::max_propagating_nan_ord);
+        if r.is_nan() {
+            best = (f64::NAN, q);
+        } else if r > best.0 {
             best = (r, q);
         }
     };

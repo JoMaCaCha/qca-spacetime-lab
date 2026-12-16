@@ -81,6 +81,18 @@ export function refreshAnalysis(force = false) {
     return true;
   }
   if (S.scenario === 2) {
+    if (
+      S.dim === 2
+      && typeof S.u.em_mode === 'function'
+      && S.u.em_mode() !== 0
+      && typeof S.u.gauge_group === 'function'
+      && S.u.gauge_group() === 1
+      && typeof S.u.dirac_band_population === 'function'
+      && (force || S.diracBandPopStep < 0 || S.frame % 60 === 0)
+    ) {
+      S.diracBandPop = S.u.dirac_band_population();
+      S.diracBandPopStep = t;
+    }
     pushCapped(S.hist, { t, ipr: S.u.ipr(), n: 0 }, 600);
     if (S.sol.length !== 0 || S.solCount !== 0) {
       S.sol = [];
@@ -89,6 +101,7 @@ export function refreshAnalysis(force = false) {
     }
     return true;
   }
+  const prevCount = S.solCount;
   const n = S.u.analyze_solitons();
   S.solCount = n;
   const st = f32view(S.u.soliton_stats_ptr(), n * 12);
@@ -118,7 +131,9 @@ export function refreshAnalysis(force = false) {
     for (const k of S.firstSeen.keys()) if (!keep.has(k)) S.firstSeen.delete(k);
   }
   pushCapped(S.hist, { t, ipr: S.u.ipr(), n }, 600);
-  S.solVersion++;
+  if (n > 0 || prevCount > 0) {
+    S.solVersion++;
+  }
   return true;
 }
 
@@ -234,8 +249,16 @@ export function updateHUD() {
       const minSide = Math.min(S.W, S.H, S.D);
       const R = Math.max(4, Math.floor(minSide / 2) - 5);
       const hg = (typeof u.higgs_g === 'function' && u.higgs_g() > 0) ? u.higgs_g() : readFinite('s-hg', 0.5, 0.05, 1);
-      const mass = ms[2] > 0 ? (u.higgs_energy_in_sphere(cx, cy, cz, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2] : NaN;
-      const mFlux = fmt(u.monopole_flux(cx, cy, cz, R), 4);
+      const adjKey = `${curStep}|${S.W}|${S.H}|${S.D}|${R}|${ms[2]}|${hg}`;
+      if (S.adjHiggsKey !== adjKey) {
+        S.adjHiggsKey = adjKey;
+        S.adjHiggsMass = ms[2] > 0
+          ? (u.higgs_energy_in_sphere(cx, cy, cz, R) + 2 * Math.PI * u.em_kappa() / (hg * hg * R)) / ms[2]
+          : NaN;
+        S.adjHiggsFlux = u.monopole_flux(cx, cy, cz, R);
+      }
+      const mass = S.adjHiggsMass;
+      const mFlux = fmt(S.adjHiggsFlux, 4);
       lines[2] = bi(
         `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   masa (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   flujo magnético = ${mFlux} × 4π/g`,
         `m_W = ${fmt(ms[0], 4)}   m_H = ${fmt(ms[1], 4)}   mass (R = ${R}) = ${fmt(mass, 4)} × 4πκv/g   magnetic flux = ${mFlux} × 4π/g`,
@@ -275,7 +298,11 @@ export function updateHUD() {
       `U(1) ${emKind}: q = ${emQ}   c_γ = ${emCg} c   s = ${emSubs}   Gauss residual = ${e3(res)}   field energy = ${emEnergyStr}   E rms = ${e3(rms)}`,
     );
     if (S.scenario === 2 && S.dim === 2 && gg === 1) {
-      const bp = u.dirac_band_population();
+      if (S.diracBandPopStep < 0 && typeof u.dirac_band_population === 'function') {
+        S.diracBandPop = u.dirac_band_population();
+        S.diracBandPopStep = curStep;
+      }
+      const bp = S.diracBandPop;
       el += bi(
         `   población de la banda +1 = ${bp < 0 ? '— (A no uniforme)' : fmt(bp, 4)}`,
         `   +1 band population = ${bp < 0 ? '— (non-uniform A)' : fmt(bp, 4)}`,

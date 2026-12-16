@@ -2,11 +2,12 @@
 
 use crate::common::CliCtx;
 use qca_spacetime_lab::research_io::{
-    build_provenance_json_fields, escape_json_str, format_json_exp, format_json_f64,
+    build_provenance_json_fields, escape_csv_field, escape_json_str, format_json_exp, format_json_f64,
 };
 use qca_spacetime_lab::via_a_qca4::{
     run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_realspace_n4_qca,
 };
+use std::fmt::Write as _;
 use std::time::Instant;
 
 struct ViaARealspaceView<'a> {
@@ -135,25 +136,30 @@ pub fn run_via_a(ctx: &mut CliCtx) {
         "Yee4-S4-Nuevo",
     ];
     let mut csv = String::from("modelo,cpt_asym,a2_spread,a2_mean,corner_gap,pass_n4\n");
-    csv.push_str(&format!(
-        "Fermion-IsoSCFCC-S2,{:.6e},{:.6e},{:.6e},0.0,0\n",
+    let _ = writeln!(
+        csv,
+        "{},{:.6e},{:.6e},{:.6e},0.0,0",
+        escape_csv_field("Fermion-IsoSCFCC-S2"),
         v.s2_asym, v.s2_spread, v.s2_mean
-    ));
+    );
     let s4_pass_n4 = fermion_s4_pass_n4(v.s4_asym, v.s4_spread, v.s4_mean, v.s4_corner_gap);
-    csv.push_str(&format!(
-        "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},{}\n",
+    let _ = writeln!(
+        csv,
+        "{},{:.6e},{:.6e},{:.6e},{:.6},{}",
+        escape_csv_field("Fermion-IsoSCFCC-S4"),
         v.s4_asym, v.s4_spread, v.s4_mean, v.s4_corner_gap, s4_pass_n4
-    ));
+    );
     for (i, nm) in pnames.iter().enumerate() {
         let r = v.photon_row(i);
         println!(
             "  {:<30}: asym={:.2e}, A2_spr={:.2e}, A2_mean={:+.2e}, corner_gap={:.3}, pass_n4={:.0}",
             nm, r[0], r[1], r[2], r[3], r[4]
         );
-        csv.push_str(&format!(
-            "{},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
-            nm, r[0], r[1], r[2], r[3], r[4]
-        ));
+        let _ = writeln!(
+            csv,
+            "{},{:.6e},{:.6e},{:.6e},{:.6},{:.0}",
+            escape_csv_field(nm), r[0], r[1], r[2], r[3], r[4]
+        );
     }
     if !ctx.check_all_finite("run_via_a_realspace_n4_qca", &out[..39]) {
         return;
@@ -201,10 +207,11 @@ pub fn run_via_a_chiral(ctx: &mut CliCtx) {
             "  {:<24}: ⟨γ⁵⟩_L={:+.4}, ⟨γ⁵⟩_R={:+.4}, suma={:+.2e}, spr(A₂)={:.3e}, ⟨A₂⟩={:+.3e}, gap={:.3}, tier={:.0}",
             nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
         );
-        csv.push_str(&format!(
-            "{},{:.6},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.0}\n",
-            nm, r[0], r[1], r[2], r[3], r[4], r[5], r[6]
-        ));
+        let _ = writeln!(
+            csv,
+            "{},{:.6},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.0}",
+            escape_csv_field(nm), r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+        );
     }
     if !ctx.check_all_finite("run_via_a_chiral_kaplan_sen_n4", &out[..(7 * names.len())]) {
         return;

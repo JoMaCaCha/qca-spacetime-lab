@@ -1,5 +1,7 @@
-import init, { QuantumSpacetimeUniverse as Universe } from '../pkg/qca_spacetime_lab.js';
-import { executeAllowedTask } from './worker-tasks.js';
+import init, * as wasmExports from '../pkg/qca_spacetime_lab.js';
+import { ALLOWED_TASKS, executeAllowedTask } from './worker-tasks.js';
+
+const { QuantumSpacetimeUniverse: Universe } = wasmExports;
 
 let wasmReady = null;
 let wasmMod = null;
@@ -16,7 +18,6 @@ function ensureWasm() {
     const initArg = precompiledModule ? { module_or_path: precompiledModule } : undefined;
     wasmReady = init(initArg).then((mod) => {
       wasmMod = mod;
-      labU = new Universe(8, 8, 1, 0.5, 0, 1);
       return mod;
     }).catch((err) => {
       wasmReady = null;
@@ -29,6 +30,13 @@ function ensureWasm() {
     });
   }
   return wasmReady;
+}
+
+function ensureLabU() {
+  if (!labU) {
+    labU = new Universe(8, 8, 1, 0.5, 0, 1);
+  }
+  return labU;
 }
 
 function safePostMessage(msg, transfer = []) {
@@ -75,7 +83,7 @@ self.addEventListener('message', (ev) => {
         bootError = true;
         throw initErr;
       }
-      if (dead || !labU || !wasmMod) {
+      if (dead || !wasmMod) {
         safePostMessage({
           id,
           ok: false,
@@ -85,8 +93,15 @@ self.addEventListener('message', (ev) => {
         });
         return;
       }
-      const { out, transfer, keepBuffers: keep } = executeAllowedTask(labU, wasmMod.memory, method, args, opts);
-      keepBuffers = Boolean(keep);
+      const spec = typeof method === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_TASKS, method)
+        ? ALLOWED_TASKS[method]
+        : null;
+      const isStatelessFree = Boolean(
+        spec && spec.freeFn && typeof wasmExports[spec.freeFn] === 'function' && (!opts || opts.setup === undefined),
+      );
+      const u = isStatelessFree ? null : ensureLabU();
+      const { out, transfer, keepBuffers: keep } = executeAllowedTask(u, wasmMod.memory, method, args, opts, wasmExports);
+      keepBuffers = Boolean(keep) || isStatelessFree;
       safePostMessage({ id, ok: true, result: out }, transfer);
     } catch (err) {
       fatal = err instanceof WebAssembly.RuntimeError;

@@ -65,36 +65,70 @@ fn resolve_git_dir() -> Option<PathBuf> {
     None
 }
 
-/// Registra recursivamente `cargo:rerun-if-changed` sobre `src/*.rs` para que editar o revertir
-/// cualquier fuente actualice el sufijo `-dirty` de `QCA_GIT_SHA` (Cargo ya recompila el crate
-/// en esos casos, por lo que no introduce recompilaciones innecesarias en árboles sin cambios).
+/// Emite `cargo:rerun-if-changed` solo si la ruta no contiene saltos de línea (`\r`/`\n`),
+/// evitando cualquier inyección de directivas Cargo sobre rutas Unix arbitrarias (M-3).
+fn emit_rerun_if_changed(p: &Path) {
+    let s = p.display().to_string();
+    if !s.is_empty() && !s.contains('\n') && !s.contains('\r') {
+        println!("cargo:rerun-if-changed={s}");
+    }
+}
+
+/// Registra recursivamente `cargo:rerun-if-changed` sobre `src/*.rs` usando `entry.file_type()`
+/// (no sigue enlaces simbólicos de directorio, evitando ciclos/desbordamiento de pila) para que
+/// editar o revertir cualquier fuente actualice el sufijo `-dirty` de `QCA_GIT_SHA`.
 fn watch_source_tree(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
+    let mut items: Vec<(PathBuf, std::fs::FileType)> = entries
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let ft = entry.file_type().ok()?;
+            Some((entry.path(), ft))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, ft) in items {
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             watch_source_tree(&p);
-        } else if p.extension().is_some_and(|ext| ext == "rs") {
-            println!("cargo:rerun-if-changed={}", p.display());
+        } else if ft.is_file() && p.extension().is_some_and(|ext| ext == "rs") {
+            emit_rerun_if_changed(&p);
         }
     }
 }
 
+/// Encuentra el directorio ancestro existente más cercano a `target` dentro de `root`
+/// (cubre ramas con `/` como `refs/heads/feature/x` cuando el ref aún está empaquetado).
+fn nearest_existing_dir(root: &Path, target: &Path) -> Option<PathBuf> {
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 /// Emite `cargo:rerun-if-changed` sobre `HEAD`, `index`, la referencia activa (`refs/heads/...`) y
-/// `packed-refs` (incluyendo `commondir` en *worktrees* y `refs/heads` cuando el ref está empaquetado),
-/// evitando que `QCA_GIT_SHA` quede congelado tras nuevos commits o cambios en el índice.
+/// `packed-refs` (incluyendo `commondir` en *worktrees* y el ancestro existente más cercano cuando
+/// el ref está empaquetado), evitando que `QCA_GIT_SHA` quede congelado tras nuevos commits.
 fn watch_git_head(git_dir: &Path) {
     let head_path = git_dir.join("HEAD");
     if !head_path.exists() {
         return;
     }
-    println!("cargo:rerun-if-changed={}", head_path.display());
+    emit_rerun_if_changed(&head_path);
     let index_path = git_dir.join("index");
     if index_path.exists() {
-        println!("cargo:rerun-if-changed={}", index_path.display());
+        emit_rerun_if_changed(&index_path);
     }
 
     // En git worktrees, `refs/` y `packed-refs` viven en `commondir`.
@@ -110,26 +144,28 @@ fn watch_git_head(git_dir: &Path) {
         if let Some(ref_rel) = head_text.trim().strip_prefix("ref:").map(str::trim) {
             let ref_in_git = git_dir.join(ref_rel);
             if ref_in_git.exists() {
-                println!("cargo:rerun-if-changed={}", ref_in_git.display());
+                emit_rerun_if_changed(&ref_in_git);
                 watched_loose_ref = true;
             } else if let Some(ref cd) = common_dir {
                 let ref_in_common = cd.join(ref_rel);
                 if ref_in_common.exists() {
-                    println!("cargo:rerun-if-changed={}", ref_in_common.display());
+                    emit_rerun_if_changed(&ref_in_common);
                     watched_loose_ref = true;
                 }
             }
             if !watched_loose_ref {
-                // Tras `git gc` o un clon fresco el ref vive solo en `packed-refs`: vigilar
-                // `refs/heads` para reejecutar `build.rs` cuando el próximo commit cree el ref suelto.
-                let heads_dir = git_dir.join("refs").join("heads");
-                if heads_dir.is_dir() {
-                    println!("cargo:rerun-if-changed={}", heads_dir.display());
+                // Tras `git gc` o un clon fresco el ref vive solo en `packed-refs`: vigilar el
+                // directorio ancestro existente más cercano a `ref_rel` (p. ej. `refs/heads/feature`).
+                let local_anc = nearest_existing_dir(git_dir, &ref_in_git);
+                if let Some(ref d) = local_anc {
+                    emit_rerun_if_changed(d);
                 }
                 if let Some(ref cd) = common_dir {
-                    let common_heads = cd.join("refs").join("heads");
-                    if common_heads.is_dir() && common_heads != heads_dir {
-                        println!("cargo:rerun-if-changed={}", common_heads.display());
+                    let ref_in_common = cd.join(ref_rel);
+                    if let Some(d) = nearest_existing_dir(cd, &ref_in_common) {
+                        if local_anc.as_ref() != Some(&d) {
+                            emit_rerun_if_changed(&d);
+                        }
                     }
                 }
             }
@@ -138,12 +174,12 @@ fn watch_git_head(git_dir: &Path) {
 
     let packed = git_dir.join("packed-refs");
     if packed.exists() {
-        println!("cargo:rerun-if-changed={}", packed.display());
+        emit_rerun_if_changed(&packed);
     }
     if let Some(ref cd) = common_dir {
         let common_packed = cd.join("packed-refs");
         if common_packed.exists() && common_packed != packed {
-            println!("cargo:rerun-if-changed={}", common_packed.display());
+            emit_rerun_if_changed(&common_packed);
         }
     }
 }
@@ -151,7 +187,9 @@ fn watch_git_head(git_dir: &Path) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=Cargo.lock");
+    if Path::new("Cargo.lock").exists() {
+        println!("cargo:rerun-if-changed=Cargo.lock");
+    }
     watch_source_tree(Path::new("src"));
 
     let git_dir = resolve_git_dir();

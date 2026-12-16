@@ -34,7 +34,14 @@ export async function compileSharedWasmModule() {
   const url = new URL('../pkg/qca_spacetime_lab_bg.wasm', import.meta.url);
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Failed to fetch WebAssembly binary (${resp.status})`);
+  const ct = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-type') : null;
   if (typeof WebAssembly.compileStreaming === 'function') {
+    if (ct && ct.toLowerCase().includes('application/wasm')) {
+      return WebAssembly.compileStreaming(resp);
+    }
+    if (ct !== null && ct !== '') {
+      return WebAssembly.compile(await resp.arrayBuffer());
+    }
     try {
       const mod = await WebAssembly.compileStreaming(resp.clone());
       if (resp.body && typeof resp.body.cancel === 'function') {
@@ -98,7 +105,22 @@ export async function bootApp(deps = {}) {
 }
 
 if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('view')) {
+  // Start fetching & streaming-compiling WASM in parallel before building the pre-boot DOM (M-15).
+  const canPrefetchWasm = (typeof location === 'undefined' || location.protocol !== 'file:')
+    && typeof WebAssembly !== 'undefined'
+    && WebAssembly.validate(WASM_SIMD_PROBE);
+  const preCompile = canPrefetchWasm
+    ? compileSharedWasmModule().catch((err) => ({ __bootErr: err }))
+    : null;
   bindPreBootUI();
   bindVisibilityHandler();
-  bootApp();
+  bootApp({
+    compileModule: preCompile
+      ? async () => {
+        const res = await preCompile;
+        if (res && res.__bootErr) throw res.__bootErr;
+        return res;
+      }
+      : compileSharedWasmModule,
+  });
 }

@@ -13,6 +13,7 @@ export function registerWilsonSkyrmeAnalog(api) {
     S,
     addExperiment,
     scenarioUniverse,
+    f32view,
     f64view,
     plLab,
     runInWorker,
@@ -324,7 +325,10 @@ addExperiment({
       const dd = u.vortex_line_distance(), li = u.vortex_line_info();
       if (dd === 0) zero.push(d); else if (!zero.length) extra = Math.max(extra, li[2]);
       rec.push([d, dd]); ctx.progress(d / 760, `paso ${d}: δ = ${fmt(dd, 2)}`);
-      S.an.pts = u.vortex_line_points(); S.an.linfo = Array.from(li);
+      S.an.pts = typeof u.vortex_line_points_ptr === 'function'
+        ? f32view(u.vortex_line_points_ptr(), u.vortex_line_points_len()).slice()
+        : u.vortex_line_points();
+      S.an.linfo = Array.from(li);
     });
     const tr = zero.length ? (zero[0] + zero[zero.length - 1]) / 2 : NaN;
     rows.push({ label: 'reconexión', pred: 'δ = 0 entre los pasos 660 y 690 (referencia 675–676), sin vórtices fuera de las dos líneas antes', meas: zero.length ? `pasos ${zero.join(', ')}; puntos fuera antes: ${extra}` : 'no reconectan', ok: zero.length > 0 && zero[0] >= 660 && zero[0] <= 690 && extra === 0 });

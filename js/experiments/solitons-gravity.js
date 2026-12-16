@@ -92,7 +92,7 @@ addExperiment({
     u.inject_wavepacket(34, 64, 0, 6, 300, 0.2, 0, 0, 0); u.inject_wavepacket(94, 64, 0, 6, 300, 0, 0, 0, 0);
     const ts = [0], ps = [u.total_momentum(0)]; let p300 = null;
     await ctx.run(600, 10, d => { if (d % 10 === 0) { const p = u.total_momentum(0); ts.push(d); ps.push(p); if (d === 300) p300 = p; } ctx.progress(d / 600); });
-    const p0 = ps[0], r300 = (p300 - p0) / p0, r600 = (ps[ps.length - 1] - p0) / p0;
+    const p0 = ps[0], r300 = p300 !== null ? (p300 - p0) / p0 : NaN, r600 = (ps[ps.length - 1] - p0) / p0;
     return {
       id: 4, rows: [
         { label: 'P(0)', pred: '60 (= 300·0,2)', meas: fmt(p0, 3), ok: Math.abs(p0 - 60) < 0.6 },

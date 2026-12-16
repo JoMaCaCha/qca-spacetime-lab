@@ -41,8 +41,8 @@ export const ALLOWED_TASKS = Object.freeze({
   // Phase 11–13
   thomas_fermi_radial: Object.freeze({ mode: 'fixedPtr', len: 5, lenGetter: 'thomas_fermi_radial_len' }),
   thomas_fermi_profiles: Object.freeze({ mode: 'typedArray' }),
-  discover_envelope_equation: Object.freeze({ mode: 'typedArray' }),
-  envelope_eft_complexity: Object.freeze({ mode: 'typedArray' }),
+  discover_envelope_equation: Object.freeze({ mode: 'typedArray', freeFn: 'batch_discover_envelope_equation' }),
+  envelope_eft_complexity: Object.freeze({ mode: 'typedArray', freeFn: 'batch_envelope_eft_complexity' }),
 
   // Phase 14–15 (Open quantum systems, MPS, causal sets, Lorentz, Floquet)
   false_vacuum_lockdown: Object.freeze({ mode: 'typedArray' }),
@@ -76,30 +76,30 @@ export const ALLOWED_TASKS = Object.freeze({
   lattice_su2_4d_mc: Object.freeze({ mode: 'typedArray' }),
   real_catalog_lv_likelihood: Object.freeze({ mode: 'typedArray' }),
   chiral_4comp_kaplan_sen_test: Object.freeze({ mode: 'typedArray' }),
-  study1_two_species_lorentz_phases: Object.freeze({ mode: 'typedArray' }),
-  study2_3d_qca_triple_classification: Object.freeze({ mode: 'typedArray' }),
-  study3_causal_set_matter_backreaction: Object.freeze({ mode: 'typedArray' }),
-  via_a_realspace_n4_qca: Object.freeze({ mode: 'typedArray' }),
-  via_b_causal_pt_scaling: Object.freeze({ mode: 'typedArray' }),
-  via_c_schwinger2f_lorentz: Object.freeze({ mode: 'typedArray' }),
-  via_a_chiral_kaplan_sen_n4: Object.freeze({ mode: 'typedArray' }),
-  via_b_adaptive_fss: Object.freeze({ mode: 'typedArray' }),
-  via_c_continuum_and_scaling: Object.freeze({ mode: 'typedArray' }),
-  via_a_coupled_yee4_3d: Object.freeze({ mode: 'typedArray' }),
-  via_b_wl_and_matter_sweep: Object.freeze({ mode: 'typedArray' }),
-  via_c_tdvp_and_bkt_diagram: Object.freeze({ mode: 'typedArray' }),
+  study1_two_species_lorentz_phases: Object.freeze({ mode: 'typedArray', freeFn: 'batch_study1_two_species_lorentz_phases' }),
+  study2_3d_qca_triple_classification: Object.freeze({ mode: 'typedArray', freeFn: 'batch_study2_3d_qca_triple_classification' }),
+  study3_causal_set_matter_backreaction: Object.freeze({ mode: 'typedArray', freeFn: 'batch_study3_causal_set_matter_backreaction' }),
+  via_a_realspace_n4_qca: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_a_realspace_n4_qca' }),
+  via_b_causal_pt_scaling: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_b_causal_pt_scaling' }),
+  via_c_schwinger2f_lorentz: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_c_schwinger2f_lorentz' }),
+  via_a_chiral_kaplan_sen_n4: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_a_chiral_kaplan_sen_n4' }),
+  via_b_adaptive_fss: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_b_adaptive_fss' }),
+  via_c_continuum_and_scaling: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_c_continuum_and_scaling' }),
+  via_a_coupled_yee4_3d: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_a_coupled_yee4_3d' }),
+  via_b_wl_and_matter_sweep: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_b_wl_and_matter_sweep' }),
+  via_c_tdvp_and_bkt_diagram: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_c_tdvp_and_bkt_diagram' }),
 
   // Papers 2026 (arXiv:2606.20036 & arXiv:2611.12971)
   cosmo_qcd_de_and_liv_systematics: Object.freeze({ mode: 'typedArray' }),
-  via_b_multichain_rhat: Object.freeze({ mode: 'typedArray' }),
+  via_b_multichain_rhat: Object.freeze({ mode: 'typedArray', freeFn: 'batch_via_b_multichain_rhat' }),
   proper_time_superoscillation: Object.freeze({ mode: 'typedArray' }),
   clock_interferometry_witness: Object.freeze({ mode: 'typedArray' }),
-  schwinger_theta_vacuum_study: Object.freeze({ mode: 'typedArray' }),
+  schwinger_theta_vacuum_study: Object.freeze({ mode: 'typedArray', freeFn: 'batch_schwinger_theta_vacuum_study' }),
   su2_4d_topological_mc: Object.freeze({ mode: 'typedArray' }),
 });
 
-/** Validates and executes an allowlisted task on Universe `u` using WASM memory `mem`. */
-export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
+/** Validates and executes an allowlisted task on Universe `u` (or stateless `freeExports`) using WASM memory `mem`. */
+export function executeAllowedTask(u, mem, method, args = [], opts = {}, freeExports = null) {
   if (typeof method !== 'string' || !Object.prototype.hasOwnProperty.call(ALLOWED_TASKS, method)) {
     throw new Error(`Disallowed worker task: ${String(method)}`);
   }
@@ -157,7 +157,13 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     }
   }
 
-  if (typeof u[method] !== 'function') {
+  const useFree = Boolean(
+    task.freeFn
+    && freeExports
+    && typeof freeExports[task.freeFn] === 'function'
+    && (!opts || opts.setup === undefined),
+  );
+  if (!useFree && (!u || typeof u[method] !== 'function')) {
     throw new Error(`Missing WASM method: ${method}`);
   }
 
@@ -171,7 +177,7 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     safeArgs[task.argIdx] = argMulCount;
   }
 
-  const res = u[method](...safeArgs);
+  const res = useFree ? freeExports[task.freeFn](...safeArgs) : u[method](...safeArgs);
   const authoritativeLen = () => {
     if (!task.lenGetter || typeof u[task.lenGetter] !== 'function') return null;
     const len = u[task.lenGetter]();

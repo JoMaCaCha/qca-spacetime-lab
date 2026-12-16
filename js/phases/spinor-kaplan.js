@@ -2,6 +2,7 @@
 
 import {
   $,
+  hasOwn,
   readFinite,
   readInt,
   pushCapped,
@@ -27,7 +28,7 @@ export function applyPacketSpin(kx, ky, kz) {
   const v = $('pk-spin').value;
   if (v === 'hel' && Math.hypot(kx, ky, kz) > 1e-9) S.u.set_packet_spin(kx, ky, kz);
   else {
-    const d = Object.hasOwn(SPIN_DIR, v) ? SPIN_DIR[v] : [0, 0, 1];
+    const d = hasOwn(SPIN_DIR, v) ? SPIN_DIR[v] : [0, 0, 1];
     S.u.set_packet_spin(d[0], d[1], d[2]);
   }
 }

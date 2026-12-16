@@ -4167,3 +4167,564 @@ test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM b
   const st2 = Array.from(mod.batch_study2_3d_qca_triple_classification(12));
   assert.ok(st2.length >= 49 && st2.every(Number.isFinite), `free batch_study2 returned invalid output: len=${st2.length}`);
 });
+
+test('Audit Wave 1 (P0): build_wasm PATH precedence/flag allowlist & WASM cap_last_iters reset', async () => {
+  const { selectBestWasmOptCandidate, validateWasmOptFlags } = await import('../scripts/build_wasm.mjs');
+
+  // 1. M-2: Valid PATH binary (e.g. SHA-256-verified Binaryen v117) beats higher-version cached binary
+  const best1 = selectBestWasmOptCandidate([
+    { cand: '/cache/wasm-opt-v125/bin/wasm-opt', ver: 125, mtimeMs: 9999, fromPath: false },
+    { cand: 'wasm-opt', ver: 117, mtimeMs: 1, fromPath: true },
+  ]);
+  assert.equal(best1.fromPath, true, 'valid PATH wasm-opt must take precedence over cached binary');
+  assert.equal(best1.ver, 117);
+
+  // Too-old PATH binary (< 117) still yields to valid >= 117 cached binary
+  const best2 = selectBestWasmOptCandidate([
+    { cand: 'wasm-opt', ver: 116, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true },
+    { cand: '/cache/wasm-opt-v117/bin/wasm-opt', ver: 117, mtimeMs: 100, fromPath: false },
+  ]);
+  assert.equal(best2.fromPath, false);
+  assert.equal(best2.ver, 117);
+
+  // 2. M-2: validateWasmOptFlags accepts valid Binaryen flags (-Os, -Oz, -O3, --enable-*) and rejects I/O or shell tokens
+  const validFlags = ['-Os', '-Oz', '-O3', '--enable-simd', '--enable-bulk-memory', '--enable-nontrapping-float-to-int'];
+  assert.deepEqual(validateWasmOptFlags(validFlags), validFlags);
+  for (const bad of [
+    [],
+    ['-o'],
+    ['-oevil.wasm'],
+    ['-o=evil.wasm'],
+    ['--output'],
+    ['--output=evil.wasm'],
+    ['--input'],
+    ['positional.wasm'],
+    ['-Os; rm -rf /'],
+    ['--enable-simd\n-o'],
+  ]) {
+    assert.throws(() => validateWasmOptFlags(bad), `expected validateWasmOptFlags to reject ${JSON.stringify(bad)}`);
+  }
+
+  // 3. A-4: WASM step_n is never permanently throttled by stale cap_last_iters after clear/set_capacity(0)/scenario switch
+  if (!fs.existsSync(WASM_PATH)) return;
+  const { mod } = await ensureWasmInit();
+  const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.0, 1.0);
+  try {
+    u.set_capacity(0.05);
+    u.inject_wavepacket(8, 8, 0, 1.5, 50.0, 0, 0, 0, 0);
+    u.step_n(2);
+    u.clear();
+    assert.equal(u.capacity_last_iterations(), 0, 'clear() must reset capacity_last_iterations to 0');
+    u.set_capacity(0.0);
+    assert.equal(u.capacity_last_iterations(), 0, 'set_capacity(0) must reset capacity_last_iterations to 0');
+    u.set_scenario(2);
+    assert.equal(u.step_n(8), 8, 'Dirac 2D step_n(8) must execute all 8 steps after Grover capacity activity');
+    assert.equal(u.capacity_last_iterations(), 0);
+  } finally {
+    u.free();
+  }
+});
+
+test('Audit Wave 2 (P1): Higgs/EM sync (A-10), Worker keepBuffers (A-11), hasOwn (A-12), ResizeObserver & syncControls (M-14)', async () => {
+  // 1. A-12: Zero Object.hasOwn calls across js/ and hasOwn handles null / prototype keys safely
+  const jsFiles = [];
+  const walkJs = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkJs(full);
+      else if (ent.name.endsWith('.js')) jsFiles.push(full);
+    }
+  };
+  walkJs(path.join(ROOT, 'js'));
+  for (const f of jsFiles) {
+    const src = fs.readFileSync(f, 'utf8');
+    assert.ok(!src.includes('Object.hasOwn('), `Object.hasOwn( found in ${path.relative(ROOT, f)} — use hasOwn from utils.js`);
+  }
+  const { hasOwn } = await import('../js/utils.js');
+  assert.equal(hasOwn({ a: 1 }, 'a'), true);
+  assert.equal(hasOwn({ a: 1 }, 'toString'), false);
+  assert.equal(hasOwn(null, 'a'), false);
+  assert.equal(hasOwn(undefined, 'a'), false);
+
+  // 2. A-11: Worker idle timer is suppressed while keepBuffers:true is live and background probes are rejected
+  const { createWorkerClient } = await import('../js/worker-client.js');
+  let terminated = 0;
+  class KeepBuffersMockWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+    }
+    postMessage(msg) {
+      if (msg && msg.type === 'init') return;
+      queueMicrotask(() => {
+        if (this.onmessage) this.onmessage({ data: { id: msg.id, ok: true, result: [1, 2, 3] } });
+      });
+    }
+    terminate() { terminated += 1; }
+  }
+  const client = createWorkerClient({
+    getWasm: () => ({ memory: { buffer: new ArrayBuffer(64) } }),
+    getWasmModule: () => null,
+    getPlLab: () => ({}),
+    resetPlLabBuffers: () => {},
+    isCancelled: () => false,
+    isBusy: () => false,
+    getCancelMessage: () => 'Cancelled',
+    WorkerCtor: KeepBuffersMockWorker,
+    idleTerminateMs: 25,
+  });
+  try {
+    await client.runInWorker('string_breaking_start', [16, 0.3, 0.5, 0.4, 8]);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(terminated, 0, 'A-11: idle timer must NOT terminate Worker while string_breaking buffers are live');
+    await assert.rejects(
+      () => client.runInWorker('sea_inertness', [], { background: true }),
+      /Cancelled/,
+      'A-11: background probe must be rejected while keepBuffers session is live',
+    );
+    await client.runInWorker('reset_lab_buffers', []);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(terminated, 1, 'A-11: idle timer must re-arm and terminate Worker after reset_lab_buffers');
+  } finally {
+    client.dispose();
+  }
+
+  // 3. M-14: ResizeObserver 0x0 collapse clears HIST_RECT_CACHE so canvas recovers on reopen
+  const plotsMod = await import('../js/plots.js');
+  let roCb = null;
+  const prevRO = globalThis.ResizeObserver;
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    globalThis.ResizeObserver = class MockRO {
+      constructor(cb) { roCb = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    let rect = { width: 200, height: 100 };
+    let drawOps = 0;
+    const mockCtx = {
+      fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',
+      fillRect() { drawOps += 1; },
+      strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillText() {},
+      clearRect() {}, save() {}, restore() {}, setLineDash() {},
+    };
+    const mockCanvas = {
+      width: 0, height: 0,
+      getBoundingClientRect: () => rect,
+      getContext: () => mockCtx,
+    };
+    const mockSol = [{ N: 10 }, { N: 20 }, { N: 30 }];
+    plotsMod.drawHistogram(mockCanvas, mockSol);
+    assert.ok(drawOps > 0 && mockCanvas.width === 200);
+    // Simulate <details> collapse -> ResizeObserver reports 0x0
+    rect = { width: 0, height: 0 };
+    roCb([{ target: mockCanvas, contentRect: { width: 0, height: 0 } }]);
+    // Simulate reopen BEFORE next ResizeObserver notification
+    rect = { width: 240, height: 120 };
+    drawOps = 0;
+    plotsMod.drawHistogram(mockCanvas, mockSol);
+    assert.ok(drawOps > 0 && mockCanvas.width === 240, `M-14: expected canvas width 240 after reopen, got ${mockCanvas.width}`);
+  } finally {
+    globalThis.ResizeObserver = prevRO;
+    globalThis.window = prevWin;
+  }
+
+  // 4. A-10 & M-14: applyHiggs(2) syncs & locks #s-q, applyEM preserves higgs.gp, and syncControlsFromUniverse syncs sliders
+  const { doc: domDoc, elements: domEls, makeEl } = createMockDocument({
+    autoCreate: false,
+    elementOpts: {
+      onDispatch: (_ev, el) => {
+        throw new Error(`syncControlsFromUniverse/applyHiggs must not emit synthetic events on #${el.id}`);
+      },
+    },
+  });
+  for (const id of [
+    'hud', 'warnings', 'fatal-banner', 'fatal-msg', 'scenario', 'grid', 'gauge-group', 'dirac-colour',
+    'higgs-mode', 'em-mode', 'sun-tools', 'row-inj-colour', 'inj-colour', 's-cap', 'o-cap',
+    's-q', 'o-q', 's-subs', 'o-subs', 's-cgam', 'o-cgam', 's-hv', 's-hl', 's-hq', 's-hg', 's-hgp',
+    'row-hq', 'row-hg', 'row-hgp', 'btn-higgs-apply', 'btn-hflux', 'btn-mpair', 'btn-hedgehog', 'ew-boson-tools',
+    'p-vortex', 'p-dirac', 'p-dirac3d', 'p-weyl', 'row-kz', 'p-nord', 'p-light', 'p-kaplan', 'p-sm',
+    'p-flavour', 'p-twd', 'p-sky', 'p-flq', 'p-analog', 'p-em', 'p-grav', 'p-higgs', 'p-walls',
+    'dirac-colour-tools', 'row-group', 's-m', 'o-m', 's-g', 'o-g', 's-emax', 'o-emax', 's-alpha', 'o-alpha',
+    'grav-mode', 's-gamma-g', 'o-gamma-g', 'weyl-warn', 'weyl-var', 'chk-compact', 'chk-exp',
+    'color-mode', 'seed', 'btn-exp-cancel', 'aside-busy-bar', 'btn-pl-stop',
+  ]) {
+    makeEl(id);
+  }
+  domEls.get('s-hv').value = '1';
+  domEls.get('s-hl').value = '0.0056';
+  domEls.get('s-hg').value = '0.3';
+  domEls.get('s-hgp').value = '0.18';
+  domEls.get('s-q').value = '0.004';
+  domEls.get('s-q').max = '0.01';
+  domEls.get('s-subs').value = '1';
+  domEls.get('s-cgam').value = '0.5';
+  domEls.get('s-gamma-g').max = '5e-6';
+
+  const prevDoc2 = globalThis.document;
+  const prevWin2 = globalThis.window;
+  const stateMod = await import('../js/state.js');
+  const univMod = await import('../js/universe.js');
+  const prevS2 = { ...stateMod.S };
+  try {
+    globalThis.document = domDoc;
+    globalThis.window = { devicePixelRatio: 1 };
+
+    if (fs.existsSync(WASM_PATH)) {
+      const { mod, wasm } = await ensureWasmInit();
+      const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
+      try {
+        stateMod.S.u = u;
+        stateMod.S.W = 16; stateMod.S.H = 16; stateMod.S.D = 1; stateMod.S.dim = 2; stateMod.S.nc = 4;
+        stateMod.S.scenario = 0; stateMod.S.busy = false; stateMod.S.crashed = false;
+
+        // A-10: applyHiggs(2) must sync #s-q to g'/2 = 0.09, disable #s-q, and subsequent applyEM must not collapse higgs.gp
+        univMod.applyHiggs(2);
+        assert.equal(u.higgs_mode(), 2);
+        assert.equal(domEls.get('s-q').disabled, true, 'A-10: #s-q must be disabled under Higgs mode 2');
+        assert.ok(Math.abs(Number(domEls.get('s-q').value) - 0.09) < 1e-6, `A-10: #s-q should sync to 0.09, got ${domEls.get('s-q').value}`);
+        domEls.get('s-subs').value = '2';
+        domEls.get('s-cgam').value = '0.6';
+        univMod.applyEM();
+        assert.ok(Math.abs(u.higgs_gp() - 0.18) < 1e-6, `A-10: applyEM() collapsed higgs.gp to ${u.higgs_gp()}`);
+
+        // Leaving Higgs (mode 0) must re-enable #s-q and restore Matter range
+        univMod.applyHiggs(0);
+        assert.equal(u.higgs_mode(), 0);
+        assert.equal(domEls.get('s-q').disabled, false, 'A-10: #s-q must re-enable after leaving Higgs');
+        assert.ok(u.em_q() <= 0.01, `A-10: Matter em_q should reset <= 0.01, got ${u.em_q()}`);
+
+        // M-14: syncControlsFromUniverse syncs mass, g, e_max, alpha, capacity, em_mode, em_kappa, grav-mode, grav-gamma
+        u.set_mass(0.321);
+        u.set_g(0.25);
+        u.set_e_max(2.0);
+        u.set_neighbor_coupling(0.75);
+        u.set_capacity(30.0);
+        u.set_em(1, 0.006, 0.36);
+        u.set_gravity(1, 2.5e-6);
+        univMod.syncControlsFromUniverse();
+        assert.ok(Math.abs(Number(domEls.get('s-m').value) - 0.321) < 1e-3);
+        assert.ok(Math.abs(Number(domEls.get('s-g').value) - 0.25) < 1e-3);
+        assert.ok(Math.abs(Number(domEls.get('s-emax').value) - 2.0) < 1e-3);
+        assert.ok(Math.abs(Number(domEls.get('s-alpha').value) - 0.75) < 1e-2);
+        assert.equal(domEls.get('o-cap').textContent, '15');
+        assert.equal(domEls.get('em-mode').value, '1');
+        assert.ok(Math.abs(Number(domEls.get('s-cgam').value) - 0.6) < 1e-3);
+        assert.equal(domEls.get('grav-mode').value, '1');
+        assert.equal(domEls.get('o-gamma-g').textContent, '2.5e-6');
+
+        // A-8 WASM runtime check: omega=0, lambda=1, t=12 yields finite exact invariants [purity, r_eff, r_free, nu_m, nu_t, log_neg, n_pts]
+        const gPtr = u.gaussian_desqueezing_run(0.0, 1.0, 0.0, 0.0, 0.0, 12.0, 200);
+        const gLen = u.gaussian_desqueezing_len();
+        assert.ok(gPtr > 0 && gLen >= 7, `A-8 WASM unexpected ptr=${gPtr}, len=${gLen}`);
+        const gHead = Array.from(new Float64Array(wasm.memory.buffer, gPtr, 7));
+        assert.ok(gHead.every(Number.isFinite), `A-8 WASM check failed: ${gHead}`);
+        assert.ok(Math.abs(gHead[0] - 1.0) < 1e-10 && Math.abs(gHead[1] - 12.0) < 1e-9 && Math.abs(gHead[2] - 12.0) < 1e-9);
+        assert.ok(Math.abs(gHead[5] - (24.0 / Math.LN2)) < 1e-8);
+      } finally {
+        u.free();
+      }
+    }
+  } finally {
+    Object.assign(stateMod.S, prevS2);
+    globalThis.document = prevDoc2;
+    globalThis.window = prevWin2;
+  }
+});
+
+test('Audit Wave 3 (P2): HUD memoization (A-13), free batch_* routing & vortex ptr/len (M-12), startup/DOM/Exp88 (M-15)', async () => {
+  // 1. M-12: worker-tasks routes all 16 stateless batch_* tasks to freeExports without touching Universe `u`
+  const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
+  const freeSpecs = Object.entries(ALLOWED_TASKS).filter(([, spec]) => Boolean(spec.freeFn));
+  assert.equal(freeSpecs.length, 16, `Expected 16 stateless freeFn tasks, found ${freeSpecs.length}`);
+  const fakeMem = { buffer: new ArrayBuffer(64) };
+  let freeCalled = 0;
+  const freeOut = executeAllowedTask(
+    null,
+    fakeMem,
+    'study2_3d_qca_triple_classification',
+    [12],
+    {},
+    {
+      batch_study2_3d_qca_triple_classification: (n) => {
+        freeCalled += 1;
+        return new Float64Array([n, 1, 2]);
+      },
+    },
+  );
+  assert.equal(freeCalled, 1, 'M-12: executeAllowedTask must invoke freeExports[freeFn] without Universe `u`');
+  assert.deepEqual(Array.from(freeOut.out), [12, 1, 2]);
+
+  // 2. M-15: compileSharedWasmModule skips resp.clone() when server sends Content-Type: application/wasm
+  const { compileSharedWasmModule } = await import('../js/app.js');
+  const prevFetch = globalThis.fetch;
+  const prevCompileStreaming = WebAssembly.compileStreaming;
+  let cloneCalls = 0;
+  const fakeMod = { __streamingDirect: true };
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/wasm' : null) },
+      clone() { cloneCalls += 1; return this; },
+      arrayBuffer: async () => new ArrayBuffer(8),
+    });
+    WebAssembly.compileStreaming = async () => fakeMod;
+    const out = await compileSharedWasmModule();
+    assert.equal(out, fakeMod);
+    assert.equal(cloneCalls, 0, 'M-15: compileSharedWasmModule must not clone response when MIME is application/wasm');
+  } finally {
+    globalThis.fetch = prevFetch;
+    WebAssembly.compileStreaming = prevCompileStreaming;
+  }
+
+  // 3. M-15: sm-pairs.js Exp 88 uses runInWorker('string_breaking_*') and no hardcoded f64view(..., 5)
+  const smPairsSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'sm-pairs.js'), 'utf8');
+  assert.ok(smPairsSrc.includes("runInWorker('string_breaking_start'"), 'M-15: Exp 88 must run string_breaking_start in Worker');
+  assert.ok(smPairsSrc.includes("runInWorker('string_breaking_step'"), 'M-15: Exp 88 must run string_breaking_step in Worker');
+  assert.ok(!smPairsSrc.includes('f64view(u.string_breaking_step'), 'M-15: Exp 88 must not use hardcoded f64view on main thread');
+
+  // 4. A-13 & M-15: HUD memoizes dirac_band_population & adjoint Higgs, and refreshAnalysis skips solVersion bump when 0 solitons
+  const { doc, elements, makeEl } = createMockDocument({ autoCreate: true });
+  for (const id of ['hud', 'warnings', 'chk-compact', 'chk-exp', 's-hg', 'exps', 'exp-count']) makeEl(id);
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const stateMod = await import('../js/state.js');
+  const hudMod = await import('../js/hud.js');
+  const labUi = await import('../js/lab-ui.js');
+  const prevS = { ...stateMod.S };
+  try {
+    globalThis.document = doc;
+    globalThis.window = { devicePixelRatio: 1 };
+
+    // 4a. M-15: zero-soliton refreshAnalysis must not bump S.solVersion
+    const mockSolU = {
+      time_step: () => 5,
+      higgs_mode: () => 0,
+      analyze_solitons: () => 0,
+      soliton_stats_ptr: () => 0,
+      ipr: () => 1.0,
+    };
+    stateMod.S.u = mockSolU;
+    stateMod.S.scenario = 0;
+    stateMod.S.solCount = 0;
+    stateMod.S.sol = [];
+    stateMod.S.solVersion = 42;
+    stateMod.S.lastAnalysedStep = 4;
+    hudMod.refreshAnalysis(false);
+    assert.equal(stateMod.S.solVersion, 42, 'M-15: S.solVersion must stay unchanged when solitons remain 0');
+
+    // 4b. A-13: Dirac 2D updateHUD does not call dirac_band_population() repeatedly on same step
+    let bpCalls = 0;
+    let sphCalls = 0;
+    let fluxCalls = 0;
+    const mockDiracU = {
+      time_step: () => 10,
+      mass: () => 0.1, g: () => 0, e_max: () => 1, capacity: () => 0,
+      higgs_mode: () => 0, total_norm: () => 1, max_density: () => 0.2,
+      capacity_activity: () => 0, effective_mass: () => 0.1, ipr: () => 1,
+      center_of_mass: () => 8, dirac_spin: () => 0,
+      em_mode: () => 1, gauss_residual: () => 0, em_e_rms: () => 0,
+      em_q: () => 0.5, em_kappa: () => 0.25, field_substeps: () => 1,
+      em_energy: () => 0, gauge_group: () => 1, gravity_mode: () => 0,
+      dirac_band_population: () => { bpCalls += 1; return 0.99; },
+    };
+    stateMod.S.u = mockDiracU;
+    stateMod.S.scenario = 2; stateMod.S.dim = 2; stateMod.S.W = 16; stateMod.S.H = 16; stateMod.S.D = 1;
+    stateMod.S.diracBandPop = NaN; stateMod.S.diracBandPopStep = -1;
+    stateMod.S.lastHudText = '';
+    hudMod.updateHUD();
+    hudMod.updateHUD();
+    hudMod.updateHUD();
+    assert.equal(bpCalls, 1, `A-13: updateHUD must memoize dirac_band_population (got ${bpCalls} calls)`);
+
+    // 4c. A-13: Adjoint Higgs (hm === 3) memoizes higgs_energy_in_sphere & monopole_flux per step
+    const mockAdjU = {
+      time_step: () => 12,
+      mass: () => 0.5, g: () => 0.1, e_max: () => 1, capacity: () => 0,
+      higgs_mode: () => 3, higgs_masses: () => [0.5, 0.2, 1.0, 0.2],
+      higgs_gauss_residuals: () => [0, 0], higgs_energy: () => 10, higgs_g: () => 0.5,
+      higgs_energy_in_sphere: () => { sphCalls += 1; return 8.0; },
+      monopole_flux: () => { fluxCalls += 1; return 1.0; },
+      compact_magnetic_energy: () => false,
+      em_mode: () => 2, em_kappa: () => 0.25, em_q: () => 0, em_e_rms: () => 0, em_energy: () => 0,
+      gauss_residual: () => 0, gauge_group: () => 2, ipr: () => 1,
+      field_substeps: () => 2, gravity_mode: () => 0,
+    };
+    stateMod.S.u = mockAdjU;
+    stateMod.S.scenario = 0; stateMod.S.dim = 3; stateMod.S.W = 16; stateMod.S.H = 16; stateMod.S.D = 16;
+    stateMod.S.adjHiggsKey = '';
+    hudMod.updateHUD();
+    hudMod.updateHUD();
+    assert.equal(sphCalls, 1, `A-13: higgs_energy_in_sphere must be memoized per step (got ${sphCalls})`);
+    assert.equal(fluxCalls, 1, `A-13: monopole_flux must be memoized per step (got ${fluxCalls})`);
+
+    // 4d. M-15: renderExperiments uses event delegation on #exps (no per-button click listeners)
+    labUi.renderExperiments();
+    assert.equal(elements.get('exps').dataset.expDelegated, '1', 'M-15: #exps must attach delegated click handler');
+
+    // 4e. M-12: WASM exposes vortex_line_points_ptr/len matching vortex_line_points()
+    if (fs.existsSync(WASM_PATH)) {
+      const { mod, wasm } = await ensureWasmInit();
+      const u = new mod.QuantumSpacetimeUniverse(16, 16, 16, 0.5, -0.03, 1.0);
+      try {
+        u.set_scenario(10);
+        u.set_analog_setup(3);
+        u.vortex_line_distance();
+        const vec = u.vortex_line_points();
+        const len = u.vortex_line_points_len();
+        const ptr = u.vortex_line_points_ptr();
+        assert.equal(vec.length, len, 'M-12 WASM: vortex_line_points_len must match Vec length');
+        if (len > 0) {
+          const view = new Float32Array(wasm.memory.buffer, ptr, len);
+          assert.deepEqual(Array.from(view.slice(0, 12)), Array.from(vec.slice(0, 12)));
+        }
+      } finally {
+        u.free();
+      }
+    }
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test('Audit Wave 4 (P3): rAF spectrumPending/paused flush, idempotent binders, a11y/i18n, analog 3D & higgsVortices dedup (B-7, B-11)', async () => {
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const i18nMod = await import('../js/i18n.js');
+  const renderMod = await import('../js/render.js');
+  const stateMod = await import('../js/state.js');
+  const analogMod = await import('../js/phases/analog.js');
+  const controlsSrc = fs.readFileSync(path.join(ROOT, 'js/controls.js'), 'utf8');
+  const phasesSrc = fs.readFileSync(path.join(ROOT, 'js/phases.js'), 'utf8');
+  const pointerSrc = fs.readFileSync(path.join(ROOT, 'js/controls-pointer.js'), 'utf8');
+  const higgsWallsSrc = fs.readFileSync(path.join(ROOT, 'js/experiments/higgs-walls.js'), 'utf8');
+  const labUiSrc = fs.readFileSync(path.join(ROOT, 'js/lab-ui.js'), 'utf8');
+
+  // 1. B-7 a11y & i18n: #light-exp-model has data-i18n-aria and lbl_exp says cosmological expansion
+  assert.match(indexHtml, /id="light-exp-model"[^>]*data-i18n-aria="aria_light_exp_model"/, 'B-7: #light-exp-model must carry data-i18n-aria');
+  assert.equal(i18nMod.I18N_ARIA_EN.aria_light_exp_model, 'FLRW expansion model');
+  assert.match(i18nMod.I18N_EN.lbl_exp, /Cosmological expansion/i, 'B-7: EN lbl_exp must match FLRW cosmological expansion');
+  assert.doesNotMatch(i18nMod.I18N_EN.lbl_exp, /Einstein–de Sitter/i);
+
+  // 2. B-7 controls.js s-gamma range [0.25, 3] default 0.5, phases.js grid-switch toast, Alt+click barrier, higgsVortices dedup
+  assert.match(controlsSrc, /readFinite\('s-gamma',\s*0\.5,\s*0\.25,\s*3\)/, 'B-7: s-gamma startup clamp must match HTML [0.25, 3]');
+  assert.match(phasesSrc, /showToast\(bi\(/, 'B-7: applyScenario must notify via toast when auto-adjusting incompatible grids');
+  assert.match(pointerSrc, /e\.button === 2 \|\| \(e\.button === 0 && e\.altKey\)/, 'B-7: controls-pointer must support Alt+click barrier painting');
+  assert.match(labUiSrc, /readHiggsVortices,/, 'B-11: lab-ui must pass readHiggsVortices into experiment API');
+  assert.match(higgsWallsSrc, /if \(typeof readHiggsVortices === 'function'\) return readHiggsVortices\(u\)/, 'B-11: higgs-walls must delegate to readHiggsVortices');
+
+  // 3. B-7 & B-11: bindVisibilityHandler idempotency on same document, and paused frame() flushes spectrumPending immediately
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevS = { ...stateMod.S };
+  let visAdds = 0;
+  let rafSchedules = 0;
+  const elements = new Map();
+  const makeEl = (id, value = '0') => {
+    const el = {
+      id,
+      value,
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      className: '',
+      style: {},
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      addEventListener() {},
+      append() {},
+      appendChild() {},
+      replaceChildren() {},
+      getContext: () => null,
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+      querySelector: (sel) => elements.get(sel) ?? makeEl(sel),
+      querySelectorAll: () => [],
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of ['an-setup', 's-spf', 'o-spf', 's-m', 'o-m', 's-g', 'o-g', 'an-help', 'hud', 'warnings', 'toast', 'insp-out', 'pop-body', 'pop-count']) {
+    makeEl(id, id === 'an-setup' ? '0' : '1');
+  }
+  const mockDoc = {
+    hidden: false,
+    addEventListener(ev) { if (ev === 'visibilitychange') visAdds += 1; },
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => makeEl('#frag'),
+    getElementById: (id) => elements.get(id) ?? makeEl(id),
+    querySelectorAll: () => [],
+  };
+  globalThis.document = mockDoc;
+  globalThis.window = { devicePixelRatio: 1, addEventListener() {} };
+  globalThis.requestAnimationFrame = () => { rafSchedules += 1; return 1; };
+  try {
+    renderMod.bindVisibilityHandler();
+    renderMod.bindVisibilityHandler();
+    assert.equal(visAdds, 1, 'B-11: bindVisibilityHandler must be idempotent for the same document');
+
+    // Isolated spectrumPending=true (with diagPending=false) must be entered & cleared at frame % 30 === 0 (no infinite rAF)
+    stateMod.S.crashed = false;
+    stateMod.S.paused = true;
+    stateMod.S.labRunning = false;
+    stateMod.S.plComputing = false;
+    stateMod.S.pointer = null;
+    stateMod.S.dirty = false;
+    stateMod.S.overlayDirty = false;
+    stateMod.S.diagDirty = false;
+    stateMod.S.diagPending = false;
+    stateMod.S.spectrumPending = true;
+    stateMod.S.spectrumDirty = false;
+    stateMod.S.frame = 29; // next frame is 30
+    stateMod.S.lastDiagStep = 5;
+    stateMod.S.lastAnalysedStep = 5;
+    stateMod.S.u = {
+      time_step: () => 5,
+      higgs_mode: () => 0,
+      analyze_solitons: () => 0,
+      soliton_stats_ptr: () => 0,
+      ipr: () => 1.0,
+      mass: () => 0.5, g: () => 0.1, e_max: () => 1, capacity: () => 0,
+      total_norm: () => 1, max_density: () => 0.1, capacity_activity: () => 0,
+      effective_mass: () => 0.5, em_mode: () => 0, gauge_group: () => 1,
+      gravity_mode: () => 0,
+      compute_power_spectrum: () => {},
+      spectrum_len: () => 0,
+      spectrum_ptr: () => 0,
+    };
+    renderMod.frame(performance.now());
+    assert.equal(stateMod.S.crashed, false, 'B-7: frame() must not crash on spectrumPending flush');
+    assert.equal(stateMod.S.spectrumPending, false, 'B-7: frame() must clear isolated S.spectrumPending (no infinite rAF)');
+    assert.equal(renderMod.shouldKeepLoopRunning(), false, 'B-7: paused loop must return to idle after clearing S.spectrumPending');
+    assert.equal(rafSchedules, 0, 'B-7: paused loop must not reschedule rAF after clearing S.spectrumPending');
+
+    // 4. B-7: analogConfigure coerces strip setup 0 on 3D grid to 3D vortex-ring setup 3
+    let setupPassed = -1;
+    stateMod.S.dim = 3;
+    stateMod.S.scenario = 10;
+    stateMod.S.labRunning = true;
+    elements.get('an-setup').value = '0';
+    stateMod.S.u = {
+      set_analog_setup: (st) => { setupPassed = st; },
+      take_message: () => '',
+      mass: () => 0.5,
+      g: () => -0.03,
+      strip_info: () => new Float64Array(16),
+      analog_fluid_info: () => new Float64Array(8),
+    };
+    analogMod.analogConfigure();
+    assert.equal(setupPassed, 3, 'B-7: analogConfigure must coerce strip setup 0 on 3D grid to setup 3');
+    assert.equal(elements.get('an-setup').value, '3');
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});

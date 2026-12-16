@@ -226,8 +226,15 @@ class TestPhysicsVerifiersAndDeps(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp_dir = pathlib.Path(td)
-            (tmp_dir / "via_b_fss_fits.json").write_text(json.dumps({"fits": []}), encoding="utf-8")
-            with self.assertRaises(AssertionError):
+            # Provide a valid CSV so verify_fss_datasets actually reaches and rejects the empty fits list (A-14)
+            csv_header = "matter_mode,N,swap_acc,beta_c_main,chi_peak_main,binder_min_main,dmm_b0\n"
+            csv_rows = "".join(f"Puro,{n},0.5,0.06,5.0,-0.1,2.0\n" for n in (20, 28, 36, 48, 64))
+            (tmp_dir / "via_b_fss_20rep_summary.csv").write_text(csv_header + csv_rows, encoding="utf-8")
+            (tmp_dir / "via_b_fss_fits.json").write_text(
+                json.dumps({"via": "B-FSS", "sizes": [20, 28, 36, 48, 64], "fits": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, r"Missing or incomplete fits list"):
                 via_b.verify_fss_datasets(tmp_dir)
 
     def test_via_c_peschel_and_hermitian_sparse_hamiltonian(self) -> None:
@@ -303,6 +310,9 @@ class TestOla3PythonFixes(unittest.TestCase):
 
     def test_myrheim_meyer_dim_nan_and_small_r(self) -> None:
         self.assertTrue(math.isnan(via_b.myrheim_meyer_dim(float("nan"))))
+        self.assertTrue(math.isnan(via_b.myrheim_meyer_dim(float("inf"))))
+        self.assertTrue(math.isnan(via_b.myrheim_meyer_dim(float("-inf"))))
+        self.assertAlmostEqual(via_b.myrheim_meyer_dim(np.float32(0.5)), 2.0, delta=1e-6)
         d_small = via_b.myrheim_meyer_dim(1e-8)
         self.assertTrue(d_small > 20.0)
         self.assertAlmostEqual(via_b.myrheim_meyer_r(d_small), 1e-8, delta=1e-12)
@@ -322,12 +332,22 @@ class TestOla3PythonFixes(unittest.TestCase):
 
 class TestOla4ProvenanceAndDocs(unittest.TestCase):
     def test_published_jsons_carry_v11_provenance(self) -> None:
+        with (ROOT / "Cargo.toml").open("rb") as f:
+            cargo_ver = tomllib.load(f)["package"]["version"]
+        with (ROOT / "pyproject.toml").open("rb") as f:
+            pyproj_ver = tomllib.load(f)["project"]["version"]
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertEqual(pyproj_ver, cargo_ver, f"pyproject.toml ({pyproj_ver}) != Cargo.toml ({cargo_ver})")
+        self.assertIn(f'version: "{cargo_ver}"', citation)
+
         json_files = sorted(common.DATA_DIR.glob("*.json"))
         self.assertGreaterEqual(len(json_files), 6)
         for jf in json_files:
             payload = common.load_json(jf)
             self.assertEqual(payload.get("schema_version"), "1.1", f"{jf.name} missing schema_version=1.1")
-            self.assertEqual(payload.get("crate_version"), "1.1.2", f"{jf.name} missing crate_version=1.1.2")
+            self.assertEqual(payload.get("crate_version"), cargo_ver, f"{jf.name} missing crate_version={cargo_ver}")
+            git_sha = payload.get("git_sha")
+            self.assertTrue(isinstance(git_sha, str) and len(git_sha) >= 7, f"{jf.name} missing git_sha")
 
     def test_docs_and_citation_in_sync(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -339,6 +359,157 @@ class TestOla4ProvenanceAndDocs(unittest.TestCase):
         self.assertIn("--require-hashes --no-deps -r requirements-ci.txt", contrib)
         self.assertIn("node scripts/build_wasm.mjs --require-wasm-opt", contrib)
         self.assertIn('date-released: "2026-12-16"', citation)
+
+
+class TestOla3AuditWave3(unittest.TestCase):
+    def test_video_pipeline_m4_and_m16_hardening(self) -> None:
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
+        # M-16: /favicon.svg allowed in local lab server
+        self.assertIn("/favicon.svg", mod.ALLOWED_LAB_EXACT)
+
+        # M-4: leading dash and Windows reserved names rejected by validate_seg_id
+        for bad in ("-flag", "--evil", "CON", "nul", "Com1", "lpt9"):
+            with self.assertRaises(ValueError, msg=f"validate_seg_id accepted {bad!r}"):
+                mod.validate_seg_id(bad)
+
+        # M-4: 2-level FFmpeg filter path escaping includes '='
+        esc = mod.escape_ffmpeg_filter_path("sub/a=b:c'd[0],e;f.ass")
+        self.assertIn(r"\\=", esc)
+        self.assertIn(r"\\:", esc)
+        self.assertIn(r"\[", esc)
+
+        # M-4: fail-closed numeric / bool / NaN / Inf validation
+        for bad_num in (True, False, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                mod.hora(bad_num, ",")
+            with self.assertRaises(ValueError):
+                mod.cuadros(bad_num, 30)
+            with self.assertRaises(ValueError):
+                mod.resolve_subtitle_overlaps([{"inicio": 0.0, "fin": 1.0, "texto": "ok"}], bad_num)
+        with self.assertRaises(ValueError):
+            mod.build_loudnorm_filter({
+                "input_i": True, "input_tp": -1.0, "input_lra": 5.0, "input_thresh": -20.0, "target_offset": 0.0
+            })
+        with self.assertRaises(ValueError):
+            mod.build_audio_mix_graph(
+                [{"id": "s1"}], {"s1": {"entrada": 0.0}}, [0.0], 5.0, con_musica=True, music_volume=float("nan")
+            )
+
+        # M-16: partir() splits long text when punctuation only appears inside min_parte of the edges
+        edge_punct = "Hola, " + " ".join(f"termino{i}" for i in range(18))
+        parts = mod.partir(edge_punct, edge_punct, max_subtitulo=60, min_parte=28)
+        self.assertGreaterEqual(len(parts), 2, f"Expected fallback word split when punctuation is near edge: {parts}")
+        self.assertTrue(all(len(pt) <= 60 for pt, _ in parts), f"Overlong chunk after edge-punct split: {parts}")
+
+    def test_deterministic_svg_output_and_ci_filters(self) -> None:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        common.set_pub_style(plt)
+        self.assertEqual(plt.rcParams.get("svg.hashsalt"), "qca-spacetime-lab")
+        with tempfile.TemporaryDirectory() as td:
+            p1 = pathlib.Path(td) / "a.svg"
+            p2 = pathlib.Path(td) / "b.svg"
+            for out_p in (p1, p2):
+                fig, ax = plt.subplots(figsize=(3, 2))
+                try:
+                    ax.plot([0, 1, 2], [0, 1, 4], label="x^2")
+                    ax.legend()
+                    common.atomic_save_fig(fig, out_p)
+                finally:
+                    plt.close(fig)
+            b1 = p1.read_bytes()
+            b2 = p2.read_bytes()
+            self.assertEqual(b1, b2, "SVG output with svg.hashsalt + Date=None must be byte-for-byte deterministic")
+            self.assertNotIn(b"<dc:date>", b1)
+
+        # A-14: ci.yml PYTHON filter covers docs/Cargo.toml/videos_divulgacion and smoke check runs under -O without bare assert
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for pat in ("README\\.md$", "CONTRIBUTING\\.md$", "CITATION\\.cff$", "Cargo\\.toml$", "videos_divulgacion\\/"):
+            self.assertIn(pat, ci_text, f"ci.yml PYTHON filter missing {pat}")
+        self.assertIn("python3 -O -", ci_text)
+        self.assertIn("invalid or missing provenance field", ci_text)
+
+
+class TestOla4AuditWave4(unittest.TestCase):
+    """Regression tests for Audit Wave 4 (P3): B-8 (_common.py), B-9 (Via B/C verifiers), B-11 (video boot probe)."""
+
+    def test_b8_common_duplicate_csv_nan_json_and_file_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dup_csv = td_p / "dup.csv"
+            dup_csv.write_text("a,b,a\n1,2,3\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                common.load_csv(dup_csv)
+
+            nan_json = td_p / "nan.json"
+            nan_json.write_text('{"x": NaN}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-standard JSON"):
+                common.load_json(nan_json)
+
+            inf_json = td_p / "inf.json"
+            inf_json.write_text('{"x": Infinity}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-standard JSON"):
+                common.load_json(inf_json)
+
+        mode = common._default_file_mode()
+        self.assertTrue(0 <= mode <= 0o666, f"unexpected file mode: {oct(mode)}")
+
+    def test_b9_via_c_peschel_validation_and_via_b_dup_fits(self) -> None:
+        from scripts import verify_via_b_causal_pt as vvb
+        from scripts import verify_via_c_schwinger_exact as vvc
+
+        for bad_n in (0, 1, 3, -2, True, False):
+            with self.assertRaises(ValueError):
+                vvc.exact_peschel_free_entropy(bad_n)
+        s4 = vvc.exact_peschel_free_entropy(4)
+        self.assertTrue(math.isfinite(s4) and s4 > 0.0)
+
+        # Duplicate mode in via_b_fss_fits.json must be rejected cleanly
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            rows_csv = [
+                "N,matter_mode,swap_acc,min_pair_swap,beta_c_main,chi_peak_main,binder_min_main,dmm_b0,dmm_b0_err,tau_b0,s_bhi,s_bneg"
+            ]
+            for n_val in (20, 28, 36, 48, 64):
+                rows_csv.append(f"{n_val},Puro(Nf=0),0.5,0.2,0.12,{n_val:.1f},-0.3,2.01,0.01,0.6,10.0,-8.0")
+            (td_p / "via_b_fss_20rep_summary.csv").write_text("\n".join(rows_csv) + "\n", encoding="utf-8")
+            dup_entry = {
+                "mode": "Puro(Nf=0)", "gamma_chi": 1.0, "r2_chi": 1.0,
+                "dmm_inf": 2.01, "dmm_slope": 0.0, "beta_c_inf": 0.12,
+                "min_swap": 0.5, "binder_min_64": -0.3,
+            }
+            (td_p / "via_b_fss_fits.json").write_text(
+                json.dumps({"via": "B-FSS", "sizes": [20, 28, 36, 48, 64], "fits": [dup_entry, dup_entry, dup_entry, dup_entry]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "Duplicate mode"):
+                vvb.verify_fss_datasets(td_p)
+
+    def test_b11_video_wait_wasm_ready_detects_fatal_banner(self) -> None:
+        from videos_divulgacion import video_pipeline_common as vpc
+
+        class FakePage:
+            def __init__(self, fatal_msg: str) -> None:
+                self._fatal = fatal_msg
+                self.waited = False
+
+            def wait_for_function(self, _js: str, timeout: int = 15000) -> None:
+                self.waited = True
+
+            def evaluate(self, _js: str) -> str:
+                return self._fatal
+
+        ok_page = FakePage("")
+        vpc.wait_wasm_ready(ok_page)
+        self.assertTrue(ok_page.waited)
+
+        bad_page = FakePage("WASM init crashed")
+        with self.assertRaisesRegex(RuntimeError, "fatal-banner"):
+            vpc.wait_wasm_ready(bad_page)
 
 
 if __name__ == "__main__":

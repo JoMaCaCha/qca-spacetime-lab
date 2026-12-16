@@ -14,8 +14,11 @@ function getCanvasCssRect(c) {
       histResizeObserver = new ResizeObserver((entries) => {
         for (const entry of entries) {
           const cr = entry && entry.contentRect;
-          if (cr && entry.target) {
+          if (!entry || !entry.target) continue;
+          if (cr && cr.width > 0 && cr.height > 0) {
             HIST_RECT_CACHE.set(entry.target, { width: cr.width, height: cr.height });
+          } else {
+            HIST_RECT_CACHE.delete(entry.target);
           }
         }
       });
@@ -31,7 +34,7 @@ function getCanvasCssRect(c) {
       }
     }
     const cached = HIST_RECT_CACHE.get(c);
-    if (cached) return cached;
+    if (cached && cached.width > 0 && cached.height > 0) return cached;
   }
   const r = c.getBoundingClientRect();
   if (histObserved.has(c) && r.width > 0 && r.height > 0) {

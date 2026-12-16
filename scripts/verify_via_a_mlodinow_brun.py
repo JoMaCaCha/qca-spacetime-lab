@@ -170,8 +170,8 @@ def compute_so3_profile_chi2(
     s_arr.sort()
     s_min = float(s_arr[0])
     s_med = float(s_arr[len(s_arr) // 2])
-    if s_min <= 0.0 or s_med <= 0.0:
-        raise RuntimeError(f"Non-positive SO(3) profile-chi^2 curvature: s_min={s_min}, s_med={s_med}")
+    if not (math.isfinite(s_min) and math.isfinite(s_med) and s_min > 0.0 and s_med > 0.0):
+        raise RuntimeError(f"Non-finite or non-positive SO(3) profile-chi^2 curvature: s_min={s_min}, s_med={s_med}")
 
     return {
         "nxyz_sq_avg": nxyz_sq_avg,

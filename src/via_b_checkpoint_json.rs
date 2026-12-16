@@ -42,6 +42,11 @@ pub fn pt_checkpoint_io_error_count() -> usize {
     PT_CHECKPOINT_IO_ERRORS.load(Ordering::Relaxed)
 }
 
+/// Reinicia el contador acumulado de errores de E/S de checkpoints PT (útil para llamadas embebidas o tests).
+pub fn reset_pt_checkpoint_io_error_count() {
+    PT_CHECKPOINT_IO_ERRORS.store(0, Ordering::Relaxed);
+}
+
 pub(crate) struct LoadedPtCheckpoint {
     pub(crate) betas: Vec<f64>,
     pub(crate) perms: Vec<Vec<usize>>,
@@ -132,17 +137,20 @@ pub(crate) fn save_pt_checkpoint_result(
 }
 
 /// Serializa un *checkpoint* JSON ligero y reanudable de una corrida PT (solo nativo),
-/// registrando cualquier fallo de validación o E/S en el contador CLI.
+/// devolviendo `false` si falla validación o E/S (y registrando el fallo en el contador CLI).
 pub(crate) fn save_pt_checkpoint(
     meta: PtCheckpointMeta<'_>,
     betas: &[f64],
     perms: &[Vec<usize>],
     spins: &[Vec<i8>],
     res: &PtRunResult,
-) {
+) -> bool {
     if let Err(err) = save_pt_checkpoint_result(meta, betas, perms, spins, res) {
         record_pt_checkpoint_io_error();
         eprintln!("[via_b] {err}");
+        false
+    } else {
+        true
     }
 }
 
@@ -368,31 +376,46 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_int_matrix(&mut self, max_rows: usize, max_cols: usize) -> Option<Vec<Vec<i64>>> {
+    /// Parsea directamente una matriz JSON de filas `exact_rows × exact_cols` en el tipo destino `T`
+    /// sin asignar una matriz intermedia `Vec<Vec<i64>>` (B-3).
+    fn parse_matrix_rows<T, F>(
+        &mut self,
+        exact_rows: usize,
+        exact_cols: usize,
+        mut parse_row_elem: F,
+    ) -> Option<Vec<Vec<T>>>
+    where
+        F: FnMut(&mut Self, usize, usize) -> Option<T>,
+    {
         self.eat(b'[')?;
         self.skip_ws();
-        let mut rows = Vec::with_capacity(max_rows.min(64));
+        let mut rows = Vec::with_capacity(exact_rows);
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Some(rows);
+            return if exact_rows == 0 { Some(rows) } else { None };
         }
         loop {
-            if rows.len() >= max_rows {
+            let row_idx = rows.len();
+            if row_idx >= exact_rows {
                 return None;
             }
             self.skip_ws();
             self.eat(b'[')?;
             self.skip_ws();
-            let mut cur = Vec::with_capacity(max_cols.min(128));
+            let mut cur = Vec::with_capacity(exact_cols);
             if self.peek() == Some(b']') {
                 self.pos += 1;
+                if exact_cols != 0 {
+                    return None;
+                }
             } else {
                 loop {
-                    if cur.len() >= max_cols {
+                    let col_idx = cur.len();
+                    if col_idx >= exact_cols {
                         return None;
                     }
                     self.skip_ws();
-                    cur.push(self.parse_i64()?);
+                    cur.push(parse_row_elem(self, row_idx, col_idx)?);
                     self.skip_ws();
                     match self.peek()? {
                         b',' => {
@@ -405,6 +428,9 @@ impl<'a> JsonCursor<'a> {
                         _ => return None,
                     }
                 }
+                if cur.len() != exact_cols {
+                    return None;
+                }
             }
             rows.push(cur);
             self.skip_ws();
@@ -414,11 +440,38 @@ impl<'a> JsonCursor<'a> {
                 }
                 b']' => {
                     self.pos += 1;
-                    return Some(rows);
+                    return if rows.len() == exact_rows { Some(rows) } else { None };
                 }
                 _ => return None,
             }
         }
+    }
+
+    fn parse_perm_matrix(&mut self, m_rep: usize, n_elem: usize) -> Option<Vec<Vec<usize>>> {
+        let mut seen = vec![false; n_elem];
+        self.parse_matrix_rows(m_rep, n_elem, |cur, _, col_idx| {
+            if col_idx == 0 {
+                seen.fill(false);
+            }
+            let v = cur.parse_i64()?;
+            let u = usize::try_from(v).ok()?;
+            if u >= n_elem || seen[u] {
+                return None;
+            }
+            seen[u] = true;
+            Some(u)
+        })
+    }
+
+    fn parse_spin_matrix(&mut self, m_rep: usize, n_elem: usize) -> Option<Vec<Vec<i8>>> {
+        self.parse_matrix_rows(m_rep, n_elem, |cur, _, _| {
+            let v = cur.parse_i64()?;
+            if v == -1 || v == 1 {
+                Some(v as i8)
+            } else {
+                None
+            }
+        })
     }
 
     fn skip_literal(&mut self, lit: &[u8]) -> Option<()> {
@@ -570,8 +623,8 @@ pub(crate) fn parse_pt_checkpoint_json(
     let mut parsed_matter_mode: Option<i64> = None;
     let mut rng_seed: Option<u64> = None;
     let mut betas: Option<Vec<f64>> = None;
-    let mut p_rows: Option<Vec<Vec<i64>>> = None;
-    let mut s_rows: Option<Vec<Vec<i64>>> = None;
+    let mut perms: Option<Vec<Vec<usize>>> = None;
+    let mut spins: Option<Vec<Vec<i8>>> = None;
 
     loop {
         cur.skip_ws();
@@ -588,8 +641,8 @@ pub(crate) fn parse_pt_checkpoint_json(
             "matter_mode" => parsed_matter_mode = Some(cur.parse_i64()?),
             "rng_seed" => rng_seed = Some(cur.parse_u64()?),
             "betas" => betas = Some(cur.parse_f64_array(m_rep)?),
-            "perms" => p_rows = Some(cur.parse_int_matrix(m_rep, n_elem)?),
-            "spins" => s_rows = Some(cur.parse_int_matrix(m_rep, n_elem)?),
+            "perms" => perms = Some(cur.parse_perm_matrix(m_rep, n_elem)?),
+            "spins" => spins = Some(cur.parse_spin_matrix(m_rep, n_elem)?),
             _ => cur.skip_value(1)?,
         }
         root_keys.insert(key);
@@ -626,38 +679,8 @@ pub(crate) fn parse_pt_checkpoint_json(
     {
         return None;
     }
-    let p_rows = p_rows?;
-    let s_rows = s_rows?;
-    if p_rows.len() != m_rep || s_rows.len() != m_rep {
-        return None;
-    }
-    let mut perms = Vec::with_capacity(m_rep);
-    let mut spins = Vec::with_capacity(m_rep);
-    let mut seen = vec![false; n_elem];
-    for r in 0..m_rep {
-        if p_rows[r].len() != n_elem || s_rows[r].len() != n_elem {
-            return None;
-        }
-        seen.fill(false);
-        let mut perm_row = Vec::with_capacity(n_elem);
-        for &v in &p_rows[r] {
-            let u = usize::try_from(v).ok()?;
-            if u >= n_elem || seen[u] {
-                return None;
-            }
-            seen[u] = true;
-            perm_row.push(u);
-        }
-        let mut spin_row = Vec::with_capacity(n_elem);
-        for &v in &s_rows[r] {
-            if v != -1 && v != 1 {
-                return None;
-            }
-            spin_row.push(v as i8);
-        }
-        perms.push(perm_row);
-        spins.push(spin_row);
-    }
+    let perms = perms?;
+    let spins = spins?;
     Some(LoadedPtCheckpoint { betas, perms, spins, rng_seed })
 }
 

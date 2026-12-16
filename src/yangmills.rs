@@ -1376,7 +1376,7 @@ impl QuantumSpacetimeUniverse {
         }
         if self.ncol > 1 {
             self.ym_compute_force();
-            let fmax = self.ym.force.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let fmax = self.ym.force.iter().fold(0.0f64, |m, v| crate::util::max_propagating_nan(m, v.abs()));
             if fmax > 0.0 && fmax.is_finite() {
                 let s = epsilon as f64 / fmax;
                 for (ev, &fv) in self.ym.e.iter_mut().zip(&self.ym.force) {
@@ -1393,7 +1393,7 @@ impl QuantumSpacetimeUniverse {
                 return;
             };
             self.accumulate_curl_b(&self.em.a, &mut f, false, 0.0);
-            let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let fmax = f.iter().fold(0.0f64, |m, v| crate::util::max_propagating_nan(m, v.abs()));
             if fmax > 0.0 && fmax.is_finite() {
                 let s = epsilon as f64 / fmax;
                 for (ev, &fv) in self.em.e.iter_mut().zip(&f) {
@@ -1575,8 +1575,11 @@ impl QuantumSpacetimeUniverse {
         let c = (colour as usize).min(nco - 1);
         let stride = 2 * self.nc * nco;
         let a = (axis as usize).min(self.dim - 1);
-        let l = [self.w, self.h, self.d][a] as f64;
-        let (mut sc, mut ss) = (0.0f64, 0.0f64);
+        let l_len = [self.w, self.h, self.d][a];
+        if l_len == 0 {
+            return f64::NAN;
+        }
+        let mut marg = vec![0.0f64; l_len];
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let mut e = 0.0;
@@ -1584,11 +1587,9 @@ impl QuantumSpacetimeUniverse {
                 let o = i * stride + 2 * (k * nco + c);
                 e += (self.buffer_read[o] as f64).powi(2) + (self.buffer_read[o + 1] as f64).powi(2);
             }
-            let th = 2.0 * PI * [x, y, z][a] as f64 / l;
-            sc += e * th.cos();
-            ss += e * th.sin();
+            marg[[x, y, z][a]] += e;
         }
-        crate::util::circular_mean_trig(ss, sc, l)
+        crate::util::circular_mean_marginal(&marg)
     }
 
     /// Ω(r) = exp(i·amplitude·ξ^c·T^c): ψ → Ω·ψ, U_a → Ω(r+â)·U_a·Ω(r)†, Ẽ_a → Ad(Ω(r))·Ẽ_a y
@@ -1664,6 +1665,11 @@ impl QuantumSpacetimeUniverse {
         }
         let has_gref = self.ym.g_ref.len() >= n * ng;
         let has_rext = self.ym.rho_ext.len() >= n * ng;
+        let rot_mass = self.sw.active
+            && self.sw.mass_kind == 2
+            && nco == 2
+            && ng == 3
+            && self.sw.mass_cell.len() >= 4 * n;
         for (i, om) in omegas.iter().enumerate() {
             if has_gref {
                 let x = self.ym.alg.combine(&self.ym.g_ref[i * ng..(i + 1) * ng]);
@@ -1676,6 +1682,13 @@ impl QuantumSpacetimeUniverse {
                 let ad = om.mul(&x).mul_dag(om);
                 self.ym.alg.components(&ad, &mut tmp);
                 self.ym.rho_ext[i * ng..(i + 1) * ng].copy_from_slice(&tmp[..ng]);
+            }
+            if rot_mass {
+                // Covarianza de M = cos μ − i·sin μ·β⊗(n·τ): n(r) → Ad(Ω(r))·n(r)
+                let x = self.ym.alg.combine(&self.sw.mass_cell[4 * i + 1..4 * i + 4]);
+                let ad = om.mul(&x).mul_dag(om);
+                self.ym.alg.components(&ad, &mut tmp);
+                self.sw.mass_cell[4 * i + 1..4 * i + 4].copy_from_slice(&tmp[..3]);
             }
         }
     }

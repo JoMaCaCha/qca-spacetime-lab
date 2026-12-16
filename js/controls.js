@@ -1159,13 +1159,19 @@ function bindPhase9To11Controls() {
 // Pointer, keyboard, and resize bindings live in ./controls-pointer.js.
 
 // ---------------------------------------------------------------- post-boot simulation controls (H-6)
+let simControlsBoundDoc = null;
+
 export function bindSimulationControls() {
+  if (typeof document !== 'undefined') {
+    if (simControlsBoundDoc === document) return;
+    simControlsBoundDoc = document;
+  }
   for (const [id, fn, digits, mutates, dirtyKind] of SLIDER_SPECS) {
     bindSlider(id, fn, digits, mutates, dirtyKind);
   }
   if (S.u) {
     applyAllSliders();
-    S.u.set_brightness_gamma(readFinite('s-gamma', 0.45, 0.1, 2));
+    S.u.set_brightness_gamma(readFinite('s-gamma', 0.5, 0.25, 3));
   }
 
   const gravSlider = $('s-gamma-g');

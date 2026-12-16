@@ -716,7 +716,7 @@ fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
     let ortho = orthonormalize_columns(&[vec![cx(1e200, 0.0), cx(0.0, 0.0)], vec![cx(1.0, 0.0)]], 1e-12);
     assert_eq!(ortho.len(), 1, "M-08: orthonormalize_columns debe escalar 1e200 y descartar longitud dispar");
     assert!((ortho[0][0].norm() - 1.0).abs() < 1e-12);
-    let fft_zero = FftN::<f64>::new(0, 64, 64);
+    let fft_zero = FftN::new(0, 64, 64);
     assert_eq!(fft_zero.len(), 0);
 
     // 6. M-05 (sm.rs): sin modos fantasma de quarks cuando quarks == false
@@ -1368,4 +1368,230 @@ fn t256_ola2_p1_render_ym_cache_higgs_and_spectral() {
         us.sw.parts.is_empty() && us.sw.part_centers.is_empty(),
         "start_spinor_autocorrelation debe limpiar sw.parts previos"
     );
+}
+
+#[test]
+fn t279_ola2_p1_physics_numerics_nan_and_state_machines() {
+    use crate::dirac2d::{c as c2, dirac2d_omega, su2_band};
+    use crate::linalg::diag_sym_tridiag;
+    use crate::mps::Mps;
+    use crate::open_quantum::run_proper_time_superoscillation;
+    use crate::util::cx;
+    use crate::via_c_schwinger2f::krylov_expm_complex;
+
+    // 1. A-5: ym_random_gauge rota el triplete Yukawa mass_cell bajo Ad(Omega) (invarianza gauge exacta)
+    let mut u_ref = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    u_ref.set_scenario(2);
+    u_ref.set_dirac_colour(2);
+    u_ref.set_monopole_background(4.0, 0.6, 1.5);
+    u_ref.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.25, -0.15, 0.1, 1, 0);
+
+    let mut u_gau = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    u_gau.set_scenario(2);
+    u_gau.set_dirac_colour(2);
+    u_gau.set_monopole_background(4.0, 0.6, 1.5);
+    u_gau.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.25, -0.15, 0.1, 1, 0);
+    u_gau.apply_random_gauge_transform(1.2, 2026);
+
+    u_ref.step_n(4);
+    u_gau.step_n(4);
+    let mut max_dens_diff = 0.0f64;
+    for z in 0..8 {
+        for y in 0..8 {
+            for x in 0..8 {
+                let d0 = u_ref.density_at(x, y, z) as f64;
+                let d1 = u_gau.density_at(x, y, z) as f64;
+                max_dens_diff = max_dens_diff.max((d0 - d1).abs());
+            }
+        }
+    }
+    assert!(
+        max_dens_diff < 1e-6,
+        "A-5: transformación gauge en fondo monopolo SU(2) debe preservar densidad local (max_diff={max_dens_diff})"
+    );
+
+    // 2. A-6: su2_band, dirac2d_omega y sw_omega sin pérdida catastrófica por acos cerca de ω → 0
+    let om_tiny = 1e-8f64;
+    let u_su2 = [
+        [c2(om_tiny.cos(), 0.0), c2(0.0, -om_tiny.sin())],
+        [c2(0.0, -om_tiny.sin()), c2(om_tiny.cos(), 0.0)],
+    ];
+    let (om_calc, vec_calc) = su2_band(&u_su2, 1);
+    assert!(
+        (om_calc - om_tiny).abs() < 1e-15,
+        "A-6: su2_band(ω=1e-8) perdió precisión: got {om_calc} vs {om_tiny}"
+    );
+    // Autovector exacto de exp(-i ω σ_x) para autovalor e^{-iω} es (1, 1)/√2 salvo fase global
+    let expected_ratio = vec_calc[1] / vec_calc[0];
+    assert!(
+        (expected_ratio.re - 1.0).abs() < 1e-12 && expected_ratio.im.abs() < 1e-12,
+        "A-6: autovector de su2_band(ω=1e-8) mezclado: ratio={expected_ratio:?}"
+    );
+    let om_d2 = dirac2d_omega(1e-9, 0.0, 0.0);
+    assert!(
+        (om_d2 - 1e-9).abs() < 1e-16,
+        "A-6: dirac2d_omega(1e-9, 0, 0) perdió precisión: {om_d2}"
+    );
+    let mut u_d3 = QuantumSpacetimeUniverse::new(8, 8, 8, 1e-8, 0.0, 1.0);
+    u_d3.set_scenario(2);
+    u_d3.set_mass(1e-8);
+    let om_sw = u_d3.sw_omega([0.0, 0.0, 0.0]);
+    assert!(
+        (om_sw - 1e-8).abs() < 1e-14,
+        "A-6: sw_omega(m=1e-8, k=0) perdió precisión: {om_sw}"
+    );
+
+    // 3. A-7 + B-4: diag_sym_tridiag invalida autovalores y autovectores con NaN (incluido m = 1 y bloques acoplados)
+    let (ev_nan, vec_nan) = diag_sym_tridiag(&[f64::NAN], &[]);
+    assert!(ev_nan[0].is_nan() && vec_nan[0][0].is_nan(), "B-4: m=1 NaN debe devolver autovector NaN");
+    let (ev_blk, vec_blk) = diag_sym_tridiag(&[1.0, f64::NAN, 2.0, 5.0], &[0.5, 0.5, 0.0]);
+    assert!(
+        ev_blk.len() == 4 && ev_blk.iter().all(|v| v.is_nan()),
+        "A-7: entrada tridiagonal con NaN debe invalidar los autovalores sin cola finita corrupta: {ev_blk:?}"
+    );
+    assert!(
+        vec_blk.len() == 4 && vec_blk.iter().all(|col| col.iter().all(|v| v.is_nan())),
+        "A-7: entrada tridiagonal con NaN debe invalidar todas las columnas de autovectores"
+    );
+    // Verificar también conservación exacta de bloque sano acoplado + desacoplado
+    let (ev_ok, vec_ok) = diag_sym_tridiag(&[1.0, 2.0, 3.0, 5.0], &[0.5, 0.5, 0.0]);
+    assert!(
+        ev_ok.iter().all(|v| v.is_finite()) && (ev_ok[3] - 5.0).abs() < 1e-12 && vec_ok[3][3].abs() > 1.0 - 1e-12,
+        "A-7: diagonalización QL de bloques acoplado+desacoplado debe seguir siendo exacta: {ev_ok:?}"
+    );
+
+    // 4. A-8: gaussian_desqueezing_run con ω = 0, r = 12 (λ = 1, t = 12) exacto sin cancelación ni NaN
+    let mut u_g = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let g_ptr = u_g.gaussian_desqueezing_run(0.0, 1.0, 0.0, 0.0, 0.0, 12.0, 200);
+    let g_len = u_g.gaussian_desqueezing_len();
+    assert!(g_len >= 7, "A-8: longitud inesperada en gaussian_desqueezing_run: {g_len}");
+    let g_head = unsafe {
+        // SAFETY: `gaussian_desqueezing_run` escribe cabecera de 7 f64 en `self.an.out` (longitud >= 7).
+        std::slice::from_raw_parts(g_ptr, 7)
+    };
+    // Cabecera: [purity, r_eff, r_free, nu_minus, nu_tilde, log_neg, n_pts]
+    assert!(
+        g_head.iter().all(|v| v.is_finite()),
+        "A-8: gaussian_desqueezing_run(ω=0, λ=1, t=12) debe ser finito: {g_head:?}"
+    );
+    assert!(
+        (g_head[0] - 1.0).abs() < 1e-12 && (g_head[1] - 12.0).abs() < 1e-10 && (g_head[2] - 12.0).abs() < 1e-10,
+        "A-8: pureza≈1 y r_eff≈r_free≈12 a r=12: {g_head:?}"
+    );
+    assert!(
+        (g_head[3] - 0.5).abs() < 1e-10,
+        "A-8: nu_minus≈0.5 a r=12: {}",
+        g_head[3]
+    );
+    let expected_en = 24.0 / 2.0f64.ln();
+    assert!(
+        (g_head[5] - expected_en).abs() < 1e-9,
+        "A-8: E_N(r=12) debe ser 2r/ln2={expected_en}, got {}",
+        g_head[5]
+    );
+
+    // 5. M-6: krylov_expm_complex no trunca prematuramente operadores de norma 1e-14 y devuelve NaN si no converge
+    let eps = 1e-14f64;
+    let v_tiny = krylov_expm_complex(&[cx(1.0, 0.0), cx(0.0, 0.0)], 1.0, 2, |x, y| {
+        y[0] = cx(0.0, 0.0);
+        y[1] = x[0] * eps;
+    });
+    // exp(-i H * 1) |0> ≈ |0> - i * eps |1> (con umbral fijo 1e-12 sin escalar se habría quedado en |0> con y[1] = 0)
+    assert!(
+        (v_tiny[1].im + eps).abs() < 1e-17,
+        "M-6: Krylov truncó prematuramente un operador de norma 1e-14: v={v_tiny:?}"
+    );
+    // Dimensión n = 40 > k_max = 28 con salto 1e4 y tau = 1.0 supera la profundidad máxima (6): debe devolver NaN
+    let mut v0_chain = vec![cx(0.0, 0.0); 40];
+    v0_chain[0] = cx(1.0, 0.0);
+    let v_bad = krylov_expm_complex(&v0_chain, 1.0, 2, |x, y| {
+        for i in 0..x.len() {
+            let mut acc = cx(0.0, 0.0);
+            if i > 0 {
+                acc += x[i - 1] * 1e4;
+            }
+            if i + 1 < x.len() {
+                acc += x[i + 1] * 1e4;
+            }
+            y[i] = acc;
+        }
+    });
+    assert!(
+        v_bad.iter().all(|z| z.re.is_nan() && z.im.is_nan()),
+        "M-6: Krylov no convergido debe devolver NaN en lugar de un vector corrupto: {:?}",
+        &v_bad[..4]
+    );
+
+    // 6. M-7: Mps::apply_two_site_dir propaga NaN sin ponerlo a cero silenciosamente
+    let mut mps = Mps::neel_vacuum(4);
+    let mut nan_gate = [cx(0.0, 0.0); 16];
+    nan_gate[0] = cx(f64::NAN, 0.0);
+    mps.apply_two_site_dir(0, &nan_gate, 4, 1e-12, true, false);
+    assert!(
+        mps.bond_s[0].iter().any(|v| v.is_nan()) && mps.a[0].iter().any(|z| z.re.is_nan()),
+        "M-7: puerta con NaN debe propagar NaN en bond_s y tensores MPS"
+    );
+
+    // 7. M-8: run_proper_time_superoscillation sin cancelación catastrófica a lambda_ratio = 1e6
+    let sup = run_proper_time_superoscillation(1e6, 8);
+    assert!(
+        sup.len() >= 20 && sup.iter().all(|v| v.is_finite()),
+        "M-8: proper_time_superoscillation(1e6) debe ser finito: {:?}",
+        &sup[..sup.len().min(12)]
+    );
+    // sup[6] = markov_margin (con delta=1e-6 y lr=1e6, k_m=1.1e7, u_m=1e-14 -> den_m=1+1.21=2.21 => margin ≈ -1.21/2.21)
+    let markov_margin = sup[6];
+    let expected_margin = 1.0 / 2.21 - (-2.0e-7_f64).exp();
+    assert!(
+        (markov_margin - expected_margin).abs() < 1e-6,
+        "M-8: markov_margin a lambda_ratio=1e6 perdió precisión: got {markov_margin:.12} vs expected {expected_margin:.12}"
+    );
+
+    // 8. M-9: charged_higgs_max y field_max_abs propagan NaN en vez de ocultarlo tras 0.0
+    let mut u_nan = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_nan.set_higgs(2, 1.0, 0.01);
+    u_nan.higgs.phi[0] = f64::NAN;
+    assert!(u_nan.charged_higgs_max().is_nan(), "M-9: charged_higgs_max debe propagar NaN");
+    u_nan.em.e[0] = f64::NAN;
+    assert!(u_nan.field_max_abs().is_nan(), "M-9: field_max_abs debe propagar NaN");
+
+    // 9. M-10: snapshot de w_condensate_series, guardias en walls.rs, set_mass con fl.active y steps_total en Skyrme
+    let mut u_wc = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_wc.set_field_substeps(2);
+    u_wc.set_em(2, 0.2, 0.25);
+    u_wc.set_electroweak_couplings(0.6, 0.4);
+    u_wc.set_higgs(2, 1.0, 0.01);
+    u_wc.set_w_condensate(0.3, 1, 1e-4);
+    u_wc.step_n(4);
+    let ser_before = u_wc.w_condensate_series();
+    u_wc.set_field_substeps(4);
+    let ser_after = u_wc.w_condensate_series();
+    assert_eq!(
+        ser_before, ser_after,
+        "M-10: cambiar field_substeps tras grabar no debe corromper w_condensate_series"
+    );
+    assert!(!u_wc.bos.record, "M-10: cambiar substeps debe detener la grabación activa de bos.record");
+
+    let mut u_fl = QuantumSpacetimeUniverse::new(16, 8, 1, 0.1, 0.0, 1.0);
+    u_fl.set_scenario(2);
+    u_fl.set_conformal_potential(1, 0.2, 8.0, 4.0, 3.0);
+    u_fl.set_flavour_mixing(&[0.1, 0.2], &[0.5], 0.0);
+    assert_eq!(u_fl.conf.kind, 0, "M-10: set_flavour_mixing debe limpiar conf.kind");
+    u_fl.set_mass(0.15);
+    assert!(u_fl.last_message().is_empty(), "M-10: set_mass con fl.active no debe disparar mensaje espurio");
+    u_fl.set_domain_walls(0.2);
+    assert!(!u_fl.fl.active && u_fl.dmass.active, "M-10: set_domain_walls debe desactivar fl.active limpiamente");
+
+    let mut u_sw = QuantumSpacetimeUniverse::new(16, 16, 1, 0.1, 0.0, 1.0);
+    u_sw.set_scenario(2);
+    u_sw.set_dirac_slice(true);
+    u_sw.set_domain_walls(0.2);
+    assert!(!u_sw.dmass.active && !u_sw.last_message().is_empty(), "M-10: set_domain_walls con sw.active debe rechazarse con aviso");
+
+    let mut u_sky = QuantumSpacetimeUniverse::new(12, 12, 12, 0.5, 0.0, 1.0);
+    u_sky.set_scenario(8);
+    let st_before = u_sky.steps_total;
+    let done = u_sky.step_n(3);
+    assert_eq!(done, 3);
+    assert_eq!(u_sky.steps_total, st_before + 3, "M-10: step_n en Skyrme debe actualizar steps_total");
 }

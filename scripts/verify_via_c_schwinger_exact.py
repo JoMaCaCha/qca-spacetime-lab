@@ -49,6 +49,8 @@ except ImportError:
 
 def exact_peschel_free_entropy(n_rungs: int) -> float:
     """Exact Peschel von Neumann half-chain entropy for 2 decoupled free-fermion open chains (J=0, half-filling)."""
+    if isinstance(n_rungs, bool) or not isinstance(n_rungs, int) or n_rungs < 2 or n_rungs % 2 != 0:
+        raise ValueError(f"n_rungs must be an even integer >= 2, got {n_rungs!r}")
     half = n_rungs // 2
     sites = np.arange(1, half + 1, dtype=np.float64)[:, None]
     modes = np.arange(1, half + 1, dtype=np.float64)[None, :]
@@ -370,7 +372,9 @@ def main() -> int:
         d_exact = (1.0 + rv * rv) / (2.0 * rv)
         check(abs(d_eff - d_exact) < 1e-5, f"Delta_eff mismatch at vB/vA={rv}: {d_eff} vs {d_exact}")
         check(s16 > 0.0 and c_neel > 0.0, f"Invalid BKT observables at vB/vA={rv}, J={jg}: {row}")
-        neel_bkt[(round(rv, 2), round(jg, 2))] = c_neel
+        key_bkt = (round(rv, 2), round(jg, 2))
+        check(key_bkt not in neel_bkt, f"Duplicate BKT key {key_bkt} in {csv_bkt}")
+        neel_bkt[key_bkt] = c_neel
     check((1.0, 2.5) in neel_bkt and (0.25, 2.5) in neel_bkt, f"Missing key BKT points: {neel_bkt}")
     check(neel_bkt[(0.25, 2.5)] > 3.0 * neel_bkt[(1.0, 2.5)],
           f"Expected strong Neel enhancement at vB/vA=0.25, J=2.5 vs isotropic: {neel_bkt}")
@@ -388,7 +392,9 @@ def main() -> int:
         require_finite(row["c_eff_16_24"], "chi.c_eff_16_24")
         c_neel = require_finite(row["C_neel_d4"], "chi.C_neel_d4")
         check(e24 < 0.0 and s16 > 0.0 and c_neel > 0.0, f"Invalid chi-convergence row: {row}")
-        chi_by_r.setdefault(rv, {})[chi] = (e24, c_neel)
+        r_map = chi_by_r.setdefault(rv, {})
+        check(chi not in r_map, f"Duplicate (vB/vA={rv}, chi={chi}) in {csv_chi}")
+        r_map[chi] = (e24, c_neel)
     for rv in (1.0, 0.25):
         check(rv in chi_by_r and all(c in chi_by_r[rv] for c in (24, 32, 44, 56)),
               f"Missing chi ladder for vB/vA={rv}: {chi_by_r.get(rv)}")
@@ -399,6 +405,42 @@ def main() -> int:
         check(chi_by_r[0.25][c][1] > 3.0 * chi_by_r[1.0][c][1],
               f"Expected Neel contrast > 3x at chi={c}: {chi_by_r[0.25][c][1]} vs {chi_by_r[1.0][c][1]}")
     print(f"  via_c_chi_convergence.csv: chi=24..56 energy converged (<5e-3) & Neel contrast >3x at all chi")
+
+    # 6. Cross-check TDVP summary JSON (via_c_tdvp_resumen.json)
+    json_tdvp = data_dir / "via_c_tdvp_resumen.json"
+    check(json_tdvp.exists(), f"Missing TDVP summary JSON: {json_tdvp}")
+    tdvp_doc = load_json(json_tdvp)
+    check(tdvp_doc.get("via") == "C-TDVP-BKT", f"Unexpected via tag in {json_tdvp}: {tdvp_doc.get('via')}")
+    for key in (
+        "nr_tdvp",
+        "l_sites",
+        "chi_tdvp",
+        "vA_LC_J0",
+        "vB_LC_J0",
+        "mismatch_LC_J0",
+        "vA_LC_J050",
+        "vB_LC_J050",
+        "mismatch_LC_J050",
+        "max_energy_drift",
+    ):
+        check(key in tdvp_doc, f"Missing {key} in {json_tdvp}")
+    nr_tdvp = parse_int(tdvp_doc["nr_tdvp"], "tdvp.nr_tdvp")
+    l_sites = parse_int(tdvp_doc["l_sites"], "tdvp.l_sites")
+    chi_tdvp = parse_int(tdvp_doc["chi_tdvp"], "tdvp.chi_tdvp")
+    check(nr_tdvp >= 8 and l_sites == 2 * nr_tdvp and chi_tdvp >= 16, f"Invalid TDVP geometry in {json_tdvp}: {tdvp_doc}")
+    va0 = require_finite(tdvp_doc["vA_LC_J0"], "tdvp.vA_LC_J0")
+    vb0 = require_finite(tdvp_doc["vB_LC_J0"], "tdvp.vB_LC_J0")
+    mis0 = require_finite(tdvp_doc["mismatch_LC_J0"], "tdvp.mismatch_LC_J0")
+    va5 = require_finite(tdvp_doc["vA_LC_J050"], "tdvp.vA_LC_J050")
+    vb5 = require_finite(tdvp_doc["vB_LC_J050"], "tdvp.vB_LC_J050")
+    mis5 = require_finite(tdvp_doc["mismatch_LC_J050"], "tdvp.mismatch_LC_J050")
+    drift = require_finite(tdvp_doc["max_energy_drift"], "tdvp.max_energy_drift")
+    check(
+        va0 > 0.0 and vb0 > 0.0 and va5 > 0.0 and vb5 > 0.0
+        and 0.0 <= mis5 < mis0 and 0.0 <= drift < 1e-3,
+        f"Invalid TDVP lightcone/energy metrics in {json_tdvp}: {tdvp_doc}",
+    )
+    print(f"  via_c_tdvp_resumen.json: L={l_sites}, chi={chi_tdvp}, mis(J=0)={mis0:.4f} -> mis(J=0.5)={mis5:.4f}, drift={drift:.2e} [OK]")
 
     check(math.isfinite(max_abs_err) and max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")
     print(f"\nALL PATHWAY C INDEPENDENT VERIFICATIONS PASSED (max Rust/Python abs diff = {max_abs_err:.2e})!")

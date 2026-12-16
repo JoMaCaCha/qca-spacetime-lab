@@ -343,7 +343,7 @@ export function frame(now) {
 
     S.frame++;
     if (!isBusy()) {
-      if (advanced || S.diagDirty || S.diagPending) {
+      if (advanced || S.diagDirty || S.diagPending || S.spectrumPending) {
         if (S.diagDirty || S.frame % 10 === 0) {
           const changed = refreshAnalysis();
           updateHUD();
@@ -376,8 +376,12 @@ export function frame(now) {
   }
 }
 
+let visibilityBoundDoc = null;
+
 export function bindVisibilityHandler() {
   if (typeof document === 'undefined') return;
+  if (visibilityBoundDoc === document) return;
+  visibilityBoundDoc = document;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       if (S.rafId !== null) {

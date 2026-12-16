@@ -167,8 +167,12 @@ impl CliCtx {
         count_val: f64,
         stride: usize,
     ) -> Option<usize> {
-        if !count_val.is_finite() || count_val < 0.0 || count_val > 1_000_000.0 {
-            eprintln!("ERROR: contador inválido en {label} ({count_val})");
+        if !count_val.is_finite()
+            || count_val < 0.0
+            || count_val > 1_000_000.0
+            || (count_val - count_val.round()).abs() > 1e-9
+        {
+            eprintln!("ERROR: contador inválido (no entero o fuera de rango) en {label} ({count_val})");
             self.had_err = true;
             return None;
         }
@@ -239,6 +243,9 @@ mod tests {
         let mut ctx3 = CliCtx::new();
         assert_eq!(ctx3.check_count_and_len("trunc", &[0.0; 10], 4, 2.0, 5), None);
         assert!(ctx3.had_err);
+        let mut ctx4 = CliCtx::new();
+        assert_eq!(ctx4.check_count_and_len("frac", &[0.0; 24], 4, 2.5, 5), None);
+        assert!(ctx4.had_err);
     }
 
     #[test]

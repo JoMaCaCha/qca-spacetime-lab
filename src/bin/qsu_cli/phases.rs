@@ -2,6 +2,7 @@
 
 use crate::common::CliCtx;
 use qca_spacetime_lab::batch;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: bool, run_p17: bool) {
@@ -285,10 +286,11 @@ pub fn run_phase15_to_17(ctx: &mut CliCtx, task: &str, run_p15: bool, run_p16: b
                                     let mut line = String::new();
                                     for b_i in 0..n_betas {
                                         let row = &out[(base + 7 * (nf_i * n_betas + b_i))..(base + 7 * (nf_i * n_betas + b_i + 1))];
-                                        line.push_str(&format!(
+                                        let _ = write!(
+                                            line,
                                             "  β={:+.2}: S/N={:+.2}±{:.2} dMM={:.2}±{:.2} |",
                                             row[1], row[2], row[3], row[4], row[5]
-                                        ));
+                                        );
                                     }
                                     if n_betas > 0 {
                                         println!("  N_f={:.0}:{line}", out[base + 7 * (nf_i * n_betas)]);

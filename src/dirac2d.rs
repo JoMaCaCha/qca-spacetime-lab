@@ -34,40 +34,40 @@ pub fn dirac2d_matrix(m: f64, kx: f64, ky: f64) -> M2 {
 }
 
 /// Autovalores e^{−iω} de una matriz 2×2 unitaria con det = 1 y el autovector de la banda pedida:
-/// banda +1 → ω ∈ (0, π) (energía positiva), banda −1 → −ω. Devuelve (ω de esa banda, autovector).
+/// banda +1 → ω ∈ [0, π] (energía positiva), banda −1 → −ω. Devuelve (ω de esa banda, autovector).
+/// Descompone `U = a₀I − i(a·σ)` y usa `atan2(‖a‖, a₀)` + fórmula directa sin cancelación en ω → 0, π.
 pub fn su2_band(u: &M2, band: i32) -> (f64, [C64; 2]) {
-    let tr = u[0][0] + u[1][1];
-    let cw = (0.5 * tr.re).clamp(-1.0, 1.0);
-    let w = cw.acos(); // ω ≥ 0
-    let omega = if band >= 0 { w } else { -w };
-    let lam = C64::from_polar(1.0, -omega);
-    let v = eigvec2(u, lam);
-    (omega, v)
-}
-
-/// Autovector normalizado de u para el autovalor lam.
-pub fn eigvec2(u: &M2, lam: C64) -> [C64; 2] {
-    let a = u[0][0] - lam;
-    let b = u[0][1];
-    let cc = u[1][0];
-    let d = u[1][1] - lam;
-    // (a b; c d)·v = 0: elegir la fila de mayor norma para mejor condicionamiento
-    let r0 = a.norm_sqr() + b.norm_sqr();
-    let r1 = cc.norm_sqr() + d.norm_sqr();
-    let v = if r0 >= r1 && r0 > 1e-24 {
-        [b, -a]
-    } else if r1 > 1e-24 {
-        [d, -cc]
+    let a0 = 0.5 * (u[0][0].re + u[1][1].re);
+    let a1 = -0.5 * (u[0][1].im + u[1][0].im);
+    let a2 = 0.5 * (u[1][0].re - u[0][1].re);
+    let a3 = 0.5 * (u[1][1].im - u[0][0].im);
+    if !(a0.is_finite() && a1.is_finite() && a2.is_finite() && a3.is_finite()) {
+        return (f64::NAN, [c(1.0, 0.0), c(0.0, 0.0)]);
+    }
+    let scale = a1.abs().max(a2.abs()).max(a3.abs());
+    let r = if scale > 0.0 {
+        let (x1, x2, x3) = (a1 / scale, a2 / scale, a3 / scale);
+        scale * (x1 * x1 + x2 * x2 + x3 * x3).sqrt()
     } else {
-        [c(1.0, 0.0), c(0.0, 0.0)]
+        0.0
+    };
+    let w = r.atan2(a0); // ω ∈ [0, π], sin cancelación cerca de 0 o π
+    let omega = if band >= 0 { w } else { -w };
+    if r <= 0.0 || !r.is_finite() {
+        return (omega, [c(1.0, 0.0), c(0.0, 0.0)]);
+    }
+    let s = if band >= 0 { 1.0 } else { -1.0 };
+    let (b1, b2, b3) = (s * (a1 / r), s * (a2 / r), s * (a3 / r));
+    let v = if b3 >= 0.0 {
+        [c(1.0 + b3, 0.0), c(b1, b2)]
+    } else {
+        [c(b1, -b2), c(1.0 - b3, 0.0)]
     };
     let n = (v[0].norm_sqr() + v[1].norm_sqr()).sqrt();
     if !n.is_finite() || n < 1e-300 {
-        return [c(1.0, 0.0), c(0.0, 0.0)];
+        return (omega, [c(1.0, 0.0), c(0.0, 0.0)]);
     }
     let mut out = [v[0] / n, v[1] / n];
-    // Fijar un gauge de fase suave (componente 0 real no negativa, o componente 1 si |v[0]| ≈ 0)
-    // para evitar el salto discontinuo de π/2 al cambiar entre las ramas [b, -a] y [d, -cc] en k = 0.
     let n0 = out[0].norm();
     let phase = if n0 > 1e-12 {
         out[0].conj() / n0
@@ -81,13 +81,23 @@ pub fn eigvec2(u: &M2, lam: C64) -> [C64; 2] {
     };
     out[0] *= phase;
     out[1] *= phase;
-    out
+    (omega, out)
 }
 
-/// Cuasi-energía positiva de la banda +1 en k (con la masa m).
+/// Cuasi-energía positiva de la banda +1 en k (con la masa m), evaluada vía `atan2(‖a‖, a₀)` sin cancelación.
 pub fn dirac2d_omega(m: f64, kx: f64, ky: f64) -> f64 {
-    let cw = (m.cos() * kx.cos() * ky.cos() + m.sin() * kx.sin() * ky.sin()).clamp(-1.0, 1.0);
-    cw.acos()
+    if !(m.is_finite() && kx.is_finite() && ky.is_finite()) {
+        return f64::NAN;
+    }
+    let (sm, cm) = m.sin_cos();
+    let (sx, cx) = kx.sin_cos();
+    let (sy, cy) = ky.sin_cos();
+    let a0 = cm * cx * cy + sm * sx * sy;
+    let a1 = cm * sy * cx + sm * cy * sx;
+    let a2 = sm * cx * cy - cm * sx * sy;
+    let a3 = cm * cy * sx - sm * sy * cx;
+    let r = (a1 * a1 + a2 * a2 + a3 * a3).sqrt();
+    r.atan2(a0)
 }
 
 /// Fase de Berry de la banda +1 en un círculo |k| = radius (lazo de Wilson discreto).

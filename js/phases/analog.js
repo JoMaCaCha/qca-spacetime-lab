@@ -19,6 +19,7 @@ import {
   S,
   octx,
   dctx,
+  f32view,
   markDirty,
   isBusy,
   haltWithFatalError,
@@ -91,7 +92,7 @@ export function analogConfigure() {
   if (!u) return;
   let st = readInt('an-setup', 0, 0, 4);
   if (st === 3 && S.dim !== 3) st = 0;
-  if (st === 2 && S.dim !== 2) st = 3;
+  if (st <= 2 && S.dim !== 2) st = 3;
   $('an-setup').value = String(st);
   analogUI();
   u.set_analog_setup(st);
@@ -231,7 +232,9 @@ export function phase11Analysis(stepChanged) {
       a.t.push(t);
       a.a.push(u.vortex_line_distance());
       a.linfo = Array.from(u.vortex_line_info());
-      a.pts = u.vortex_line_points();
+      a.pts = typeof u.vortex_line_points_ptr === 'function'
+        ? f32view(u.vortex_line_points_ptr(), u.vortex_line_points_len()).slice()
+        : u.vortex_line_points();
     }
     if (a.t.length > 2256) {
       const drop = a.t.length - 2000;

@@ -31,6 +31,7 @@ import itertools
 import math
 import pathlib
 import sys
+from typing import Any
 import numpy as np
 from scipy.optimize import brentq
 
@@ -63,20 +64,23 @@ def myrheim_meyer_r(d: float) -> float:
     return math.exp(log_r)
 
 
-def myrheim_meyer_dim(r: float) -> float:
-    if not isinstance(r, (int, float)) or isinstance(r, bool) or math.isnan(r):
+def myrheim_meyer_dim(r: int | float | np.floating[Any] | np.integer[Any]) -> float:
+    if isinstance(r, bool) or not isinstance(r, (int, float, np.floating, np.integer)):
         return math.nan
-    if r <= 0.0:
+    rf = float(r)
+    if not math.isfinite(rf):
+        return math.nan
+    if rf <= 0.0:
         return math.inf
-    if r >= 1.0:
+    if rf >= 1.0:
         return 1.0
     lo, hi = 1.0, 20.0
-    while myrheim_meyer_r(hi) > r and hi < 1.0e4:
+    while myrheim_meyer_r(hi) > rf and hi < 1.0e4:
         lo = hi
         hi *= 2.0
-    if myrheim_meyer_r(hi) > r:
+    if myrheim_meyer_r(hi) > rf:
         return hi
-    return brentq(lambda d: myrheim_meyer_r(d) - r, lo, hi, xtol=1e-12)
+    return brentq(lambda d: myrheim_meyer_r(d) - rf, lo, hi, xtol=1e-12)
 
 
 def causal_matrix_from_perm(perm: tuple[int, ...]) -> np.ndarray:
@@ -239,6 +243,7 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
     seen_fit_modes: set[str] = set()
     for entry in fits_list:
         mode = entry["mode"]
+        check(mode not in seen_fit_modes, f"Duplicate mode {mode!r} in {fits_path}")
         seen_fit_modes.add(mode)
         check(mode in by_mode, f"Missing mode {mode!r} in {summary_path}")
         rows = sorted(by_mode[mode], key=lambda r: r["N"])
@@ -300,9 +305,12 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
 
     wl_rows = load_csv(wl_ms_path)
     check(len(wl_rows) >= 6, f"Expected >= 6 WL multiseed rows, got {len(wl_rows)}")
+    seen_wl_ms: set[tuple[int, int]] = set()
     for r in wl_rows:
         n = parse_int(r["N"], "WL.N")
         nf = parse_int(r["Nf"], "WL.Nf")
+        check((n, nf) not in seen_wl_ms, f"Duplicate (N={n}, Nf={nf}) in {wl_ms_path}")
+        seen_wl_ms.add((n, nf))
         bc = require_finite(r["beta_c_mean"], f"WL(N={n},Nf={nf}).beta_c_mean")
         ds = require_finite(r["ds_mean"], f"WL(N={n},Nf={nf}).ds_mean")
         df = require_finite(r["df_mean"], f"WL(N={n},Nf={nf}).df_mean")
@@ -342,9 +350,12 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     wl_mc_rows = load_csv(wl_mc_path)
     check(len(wl_mc_rows) >= 6, f"Expected >= 6 WL multicanonical rows, got {len(wl_mc_rows)}")
     chi_nf0: dict[int, float] = {}
+    seen_wl_mc: set[tuple[int, int]] = set()
     for r in wl_mc_rows:
         n = parse_int(r["N"], "WLmc.N")
         nf = parse_int(r["Nf"], "WLmc.Nf")
+        check((n, nf) not in seen_wl_mc, f"Duplicate (N={n}, Nf={nf}) in {wl_mc_path}")
+        seen_wl_mc.add((n, nf))
         require_finite(r["m_scalar"], f"WLmc(N={n},Nf={nf}).m_scalar")
         bc = require_finite(r["beta_c_wl"], f"WLmc(N={n},Nf={nf}).beta_c_wl")
         chi_pk = require_finite(r["chi_peak_wl"], f"WLmc(N={n},Nf={nf}).chi_peak_wl")
@@ -369,10 +380,14 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     mn_rows = load_csv(mass_nf_path)
     check(len(mn_rows) >= 8, f"Expected >= 8 matter mass/Nf rows, got {len(mn_rows)}")
     dmm_by_nf: dict[int, float] = {}
+    seen_mn: set[tuple[int, int, float]] = set()
     for r in mn_rows:
         n = parse_int(r["N"], "mass_nf.N")
         nf = parse_int(r["Nf"], "mass_nf.Nf")
         m_sc = require_finite(r["m_scalar"], f"mass_nf(Nf={nf}).m_scalar")
+        key_mn = (n, nf, round(m_sc, 4))
+        check(key_mn not in seen_mn, f"Duplicate {key_mn} in {mass_nf_path}")
+        seen_mn.add(key_mn)
         dmm = require_finite(r["dmm_mean"], f"mass_nf(Nf={nf},m={m_sc}).dmm_mean")
         derr = require_finite(r["dmm_err"], f"mass_nf(Nf={nf},m={m_sc}).dmm_err")
         tau = require_finite(r["tau_int"], f"mass_nf(Nf={nf},m={m_sc}).tau_int")
@@ -388,6 +403,29 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     print(f"  WL multiseed ({len(wl_rows)} rows) & multicanonical ({len(wl_mc_rows)} rows): all latent heats > 4, barriers > 0.5 [OK]")
     print(f"  Matter mass/Nf ({len(mn_rows)} rows): Nf=0 ({dmm_by_nf[0]:.3f}), Nf=1 ({dmm_by_nf[1]:.3f}), Nf=8 ({dmm_by_nf[8]:.3f}) [OK]")
     print(f"  Large-Nf=8 FSS screening: N=24 ({nf8[24]:.3f}) > N=36 ({nf8[36]:.3f}) > N=48 ({nf8[48]:.3f}) [OK]")
+
+    # Cross-check companion full/scaling PT datasets when present (B-9)
+    for fname, min_rows, key_cols in (
+        ("via_b_fss_20rep_full.csv", 400, ("N", "matter_mode", "beta")),
+        ("via_b_causal_pt_scaling.csv", 16, ("N", "matter_mode")),
+        ("via_b_causal_pt_full.csv", 192, ("N", "matter_mode", "beta")),
+    ):
+        p = data_dir / fname
+        if not p.exists():
+            continue
+        rows_extra = load_csv(p)
+        check(len(rows_extra) >= min_rows, f"Expected >= {min_rows} rows in {p}, got {len(rows_extra)}")
+        seen_keys: set[tuple[str, ...]] = set()
+        for r in rows_extra:
+            k = tuple(r[c] for c in key_cols)
+            check(k not in seen_keys, f"Duplicate key {k} in {p}")
+            seen_keys.add(k)
+            for col, val in r.items():
+                if col == "matter_mode":
+                    check(bool(val.strip()), f"Empty matter_mode in {p}")
+                else:
+                    require_finite(val, f"{fname}.{col}")
+        print(f"  Companion dataset {fname}: {len(rows_extra)} unique finite rows [OK]")
 
 
 def main() -> int:

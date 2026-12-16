@@ -1703,7 +1703,7 @@ fn t245_p3_audit_round2_modularity_guards_and_microperf() {
     ufl.set_flavour_mixing(&[0.1, 0.3], &[0.4], 0.0);
     assert!(ufl.fl.active);
     ufl.set_conformal_potential(1, 0.2, 8.0, 8.0, 3.0);
-    assert_eq!(ufl.conf_kind, 0, "set_conformal_potential debe bloquearse con mezcla de sabores activa");
+    assert_eq!(ufl.conf.kind, 0, "set_conformal_potential debe bloquearse con mezcla de sabores activa");
     let before = ufl.buffer_read.clone();
     ufl.inject_dirac_plane_wave_y(8.0, 2.0, 0.2, 1);
     assert_eq!(ufl.buffer_read, before, "inject_dirac_plane_wave_y debe bloquearse si fl.active");
@@ -1984,4 +1984,118 @@ fn t277_ola4_p3_arch_dedup_dmrg_and_batch_invariants() {
             assert_eq!(um.density(i), 0.0, "inject_dirac_plane_wave_y no debe escribir sobre muros en ({x},{y})");
         }
     }
+}
+
+/// Test 281 (Auditoría Ola 4 / P3): M-13 (modularización `src/render/` + `ConformalPotential` +
+/// `check_engine_invariants`), B-2 (`research_io` sin overflow en `1e308`/`1e155`), B-3 (parseo
+/// directo de matrices checkpoint sin doble asignación + `checkpoint_io_errors`), B-4 (`eigen`
+/// NaN coherente), B-5 (DMRG LQ + TWD 2 pasadas sin heap), B-6 (`plasma.rs` paso adaptativo y
+/// `kz` en corte 2D), B-10/B-11 (`circular_mean_marginal`, `SplitMix64::snapshot`, `run_beta0_mc_chain`).
+#[test]
+fn t281_ola4_p3_arch_clean_code_and_edge_cases() {
+    // 1. M-13 & B-1: invariantes de motor en transiciones 2D/3D + render modularizado con `!has_potential`
+    let mut u2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    for sc in [0u32, 1, 2, 4, 5, 8, 9, 10, 0] {
+        u2.set_scenario(sc);
+        assert!(u2.check_engine_invariants(), "M-13: invariante violada tras 2D set_scenario({sc})");
+        u2.render_rgba();
+    }
+    let mut u3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    for sc in [0u32, 2, 3, 6, 7, 8, 10, 0] {
+        u3.set_scenario(sc);
+        assert!(u3.check_engine_invariants(), "M-13: invariante violada tras 3D set_scenario({sc})");
+        u3.render_rgba();
+    }
+    // ConformalPotential agrupado en `self.conf`
+    let mut uc = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    uc.set_scenario(2);
+    uc.set_conformal_potential(2, 0.25, 8.0, 8.0, 3.0);
+    assert_eq!(uc.conf.kind, 2);
+    assert!(uc.check_engine_invariants());
+    uc.set_mass(0.35);
+    assert!((uc.conf.m0 - 0.35).abs() < 1e-6);
+
+    // 2. B-2: `mean_and_std`, `block_bootstrap_mean_err` y `susceptibility_cv_binder` sin overflow en escala extrema
+    let big = [1e308, 0.5e308, 1e308, 0.5e308, 1e308, 0.5e308, 1e308, 0.5e308];
+    let (mu_b, sd_b) = crate::research_io::mean_and_std(&big);
+    assert!(mu_b.is_finite() && (mu_b / 0.75e308 - 1.0).abs() < 1e-12, "B-2: mean_and_std overflow: {mu_b}");
+    assert!(sd_b.is_finite() && sd_b > 0.0, "B-2: mean_and_std std overflow: {sd_b}");
+    let (b_mu, b_err) = crate::research_io::block_bootstrap_mean_err(&big, 2, 40, 123);
+    assert!(b_mu.is_finite() && b_err.is_finite(), "B-2: block_bootstrap overflow: ({b_mu}, {b_err})");
+    // `m2_s * dev_scale^2` desbordaría (> 1.8e308) para dev_scale = 1e155, pero `chi = m2 / 100` y `cv` son finitos
+    let huge = [1e155, -1e155, 1e155, -1e155, 1e155, -1e155, 1e155, -1e155];
+    let (chi_h, cv_h, b4_h) = crate::research_io::susceptibility_cv_binder(&huge, 1e-100, 100);
+    assert!(chi_h.is_finite() && (chi_h / 1e308 - 1.0).abs() < 1e-10, "B-2: chi desbordó indebidamente: {chi_h}");
+    assert!(cv_h.is_finite() && (cv_h / 1e108 - 1.0).abs() < 1e-10, "B-2: cv desbordó indebidamente: {cv_h}");
+    assert!(b4_h.is_finite(), "B-2: binder no finito: {b4_h}");
+
+    // 3. B-3: parseo directo sin `Vec<Vec<i64>>` intermedio en `parse_pt_checkpoint_json` + `checkpoint_io_errors`
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let valid = r#"{"schema_version":"1.1","n_elem":4,"matter_mode":0,"rng_seed":99,"betas":[0.0,0.25],"perms":[[0,2,1,3],[3,1,2,0]],"spins":[[1,-1,1,-1],[-1,1,-1,1]]}"#;
+        let ck = crate::via_b_causal_pt::parse_pt_checkpoint_json(valid, 4, 0, 2).expect("checkpoint válido");
+        assert_eq!(ck.perms, vec![vec![0, 2, 1, 3], vec![3, 1, 2, 0]]);
+        assert_eq!(ck.spins, vec![vec![1, -1, 1, -1], vec![-1, 1, -1, 1]]);
+        // Permutación duplicada y espín fuera de {-1, 1} rechazados en vuelo
+        let dup_perm = r#"{"schema_version":"1.1","n_elem":4,"matter_mode":0,"rng_seed":99,"betas":[0.0,0.25],"perms":[[0,0,1,2],[3,1,2,0]],"spins":[[1,-1,1,-1],[-1,1,-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(dup_perm, 4, 0, 2).is_none());
+        let bad_spin = r#"{"schema_version":"1.1","n_elem":4,"matter_mode":0,"rng_seed":99,"betas":[0.0,0.25],"perms":[[0,2,1,3],[3,1,2,0]],"spins":[[1,0,1,-1],[-1,1,-1,1]]}"#;
+        assert!(crate::via_b_causal_pt::parse_pt_checkpoint_json(bad_spin, 4, 0, 2).is_none());
+        let pt_ok = crate::via_b_causal_pt::run_parallel_tempering_2d(12, &[0.0, 0.1], 12, 0, 7);
+        assert_eq!(pt_ok.checkpoint_io_errors, 0);
+    }
+
+    // 4. B-4: convención NaN consistente en `diag_sym_tridiag` (m=1) y `jacobi_symmetric`
+    let (ev1, vec1) = crate::linalg::diag_sym_tridiag(&[f64::NAN], &[]);
+    assert_eq!(ev1.len(), 1);
+    assert!(ev1[0].is_nan() && vec1[0][0].is_nan(), "B-4: diag_sym_tridiag m=1 con NaN debe propagar NaN");
+
+    // 5. B-5: DMRG con `lq_real_thin` + resize in situ, e `inject_twd_packet` en 2 pasadas sin heap
+    let mpo = crate::dmrg::SparseMpo::xxz(6, 1.0, 1.0);
+    let (e_gs, mps_gs) = crate::dmrg::run_dmrg(&mpo, 8, 3, 42);
+    assert!(e_gs.is_finite() && e_gs < -2.4 && mps_gs.entanglement_entropy(2).is_finite(), "B-5: DMRG LQ/in-place falló: {e_gs}");
+
+    let mut utwd = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    utwd.set_scenario(7);
+    utwd.clear();
+    utwd.inject_twd_packet(4.0, 4.0, 4.0, 1.5, 0.2, 0.0, 0.0, 2.5);
+    let twd_n = utwd.twd_norm();
+    assert!((twd_n - 2.5).abs() < 1e-6, "B-5: inject_twd_packet 2-pass debe normalizar a 2.5, obtuvo {twd_n}");
+
+    // 6. B-6: `plasma.rs` paso adaptativo en brecha pequeña y `kz` en resonancia 2D slice
+    let mut upl = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    upl.set_scenario(2);
+    upl.set_mass(1e-4);
+    let curv = upl.dirac_band_curvature(0);
+    // Para Dirac 3D con masa pequeña m=1e-4, ω(k) ≈ sqrt(m² + k²) ⇒ ∂²ω/∂k²|_{0} ≈ 1/m ≈ 1e4
+    assert!(curv.is_finite() && (curv / 1e4 - 1.0).abs() < 0.01, "B-6: curvatura en brecha 1e-4 subestimada: {curv}");
+
+    let mut up2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.1, 0.0, 1.0);
+    up2.set_scenario(2);
+    up2.set_dirac_slice(true);
+    up2.set_weyl_kz(0.0);
+    up2.set_em(2, 0.2, 0.5);
+    let r_kz0 = up2.dirac_photon_resonance_x();
+    up2.set_weyl_kz(0.6);
+    let r_kz6 = up2.dirac_photon_resonance_x();
+    assert!(
+        r_kz0.is_finite() && r_kz6 != r_kz0,
+        "B-6: dirac_photon_resonance_x en slice 2D debe responder a sw.kz: kz=0 -> {r_kz0}, kz=0.6 -> {r_kz6}"
+    );
+
+    // 7. B-10 / B-11: `circular_mean_marginal`, `SplitMix64::snapshot`, y `run_beta0_mc_chain` unificado
+    let mut marg = vec![0.0; 16];
+    marg[15] = 1.0;
+    marg[1] = 1.0;
+    let cm = crate::util::circular_mean_marginal(&marg);
+    assert!(cm.is_finite() && (cm.min(16.0 - cm)) < 1e-12, "B-11: circular_mean_marginal en frontera periódica: {cm}");
+    assert!(crate::util::circular_mean_marginal(&[1.0, f64::NAN]).is_nan());
+    let mut rng_a = crate::rng::SplitMix64::new(777);
+    let _ = rng_a.gauss(); // llena `spare`
+    let (st_a, sp_a) = rng_a.snapshot();
+    assert!(sp_a.is_some());
+    let mut rng_b = crate::rng::SplitMix64::from_snapshot(st_a, sp_a);
+    assert_eq!(rng_a.gauss().to_bits(), rng_b.gauss().to_bits());
+    let lnf = crate::via_b_causal_pt::run_via_b_large_nf_point(16, 0, 0.80, 24, 55);
+    assert!(lnf.iter().all(|v| v.is_finite()), "B-11: run_beta0_mc_chain unificado no finito: {lnf:?}");
 }

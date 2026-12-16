@@ -164,36 +164,32 @@ pub(crate) fn discover_cfg(m: f64, g: f64, emax: f64, alpha: f64, rho_bar: f64, 
     };
     let mut fhat = vec![cz(); W];
     let mut rhat = vec![cz(); W];
-    let mut d1_all = vec![vec![cz(); W]; NT];
-    let mut d2_all = vec![vec![cz(); W]; NT];
-    let mut d3_all = vec![vec![cz(); W]; NT];
-    let mut d4_all = vec![vec![cz(); W]; NT];
-    let mut r2_re_all = vec![vec![0.0f64; W]; NT];
+    // Reutilizar 5 búferes de un solo frame (~72 KiB en vez de ~8.85 MiB para todos los NT frames, M-11).
+    let mut d1 = vec![cz(); W];
+    let mut d2 = vec![cz(); W];
+    let mut d3 = vec![cz(); W];
+    let mut d4 = vec![cz(); W];
+    let mut r2_re = vec![0.0f64; W];
     let mut r = vec![cz(); W];
     let mut r2 = vec![cz(); W];
     let i1 = C::new(0.0, 1.0);
-    for (idx, i) in (2..2 + NT).enumerate() {
+    for i in 2..2 + NT {
         let f = &frames[i];
         fhat.copy_from_slice(f);
         fwd.process_with_scratch(&mut fhat, &mut scratch);
-        deriv_from_hat(&fhat, 1, &mut d1_all[idx], &mut scratch);
-        deriv_from_hat(&fhat, 2, &mut d2_all[idx], &mut scratch);
-        deriv_from_hat(&fhat, 3, &mut d3_all[idx], &mut scratch);
-        deriv_from_hat(&fhat, 4, &mut d4_all[idx], &mut scratch);
+        deriv_from_hat(&fhat, 1, &mut d1, &mut scratch);
+        deriv_from_hat(&fhat, 2, &mut d2, &mut scratch);
+        deriv_from_hat(&fhat, 3, &mut d3, &mut scratch);
+        deriv_from_hat(&fhat, 4, &mut d4, &mut scratch);
         for (dst, &z) in r.iter_mut().zip(f) {
             *dst = C::new(z.norm_sqr(), 0.0);
         }
         rhat.copy_from_slice(&r);
         fwd.process_with_scratch(&mut rhat, &mut scratch);
         deriv_from_hat(&rhat, 2, &mut r2, &mut scratch);
-        for (dst, &z) in r2_re_all[idx].iter_mut().zip(&r2) {
+        for (dst, &z) in r2_re.iter_mut().zip(&r2) {
             *dst = z.re;
         }
-        let d1 = &d1_all[idx];
-        let d2 = &d2_all[idx];
-        let d3 = &d3_all[idx];
-        let d4 = &d4_all[idx];
-        let r2_re = &r2_re_all[idx];
         for x in 0..W {
             let dt = (-frames[i + 2][x] + frames[i + 1][x] * 8.0 - frames[i - 1][x] * 8.0 + frames[i - 2][x]) / 12.0;
             let b = i1 * dt;
@@ -251,20 +247,43 @@ pub(crate) fn discover_cfg(m: f64, g: f64, emax: f64, alpha: f64, rho_bar: f64, 
         }
     }
     let x: [f64; N_TERMS] = std::array::from_fn(|k| if active[k] { xn[k] / nrm[k] } else { 0.0 });
-    // Residuo relativo directo ||Ax − b||₂ / ||b||₂ reutilizando las derivadas ya calculadas (sin repetir FFTs)
+    // Residuo relativo directo ||Ax − b||₂ / ||b||₂ recalculando solo los términos activos tras STRidge
     let need_d1 = x[1] != 0.0;
+    let need_d2 = x[2] != 0.0 || x[10] != 0.0;
     let need_d3 = x[3] != 0.0;
     let need_d4 = x[4] != 0.0;
     let need_r2 = x[8] != 0.0;
+    let need_fhat = need_d1 || need_d2 || need_d3 || need_d4;
     let res = if bb > 1e-30 {
         let mut res_sq = 0.0f64;
-        for (idx, i) in (2..2 + NT).enumerate() {
+        for i in 2..2 + NT {
             let f = &frames[i];
-            let d1 = &d1_all[idx];
-            let d2 = &d2_all[idx];
-            let d3 = &d3_all[idx];
-            let d4 = &d4_all[idx];
-            let r2_re = &r2_re_all[idx];
+            if need_fhat {
+                fhat.copy_from_slice(f);
+                fwd.process_with_scratch(&mut fhat, &mut scratch);
+                if need_d1 {
+                    deriv_from_hat(&fhat, 1, &mut d1, &mut scratch);
+                }
+                if need_d2 {
+                    deriv_from_hat(&fhat, 2, &mut d2, &mut scratch);
+                }
+                if need_d3 {
+                    deriv_from_hat(&fhat, 3, &mut d3, &mut scratch);
+                }
+                if need_d4 {
+                    deriv_from_hat(&fhat, 4, &mut d4, &mut scratch);
+                }
+            }
+            if need_r2 {
+                for (dst, &z) in rhat.iter_mut().zip(f) {
+                    *dst = C::new(z.norm_sqr(), 0.0);
+                }
+                fwd.process_with_scratch(&mut rhat, &mut scratch);
+                deriv_from_hat(&rhat, 2, &mut r2, &mut scratch);
+                for (dst, &z) in r2_re.iter_mut().zip(&r2) {
+                    *dst = z.re;
+                }
+            }
             for xi in 0..W {
                 let dt = (-frames[i + 2][xi] + frames[i + 1][xi] * 8.0 - frames[i - 1][xi] * 8.0 + frames[i - 2][xi]) / 12.0;
                 let b = i1 * dt;

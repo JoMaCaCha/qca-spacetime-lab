@@ -28,7 +28,7 @@ pub use studies::{
 };
 pub(crate) use studies::run_via_c_continuum_and_scaling_ex;
 #[cfg(test)]
-pub(crate) use tdvp::krylov_expm_complex;
+pub(crate) use tdvp::{krylov_expm_complex, tdvp_2site_step_ws, TdvpWorkspace};
 pub use tdvp::{run_via_c_chi_convergence, run_via_c_tdvp_and_bkt_diagram, tdvp_2site_step};
 pub use u1_mps::{
     run_u1_dmrg, schwinger_2f_exact_mpo, MpsScalar, U1Cmps, U1Mpo, U1MpoSite, U1MpoTerm, U1Mps,

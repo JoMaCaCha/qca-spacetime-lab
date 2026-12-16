@@ -220,6 +220,14 @@ impl Mps {
         self.scratch.tmp.resize(na_len, cx(0.0, 0.0));
         let a_prev = &self.a[i - 1];
         if record_bond {
+            if self.a[i].iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
+                if i - 1 < self.bond_s.len() {
+                    self.bond_s[i - 1].fill(f64::NAN);
+                }
+                self.a[i - 1].fill(cx(f64::NAN, f64::NAN));
+                self.right_canonical = false;
+                return;
+            }
             let (u, s, vt) = complex_svd(&self.a[i], dl, cols);
             let k_svd = s.len();
             if k_svd == 0 {
@@ -229,7 +237,9 @@ impl Mps {
                 let s_nrm = slice_real_norm(&s);
                 let slot = &mut self.bond_s[i - 1];
                 slot.clear();
-                if s_nrm > 0.0 && s_nrm.is_finite() {
+                if s.iter().any(|v| !v.is_finite()) {
+                    slot.resize(k_svd, f64::NAN);
+                } else if s_nrm > 0.0 && s_nrm.is_finite() {
                     slot.extend(s.iter().map(|v| v / s_nrm));
                 } else {
                     slot.resize(k_svd, 0.0);
@@ -301,7 +311,7 @@ impl Mps {
     /// si es `false`, deja el centro en `i` (`U S` en `i`, `V†` en `i + 1`).
     /// Si `renormalize` es `true` (tiempo imaginario), renormaliza `svals` en el enlace para impedir
     /// atenuación exponencial acumulada y colapso del rango de Schmidt.
-    fn apply_two_site_dir(
+    pub(crate) fn apply_two_site_dir(
         &mut self,
         i: usize,
         u: &[C; 16],
@@ -362,9 +372,23 @@ impl Mps {
                 }
             }
         }
+        if mat.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        }
         let (umat, svals, vt) = complex_svd(mat, rows, cols);
         let k_full = svals.len();
         if k_full == 0 {
+            return;
+        }
+        if svals.iter().any(|v| !v.is_finite()) {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
             return;
         }
         let s0_max = svals.first().copied().unwrap_or(0.0);
@@ -1045,20 +1069,26 @@ impl Mps {
     }
 
     /// Energía exacta ⟨H_Schwinger⟩ evaluando el término cinético, de masa y eléctrico
-    /// (evita reconstruir `r_env` cuando el MPS está en forma canónica derecha).
+    /// (fusiona ⟨σ^z_i⟩ dentro del barrido eléctrico reutilizando `l0` y evita reconstruir `r_env`
+    /// cuando el MPS está en forma canónica derecha).
     pub fn schwinger_energy(&self, w: f64, m: f64, j_coup: f64, q_ext: &[i32]) -> (f64, Vec<f64>) {
         if self.l == 0 || q_ext.len() < self.l {
             return (0.0, Vec::new());
         }
-        let (sz, e_kin) = if self.right_canonical {
-            let sz = self.expect_sz_right_canonical();
-            let ek = if self.l < 2 { 0.0 } else { self.expect_xy_sum_right_canonical() * w };
-            (sz, ek)
+        if self.l < 2 {
+            let sz = self.expect_sz();
+            let e_mass = 0.5 * m * sz[0];
+            return (e_mass, Vec::new());
+        }
+        let (e_elec_sum, sz, e_kin) = if self.right_canonical {
+            let (ee, sz) = self.expect_electric_sq_and_sz(q_ext, None);
+            let ek = self.expect_xy_sum_right_canonical() * w;
+            (ee, sz, ek)
         } else {
             let r_env = self.build_right_envs();
-            let sz = self.expect_sz_with_renv(&r_env);
-            let ek = if self.l < 2 { 0.0 } else { self.expect_xy_sum_with_renv(&r_env) * w };
-            (sz, ek)
+            let (ee, sz) = self.expect_electric_sq_and_sz(q_ext, Some(&r_env));
+            let ek = self.expect_xy_sum_with_renv(&r_env) * w;
+            (ee, sz, ek)
         };
         let mut e_mass = 0.0;
         let mut e_field = vec![0.0f64; self.l.saturating_sub(1)];
@@ -1071,10 +1101,7 @@ impl Mps {
                 e_field[i] = q_cum;
             }
         }
-        if self.l < 2 {
-            return (e_mass, e_field);
-        }
-        let e_elec = self.expect_electric_sq_sum(q_ext) * j_coup;
+        let e_elec = e_elec_sum * j_coup;
         (e_kin + e_mass + e_elec, e_field)
     }
 
@@ -1183,12 +1210,21 @@ impl Mps {
         total / norm2
     }
 
-    /// Suma exacta ⟨Σ_{n=0}^{L-2} E_n²⟩ mediante seguimiento de los momentos (1, E, E²) en el barrido izquierdo,
-    /// factorizando cada transferencia de canal `T_s(env)` reutilizando búferes scratch y omitiendo canales nulos.
-    fn expect_electric_sq_sum(&self, q_ext: &[i32]) -> f64 {
+    /// Suma exacta ⟨Σ_{n=0}^{L-2} E_n²⟩ y perfiles ⟨σ^z_i⟩ en un único barrido izquierdo
+    /// (seguimiento de los momentos `(1, E, E²)` reutilizando `t0 = T_s(l0)` para evaluar ⟨σ^z_i⟩ sin
+    /// un barrido O(L χ³) adicional).
+    fn expect_electric_sq_and_sz(&self, q_ext: &[i32], r_env: Option<&[Vec<C>]>) -> (f64, Vec<f64>) {
         if self.l < 2 || q_ext.len() < self.l {
-            return 0.0;
+            return (0.0, vec![0.0; self.l]);
         }
+        let norm2 = match r_env {
+            Some(re) => re[0][0].re.max(1e-30),
+            None => {
+                let n = vec_complex_norm(&self.a[0]);
+                (n * n).max(1e-30)
+            }
+        };
+        let mut sz_out = vec![0.0f64; self.l];
         let mut l0 = vec![cx(1.0, 0.0)];
         let mut l1 = vec![cx(0.0, 0.0)];
         let mut l2 = vec![cx(0.0, 0.0)];
@@ -1249,10 +1285,30 @@ impl Mps {
             n2[..dr2].fill(cx(0.0, 0.0));
             nacc.resize(dr2, cx(0.0, 0.0));
             nacc[..dr2].fill(cx(0.0, 0.0));
+            let mut sz_exp = 0.0;
             for s in 0..2 {
                 let sz = if s == 0 { 1.0 } else { -1.0 };
                 let q = 0.5 * (sz + stag) + qe;
                 transfer_s_into(&l0, ai, dl, dr, s, &mut m1, &mut t0);
+                // Reutilizar t0 = T_s(l0) para leer ⟨P_{s, i}⟩ = Tr(t0 · R[i+1]^T) en O(dr²) o O(dr).
+                let tr_s = match r_env {
+                    Some(re) => {
+                        let rn = &re[i + 1];
+                        let mut acc = 0.0;
+                        for k in 0..dr2 {
+                            acc += (t0[k] * rn[k]).re;
+                        }
+                        acc
+                    }
+                    None => {
+                        let mut acc = 0.0;
+                        for r in 0..dr {
+                            acc += t0[r * dr + r].re;
+                        }
+                        acc
+                    }
+                };
+                sz_exp += sz * tr_s;
                 transfer_s_into(&l1, ai, dl, dr, s, &mut m1, &mut t1);
                 transfer_s_into(&l2, ai, dl, dr, s, &mut m1, &mut t2);
                 transfer_s_into(&lacc, ai, dl, dr, s, &mut m1, &mut tacc);
@@ -1265,6 +1321,7 @@ impl Mps {
                     nacc[k] += tacc[k];
                 }
             }
+            sz_out[i] = sz_exp / norm2;
             if i + 1 < self.l {
                 for (dst, &src) in nacc[..dr2].iter_mut().zip(&n2[..dr2]) {
                     *dst += src;
@@ -1275,11 +1332,12 @@ impl Mps {
             std::mem::swap(&mut l2, &mut n2);
             std::mem::swap(&mut lacc, &mut nacc);
         }
-        if l0[0].re > 0.0 && l0[0].re.is_finite() {
+        let e_elec = if l0[0].re > 0.0 && l0[0].re.is_finite() {
             lacc[0].re / l0[0].re
         } else {
             0.0
-        }
+        };
+        (e_elec, sz_out)
     }
 }
 
@@ -1608,7 +1666,7 @@ pub fn run_mps_interacting_velocity(l: usize, w: f64, delta: f64, chi_max: usize
 impl QuantumSpacetimeUniverse {
     /// Fase 15 (QFT de muchos cuerpos en 1+1D con MPS): potencial estático quark-antiquark V(d)
     /// del modelo de Schwinger cuántico (QED 1+1D con campo eléctrico cuantizado y ley de Gauss exacta).
-    /// Devuelve [E0(d=0), E0(d=2), E0(d=4), E0(d=6), S_vN(d=0), S_vN(d=4), E_centro(d=4)] en cadena de L sitios.
+    /// Devuelve `[E0(d=0), V(2)=E(2)−E0, V(4)=E(4)−E0, V(6)=E(6)−E0, S_vN(d=0), S_vN(d=4), E_centro(d=4)]` en cadena de L sitios.
     pub fn mps_schwinger_confinement(&self, l: u32, w: f32, m: f32, j_coup: f32, chi_max: u32) -> Vec<f64> {
         run_mps_schwinger_confinement(l as usize, w as f64, m as f64, j_coup as f64, chi_max as usize)
     }

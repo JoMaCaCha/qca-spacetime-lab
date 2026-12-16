@@ -2,6 +2,7 @@
 
 import {
   $,
+  hasOwn,
   setSafeRichText,
   CancelledError,
   setSegActive,
@@ -36,6 +37,7 @@ import {
   plLab,
   f32view,
   f64view,
+  readHiggsVortices,
   yieldFrame,
   runInWorker,
   unitsHint,
@@ -118,9 +120,9 @@ export function applyExperimentFilter() {
   for (const e of EXP) {
     const card = $('exp-' + e.id);
     if (!card) continue;
-    const inGroup = expFilter === 'all' || (Object.hasOwn(EXP_GROUPS, expFilter) && EXP_GROUPS[expFilter].has(e.id));
+    const inGroup = expFilter === 'all' || (hasOwn(EXP_GROUPS, expFilter) && EXP_GROUPS[expFilter].has(e.id));
     if (typeof e._hay !== 'string') {
-      const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
+      const en = hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
       e._hay = `${e.id} ${e.title} ${e.desc} ${en ? en.title + ' ' + en.desc : ''}`.toLowerCase();
     }
     const inSearch = !q || e._hay.includes(q);
@@ -145,21 +147,25 @@ export function setExperimentFilter(name) {
   applyExperimentFilter();
 }
 
+let lastRenderedExpLang = null;
+
 export function renderExperiments() {
   const container = $('exps');
   if (!container) return;
+  const cur = getLang();
   const frag = document.createDocumentFragment();
   for (const e of EXP) {
+    const en = cur === 'en' && hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
     const card = document.createElement('div');
     card.className = 'exp';
     card.id = `exp-${e.id}`;
 
     const h3 = document.createElement('h3');
-    h3.textContent = `${e.id}. ${e.title}`;
+    h3.textContent = `${e.id}. ${en ? en.title : e.title}`;
 
     const desc = document.createElement('div');
     desc.className = 'desc';
-    setSafeRichText(desc, e.desc);
+    setSafeRichText(desc, en ? en.desc : e.desc);
 
     const row = document.createElement('div');
     row.className = 'row';
@@ -168,7 +174,6 @@ export function renderExperiments() {
     btn.dataset.exp = String(e.id);
     btn.className = 'primary';
     btn.textContent = tr('exp_run');
-    btn.addEventListener('click', () => runExperiment(e.id));
     const st = document.createElement('span');
     st.className = 'hint';
     st.id = `exp-st-${e.id}`;
@@ -191,6 +196,18 @@ export function renderExperiments() {
     frag.append(card);
   }
   container.replaceChildren(frag);
+  lastRenderedExpLang = cur;
+  if (container.dataset.expDelegated !== '1') {
+    container.dataset.expDelegated = '1';
+    container.addEventListener('click', (ev) => {
+      const btn = ev.target && typeof ev.target.closest === 'function'
+        ? ev.target.closest('button[data-exp]')
+        : null;
+      if (!btn || btn.disabled) return;
+      const id = parseInt(btn.dataset.exp, 10);
+      if (Number.isInteger(id)) runExperiment(id);
+    });
+  }
 }
 
 export function renderResult(container, out) {
@@ -370,7 +387,7 @@ export function applyLang(lang) {
     if (el.id === 'hud' && (S.crashed || S.u)) return;
     if (!el.dataset.es) el.dataset.es = el.textContent;
     const k = el.dataset.i18n;
-    el.textContent = (cur === 'en' && Object.hasOwn(I18N_EN, k)) ? I18N_EN[k] : el.dataset.es;
+    el.textContent = (cur === 'en' && hasOwn(I18N_EN, k)) ? I18N_EN[k] : el.dataset.es;
   });
   document.querySelectorAll('[data-i18n-rich]').forEach((el) => {
     if (!el.dataset.richEs) {
@@ -387,19 +404,19 @@ export function applyLang(lang) {
       el.dataset.richEs = raw;
     }
     const k = el.dataset.i18nRich;
-    const htmlStr = (cur === 'en' && Object.hasOwn(I18N_RICH_EN, k)) ? I18N_RICH_EN[k] : el.dataset.richEs;
+    const htmlStr = (cur === 'en' && hasOwn(I18N_RICH_EN, k)) ? I18N_RICH_EN[k] : el.dataset.richEs;
     setSafeRichText(el, htmlStr);
   });
   document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
     if (!el.dataset.ariaEs) el.dataset.ariaEs = el.getAttribute('aria-label') || '';
     const k = el.dataset.i18nAria;
-    const val = (cur === 'en' && Object.hasOwn(I18N_ARIA_EN, k)) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
+    const val = (cur === 'en' && hasOwn(I18N_ARIA_EN, k)) ? I18N_ARIA_EN[k] : el.dataset.ariaEs;
     if (val) el.setAttribute('aria-label', val);
   });
   document.querySelectorAll('[data-i18n-title]').forEach((el) => {
     if (!el.dataset.titleEs) el.dataset.titleEs = el.getAttribute('title') || '';
     const k = el.dataset.i18nTitle;
-    const val = (cur === 'en' && Object.hasOwn(I18N_TITLE_EN, k)) ? I18N_TITLE_EN[k] : el.dataset.titleEs;
+    const val = (cur === 'en' && hasOwn(I18N_TITLE_EN, k)) ? I18N_TITLE_EN[k] : el.dataset.titleEs;
     if (val) el.setAttribute('title', val);
   });
   const plNode = $('pl-node');
@@ -411,7 +428,7 @@ export function applyLang(lang) {
       }
     }
   }
-  setSafeRichText($('header-subtitle'), Object.hasOwn(HEADER_SUB_TEXT, cur) ? HEADER_SUB_TEXT[cur] : HEADER_SUB_TEXT.es);
+  setSafeRichText($('header-subtitle'), hasOwn(HEADER_SUB_TEXT, cur) ? HEADER_SUB_TEXT[cur] : HEADER_SUB_TEXT.es);
   updateSeedPlaceholder();
   if ($('exp-search')) $('exp-search').placeholder = tr('exp_search');
   updatePauseLabel();
@@ -422,18 +439,21 @@ export function applyLang(lang) {
   if ($('an-help') && $('an-setup')) {
     $('an-help').textContent = getAnalogHelp(parseInt($('an-setup').value, 10) || 0);
   }
+  const needExpRetranslate = lastRenderedExpLang !== cur;
   for (const e of EXP) {
     const card = $('exp-' + e.id);
     if (!card) continue;
-    const en = Object.hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
-    const h3 = card.querySelector('h3');
-    const desc = card.querySelector('.desc');
-    const btn = card.querySelector('button[data-exp]');
-    const pr = $('exp-pr-' + e.id);
-    if (h3) h3.textContent = `${e.id}. ${(cur === 'en' && en) ? en.title : e.title}`;
-    if (desc) setSafeRichText(desc, (cur === 'en' && en) ? en.desc : e.desc);
-    if (btn) btn.textContent = tr('exp_run');
-    if (pr) pr.setAttribute('aria-label', tr('exp_progress_aria', e.id));
+    if (needExpRetranslate) {
+      const en = hasOwn(EXP_EN, e.id) ? EXP_EN[e.id] : null;
+      const h3 = card.querySelector('h3');
+      const desc = card.querySelector('.desc');
+      const btn = card.querySelector('button[data-exp]');
+      const pr = $('exp-pr-' + e.id);
+      if (h3) h3.textContent = `${e.id}. ${(cur === 'en' && en) ? en.title : e.title}`;
+      if (desc) setSafeRichText(desc, (cur === 'en' && en) ? en.desc : e.desc);
+      if (btn) btn.textContent = tr('exp_run');
+      if (pr) pr.setAttribute('aria-label', tr('exp_progress_aria', e.id));
+    }
     const prev = S.lastExpResults.get(e.id);
     const resEl = $('exp-res-' + e.id);
     if (prev && resEl && e.id !== S.activeExpId) {
@@ -441,6 +461,7 @@ export function applyLang(lang) {
       if (prev.plot) drawPlot($('plot-' + e.id), prev.plot);
     }
   }
+  lastRenderedExpLang = cur;
   if ($('en-legacy-note')) $('en-legacy-note').hidden = cur !== 'en';
   applyExperimentFilter();
   if (S.u && !isBusy() && !S.crashed) {
@@ -466,6 +487,7 @@ export function initExperiments() {
     scenarioUniverse,
     f32view,
     f64view,
+    readHiggsVortices,
     applyGroupUI,
     plLab,
     runInWorker,

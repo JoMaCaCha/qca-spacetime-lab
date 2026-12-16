@@ -2,6 +2,9 @@
 
 export const $ = (id) => document.getElementById(id);
 
+/** Cross-browser own-property check without prototype lookup (safe on Safari < 15.4 / Chrome < 93). */
+export const hasOwn = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+
 /** Device pixel ratio capped at 2 to bound GPU canvas backing-store memory under 3x/4x zoom. */
 export const safeDpr = () => {
   const raw = typeof window !== 'undefined' ? Number(window.devicePixelRatio) : 1;

@@ -252,33 +252,56 @@ addExperiment({
 addExperiment({
   id: 88, title: 'Rotura de la cuerda', desc: 'Laboratorio de pares, anillo de 128 celdas con el mar lleno, caminata de Gupta y Short (m = 0,3, θ = 0,5), cargas ±q (q = 0,4) a distancia d, reacción E ← E − q·j y A ← A − E, vacío libre al empezar. d = 48 durante 1000 pasos; d = 4; el control con la caminata convencional (θ = 0); y la fracción de campo que queda dentro de la cuerda (media entre los pasos 300 y 800) frente a d.',
   async run(ctx) {
-    const u = plLab(), rows = [], obs = () => Array.from(f64view(u.string_breaking_step(0), 5));
-    u.string_breaking_start(128, 0.3, 0.5, 0.4, 48);
-    const ts = [], ein = [], qp = []; let gauss = 0, ef0 = obs()[4];
-    const fe = u.string_breaking_pairs()[1];
-    for (let t = 1; t <= 1000; t++) {
-      const o = Array.from(f64view(u.string_breaking_step(1), 5)); gauss = Math.max(gauss, o[3]);
-      if (t % 5 === 0) { ts.push(t); ein.push(o[0]); qp.push(o[1]); }
-      if (t % 50 === 0) { ctx.progress(0.4 * t / 1000, 'd = 48'); await nextFrame(); }
-    }
-    const pe = u.string_breaking_pairs(), last = Array.from(f64view(u.string_breaking_step(0), 5));
-    const i100 = ts.indexOf(100), win = ein.filter((_, i) => ts[i] >= 300 && ts[i] <= 600);
-    rows.push({ label: 'd = 48: campo dentro de la cuerda (pasos 300–600)', pred: '< 0,15 (E₀ = 0,4; ref. 0,03–0,11)', meas: `${fmt(Math.min(...win), 3)} – ${fmt(Math.max(...win), 3)}; en el paso 100, ${fmt(ein[i100], 3)}`, ok: Math.max(...win) < 0.15 });
-    rows.push({ label: 'd = 48: carga inducida a menos de 15 celdas de +q', pred: 'entre −0,35 y −0,15 (ref. −0,17 en el paso 100 y −0,22 a −0,30 después)', meas: [100, 300, 600, 1000].map(t => fmt(qp[ts.indexOf(t)], 3)).join(', ') + ' (pasos 100, 300, 600 y 1000)', ok: [300, 600, 1000].every(t => qp[ts.indexOf(t)] > -0.35 && qp[ts.indexOf(t)] < -0.15) });
-    rows.push({ label: 'd = 48: pares y energía', pred: '~2 pares (ref. 1,9); la energía del campo pasa a los fermiones', meas: `${fmt(pe[0], 2)} pares; campo ${fmt(ef0, 2)} → ${fmt(last[4], 2)}; Σε de los fermiones ${fmt(fe, 2)} → ${fmt(pe[1], 2)}`, ok: pe[0] > 1 && pe[0] < 3 });
-    rows.push({ label: 'ley de Gauss', pred: '< 10⁻¹¹', meas: e3(gauss), ok: gauss < 1e-11 });
-    u.string_breaking_start(128, 0.3, 0.0, 0.4, 48); let dev = 0;
-    for (let t = 1; t <= 600; t++) { const o = f64view(u.string_breaking_step(1), 5); dev = Math.max(dev, Math.abs(o[0] - Math.fround(0.4))); if (t % 100 === 0) { ctx.progress(0.4 + 0.1 * t / 600, 'θ = 0'); await nextFrame(); } }
-    rows.push({ label: 'control: caminata convencional (θ = 0)', pred: 'el campo no se mueve (mar inerte): |E − 0,4| < 10⁻⁹', meas: e3(dev), ok: dev < 1e-9 });
+    const rows = [];
+    const ts = [], ein = [], qp = [];
+    let gauss = 0, ef0 = NaN, fe = NaN, pe = null, last = null, dev = 0;
     const ds = [4, 6, 8, 10, 12, 16, 24, 32], frac = [];
-    for (const [j, d] of ds.entries()) {
-      u.string_breaking_start(128, 0.3, 0.5, 0.4, d); let s = 0, c = 0;
-      for (const chunk of [100, 100, 99]) { u.string_breaking_step(chunk); await nextFrame(); }
-      for (let t = 300; t <= 800; t++) {
-        const o = f64view(u.string_breaking_step(1), 5); s += o[0]; c++;
-        if (t % 100 === 0) await nextFrame();
+    try {
+      // Energía fermiónica inicial en t = 0 (string_breaking_pairs libera los búferes del Worker al terminar)
+      await runInWorker('string_breaking_start', [128, 0.3, 0.5, 0.4, 48]);
+      fe = (await runInWorker('string_breaking_pairs', []))[1];
+
+      // Evolución principal d = 48 durante 1000 pasos en Web Worker (sin bloquear el hilo UI)
+      await runInWorker('string_breaking_start', [128, 0.3, 0.5, 0.4, 48]);
+      ef0 = (await runInWorker('string_breaking_step', [0])).out[4];
+      for (let t = 5; t <= 1000; t += 5) {
+        const { out: o } = await runInWorker('string_breaking_step', [5]);
+        gauss = Math.max(gauss, o[3]);
+        ts.push(t); ein.push(o[0]); qp.push(o[1]);
+        if (t % 50 === 0) ctx.progress(0.4 * t / 1000, 'd = 48');
       }
-      frac.push(s / c / 0.4); ctx.progress(0.5 + 0.5 * (j + 1) / ds.length, `d = ${d}`); await nextFrame();
+      last = (await runInWorker('string_breaking_step', [0])).out;
+      pe = await runInWorker('string_breaking_pairs', []);
+
+      const i100 = ts.indexOf(100), win = ein.filter((_, i) => ts[i] >= 300 && ts[i] <= 600);
+      rows.push({ label: 'd = 48: campo dentro de la cuerda (pasos 300–600)', pred: '< 0,15 (E₀ = 0,4; ref. 0,03–0,11)', meas: `${fmt(Math.min(...win), 3)} – ${fmt(Math.max(...win), 3)}; en el paso 100, ${fmt(ein[i100], 3)}`, ok: Math.max(...win) < 0.15 });
+      rows.push({ label: 'd = 48: carga inducida a menos de 15 celdas de +q', pred: 'entre −0,35 y −0,15 (ref. −0,17 en el paso 100 y −0,22 a −0,30 después)', meas: [100, 300, 600, 1000].map(t => fmt(qp[ts.indexOf(t)], 3)).join(', ') + ' (pasos 100, 300, 600 y 1000)', ok: [300, 600, 1000].every(t => qp[ts.indexOf(t)] > -0.35 && qp[ts.indexOf(t)] < -0.15) });
+      rows.push({ label: 'd = 48: pares y energía', pred: '~2 pares (ref. 1,9); la energía del campo pasa a los fermiones', meas: `${fmt(pe[0], 2)} pares; campo ${fmt(ef0, 2)} → ${fmt(last[4], 2)}; Σε de los fermiones ${fmt(fe, 2)} → ${fmt(pe[1], 2)}`, ok: pe[0] > 1 && pe[0] < 3 });
+      rows.push({ label: 'ley de Gauss', pred: '< 10⁻¹¹', meas: e3(gauss), ok: gauss < 1e-11 });
+
+      // Control convencional (θ = 0, mar inerte)
+      await runInWorker('string_breaking_start', [128, 0.3, 0.0, 0.4, 48]);
+      for (let t = 50; t <= 600; t += 50) {
+        const { out: o } = await runInWorker('string_breaking_step', [50]);
+        dev = Math.max(dev, Math.abs(o[0] - Math.fround(0.4)));
+        ctx.progress(0.4 + 0.1 * t / 600, 'θ = 0');
+      }
+      rows.push({ label: 'control: caminata convencional (θ = 0)', pred: 'el campo no se mueve (mar inerte): |E − 0,4| < 10⁻⁹', meas: e3(dev), ok: dev < 1e-9 });
+
+      // Barrido en distancia d = 4..32
+      for (const [j, d] of ds.entries()) {
+        await runInWorker('string_breaking_start', [128, 0.3, 0.5, 0.4, d]);
+        let s = 0, c = 0;
+        for (const chunk of [100, 100, 99]) { await runInWorker('string_breaking_step', [chunk]); }
+        for (let t = 300; t <= 800; t += 5) {
+          const { out: o } = await runInWorker('string_breaking_step', [t === 300 ? 1 : 5]);
+          s += o[0]; c++;
+        }
+        frac.push(s / c / 0.4);
+        ctx.progress(0.5 + 0.5 * (j + 1) / ds.length, `d = ${d}`);
+      }
+    } finally {
+      try { await runInWorker('reset_lab_buffers', []); } catch (_) { /* ignore */ }
     }
     rows.push({ label: 'fracción de campo que queda frente a d', pred: 'gradual: 0,89 (d = 4, por debajo de 2m) … 0,35 (d = 32)', meas: ds.map((d, i) => `${d}: ${fmt(frac[i], 2)}`).join(', '), ok: frac[0] > 0.8 && frac[frac.length - 1] < 0.45 && frac[0] > frac[frac.length - 1] });
     return {
@@ -343,9 +366,14 @@ addExperiment({
     rows.push({ label: `Z en la capa k̂² = ${fmt(res.z.k2, 4)} (fase lineal, t = 60–300)`, pred: `Floquet ${fmt(res.z.mu, 4)} ± 15 % (el muestreo de una potencia que oscila da ±10 %)`, meas: fmt(gz, 4), ok: Math.abs(gz / res.z.mu - 1) < 0.15 });
     rows.push({ label: `W en la capa k̂² = ${fmt(res.w.k2, 4)}`, pred: `Floquet ${fmt(res.w.mu, 4)} ± 15 %`, meas: fmt(gw, 4), ok: Math.abs(gw / res.w.mu - 1) < 0.15 });
     rows.push({ label: 'fotón (todas las capas, fase lineal)', pred: 'no crece: no ve a φ', meas: `exponente ${fmt(gg, 4)}`, ok: gg < 0.25 * Math.min(res.w.mu, res.z.mu) });
-    const end = u.gauge_energy_split(), frac = (e) => { const t = e[2] + e[3] + e[4]; return `W± ${fmt(100 * e[2] / t, 1)} %, Z ${fmt(100 * e[3] / t, 1)} %, fotón ${fmt(100 * e[4] / t, 1)} %`; };
-    rows.push({ label: 'energía eléctrica de gauge en t = 300', pred: 'casi toda del Z y el W (ref. 93,5 % Z, 5,9 % W, 0,6 % fotón)', meas: frac(split300), ok: split300[4] / (split300[2] + split300[3] + split300[4]) < 0.1 });
-    rows.push({ label: 'fase no lineal (t = 900)', pred: 'la redispersión reparte la energía, fotón incluido; el Higgs pierde energía (ref. 589 → 264)', meas: `${frac(end)}; Higgs ${fmt(split300 ? split300[1] : 0, 1)} (t = 300) → ${fmt(end[1], 1)}; Gauss ${e3(u.higgs_gauss_residuals()[0])}`, ok: end[4] / (end[2] + end[3] + end[4]) > 0.02 });
+    const end = u.gauge_energy_split(), frac = (e) => {
+      if (!e || e.length < 5) return '—';
+      const t = e[2] + e[3] + e[4];
+      return `W± ${fmt(100 * e[2] / t, 1)} %, Z ${fmt(100 * e[3] / t, 1)} %, fotón ${fmt(100 * e[4] / t, 1)} %`;
+    };
+    const ok300 = Boolean(split300 && split300.length >= 5) && split300[4] / (split300[2] + split300[3] + split300[4]) < 0.1;
+    rows.push({ label: 'energía eléctrica de gauge en t = 300', pred: 'casi toda del Z y el W (ref. 93,5 % Z, 5,9 % W, 0,6 % fotón)', meas: frac(split300), ok: ok300 });
+    rows.push({ label: 'fase no lineal (t = 900)', pred: 'la redispersión reparte la energía, fotón incluido; el Higgs pierde energía (ref. 589 → 264)', meas: `${frac(end)}; Higgs ${fmt(split300 && split300.length >= 2 ? split300[1] : NaN, 1)} (t = 300) → ${fmt(end[1], 1)}; Gauss ${e3(u.higgs_gauss_residuals()[0])}`, ok: end[4] / (end[2] + end[3] + end[4]) > 0.02 });
     const c = ewU('3d-24', 0.030625); c.set_higgs_oscillation(0.2, 1e-8, 92n);
     const resc = resonantShells(c, shellPower(c)), e0 = c.gauge_energy_split(); let emax = 0;
     await ctx.run(600, 4, d => { if (d % 50 === 0) { const e = c.gauge_energy_split(); emax = Math.max(emax, e[2] + e[3]); } ctx.progress(0.75 + 0.25 * d / 600, 'control m_H = 0,35'); });

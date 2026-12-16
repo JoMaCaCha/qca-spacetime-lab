@@ -121,6 +121,11 @@ export const S = {
   lastEmRmsStep: -1,
   lastDiagStep: -1,
   lastSpectrumStep: -1,
+  diracBandPop: NaN,
+  diracBandPopStep: -1,
+  adjHiggsKey: '',
+  adjHiggsMass: NaN,
+  adjHiggsFlux: NaN,
   lastHudText: '',
   lastWarnKey: '',
   lastInspKey: '',
@@ -239,6 +244,17 @@ export function resetPlLabBuffers() {
 export function plLab() {
   if (!S.plU) S.plU = new Universe(8, 8, 1, 0.5, 0, 1);
   return S.plU;
+}
+
+export function freePlLab() {
+  if (S.plU) {
+    try { S.plU.free(); } catch (_) { /* ignore */ }
+    S.plU = null;
+  }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', freePlLab);
 }
 
 export function f32view(ptr, len) {
@@ -586,6 +602,11 @@ export function resetHistory() {
   S.lastEmRmsStep = -1;
   S.lastDiagStep = -1;
   S.lastSpectrumStep = -1;
+  S.diracBandPop = NaN;
+  S.diracBandPopStep = -1;
+  S.adjHiggsKey = '';
+  S.adjHiggsMass = NaN;
+  S.adjHiggsFlux = NaN;
   S.emRmsHist = [];
   markDirty();
 }

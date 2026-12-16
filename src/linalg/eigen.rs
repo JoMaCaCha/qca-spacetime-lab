@@ -737,7 +737,7 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     }
     let (vals_raw, z_fin) = sym_tridiag_ql_with_z(d, e, Some(z_col), true);
     if vals_raw.len() != n || z_fin.len() != n2 || !vals_raw.iter().all(|v| v.is_finite()) {
-        return (vec![f64::NAN; n], vec![vec![0.0; n]; n]);
+        return (vec![f64::NAN; n], vec![vec![f64::NAN; n]; n]);
     }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| vals_raw[i].total_cmp(&vals_raw[j]));
@@ -816,8 +816,10 @@ fn sym_tridiag_ql_with_z(
             *x *= inv_scale;
         }
     }
-    for l in 0..n {
+    let mut l = 0usize;
+    while l < n {
         let mut iter = 0usize;
+        let mut jump_to: Option<usize> = None;
         loop {
             let mut m = l;
             let mut non_finite = false;
@@ -834,10 +836,20 @@ fn sym_tridiag_ql_with_z(
                 m += 1;
             }
             if non_finite {
-                d[l] = f64::NAN;
-                if want_vecs {
-                    z[l * n..(l + 1) * n].fill(f64::NAN);
+                let mut end = m;
+                while end + 1 < n && e[end] != 0.0 {
+                    end += 1;
                 }
+                for k in l..=end {
+                    d[k] = f64::NAN;
+                    if k < end {
+                        e[k] = 0.0;
+                    }
+                    if want_vecs {
+                        z[k * n..(k + 1) * n].fill(f64::NAN);
+                    }
+                }
+                jump_to = Some(end + 1);
                 break;
             }
             if m == l {
@@ -845,10 +857,18 @@ fn sym_tridiag_ql_with_z(
             }
             iter += 1;
             if iter > 100 {
-                d[l] = f64::NAN;
-                if want_vecs {
-                    z[l * n..(l + 1) * n].fill(f64::NAN);
+                // No convergencia en el bloque irreducible `l..=m`: invalidar el bloque entero
+                // para impedir que `l+1..=m` se resuelva luego como si estuviera desacoplado de `l`.
+                for k in l..=m {
+                    d[k] = f64::NAN;
+                    if k < m {
+                        e[k] = 0.0;
+                    }
+                    if want_vecs {
+                        z[k * n..(k + 1) * n].fill(f64::NAN);
+                    }
                 }
+                jump_to = Some(m + 1);
                 break;
             }
             if e[l] == 0.0 {
@@ -899,6 +919,7 @@ fn sym_tridiag_ql_with_z(
             e[l] = g;
             e[m] = 0.0;
         }
+        l = jump_to.unwrap_or(l + 1);
     }
     if scale_back != 1.0 {
         for x in &mut d {
@@ -923,7 +944,11 @@ pub fn diag_sym_tridiag(alphas: &[f64], betas: &[f64]) -> (Vec<f64>, Vec<Vec<f64
         return (Vec::new(), Vec::new());
     }
     if m == 1 {
-        return (vec![alphas[0]], vec![vec![1.0]]);
+        return if alphas[0].is_finite() {
+            (vec![alphas[0]], vec![vec![1.0]])
+        } else {
+            (vec![f64::NAN], vec![vec![f64::NAN]])
+        };
     }
     let Some(_) = m.checked_mul(m) else {
         return (Vec::new(), Vec::new());

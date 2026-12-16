@@ -75,27 +75,30 @@ impl Radial {
                 let fm = if i > 0 { f[i - 1] } else { 0.0 };
                 let fp = if i + 1 < n { f[i + 1] } else { 0.0 };
                 let r = lo * fm + di * f[i] + up * fp + self.nl(s) * f[i];
-                res = res.max(r.abs());
+                res = crate::util::max_propagating_nan(res, r.abs());
                 a[i] = lo;
                 b[i] = di + self.nl(s) + 2.0 * s * self.nl_prime(s);
                 c[i] = up;
                 d[i] = -r;
             }
+            if !res.is_finite() {
+                return f;
+            }
             // Thomas
             for i in 1..n {
-                if b[i - 1].abs() < 1e-30 {
+                if !b[i - 1].is_finite() || b[i - 1].abs() < 1e-30 {
                     return f;
                 }
                 let m = a[i] / b[i - 1];
                 b[i] -= m * c[i - 1];
                 d[i] -= m * d[i - 1];
             }
-            if b[n - 1].abs() < 1e-30 {
+            if !b[n - 1].is_finite() || b[n - 1].abs() < 1e-30 {
                 return f;
             }
             x[n - 1] = d[n - 1] / b[n - 1];
             for i in (0..n - 1).rev() {
-                if b[i].abs() < 1e-30 {
+                if !b[i].is_finite() || b[i].abs() < 1e-30 {
                     return f;
                 }
                 x[i] = (d[i] - c[i] * x[i + 1]) / b[i];
@@ -103,7 +106,7 @@ impl Radial {
             for i in 0..n {
                 f[i] += x[i];
             }
-            if res < 1e-12 {
+            if !res.is_finite() || res < 1e-12 {
                 break;
             }
         }
@@ -812,5 +815,15 @@ impl QuantumSpacetimeUniverse {
     /// Puntos de las líneas del último análisis: [x, y, z, rango de su componente] (f32).
     pub fn vortex_line_points(&self) -> Vec<f32> {
         self.an.line_pts.clone()
+    }
+
+    /// Puntero de lectura directa (cero copias por fotograma) a `an.line_pts`.
+    pub fn vortex_line_points_ptr(&self) -> *const f32 {
+        self.an.line_pts.as_ptr()
+    }
+
+    /// Longitud en elementos `f32` de `an.line_pts`.
+    pub fn vortex_line_points_len(&self) -> usize {
+        self.an.line_pts.len()
     }
 }

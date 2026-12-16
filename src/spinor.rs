@@ -375,14 +375,15 @@ pub fn band_projector_s(w: &M4, ns: usize, band: i32) -> Option<M4> {
 /// Proyector sobre la banda (cuasi-energía positiva si band = +1) por diagonalización,
 /// con ortonormalización DGKS de los autovectores seleccionados y trato simétrico de |ω| = π.
 pub fn band_projector_eig(w: &M4, ns: usize, band: i32) -> M4 {
+    let ns = ns.min(4);
     let mut a = vec![cx(0.0, 0.0); ns * ns];
-    for i in 0..ns {
-        for j in 0..ns {
-            a[i * ns + j] = w[i][j];
-        }
+    for (i, row) in w.iter().enumerate().take(ns) {
+        a[i * ns..(i + 1) * ns].copy_from_slice(&row[..ns]);
     }
     let e = eig(a, ns);
-    let mut sel: Vec<Vec<C>> = Vec::with_capacity(ns);
+    // Gram–Schmidt directo en pila sobre `[[C; 4]; 4]` (sin `Vec<Vec<C>>` por punto k).
+    let mut ortho = [[cx(0.0, 0.0); 4]; 4];
+    let mut n_ortho = 0usize;
     for (l, v) in e.values.iter().zip(e.vectors.iter()) {
         let om = -l.arg();
         let want = if band >= 0 {
@@ -390,13 +391,33 @@ pub fn band_projector_eig(w: &M4, ns: usize, band: i32) -> M4 {
         } else {
             om < 0.0 && om.abs() < PI - 1e-12
         };
-        if want {
-            sel.push(v.clone());
+        if !want || v.len() < ns || n_ortho >= ns {
+            continue;
+        }
+        let mut cur = [cx(0.0, 0.0); 4];
+        cur[..ns].copy_from_slice(&v[..ns]);
+        for _ in 0..2 {
+            for prev in ortho.iter().take(n_ortho) {
+                let mut dot = cx(0.0, 0.0);
+                for (p, &c) in prev.iter().zip(cur.iter()).take(ns) {
+                    dot += p.conj() * c;
+                }
+                for (c, &p) in cur.iter_mut().zip(prev.iter()).take(ns) {
+                    *c -= p * dot;
+                }
+            }
+        }
+        let nrm = cur.iter().take(ns).map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        if nrm > 1e-12 && nrm.is_finite() {
+            for c in cur.iter_mut().take(ns) {
+                *c /= nrm;
+            }
+            ortho[n_ortho] = cur;
+            n_ortho += 1;
         }
     }
-    let ortho = orthonormalize_columns(&sel, 1e-12);
     let mut p = m4_zero();
-    for u in &ortho {
+    for u in ortho.iter().take(n_ortho) {
         for i in 0..ns {
             for j in 0..ns {
                 p[i][j] += u[i] * u[j].conj();
@@ -556,16 +577,19 @@ impl QuantumSpacetimeUniverse {
         v
     }
 
-    pub(crate) fn sw_refresh_phases(&mut self) {
+    pub(crate) fn sw_refresh_phases(&mut self) -> bool {
         let links = self.dim * self.n;
         if self.em.a.len() < links && !self.ensure_em_static_buffers() {
-            return;
+            return false;
+        }
+        if self.em.a.len() < links {
+            return false;
         }
         let q = self.em.q;
         if self.sw.ph.len() != 2 * links {
             let Some(v) = crate::util::try_alloc_vec(2 * links, 0.0f64) else {
                 self.set_message("Memoria insuficiente para las fases gauge del espinor.");
-                return;
+                return false;
             };
             self.sw.ph = v;
         }
@@ -576,6 +600,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.sw.ph_valid = true;
         self.sw.ph_gen = self.em.phase_gen;
+        true
     }
 
     /// Un paso del escenario Dirac 3D o Weyl.
@@ -588,13 +613,9 @@ impl QuantumSpacetimeUniverse {
         let mut dynamic = self.em.mode == 2;
         if gauge && nc == 1 {
             if (!self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n)
-                && self.em.a.len() < self.dim * self.n
-                && !self.ensure_em_static_buffers()
+                && !self.sw_refresh_phases()
             {
                 return;
-            }
-            if !self.sw.ph_valid || self.sw.ph_gen != self.em.phase_gen || self.sw.ph.len() != 2 * self.dim * self.n {
-                self.sw_refresh_phases();
             }
             if dynamic && self.em.j.len() < self.dim * self.n && !self.ensure_em_full_buffers() {
                 dynamic = false;
@@ -1124,11 +1145,23 @@ impl QuantumSpacetimeUniverse {
             }
             return 0.0;
         }
-        let ns = self.sw.ns as f64;
+        let n = self.sw.ns;
+        let ns = n as f64;
         let w = self.sw_period_matrix(0, k);
-        let tr: C = (0..self.sw.ns).map(|i| w[i][i]).sum();
+        let tr: C = (0..n).map(|i| w[i][i]).sum();
+        let cw = tr.re / ns;
+        // Para evolución unitaria degenerada W = cos(pω)I − i·sin(pω)Ĥ (Ĥ² = I),
+        // (W − W†)/(2i) = −sin(pω)Ĥ ⇒ |sin(pω)| = √(‖W − W†‖_F² / (4 n_s)), sin cancelación en ω → 0, π.
+        let mut ah2 = 0.0f64;
+        for (i, row) in w.iter().enumerate().take(n) {
+            for (j, &wij) in row.iter().enumerate().take(n) {
+                let d = wij - w[j][i].conj();
+                ah2 += d.norm_sqr();
+            }
+        }
+        let sw = (0.25 * ah2 / ns).sqrt();
         let p = self.sw.period() as f64;
-        ((tr.re / ns).clamp(-1.0, 1.0)).acos() / p
+        sw.atan2(cw) / p
     }
 
     /// Las cuasi-energías por paso de los estados de la banda +1 en k (orden fijo: dos niveles
@@ -1319,7 +1352,7 @@ impl QuantumSpacetimeUniverse {
 
     /// q·A(r₀) promediado en los dos enlaces de cada eje que tocan la celda de r₀ (U(1)).
     fn sw_packet_gauge_phase(&self, c0: [f64; 3]) -> [f64; 3] {
-        if self.em.mode == 0 || self.ncol > 1 || !self.sw.gauge_compensation {
+        if self.em.mode == 0 || self.ncol > 1 || !self.sw.gauge_compensation || self.em.a.len() < self.dim * self.n {
             return [0.0; 3];
         }
         let c = self.wrap_cell(c0[0].round() as i32, c0[1].round() as i32, c0[2].round() as i32);
@@ -1333,7 +1366,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Potencial φ de −∇²_red φ = src (media nula) en el toro, por FFT (reutilizando `fft`).
-    pub(crate) fn poisson_potential(&self, src: &[f64], fft: &mut FftN<f64>) -> Vec<f64> {
+    pub(crate) fn poisson_potential(&self, src: &[f64], fft: &mut FftN) -> Vec<f64> {
         let mut buf: Vec<C> = src.iter().take(self.n).map(|&v| cx(v, 0.0)).collect();
         self.poisson_solve_torus_inplace(&mut buf, fft);
         buf.iter().map(|c| c.re).collect()
@@ -1427,7 +1460,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Fracción de la norma en la banda +1 (proyector de la FFT, supone A = 0 o pequeño).
-    pub(crate) fn sw_band_fraction(&self, b: &[f64], fft: &mut FftN<f64>) -> f64 {
+    pub(crate) fn sw_band_fraction(&self, b: &[f64], fft: &mut FftN) -> f64 {
         let ns = self.sw.ns;
         let nco = self.ncol;
         let namp = ns * nco;
@@ -1525,7 +1558,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// ⟨∂²ω/∂k_a²⟩ promediado sobre el espectro de un búfer (la inercia de un paquete, §2.16).
-    pub(crate) fn sw_mean_curvature(&self, b: &[f64], axis: usize, fft: &mut FftN<f64>) -> f64 {
+    pub(crate) fn sw_mean_curvature(&self, b: &[f64], axis: usize, fft: &mut FftN) -> f64 {
         if !self.sw.active {
             return f64::NAN;
         }
@@ -1886,17 +1919,27 @@ impl QuantumSpacetimeUniverse {
             && (!self.sw.ph_valid
                 || self.sw.ph_gen != self.em.phase_gen
                 || self.sw.ph.len() != 2 * self.dim * self.n)
+            && !self.sw_refresh_phases()
         {
-            self.sw_refresh_phases();
+            return 0.0;
         }
         let len = self.sw.psi.len();
         let mut p = std::mem::take(&mut self.sw.energy_buf);
         if p.len() != len {
-            p.resize(len, 0.0);
+            if !crate::util::try_resize_vec(&mut p, len, 0.0) {
+                self.sw.energy_buf = p;
+                return 0.0;
+            }
+            p.truncate(len);
         }
         let mut tmp = std::mem::take(&mut self.sw.tmp);
         if tmp.len() != len {
-            tmp.resize(len, 0.0);
+            if !crate::util::try_resize_vec(&mut tmp, len, 0.0) {
+                self.sw.energy_buf = p;
+                self.sw.tmp = tmp;
+                return 0.0;
+            }
+            tmp.truncate(len);
         }
         let parity = if self.sw.alternating() { (self.t & 1) as usize } else { 0 };
         let energy = if self.sw.distinct && !self.sw.parts.is_empty() {
@@ -1969,27 +2012,28 @@ impl QuantumSpacetimeUniverse {
         if !self.sw.active || !(x0.is_finite() && y0.is_finite() && radius.is_finite()) || radius < 0.0 {
             return vec![0.0, f64::NAN];
         }
-        let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
+        let (w, h) = (self.w as f64, self.h as f64);
         let a = (axis as usize).min(2);
-        let l = [w, h, d][a];
-        let (mut tot, mut cs, mut sn) = (0.0, 0.0, 0.0);
+        let l_len = [self.w, self.h, self.d][a];
+        let r2 = (radius as f64).powi(2);
+        let mut marg = vec![0.0f64; l_len];
+        let mut tot = 0.0;
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let dx = min_image(x as f64 - x0 as f64, w);
             let dy = min_image(y as f64 - y0 as f64, h);
-            if dx * dx + dy * dy > (radius as f64).powi(2) {
+            if dx * dx + dy * dy > r2 {
                 continue;
             }
             let e = self.sw_density(i);
-            let th = 2.0 * PI * [x as f64, y as f64, z as f64][a] / l;
+            let idx_a = [x, y, z][a];
+            marg[idx_a] += e;
             tot += e;
-            cs += e * th.cos();
-            sn += e * th.sin();
         }
-        if !tot.is_finite() || tot <= 0.0 || !cs.is_finite() || !sn.is_finite() {
+        if !tot.is_finite() || tot <= 0.0 {
             return vec![if tot.is_finite() { tot } else { f64::NAN }, f64::NAN];
         }
-        let c = crate::util::circular_mean_trig(sn, cs, l);
+        let c = crate::util::circular_mean_marginal(&marg);
         vec![tot, c]
     }
 }

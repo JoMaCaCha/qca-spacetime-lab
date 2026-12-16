@@ -19,6 +19,18 @@ pub(crate) fn try_alloc_vec<T: Clone>(count: usize, value: T) -> Option<Vec<T>> 
     Some(v)
 }
 
+/// Asegura al menos `min_len` elementos en `v` de forma falible con `try_reserve_exact`.
+pub(crate) fn try_resize_vec<T: Clone>(v: &mut Vec<T>, min_len: usize, value: T) -> bool {
+    if v.len() < min_len {
+        let extra = min_len - v.len();
+        if v.try_reserve_exact(extra).is_err() {
+            return false;
+        }
+        v.resize(min_len, value);
+    }
+    true
+}
+
 /// Clona un slice de forma falible con `try_reserve_exact`.
 pub(crate) fn try_clone_slice<T: Clone>(src: &[T]) -> Option<Vec<T>> {
     let mut v = Vec::new();
@@ -148,6 +160,31 @@ pub fn circular_mean_trig(sn: f64, cs: f64, period: f64) -> f64 {
         return f64::NAN;
     }
     (sn.atan2(cs) * (period / (2.0 * PI))).rem_euclid(period)
+}
+
+/// Centroide circular en `[0, marg.len())` a partir de un perfil marginal 1D `marg[k]`.
+/// Ejecuta solo `O(L)` llamadas trigonométricas y propaga `NaN` ante pesos no finitos o masa nula.
+#[inline]
+pub fn circular_mean_marginal(marg: &[f64]) -> f64 {
+    let l_len = marg.len();
+    if l_len == 0 {
+        return f64::NAN;
+    }
+    let l = l_len as f64;
+    let step = 2.0 * PI / l;
+    let (mut cs, mut sn) = (0.0f64, 0.0f64);
+    for (k, &mk) in marg.iter().enumerate() {
+        if mk == 0.0 {
+            continue;
+        }
+        if !mk.is_finite() {
+            return f64::NAN;
+        }
+        let (s_th, c_th) = (step * k as f64).sin_cos();
+        cs += mk * c_th;
+        sn += mk * s_th;
+    }
+    circular_mean_trig(sn, cs, l)
 }
 
 /// Máximo de dos `f64` que propaga `NaN`/`±Inf` en lugar de ocultarlos (a diferencia de `0.0_f64.max(NaN) == 0.0`).

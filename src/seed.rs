@@ -100,7 +100,7 @@ impl QuantumSpacetimeUniverse {
                         continue;
                     }
                     let cell = self.wrap_cell(xi, yi, zi);
-                    if self.has_walls && self.wall[cell] != 0 {
+                    if self.has_walls && cell < self.wall.len() && self.wall[cell] != 0 {
                         continue;
                     }
                     f(cell, [ddx, ddy, ddz], (-r2 / (2.0 * sigma * sigma)).exp());
@@ -221,10 +221,11 @@ impl QuantumSpacetimeUniverse {
                 self.box_blur_axis(&mut field, &mut line, axis, r);
             }
         }
+        let has_walls = self.has_walls && self.wall.len() >= n;
         let mut s = 0.0f64;
         let mut cnt = 0usize;
         for i in 0..n {
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
             s += (field[2 * i] as f64).powi(2) + (field[2 * i + 1] as f64).powi(2);
@@ -250,7 +251,14 @@ impl QuantumSpacetimeUniverse {
                     }
                     return;
                 }
-                vec![0.0f32; 2 * n]
+                let Some(v) = crate::util::try_alloc_vec(2 * n, 0.0f32) else {
+                    if had_write {
+                        self.buffer_write = field;
+                    }
+                    self.set_message("Memoria insuficiente para asignar la sopa SU(N).");
+                    return;
+                };
+                v
             };
             for a in 0..nco {
                 let tmp: &mut [f32] = if can_reuse_tail {
@@ -274,7 +282,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         for i in 0..n {
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 let b = i * stride;
                 self.buffer_read[b..b + stride].fill(0.0);
                 continue;
@@ -365,7 +373,7 @@ impl QuantumSpacetimeUniverse {
     /// Fija V = v (limitado a [−π, π]) en el rectángulo (prisma en 3D). No acumula (§2.4).
     #[allow(clippy::too_many_arguments)]
     pub fn add_barrier(&mut self, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32, v: f32) {
-        if !v.is_finite() || w == 0 || h == 0 || (self.dim == 3 && d == 0) {
+        if !v.is_finite() || w == 0 || h == 0 || (self.dim == 3 && d == 0) || self.potential.len() < self.n {
             return;
         }
         let v = v.clamp(-std::f32::consts::PI, std::f32::consts::PI);
@@ -394,7 +402,7 @@ impl QuantumSpacetimeUniverse {
     /// Muro duro: reflexión perfecta en esas celdas; pone a cero la amplitud que haya dentro.
     #[allow(clippy::too_many_arguments)]
     pub fn add_wall(&mut self, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32) {
-        if w == 0 || h == 0 || (self.dim == 3 && d == 0) {
+        if w == 0 || h == 0 || (self.dim == 3 && d == 0) || self.wall.len() < self.n {
             return;
         }
         let dd = if self.dim == 3 { d.clamp(1, self.d as u32) } else { 1 };
@@ -438,7 +446,10 @@ impl QuantumSpacetimeUniverse {
     /// Trampa armónica V = ½·κ·|r − r₀|² (distancia mínima en el toro), limitada a π.
     /// Suma un obstáculo gaussiano de potencial V·exp(−r²/2σ²) centrado en (x, y, z).
     pub fn add_gaussian_potential(&mut self, x: f32, y: f32, z: f32, sigma: f32, v: f32) {
-        if !(x.is_finite() && y.is_finite() && z.is_finite() && sigma.is_finite() && v.is_finite()) || sigma <= 0.0 {
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && sigma.is_finite() && v.is_finite())
+            || sigma <= 0.0
+            || self.potential.len() < self.n
+        {
             return;
         }
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
@@ -455,7 +466,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn set_harmonic_potential(&mut self, kappa: f32, cx: f32, cy: f32, cz: f32) {
-        if !(kappa.is_finite() && cx.is_finite() && cy.is_finite() && cz.is_finite()) {
+        if !(kappa.is_finite() && cx.is_finite() && cy.is_finite() && cz.is_finite()) || self.potential.len() < self.n {
             return;
         }
         let (w, h, d) = (self.w as f64, self.h as f64, self.d as f64);
@@ -536,12 +547,18 @@ impl QuantumSpacetimeUniverse {
         let mut dst = if had_write {
             std::mem::take(&mut self.buffer_write)
         } else {
-            vec![0.0f32; src.len()]
+            let Some(v) = crate::util::try_alloc_vec(src.len(), 0.0f32) else {
+                self.buffer_read = src;
+                self.set_message("Memoria insuficiente para desplazar el campo.");
+                return;
+            };
+            v
         };
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
-            if self.has_walls && self.wall[j] != 0 {
+            if has_walls && self.wall[j] != 0 {
                 dst[j * stride..(j + 1) * stride].fill(0.0);
             } else {
                 dst[j * stride..(j + 1) * stride].copy_from_slice(&src[i * stride..(i + 1) * stride]);
@@ -635,10 +652,11 @@ impl QuantumSpacetimeUniverse {
         let dy_w = wrap_i(dy, self.h) as i32;
         let dz_w = if self.dim == 3 { wrap_i(dz, self.d) as i32 } else { 0 };
         let (c, s) = (phase.cos(), phase.sin());
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
-            if self.has_walls && self.wall[j] != 0 {
+            if has_walls && self.wall[j] != 0 {
                 continue;
             }
             for k in 0..namp {
@@ -689,8 +707,9 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let mut rng = SplitMix64::new(seed as u64 ^ 0xB05E_57A2);
         let k0 = (k0 as f64).max(1e-6);
-        if self.cbuf.len() != n {
-            self.cbuf.resize(n, rustfft::num_complex::Complex::new(0.0, 0.0));
+        if self.cbuf.len() < n && !crate::util::try_resize_vec(&mut self.cbuf, n, rustfft::num_complex::Complex::new(0.0, 0.0)) {
+            self.set_message("Memoria insuficiente para sembrar el gas gaussiano.");
+            return;
         }
         let mut buf = std::mem::take(&mut self.cbuf);
         for (i, v) in buf.iter_mut().enumerate().take(n) {
@@ -706,10 +725,11 @@ impl QuantumSpacetimeUniverse {
         if let Some(fft) = self.fft.as_mut() {
             fft.inverse(&mut buf);
         }
+        let has_walls = self.has_walls && self.wall.len() >= n;
         let mut s = 0.0f64;
         let mut cnt = 0usize;
         for (i, c) in buf.iter().enumerate().take(n) {
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
             s += c.norm_sqr();
@@ -721,7 +741,7 @@ impl QuantumSpacetimeUniverse {
         let inv = 1.0 / (namp.max(1) as f64).sqrt();
         for (i, c) in buf.iter().enumerate().take(n) {
             let b = i * stride;
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 self.buffer_read[b..b + stride].fill(0.0);
                 continue;
             }
@@ -761,13 +781,14 @@ impl QuantumSpacetimeUniverse {
                 ((a * cs) as f32, (a * sn) as f32)
             })
             .collect();
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         let rows = self.h * self.d;
         for row in 0..rows {
             let base_i = row * w;
             for (x, &(re, im)) in cols.iter().enumerate() {
                 let i = base_i + x;
                 let b = i * stride;
-                if self.has_walls && self.wall[i] != 0 {
+                if has_walls && self.wall[i] != 0 {
                     self.buffer_read[b..b + stride].fill(0.0);
                     continue;
                 }

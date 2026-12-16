@@ -8,6 +8,7 @@ use qca_spacetime_lab::via_c_schwinger2f::{
     run_via_c_chi_convergence, run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz,
     run_via_c_tdvp_and_bkt_diagram,
 };
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // Esquema de salida empaquetada de `run_via_c_continuum_and_scaling`.
@@ -47,7 +48,7 @@ pub fn run_via_c(ctx: &mut CliCtx) {
             "  J={:.2}: vA_IR={:.4}, vB_IR={:.4}, mismatch={:.4}, ω_sym={:.4}, E0={:.5}",
             r[0], r[1], r[2], r[3], r[4], r[5]
         );
-        csv.push_str(&format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+        let _ = writeln!(csv, "{:.4},{:.6},{:.6},{:.6},{:.6},{:.6}", r[0], r[1], r[2], r[3], r[4], r[5]);
     }
     if !ok {
         eprintln!("Error [via-c]: omitiendo escritura de artefactos para preservar datos previos válidos.");
@@ -109,7 +110,7 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
             0
         };
         println!("    N_r={:2}, J={:.4}: vA={:.4}, vB={:.4}, mis={:.5}", nr_u, r[1], r[2], r[3], r[4]);
-        csv_cont.push_str(&format!("{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4]));
+        let _ = writeln!(csv_cont, "{:.0},{:.6},{:.6},{:.6},{:.6}", r[0], r[1], r[2], r[3], r[4]);
     }
     println!(
         "  Calabrese–Cardy U(1)-DMRG (N_r = 8..32, χ = 56): J=0 exacto c_fit={:.3} (R²={:.4}, c_hi={:.3}) | J=2.50 simétrico (Δ_ef=1) c_fit={:.3} (R²={:.4}, c_hi={:.3})",
@@ -133,7 +134,7 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
             "    N_r={:2} (L={:2}): S_ex(J=0)={:.4} | S(J=2.5,vA=vB,Δ=1)={:.4} | S(J=1.0,vA≠vB)={:.4} | S(J=2.5,vA≠vB,Δ=1.336)={:.4}",
             nr_u, l_u, r[1], r[2], r[3], r[4]
         );
-        csv_cft.push_str(&format!("{:.0},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], 2.0 * r[0], r[1], r[2], r[3], r[4]));
+        let _ = writeln!(csv_cft, "{:.0},{:.0},{:.6},{:.6},{:.6},{:.6}", r[0], 2.0 * r[0], r[1], r[2], r[3], r[4]);
     }
     let mis_1d = out[SCALING_LAST_CONT_MIS_IDX];
     if !ok || !ctx.check_all_finite("mis_1d", &[mis_1d]) {
@@ -201,7 +202,7 @@ pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
             "  vB/vA={:.2}, J={:.2} (Δ_ef={:.3}): S16={:.4}, c_eff(16→24)={:+.3}, C_Néel(d=4)={:+.4}",
             r[0], r[1], r[2], r[3], r[4], r[5]
         );
-        csv_bkt.push_str(&format!("{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5]));
+        let _ = writeln!(csv_bkt, "{:.4},{:.4},{:.6},{:.6},{:.6},{:.6}", r[0], r[1], r[2], r[3], r[4], r[5]);
     }
     if !ok {
         eprintln!("Error [via-c-tdvp]: omitiendo escritura de artefactos para preservar datos previos válidos.");
@@ -252,7 +253,7 @@ pub fn run_via_c_chi_conv(ctx: &mut CliCtx) {
             "  vB/vA={:.2}, J={:.2}, χ={:2.0}: E24={:+.6}, S16={:.5}, c_eff(16→24)={:+.4}, C_Néel(d=4)={:+.5}",
             r[0], r[1], r[2], r[3], r[4], r[5], r[6]
         );
-        csv.push_str(&format!("{:.4},{:.4},{:.0},{:.6},{:.6},{:.6},{:.6}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6]));
+        let _ = writeln!(csv, "{:.4},{:.4},{:.0},{:.6},{:.6},{:.6},{:.6}", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
     }
     if !ok {
         eprintln!("Error [via-c-chi-conv]: omitiendo escritura de via_c_chi_convergence.csv para preservar datos previos válidos.");

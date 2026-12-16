@@ -4,7 +4,7 @@
 use super::exact_ed::{
     lanczos_ground_2f, lanczos_ir_pole_2f, Schwinger2fCouplings, Schwinger2fSector,
 };
-use super::tdvp::tdvp_2site_step;
+use super::tdvp::{tdvp_2site_step_ws, TdvpWorkspace};
 use super::u1_mps::{
     run_u1_dmrg, schwinger_2f_exact_mpo, u1_update_right_into, U1Cmps, U1HeffScratch, U1Mpo,
     U1MpoSite, U1MpoTerm, U1Mps,
@@ -158,7 +158,7 @@ fn schwinger_1f_mid_efield(mps: &U1Mps, theta: f64) -> f64 {
     if l < 4 {
         return 0.0;
     }
-    let occ = mps.local_occupations();
+    let occ = mps.local_occupations_right_canonical();
     let alpha = theta / (2.0 * PI);
     let mut e_acc = 0.0;
     let mut e_mid_lo = 0.0;
@@ -214,6 +214,7 @@ fn schwinger_1f_tdvp_theta_ramp(
     let mut l_env = vec![Vec::new(); l + 1];
     let mut r_env = vec![Vec::new(); l + 1];
     let mut scratch = U1HeffScratch::<C>::new();
+    let mut tdvp_ws = TdvpWorkspace::new();
     for st in 0..n_steps {
         let frac = (st as f64 + 0.5) / n_steps.max(1) as f64;
         let mpo_t = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, theta_f * frac);
@@ -225,7 +226,7 @@ fn schwinger_1f_tdvp_theta_ramp(
             let (left_part, right_part) = r_env.split_at_mut(i + 1);
             u1_update_right_into(&right_part[0], &psi.tensors[i], dli, dri, &mpo_t.sites[i], &mut scratch, &mut left_part[i]);
         }
-        if !tdvp_2site_step(&mut psi, &mpo_t, &mut l_env, &mut r_env, dt, chi) {
+        if !tdvp_2site_step_ws(&mut psi, &mpo_t, &mut l_env, &mut r_env, dt, chi, &mut tdvp_ws) {
             return (f64::NAN, f64::NAN);
         }
     }

@@ -252,6 +252,32 @@ impl ScenarioState {
     }
 }
 
+/// Potencial conforme del escenario Dirac 2D (§2.15): `m(r) = m₀·Ω(r)`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ConformalPotential {
+    pub(crate) kind: u32,
+    pub(crate) amp: f64,
+    pub(crate) pos: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) m0: f64,
+}
+
+impl ConformalPotential {
+    pub(crate) const fn new() -> Self {
+        Self {
+            kind: 0,
+            amp: 0.0,
+            pos: [0.0; 2],
+            width: 1.0,
+            m0: 0.0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.kind = 0;
+    }
+}
+
 /// El universo: la malla, sus búferes planos y todos los modos.
 /// Laboratorios *batch* fuera de malla desacoplados del estado de red interactivo.
 pub(crate) struct BatchLabs {
@@ -352,7 +378,7 @@ pub struct QuantumSpacetimeUniverse {
     pub(crate) render_scratch: render::RenderScratch,
     pub(crate) message: String,
     // --- análisis ---
-    pub(crate) fft: Option<fftn::FftN<f64>>,
+    pub(crate) fft: Option<fftn::FftN>,
     pub(crate) cbuf: Vec<Complex<f64>>,
     pub(crate) spectrum: Vec<f32>,
     pub(crate) spectrum_count: Vec<u32>,
@@ -385,11 +411,7 @@ pub struct QuantumSpacetimeUniverse {
     // --- estado exclusivo de escenarios autónomos (luz, Kaplan, Wilson–Dirac 3D, Skyrme, Floquet) ---
     pub(crate) scenario_state: ScenarioState,
     // --- potencial conforme de la caminata de Dirac 2D (§2.15): m(r) = m₀·Ω(r) ---
-    pub(crate) conf_kind: u32,
-    pub(crate) conf_amp: f64,
-    pub(crate) conf_pos: [f64; 2],
-    pub(crate) conf_width: f64,
-    pub(crate) conf_m0: f64,
+    pub(crate) conf: ConformalPotential,
     // --- mezcla de sabores en el Dirac 2D/1D (§2.22) ---
     pub(crate) fl: flavour::Flavour,
     // --- escenario 6: el modelo estándar clásico (§2.21 y §2.22) ---
@@ -618,9 +640,40 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Comprueba invariantes de exclusión mutua entre `ActiveEngine`, `ScenarioState` y subsistemas activos (M-13).
+    pub(crate) fn check_engine_invariants(&self) -> bool {
+        if self.engine != self.compute_engine() {
+            return false;
+        }
+        // `ScenarioState` solo puede contener un escenario autónomo coherente con `self.scenario`.
+        let state_ok = match &self.scenario_state {
+            ScenarioState::Base => true,
+            ScenarioState::Light(_) => self.scenario == 4,
+            ScenarioState::Kaplan(_) => self.scenario == 5,
+            ScenarioState::WilsonDirac3d(_) => self.scenario == 7,
+            ScenarioState::Skyrme(_) => self.scenario == 8,
+            ScenarioState::Floquet(_) => self.scenario == 9,
+        };
+        if !state_ok {
+            return false;
+        }
+        // SM, Higgs independiente, Flavour y Spinor no pueden colisionar con escenarios autónomos 4/5/7/8/9/10.
+        if matches!(self.scenario, 4 | 5 | 7 | 8 | 9)
+            && (self.sm.active || self.higgs.mode != 0 || self.fl.active || self.sw.active)
+        {
+            return false;
+        }
+        // El potencial conforme solo es válido en Dirac 2D sin mezcla de sabores ni espinores 3D.
+        if self.conf.kind != 0 && (self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active) {
+            return false;
+        }
+        true
+    }
+
     /// Sincroniza `self.engine` tras cualquier cambio de escenario/subsistema y libera búferes ociosos.
     pub(crate) fn sync_engine(&mut self) {
         self.engine = self.compute_engine();
+        debug_assert!(self.check_engine_invariants(), "Engine/ScenarioState invariant violated in sync_engine()");
         match self.engine {
             ActiveEngine::Grover => {
                 if self.nc == self.nc_max && !matches!(self.scenario, 6 | 7) {
@@ -731,7 +784,7 @@ impl QuantumSpacetimeUniverse {
         self.clear_external_gravity();
         self.vort = vortex::VortexState::new();
         self.release_scratch_caches(matches!(scenario, 0 | 1));
-        self.conf_kind = 0;
+        self.conf.clear();
         // Liberar búferes Grover/tope ociosos ANTES de reservar motores autónomos (Light, Kaplan,
         // Spinor 3D/Weyl, SM, Wilson-Dirac 3D, Skyrme, Floquet) para evitar picos OOM en `wasm32`.
         match scenario {
@@ -817,6 +870,14 @@ impl QuantumSpacetimeUniverse {
                 self.render_mode = 3;
             }
             4 => {
+                self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
+                if !self.light_alloc() {
+                    self.scenario_state = ScenarioState::Base;
+                    let msg = std::mem::take(&mut self.message);
+                    self.configure_scenario_parameters(0, false);
+                    self.message = msg;
+                    return;
+                }
                 self.set_gravity(0, self.grav.gamma);
                 self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario = 4;
@@ -826,12 +887,6 @@ impl QuantumSpacetimeUniverse {
                 self.alpha = 0.0;
                 self.e_cap = 0.0;
                 self.render_mode = 0;
-                self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
-                if !self.light_alloc() {
-                    self.scenario_state = ScenarioState::Base;
-                    self.scenario = 0;
-                    self.nc = self.nc_max;
-                }
             }
             5 => {
                 self.set_gravity(0, self.grav.gamma);
@@ -1000,6 +1055,19 @@ impl QuantumSpacetimeUniverse {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
         };
+        let (spectrum, spectrum_count, spectrum_len) = match (
+            util::try_alloc_vec(spectrum_len, 0.0f32),
+            util::try_alloc_vec(spectrum_len, 0u32),
+        ) {
+            (Some(sp), Some(sc)) => (sp, sc, spectrum_len),
+            _ => {
+                if init_msg.is_empty() {
+                    init_msg = "Memoria insuficiente para asignar el espectro de potencias.".to_string();
+                }
+                (Vec::new(), Vec::new(), 0)
+            }
+        };
+        let radial = util::try_alloc_vec(256, 0.0f64).unwrap_or_default();
         let mut u = QuantumSpacetimeUniverse {
             engine: ActiveEngine::Grover,
             w,
@@ -1047,12 +1115,12 @@ impl QuantumSpacetimeUniverse {
             message: init_msg,
             fft: None,
             cbuf: Vec::new(),
-            spectrum: vec![0.0; spectrum_len],
-            spectrum_count: vec![0; spectrum_len],
+            spectrum,
+            spectrum_count,
             spectrum_len,
             spectrum_scratch: analysis::SpectrumScratch::new(),
             sol: analysis::SolitonAnalyzer::new(),
-            radial: vec![0.0; 256],
+            radial,
             grav: gravity::Gravity::new(w, h, d),
             vort: vortex::VortexState::new(),
             em: em::EmField::new(w, h, d),
@@ -1066,11 +1134,7 @@ impl QuantumSpacetimeUniverse {
             sw: spinor::SpinorWalk::new(),
             packet_norm: 1.0,
             scenario_state: ScenarioState::Base,
-            conf_kind: 0,
-            conf_amp: 0.0,
-            conf_pos: [0.0; 2],
-            conf_width: 1.0,
-            conf_m0: 0.0,
+            conf: ConformalPotential::new(),
             fl: flavour::Flavour::new(),
             sm: sm::Sm::new(),
             bos: bosons::Bosons::new(),
@@ -1087,7 +1151,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Un paso de la regla del escenario activo.
     pub fn step(&mut self) {
-        self.steps_total += 1;
+        self.cap_last_iters = 0;
         debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before step()");
         match self.engine {
             ActiveEngine::StandardModel => self.sm_step(),
@@ -1175,6 +1239,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        self.steps_total = self.steps_total.saturating_add(1);
     }
 
     /// Presupuesto síncrono de pasos por llamada a `step_n` en `wasm32`, acotado por
@@ -1183,11 +1248,6 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn wasm_step_n_cap(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
-        }
-        if self.engine == ActiveEngine::Floquet {
-            let l = self.scenario_state.floquet().map(|f| f.l).unwrap_or(1).max(1);
-            let cap = (50_000_000usize / l.saturating_mul(l).max(1)).clamp(1, 50_000) as u32;
-            return n.min(cap);
         }
         const MAX_WASM_SITE_OPS: usize = 64_000_000;
         let dim_factor = if self.dim == 3 { 2usize } else { 1usize };
@@ -1205,6 +1265,11 @@ impl QuantumSpacetimeUniverse {
         };
         let cap_cost = if self.e_cap > 0.0 { 4usize } else { 0usize };
         let (sites, cost_per_site, max_cap) = match self.engine {
+            ActiveEngine::Floquet => {
+                let l = self.scenario_state.floquet().map(|f| f.l).unwrap_or(1).max(1);
+                let cap = (50_000_000usize / l.saturating_mul(l).max(1)).clamp(1, 50_000) as u32;
+                return n.min(cap);
+            }
             ActiveEngine::Skyrme => {
                 let s = self
                     .scenario_state
@@ -1271,7 +1336,7 @@ impl QuantumSpacetimeUniverse {
                     .saturating_add(em_cost),
                 50_000usize,
             ),
-            ActiveEngine::Light | ActiveEngine::AnalogBatch | ActiveEngine::Floquet => {
+            ActiveEngine::Light | ActiveEngine::AnalogBatch => {
                 (self.n.max(1), 1usize, 50_000usize)
             }
         };
@@ -1297,6 +1362,7 @@ impl QuantumSpacetimeUniverse {
         // En Skyrme, agrupar las iteraciones en `skyrme_relax` evita recalcular `refresh_density()`
         // en cada subpaso intermedio de `step_n`.
         if self.engine == ActiveEngine::Skyrme {
+            debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before step_n(Skyrme)");
             if self.scenario_state.skyrme().is_some_and(|s| s.active) {
                 let mut rem = n;
                 while rem > 0 {
@@ -1306,6 +1372,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             self.t = self.t.wrapping_add(n);
+            self.steps_total = self.steps_total.saturating_add(n as u64);
             return n;
         }
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
@@ -1319,7 +1386,11 @@ impl QuantumSpacetimeUniverse {
             self.step();
             done += 1;
             #[cfg(target_arch = "wasm32")]
-            if self.cap_last_iters > 0 {
+            if self.engine == ActiveEngine::Grover
+                && self.ncol == 1
+                && self.e_cap > 0.0
+                && self.cap_last_iters > 0
+            {
                 cap_iters_acc = cap_iters_acc.saturating_add(self.cap_last_iters);
                 if self.cap_last_iters as usize >= self.cap_max_iters.min(8_000) || cap_iters_acc >= 16_000 {
                     break;
@@ -1374,8 +1445,8 @@ impl QuantumSpacetimeUniverse {
         self.cos_m = self.mass.cos();
         self.sin_m = self.mass.sin();
         // con el potencial conforme, m₀ es la masa del slider: m(r) = m₀·Ω(r) se recalcula
-        if self.conf_kind != 0 && self.scenario == 2 && self.dim == 2 && !self.sw.active {
-            let (k, a, p, w) = (self.conf_kind, self.conf_amp, self.conf_pos, self.conf_width);
+        if self.conf.kind != 0 && self.scenario == 2 && self.dim == 2 && !self.sw.active && !self.fl.active {
+            let (k, a, p, w) = (self.conf.kind, self.conf.amp, self.conf.pos, self.conf.width);
             self.set_conformal_potential(k, a as f32, p[0] as f32, p[1] as f32, w as f32);
         }
     }
@@ -1701,6 +1772,7 @@ impl QuantumSpacetimeUniverse {
 
     pub fn reset_capacity_stats(&mut self) {
         self.cap_steps_active = 0;
+        self.cap_last_iters = 0;
         self.steps_total = 0;
     }
 

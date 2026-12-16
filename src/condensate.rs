@@ -132,7 +132,7 @@ impl QuantumSpacetimeUniverse {
         // Solo una FFT espacial 2D sobre Z = Ex + i·Ey (ambos reales): por simetría hermítica,
         // |Êx(k)|² + |Êy(k)|² = ½(|Ẑ(k)|² + |Ẑ(−k)|²), reduciendo memoria y CPU a la mitad.
         let last_f = &self.modes.frames[nt - 1];
-        let mut fft = crate::fftn::FftN::<f64>::new(w, h, 1);
+        let mut fft = crate::fftn::FftN::new(w, h, 1);
         let Some(mut bz) = crate::util::try_alloc_vec(n, Complex::new(0.0f64, 0.0)) else {
             return vec![f64::NAN; 7];
         };

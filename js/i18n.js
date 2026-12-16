@@ -1,5 +1,7 @@
 // Bilingual (ES / EN) localization dictionaries and helpers.
 
+import { hasOwn } from './utils.js';
+
 export const I18N_EN = {
   skip_main: 'Skip to main content',
   view_kbd_hint: 'Interactive lattice canvas: press Enter or Space to act at the center, Up or Down arrow to change 3D slice, and P to pause or resume.',
@@ -182,7 +184,7 @@ export const I18N_EN = {
   opt_grav_static: 'Static (FFT)',
   opt_grav_wave: 'Wave (local & causal)',
   lbl_cg: 'c_g (speed)',
-  lbl_exp: 'Einstein–de Sitter expansion (static only)',
+  lbl_exp: 'Cosmological expansion (static only)',
   lbl_amax: 'a max',
   grid_160_disk: '160² (disk)',
   grid_light: '700×400 (light)',
@@ -315,6 +317,7 @@ export const I18N_ARIA_EN = {
   aria_kap_ky: 'Physical momentum ky',
   aria_kap_kz: 'Physical momentum kz',
   aria_sm_qcol: 'Quark color',
+  aria_light_exp_model: 'FLRW expansion model',
 };
 
 export const I18N_TITLE_EN = {
@@ -493,8 +496,8 @@ export function setLangState(lang) {
 }
 
 export function tr(key, ...args) {
-  const dict = Object.hasOwn(UI_TEXT, currentLang) ? UI_TEXT[currentLang] : UI_TEXT.es;
-  const val = Object.hasOwn(dict, key) ? dict[key] : (Object.hasOwn(UI_TEXT.es, key) ? UI_TEXT.es[key] : undefined);
+  const dict = hasOwn(UI_TEXT, currentLang) ? UI_TEXT[currentLang] : UI_TEXT.es;
+  const val = hasOwn(dict, key) ? dict[key] : (hasOwn(UI_TEXT.es, key) ? UI_TEXT.es[key] : undefined);
   return typeof val === 'function' ? val(...args) : val;
 }
 
@@ -565,7 +568,7 @@ const WASM_MSG_EN = Object.freeze({
 
 export function translateWasmMessage(msg) {
   if (!msg || currentLang !== 'en') return msg;
-  if (Object.hasOwn(WASM_MSG_EN, msg)) return WASM_MSG_EN[msg];
+  if (hasOwn(WASM_MSG_EN, msg)) return WASM_MSG_EN[msg];
   let m = /^La región central no es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);
   if (m) return `Central region is not supersonic: v = ${m[1]} and c_s = ${m[2]}.`;
   m = /^La región exterior ya es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);

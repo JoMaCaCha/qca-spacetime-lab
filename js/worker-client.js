@@ -1,8 +1,8 @@
 // Web Worker client with idle auto-termination (60 s), messageerror handling,
 // clean cancellation, and main-thread fallback using the same strict allowlist.
 
-import { CancelledError, nextFrame } from './utils.js';
-import { executeAllowedTask } from './worker-tasks.js';
+import { CancelledError, hasOwn, nextFrame } from './utils.js';
+import { ALLOWED_TASKS, executeAllowedTask } from './worker-tasks.js';
 
 const IDLE_TERMINATE_MS = 60_000;
 
@@ -17,6 +17,7 @@ export function createWorkerClient({
   onCancel,
   onFatal,
   WorkerCtor,
+  idleTerminateMs = IDLE_TERMINATE_MS,
 }) {
   let labWorker = null;
   let workerSeq = 0;
@@ -25,11 +26,13 @@ export function createWorkerClient({
   let idleTimer = null;
   let workerBooted = false;
   let workerDisabled = false;
+  let hasLiveBuffers = false;
   let mainQueue = Promise.resolve();
   const workerPending = new Map();
   const mainPending = new Set();
 
   const busyNow = () => (typeof isBusy === 'function' ? Boolean(isBusy()) : false);
+  const taskKeepsBuffers = (method) => Boolean(hasOwn(ALLOWED_TASKS, method) && ALLOWED_TASKS[method].keepBuffers);
 
   function enqueueMainThread(fn) {
     const p = mainQueue.then(fn, fn);
@@ -43,7 +46,7 @@ export function createWorkerClient({
     const aborted = () => (
       taskEpoch !== cancelEpoch
       || isCancelled()
-      || (isBackground && (taskBgEpoch !== bgCancelEpoch || busyNow()))
+      || (isBackground && (taskBgEpoch !== bgCancelEpoch || busyNow() || hasLiveBuffers))
     );
     let settled = false;
     const settleResolve = (val) => {
@@ -104,16 +107,17 @@ export function createWorkerClient({
 
   function scheduleIdleTermination() {
     clearIdleTimer();
-    if (!labWorker || workerPending.size > 0) return;
+    if (!labWorker || workerPending.size > 0 || hasLiveBuffers) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (labWorker && workerPending.size === 0) {
+      if (labWorker && workerPending.size === 0 && !hasLiveBuffers) {
         const w = labWorker;
         labWorker = null;
         workerBooted = false;
+        hasLiveBuffers = false;
         detachAndTerminate(w);
       }
-    }, IDLE_TERMINATE_MS);
+    }, idleTerminateMs);
   }
 
   function rejectAllPending(err) {
@@ -133,6 +137,7 @@ export function createWorkerClient({
     clearIdleTimer();
     labWorker = null;
     workerBooted = false;
+    hasLiveBuffers = false;
     if (err) rejectAllPending(err);
   }
 
@@ -171,6 +176,7 @@ export function createWorkerClient({
           workerBooted = true;
           if (!entry) return;
           workerPending.delete(id);
+          hasLiveBuffers = taskKeepsBuffers(entry.method);
           entry.resolve(result);
           scheduleIdleTermination();
           return;
@@ -187,6 +193,7 @@ export function createWorkerClient({
         if (bootError === false) workerBooted = true;
         if (!entry) return;
         workerPending.delete(id);
+        hasLiveBuffers = false;
         entry.reject(new Error(error || 'Worker error'));
         scheduleIdleTermination();
       };
@@ -232,7 +239,10 @@ export function createWorkerClient({
       const w = labWorker;
       labWorker = null;
       workerBooted = false;
+      hasLiveBuffers = false;
       detachAndTerminate(w);
+    } else {
+      hasLiveBuffers = false;
     }
     const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     rejectAllPending(new CancelledError(msg));
@@ -255,12 +265,13 @@ export function createWorkerClient({
       if (entry.background) hasBgWorker = true;
       else hasFgWorker = true;
     }
-    if (hasBgWorker && !hasFgWorker) {
+    if (hasBgWorker && !hasFgWorker && !hasLiveBuffers) {
       clearIdleTimer();
       if (labWorker) {
         const w = labWorker;
         labWorker = null;
         workerBooted = false;
+        hasLiveBuffers = false;
         detachAndTerminate(w);
       }
       for (const entry of workerPending.values()) {
@@ -293,14 +304,19 @@ export function createWorkerClient({
       }
       throw err;
     } finally {
-      if (!fatal && !keepBuffers) resetPlLabBuffers();
+      if (!fatal && !keepBuffers) {
+        hasLiveBuffers = false;
+        resetPlLabBuffers();
+      } else {
+        hasLiveBuffers = !fatal && keepBuffers;
+      }
     }
   }
 
   async function runInWorker(method, args = [], opts = {}) {
     const cancelMsg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Cancelled by user';
     const isBackground = Boolean(opts && opts.background);
-    if (isCancelled() || (isBackground && busyNow())) throw new CancelledError(cancelMsg);
+    if (isCancelled() || (isBackground && (busyNow() || hasLiveBuffers))) throw new CancelledError(cancelMsg);
     const taskEpoch = cancelEpoch;
     const taskBgEpoch = bgCancelEpoch;
     const w = ensureWorker();
@@ -343,7 +359,10 @@ export function createWorkerClient({
       const w = labWorker;
       labWorker = null;
       workerBooted = false;
+      hasLiveBuffers = false;
       detachAndTerminate(w);
+    } else {
+      hasLiveBuffers = false;
     }
     if (workerPending.size > 0 || mainPending.size > 0) {
       const msg = typeof getCancelMessage === 'function' ? getCancelMessage() : 'Page unloaded';

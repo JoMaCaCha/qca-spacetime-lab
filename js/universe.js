@@ -398,6 +398,61 @@ export function emKappa() {
   return c * c;
 }
 
+function setSliderDisplay(id, val, digits) {
+  const el = $(id);
+  if (!el || !Number.isFinite(val)) return;
+  const lo = parseFloat(el.min);
+  const hi = parseFloat(el.max);
+  if (Number.isFinite(lo) && val < lo) el.min = String(val);
+  if (Number.isFinite(hi) && val > hi) el.max = String(val);
+  el.value = String(val);
+  const out = $('o' + id.slice(1));
+  if (out) out.textContent = digits === 0 ? val.toFixed(0) : val.toFixed(digits);
+}
+
+/** Pure UI synchronization for EM controls from WASM getters (does not mutate S.u or emit events). */
+export function syncEmControlsFromUniverse() {
+  if (!S.u) return;
+  if (typeof S.u.em_mode === 'function' && $('em-mode')) {
+    $('em-mode').value = String(S.u.em_mode());
+  }
+  const n = typeof S.u.gauge_group === 'function' ? S.u.gauge_group() : (S.ncol || 1);
+  if ($('s-q')) {
+    if (n > 1 && S.scenario === 0) {
+      $('s-q').max = '0.05';
+    } else if (n === 1 && S.scenario === 0) {
+      $('s-q').max = '0.01';
+    }
+  }
+  if (typeof S.u.em_q === 'function' && $('s-q')) {
+    const q = S.u.em_q();
+    if (Number.isFinite(q)) {
+      if (q > Number($('s-q').max || 0.01)) $('s-q').max = String(q);
+      $('s-q').value = String(q);
+      if ($('o-q')) $('o-q').textContent = q.toFixed(4);
+    }
+  }
+  let subs = 1;
+  if (typeof S.u.field_substeps === 'function') {
+    const sVal = S.u.field_substeps();
+    if (Number.isFinite(sVal) && sVal >= 1) subs = Math.round(sVal);
+    if ($('s-subs')) {
+      $('s-subs').value = String(subs);
+      if ($('o-subs')) $('o-subs').textContent = String(subs);
+    }
+  }
+  const cgamEl = $('s-cgam');
+  if (cgamEl && typeof S.u.em_kappa === 'function') {
+    const actualC = Math.sqrt(Math.max(0, S.u.em_kappa()));
+    if (Number.isFinite(actualC)) {
+      const cflMax = subs / Math.sqrt(S.dim || 2);
+      cgamEl.max = Math.max(cflMax, actualC).toFixed(3);
+      cgamEl.value = String(actualC);
+      if ($('o-cgam')) $('o-cgam').textContent = actualC.toFixed(2);
+    }
+  }
+}
+
 export function applyEM() {
   if (!S.u) return;
   const s = readInt('s-subs', 1, 1, 4);
@@ -408,19 +463,15 @@ export function applyEM() {
     if ($('o-cgam')) $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
   }
   const mode = readInt('em-mode', 0, 0, 2);
-  S.u.set_em(mode, readFinite('s-q', 0.004, 0, 2), emKappa());
+  const hm = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : 0;
+  // While Higgs owns the U(1) coupling (q = g'/2 in mode 2 or s-hq in mode 1), preserve WASM's q
+  // so moving #s-subs or #s-cgam cannot overwrite higgs.gp from a stale #s-q slider value.
+  const qArg = hm > 0 && typeof S.u.em_q === 'function' && Number.isFinite(S.u.em_q())
+    ? S.u.em_q()
+    : readFinite('s-q', 0.004, 0, 2);
+  S.u.set_em(mode, qArg, emKappa());
   consumeWasmMessage(S.u, 'w-warn');
-  if (typeof S.u.em_mode === 'function' && $('em-mode')) {
-    $('em-mode').value = String(S.u.em_mode());
-  }
-  if (cgamEl && typeof S.u.em_kappa === 'function') {
-    const actualC = Math.sqrt(Math.max(0, S.u.em_kappa()));
-    if (Number.isFinite(actualC)) {
-      if (actualC > Number(cgamEl.max || 1)) cgamEl.max = actualC.toFixed(3);
-      cgamEl.value = String(actualC);
-      if ($('o-cgam')) $('o-cgam').textContent = actualC.toFixed(2);
-    }
-  }
+  syncEmControlsFromUniverse();
   S.emRmsHist = [];
   S.lastEmRmsStep = -1;
   markDirty();
@@ -499,28 +550,7 @@ export function syncGroupUI() {
   }
   colourOptions(n);
   if (!isBusy() && $('s-cap')) $('s-cap').disabled = n > 1 && S.scenario === 0;
-  if ($('s-q')) {
-    if (n > 1 && S.scenario === 0) {
-      $('s-q').max = '0.05';
-    } else if (n === 1 && S.scenario === 0) {
-      $('s-q').max = '0.01';
-    }
-  }
-  if (typeof S.u.em_q === 'function' && $('s-q')) {
-    const q = S.u.em_q();
-    if (Number.isFinite(q)) {
-      if (q > Number($('s-q').max || 0.01)) $('s-q').max = String(q);
-      $('s-q').value = String(q);
-      if ($('o-q')) $('o-q').textContent = q.toFixed(4);
-    }
-  }
-  if (typeof S.u.field_substeps === 'function' && $('s-subs')) {
-    const subs = S.u.field_substeps();
-    if (Number.isFinite(subs)) {
-      $('s-subs').value = String(subs);
-      if ($('o-subs')) $('o-subs').textContent = String(Math.round(subs));
-    }
-  }
+  syncEmControlsFromUniverse();
 }
 
 export function applyGroupUI() {
@@ -550,6 +580,7 @@ export function higgsUI(mode) {
     $('btn-hflux').disabled = mode !== 1 && mode !== 2;
     $('btn-mpair').disabled = mode !== 1 || S.dim !== 3;
     $('btn-hedgehog').disabled = mode !== 3;
+    if ($('s-q')) $('s-q').disabled = mode > 0;
   }
   $('ew-boson-tools').hidden = mode !== 2;
 }
@@ -566,11 +597,19 @@ export function applyHiggs(mode) {
     if ($('higgs-mode')) $('higgs-mode').value = String(actual);
     if (actual !== 0) {
       higgsUI(actual);
+      syncEmControlsFromUniverse();
       markDirty();
       return;
     }
-    S.u.set_em(0, S.u.em_q(), 0.25);
-    if ($('em-mode')) $('em-mode').value = String(S.u.em_mode());
+    if ($('s-q')) {
+      $('s-q').max = '0.01';
+      $('s-q').step = '0.0005';
+    }
+    const qReset = typeof S.u.em_q === 'function' && Number.isFinite(S.u.em_q())
+      ? Math.min(0.01, Math.max(0, S.u.em_q()))
+      : 0.004;
+    S.u.set_em(0, qReset, 0.25);
+    syncEmControlsFromUniverse();
     seedSoup();
     $('color-mode').value = '0';
     S.u.set_render_mode(0);
@@ -602,10 +641,8 @@ export function applyHiggs(mode) {
   consumeWasmMessage(S.u, 'w-warn');
   const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : mode;
   if ($('higgs-mode')) $('higgs-mode').value = String(actual);
-  if (typeof S.u.em_mode === 'function' && $('em-mode')) {
-    $('em-mode').value = String(S.u.em_mode());
-  }
   higgsUI(actual);
+  syncEmControlsFromUniverse();
   if (actual !== mode) {
     markDirty();
     return;
@@ -716,6 +753,32 @@ export function syncControlsFromUniverse() {
   if (typeof S.u.dirac_order_fixed === 'function' && $('order-seg')) {
     const fixed = Boolean(S.u.dirac_order_fixed());
     setSegActive($('order-seg').querySelectorAll('button'), (b) => (b.dataset.order === '1') === fixed);
+  }
+  if (typeof S.u.mass === 'function') setSliderDisplay('s-m', S.u.mass(), 3);
+  if (typeof S.u.g === 'function') setSliderDisplay('s-g', S.u.g(), 3);
+  const emaxVal = typeof S.u.e_max === 'function' ? S.u.e_max() : NaN;
+  if (Number.isFinite(emaxVal)) setSliderDisplay('s-emax', emaxVal, 3);
+  if (typeof S.u.alpha === 'function') setSliderDisplay('s-alpha', S.u.alpha(), 2);
+  if (typeof S.u.capacity === 'function') {
+    const capVal = S.u.capacity();
+    if (Number.isFinite(capVal)) {
+      const capRatio = capVal <= 0 ? 0 : (Number.isFinite(emaxVal) && emaxVal > 0 ? capVal / emaxVal : capVal);
+      setSliderDisplay('s-cap', capRatio, 0);
+    }
+  }
+  if (typeof S.u.gravity_mode === 'function' && $('grav-mode')) {
+    $('grav-mode').value = String(S.u.gravity_mode());
+  }
+  if (typeof S.u.gravity_gamma === 'function') {
+    const gm = S.u.gravity_gamma();
+    if (Number.isFinite(gm)) {
+      const sl = $('s-gamma-g');
+      if (sl) {
+        if (gm > Number(sl.max || 5e-6)) sl.max = String(gm);
+        sl.value = String(gm);
+      }
+      if ($('o-gamma-g')) $('o-gamma-g').textContent = gm.toExponential(1);
+    }
   }
   if ($('nord-kind')) $('nord-kind').value = String(S.nordKind || 0);
   if ($('sky-cen')) $('sky-cen').checked = Boolean(S.skyCentered);

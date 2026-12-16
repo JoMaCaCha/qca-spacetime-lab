@@ -348,13 +348,16 @@ fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 
         let ph = k[0] * c[0] as f64 + k[1] * c[1] as f64 + k[2] * c[2] as f64;
         *slot = C::from_polar(1.0 / (8.0f64).sqrt(), ph);
     }
+    if !res.values.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        return f64::NAN;
+    }
     let mut best_ov = -1.0;
-    let mut best_om = 0.0;
+    let mut best_om = f64::NAN;
     for col_idx in 0..dim {
         let v = &res.vectors[col_idx];
         let lam = res.values[col_idx];
         let theta = (-lam.im).atan2(lam.re);
-        if theta <= 0.0 {
+        if !theta.is_finite() || theta <= 0.0 {
             continue;
         }
         let mut ov = 0.0;
@@ -364,6 +367,9 @@ fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 
                 amp += pw[s].conj() * v[4 * s + sp];
             }
             ov += amp.norm_sqr();
+        }
+        if !ov.is_finite() {
+            return f64::NAN;
         }
         if ov > best_ov {
             best_ov = ov;

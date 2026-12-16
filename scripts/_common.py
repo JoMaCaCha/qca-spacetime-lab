@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -118,7 +119,7 @@ def fmt_latex_sci(val: float, prec: int = 2, signed: bool = False) -> str:
 
 
 def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]:
-    """Read a UTF-8 CSV file into a list of dicts, rejecting missing or extra columns."""
+    """Read a UTF-8 CSV file into a list of dicts, rejecting duplicate headers or column count mismatches."""
     if not path.exists():
         suffix = f" {missing_hint}" if missing_hint else ""
         raise FileNotFoundError(f"Missing dataset {path}.{suffix}")
@@ -126,6 +127,11 @@ def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]
         reader = csv.DictReader(f)
         if not reader.fieldnames:
             raise ValueError(f"CSV {path} is missing a header row.")
+        seen_headers: set[str] = set()
+        for col in reader.fieldnames:
+            if col is None or col in seen_headers:
+                raise ValueError(f"Duplicate or empty CSV header {col!r} in {path}")
+            seen_headers.add(col)
         rows: list[dict[str, str]] = []
         for idx, row in enumerate(reader, start=2):
             if None in row or any(v is None for v in row.values()):
@@ -134,12 +140,16 @@ def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]
         return rows
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
 def load_json(path: pathlib.Path) -> dict[str, Any]:
-    """Read a UTF-8 JSON object from disk, raising FileNotFoundError if absent or ValueError if not a dict."""
+    """Read a UTF-8 RFC 8259 JSON object from disk, rejecting NaN/Infinity tokens and non-objects."""
     if not path.exists():
         raise FileNotFoundError(f"Missing dataset {path}.")
     with path.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = json.load(f, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}.")
     return data
@@ -170,14 +180,20 @@ def set_pub_style(
         "figure.dpi": 150,
         "savefig.dpi": 300,
         "savefig.bbox": "tight",
+        "svg.hashsalt": "qca-spacetime-lab",
     }
     if extra:
         params.update(extra)
     plt_mod.rcParams.update(params)
 
 
+_UMASK_LOCK = threading.Lock()
+_CACHED_FILE_MODE: int | None = None
+
+
 def _default_file_mode() -> int:
-    """Compute standard file permissions without mutating the process-global umask."""
+    """Compute standard file permissions respecting POSIX umask (Linux /proc and macOS/BSD fallback)."""
+    global _CACHED_FILE_MODE
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as status_file:
             for line in status_file:
@@ -186,7 +202,31 @@ def _default_file_mode() -> int:
                     return 0o666 & ~mask
     except OSError:
         pass
+    if os.name != "nt":
+        with _UMASK_LOCK:
+            if _CACHED_FILE_MODE is None:
+                cur = os.umask(0o022)
+                os.umask(cur)
+                _CACHED_FILE_MODE = 0o666 & ~cur
+            return _CACHED_FILE_MODE
     return 0o644
+
+
+def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
+    """Refuse symlink destinations on the leaf, direct parent, and any component inside ROOT."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink destination: {path}")
+    if path.parent.is_symlink():
+        raise ValueError(f"Refusing to write through symlink parent directory: {path.parent}")
+    try:
+        rel = path.relative_to(ROOT)
+    except ValueError:
+        return
+    cur = ROOT
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink component in destination path: {cur}")
 
 
 def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
@@ -203,9 +243,10 @@ def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
 
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 LF text via a sibling temporary file + fsync + os.replace."""
-    if path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink destination: {path}")
+    _reject_symlink_target_and_parent(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise ValueError(f"Refusing to write through symlink parent directory: {path.parent}")
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
     fd_owned = True
@@ -231,11 +272,19 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
 
 def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> None:
     """Atomically render a Matplotlib figure to `target` without closing/reopening or following symlinks."""
-    if target.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink destination: {target}")
+    _reject_symlink_target_and_parent(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.parent.is_symlink():
+        raise ValueError(f"Refusing to write through symlink parent directory: {target.parent}")
     out_fmt = (fmt or target.suffix.lstrip(".") or "png").lower()
     suffix = target.suffix or f".{out_fmt}"
+    meta: dict[str, Any] | None = None
+    if out_fmt == "svg":
+        meta = {"Date": None}
+    elif out_fmt == "pdf":
+        meta = {"CreationDate": None}
+    elif out_fmt == "png":
+        meta = {"Software": "QCA Spacetime Lab"}
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=suffix)
     tmp_path = pathlib.Path(tmp_name)
     fd_owned = True
@@ -243,7 +292,10 @@ def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> N
         f = os.fdopen(fd, "wb")
         fd_owned = False
         with f:
-            fig.savefig(f, format=out_fmt)
+            save_kwargs: dict[str, Any] = {"format": out_fmt}
+            if meta is not None:
+                save_kwargs["metadata"] = meta
+            fig.savefig(f, **save_kwargs)
             f.flush()
             os.fsync(f.fileno())
         if os.name != "nt":

@@ -226,7 +226,12 @@ fn eval_2order_ising_typed<M: CausalBitMask, const CAP: usize>(perm: &[usize], s
 #[inline]
 pub(crate) fn eval_2order_bd_only(perm: &[usize]) -> (f64, usize, usize) {
     let n = perm.len();
-    assert!(n <= 128, "eval_2order_bd_only requiere N <= 128 (recibido {n})");
+    if n == 0 {
+        return (0.0, 0, 0);
+    }
+    if n > 128 {
+        return (f64::NAN, 0, 0);
+    }
     if n <= 64 {
         eval_2order_bd_only_typed::<u64, 64>(perm)
     } else {
@@ -462,6 +467,8 @@ pub struct PtRunResult {
     pub binder_min_main: f64,
     pub beta_zero_idx: usize,
     pub replicas: Vec<PtReplicaResult>,
+    /// Número explícito de errores de E/S o corrupción de checkpoint detectados en esta corrida (B-3).
+    pub checkpoint_io_errors: usize,
 }
 
 /// Corre *Parallel Tempering* sobre `betas` con balance detallado exacto de intercambio de réplicas:
@@ -494,6 +501,7 @@ pub fn run_parallel_tempering_2d(
             binder_min_main: 0.0,
             beta_zero_idx: 0,
             replicas: Vec::new(),
+            checkpoint_io_errors: 0,
         };
     }
     let m_rep = betas.len();
@@ -640,7 +648,7 @@ fn adapt_beta_segment(betas: &mut [f64], pair_acc: &[f64], lo: usize, hi: usize)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::via_b_checkpoint_json::pt_checkpoint_io_error_count;
+pub use crate::via_b_checkpoint_json::{pt_checkpoint_io_error_count, reset_pt_checkpoint_io_error_count};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use crate::via_b_checkpoint_json::parse_pt_checkpoint_json;
 #[cfg(not(target_arch = "wasm32"))]
@@ -721,6 +729,7 @@ pub(crate) fn pt_nan_result(n_elem: usize, matter_mode: i32, beta_zero_idx: usiz
         binder_min_main: f64::NAN,
         beta_zero_idx,
         replicas: Vec::new(),
+        checkpoint_io_errors: 0,
     }
 }
 
@@ -896,6 +905,7 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
         binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
         beta_zero_idx,
         replicas,
+        checkpoint_io_errors: 0,
     }
 }
 
@@ -945,6 +955,8 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     let mut resumed = false;
     #[cfg(not(target_arch = "wasm32"))]
     let mut preserve_corrupt_ckpt = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut ckpt_io_errors = 0usize;
     #[cfg(target_arch = "wasm32")]
     let resumed = false;
     let (perms, spins) = {
@@ -976,6 +988,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                             expected_hi
                         );
                         record_pt_checkpoint_io_error();
+                        ckpt_io_errors += 1;
                         preserve_corrupt_ckpt = true;
                         init_random_replicas(m_rep, n, &mut rng)
                     } else {
@@ -1009,6 +1022,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                         reason
                     );
                     record_pt_checkpoint_io_error();
+                    ckpt_io_errors += 1;
                     preserve_corrupt_ckpt = true;
                     init_random_replicas(m_rep, n, &mut rng)
                 }
@@ -1131,7 +1145,8 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         }
     }
 
-    let res = pt_summarize_run(PtSummaryInput {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut res = pt_summarize_run(PtSummaryInput {
         n,
         matter_mode,
         betas: &betas,
@@ -1147,14 +1162,20 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     #[cfg(not(target_arch = "wasm32"))]
     if !preserve_corrupt_ckpt {
         if let Some(tag) = ckpt_tag {
-            save_pt_checkpoint(
+            if !save_pt_checkpoint(
                 PtCheckpointMeta { tag, n_elem: n, matter_mode, sweeps, rng_seed: rng.state() },
                 &betas,
                 &ens.perms,
                 &ens.spins,
                 &res,
-            );
+            ) {
+                ckpt_io_errors += 1;
+            }
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        res.checkpoint_io_errors = ckpt_io_errors;
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ckpt_tag;
@@ -1821,6 +1842,66 @@ pub fn run_via_b_wang_landau_2d(
 
 /// Barrido en β = 0 de la masa escalar m ∈ {0,05; 0,25; 0,80; 2,00} (N_f = 1) y del número de
 /// especies cuánticas N_f ∈ {0, 1, 2, 4, 8} (m = 0,80) mediante Metropolis directo en la fase plana
+/// Ejecuta una cadena Metropolis en β = 0 para conjuntos causales 2D + `nf` escalares Sorkin–Johnston,
+/// devolviendo `(d_hist, s_hist)` tras termalización (`sweeps / 3`) o `None` ante valores no finitos (B-11).
+fn run_beta0_mc_chain(
+    n: usize,
+    nf: usize,
+    m_scalar: f64,
+    sweeps: usize,
+    collect_s: bool,
+    rng: &mut SplitMix64,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mut perm: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = rng.next_usize_bounded(i + 1);
+        perm.swap(i, j);
+    }
+    let pairs_tot = (n * (n - 1)) as f64;
+    let mut sc = OrderEvalScratch::new(n, nf > 0);
+    let (mut s_cur, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, m_scalar, nf > 0, &mut sc);
+    if !(m_cur.is_finite() && (!collect_s || s_cur.is_finite())) {
+        return None;
+    }
+    let therm = sweeps / 3;
+    let moves = (n / 2).max(6);
+    let mut d_hist = Vec::with_capacity(sweeps - therm);
+    let mut s_hist = if collect_s { Vec::with_capacity(sweeps - therm) } else { Vec::new() };
+    for sw in 0..sweeps {
+        for _ in 0..moves {
+            let a = rng.next_usize_bounded(n);
+            let mut b = rng.next_usize_bounded(n - 1);
+            if b >= a {
+                b += 1;
+            }
+            perm.swap(a, b);
+            let (sn, mn, rn) = eval_2order_fast_scratch(&perm, m_scalar, nf > 0, &mut sc);
+            if !(mn.is_finite() && (!collect_s || sn.is_finite())) {
+                return None;
+            }
+            let dw = -(nf as f64) * (mn - m_cur);
+            if collect_s && !dw.is_finite() {
+                return None;
+            }
+            if dw.is_finite() && (dw >= 0.0 || rng.next_f64() < dw.exp()) {
+                s_cur = sn;
+                m_cur = mn;
+                r_cur = rn;
+            } else {
+                perm.swap(a, b);
+            }
+        }
+        if sw >= therm {
+            d_hist.push(mm_dim_2d(2.0 * r_cur as f64 / pairs_tot));
+            if collect_s {
+                s_hist.push(s_cur / n as f64);
+            }
+        }
+    }
+    Some((d_hist, s_hist))
+}
+
+/// Barrido de masa `m_scalar` y número de especies `N_f ∈ {0, 1, 2, 4, 8}` en β = 0
 /// (donde τ_int ≈ 0,6, sin barreras metaestables!).
 pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -> Vec<[f64; 5]> {
     let n = n_elem.clamp(16, 48);
@@ -1842,44 +1923,9 @@ pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -
     ];
     let run_one = |(idx, (nf, ms)): (usize, (usize, f64))| -> [f64; 5] {
         let mut rng = SplitMix64::new(seed ^ (idx as u64 + 1).wrapping_mul(0x9E37_79B9));
-        let mut perm: Vec<usize> = (0..n).collect();
-        for i in (1..n).rev() {
-            let j = rng.next_usize_bounded(i + 1);
-            perm.swap(i, j);
-        }
-        let pairs_tot = (n * (n - 1)) as f64;
-        let mut sc = OrderEvalScratch::new(n, nf > 0);
-        let (_, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
-        if !m_cur.is_finite() {
+        let Some((d_hist, _)) = run_beta0_mc_chain(n, nf, ms, sweeps, false, &mut rng) else {
             return [nf as f64, ms, f64::NAN, f64::NAN, f64::NAN];
-        }
-        let therm = sweeps / 3;
-        let moves = (n / 2).max(6);
-        let mut d_hist = Vec::with_capacity(sweeps - therm);
-        for sw in 0..sweeps {
-            for _ in 0..moves {
-                let a = rng.next_usize_bounded(n);
-                let mut b = rng.next_usize_bounded(n - 1);
-                if b >= a {
-                    b += 1;
-                }
-                perm.swap(a, b);
-                let (_, mn, rn) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
-                if !mn.is_finite() {
-                    return [nf as f64, ms, f64::NAN, f64::NAN, f64::NAN];
-                }
-                let dw = -(nf as f64) * (mn - m_cur);
-                if dw.is_finite() && (dw >= 0.0 || rng.next_f64() < dw.exp()) {
-                    m_cur = mn;
-                    r_cur = rn;
-                } else {
-                    perm.swap(a, b);
-                }
-            }
-            if sw >= therm {
-                d_hist.push(mm_dim_2d(2.0 * r_cur as f64 / pairs_tot));
-            }
-        }
+        };
         let tau = integrated_autocorr_time(&d_hist);
         let blk = ((2.0 * tau).ceil() as usize).clamp(2, 20);
         let (dm, de) = block_bootstrap_mean_err(&d_hist, blk, 140, seed ^ (idx as u64).wrapping_mul(733));
@@ -1911,44 +1957,9 @@ pub fn run_via_b_large_nf_point(
     #[cfg(not(target_arch = "wasm32"))]
     let sweeps = sweeps.clamp(12, 500_000);
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 18) ^ (nf as u64).wrapping_mul(0x9E37_79B9));
-    let mut perm: Vec<usize> = (0..n).collect();
-    for i in (1..n).rev() {
-        let j = rng.next_usize_bounded(i + 1);
-        perm.swap(i, j);
-    }
-    let pairs_tot = (n * (n - 1)) as f64;
-    let mut sc = OrderEvalScratch::new(n, nf > 0);
-    let (_, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, m_scalar, nf > 0, &mut sc);
-    if !m_cur.is_finite() {
+    let Some((d_hist, _)) = run_beta0_mc_chain(n, nf, m_scalar, sweeps, false, &mut rng) else {
         return [n as f64, nf as f64, f64::NAN, f64::NAN, f64::NAN];
-    }
-    let therm = sweeps / 3;
-    let moves = (n / 2).max(6);
-    let mut d_hist = Vec::with_capacity(sweeps - therm);
-    for sw in 0..sweeps {
-        for _ in 0..moves {
-            let a = rng.next_usize_bounded(n);
-            let mut b = rng.next_usize_bounded(n - 1);
-            if b >= a {
-                b += 1;
-            }
-            perm.swap(a, b);
-            let (_, mn, rn) = eval_2order_fast_scratch(&perm, m_scalar, nf > 0, &mut sc);
-            if !mn.is_finite() {
-                return [n as f64, nf as f64, f64::NAN, f64::NAN, f64::NAN];
-            }
-            let dw = -(nf as f64) * (mn - m_cur);
-            if dw.is_finite() && (dw >= 0.0 || rng.next_f64() < dw.exp()) {
-                m_cur = mn;
-                r_cur = rn;
-            } else {
-                perm.swap(a, b);
-            }
-        }
-        if sw >= therm {
-            d_hist.push(mm_dim_2d(2.0 * r_cur as f64 / pairs_tot));
-        }
-    }
+    };
     let tau = integrated_autocorr_time(&d_hist);
     let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
     let (dm, de) = block_bootstrap_mean_err(&d_hist, blk, 160, seed ^ 0xBEEF);
@@ -2085,9 +2096,6 @@ pub fn run_via_b_multichain_rhat(
     let n = n_elem.clamp(16, 48);
     let nc = n_chains.clamp(2, 8);
     let sw = sweeps.clamp(120, 10_000);
-    let therm = sw / 3;
-    let moves = (n / 2).max(6);
-    let pairs_tot = (n * (n - 1)) as f64;
     let nan_out = || {
         vec![
             n as f64,
@@ -2111,47 +2119,7 @@ pub fn run_via_b_multichain_rhat(
     let chain_ids: Vec<usize> = (0..nc).collect();
     let chains_data: Vec<Option<ChainSample>> = par_map(&chain_ids, |&cid| {
         let mut rng = SplitMix64::new(seed ^ ((cid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-        let mut perm: Vec<usize> = (0..n).collect();
-        for i in (1..n).rev() {
-            let j = rng.next_usize_bounded(i + 1);
-            perm.swap(i, j);
-        }
-        let mut sc = OrderEvalScratch::new(n, nf > 0);
-        let (mut s_cur, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
-        if !(s_cur.is_finite() && m_cur.is_finite()) {
-            return None;
-        }
-        let mut d_hist = Vec::with_capacity(sw - therm);
-        let mut s_hist = Vec::with_capacity(sw - therm);
-        for step in 0..sw {
-            for _ in 0..moves {
-                let a = rng.next_usize_bounded(n);
-                let mut b = rng.next_usize_bounded(n - 1);
-                if b >= a {
-                    b += 1;
-                }
-                perm.swap(a, b);
-                let (sn, mn, rn) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
-                if !(sn.is_finite() && mn.is_finite()) {
-                    return None;
-                }
-                let dw = -(nf as f64) * (mn - m_cur);
-                if !dw.is_finite() {
-                    return None;
-                }
-                if dw >= 0.0 || rng.next_f64() < dw.exp() {
-                    s_cur = sn;
-                    m_cur = mn;
-                    r_cur = rn;
-                } else {
-                    perm.swap(a, b);
-                }
-            }
-            if step >= therm {
-                d_hist.push(mm_dim_2d(2.0 * r_cur as f64 / pairs_tot));
-                s_hist.push(s_cur / n as f64);
-            }
-        }
+        let (d_hist, s_hist) = run_beta0_mc_chain(n, nf, ms, sw, true, &mut rng)?;
         let tau = integrated_autocorr_time(&d_hist);
         Some((d_hist, s_hist, tau))
     });

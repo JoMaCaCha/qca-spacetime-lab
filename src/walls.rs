@@ -259,8 +259,17 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// §2.13: masa de Dirac m en el rectángulo [x, x + w) × [y, y + h) (m < 0 crea paredes).
     pub fn paint_dirac_mass(&mut self, x: i32, y: i32, w: u32, h: u32, m: f32) {
+        self.message.clear();
         if !m.is_finite() || self.scenario != 2 || self.dim != 2 {
             return;
+        }
+        if self.sw.active {
+            self.set_message("La masa de Dirac variable con paredes es del escenario Dirac 2D sin espinores (§2.13).");
+            return;
+        }
+        if self.fl.active {
+            self.fl = crate::flavour::Flavour::new();
+            self.sync_engine();
         }
         let m = m.clamp(-10.0, 10.0);
         if !self.dmass_ensure() {
@@ -277,14 +286,23 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.dmass.yukawa = 0;
-        self.conf_kind = 0;
+        self.conf.clear();
         self.dmass_refresh();
     }
 
     /// m = +m en x < W/2 y −m en el resto: paredes en x = 0 y x = W/2.
     pub fn set_domain_walls(&mut self, m: f32) {
+        self.message.clear();
         if !m.is_finite() || self.scenario != 2 || self.dim != 2 {
             return;
+        }
+        if self.sw.active {
+            self.set_message("Las paredes de dominio de masa son del escenario Dirac 2D sin espinores (§2.13).");
+            return;
+        }
+        if self.fl.active {
+            self.fl = crate::flavour::Flavour::new();
+            self.sync_engine();
         }
         let m = m.clamp(-10.0, 10.0);
         if !self.dmass_ensure() {
@@ -295,7 +313,7 @@ impl QuantumSpacetimeUniverse {
             self.dmass.m[i] = if x < self.w / 2 { m } else { -m };
         }
         self.dmass.yukawa = 0;
-        self.conf_kind = 0;
+        self.conf.clear();
         self.dmass_refresh();
     }
 
@@ -304,8 +322,17 @@ impl QuantumSpacetimeUniverse {
     /// r(φ) = size·(1 + 0,2·cos 3φ + 0,1·sin 5φ). 3 = canal de masa m₀ fuera y 0 dentro, de
     /// anchura `size` a lo largo de y (control no quiral).
     pub fn set_dirac_mass_shape(&mut self, kind: u32, m0: f32, size: f32, width: f32) {
+        self.message.clear();
         if !(m0.is_finite() && size.is_finite() && width.is_finite()) || self.scenario != 2 || self.dim != 2 {
             return;
+        }
+        if self.sw.active {
+            self.set_message("Las formas de masa de Dirac son del escenario Dirac 2D sin espinores (§2.13).");
+            return;
+        }
+        if self.fl.active {
+            self.fl = crate::flavour::Flavour::new();
+            self.sync_engine();
         }
         if !self.dmass_ensure() {
             return;
@@ -345,7 +372,7 @@ impl QuantumSpacetimeUniverse {
             self.dmass.m[i] = m as f32;
         }
         self.dmass.yukawa = 0;
-        self.conf_kind = 0;
+        self.conf.clear();
         self.dmass_refresh();
     }
 }
@@ -355,7 +382,7 @@ impl QuantumSpacetimeUniverse {
     pub fn clear_dirac_mass(&mut self) {
         self.dmass.active = false;
         self.dmass.yukawa = 0;
-        self.conf_kind = 0;
+        self.conf.clear();
         self.dmass.m = Vec::new();
         self.dmass.cs = Vec::new();
         self.dmass.phi = Vec::new();
@@ -389,7 +416,7 @@ impl QuantumSpacetimeUniverse {
         // Límite CFL para el salto de rana con dt = 0,5 y laplaciano 2D; además acota λ = m_H²/(2v²) ≤ 8
         let mh_max = 2.0_f64.min(4.0 * self.dmass.v);
         self.dmass.mh = clamp_finite(m_h as f64, 0.0, mh_max, 0.3_f64.min(mh_max));
-        self.conf_kind = 0;
+        self.conf.clear();
         if mode == 0 {
             self.dmass.yukawa = 0;
             return;

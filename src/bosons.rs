@@ -38,11 +38,28 @@ pub struct Bosons {
     pub rec_amp: Vec<f64>,
     pub wc_k: usize,
     pub wc_seed: f64,
+    pub rec_substeps: u32,
+    pub rec_kappa: f64,
+    pub rec_v: f64,
+    pub rec_lambda: f64,
 }
 
 impl Bosons {
     pub fn new() -> Self {
-        Bosons { delta0: 0.0, shell: Vec::new(), record: false, rec_chalf: Vec::new(), rec_phi: Vec::new(), rec_amp: Vec::new(), wc_k: 1, wc_seed: 0.0 }
+        Bosons {
+            delta0: 0.0,
+            shell: Vec::new(),
+            record: false,
+            rec_chalf: Vec::new(),
+            rec_phi: Vec::new(),
+            rec_amp: Vec::new(),
+            wc_k: 1,
+            wc_seed: 0.0,
+            rec_substeps: 1,
+            rec_kappa: 0.25,
+            rec_v: 1.0,
+            rec_lambda: 0.0,
+        }
     }
 }
 
@@ -534,13 +551,18 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let n = self.n;
-        let k = 2.0 * PI * k_index as f64 / self.w as f64;
-        let (mut c, mut s) = (0.0, 0.0);
+        let w = self.w;
+        let mut marg = vec![0.0f64; w];
         for i in 0..n {
-            let (x, _, _) = self.coords(i);
-            let e = self.bos_species_e(n + i, species);
-            c += e * (k * x as f64).cos();
-            s += e * (k * x as f64).sin();
+            let x = i % w;
+            marg[x] += self.bos_species_e(n + i, species);
+        }
+        let k = 2.0 * PI * k_index as f64 / w as f64;
+        let (mut c, mut s) = (0.0, 0.0);
+        for (x, &ex) in marg.iter().enumerate() {
+            let (sn, cs) = (k * x as f64).sin_cos();
+            c += ex * cs;
+            s += ex * sn;
         }
         2.0 * c.hypot(s) / n as f64
     }
@@ -577,6 +599,10 @@ impl QuantumSpacetimeUniverse {
         self.higgs_store_gauss_ref();
         self.bos.wc_k = higgs_mode_k as usize;
         self.bos.wc_seed = sd;
+        self.bos.rec_substeps = self.em.substeps.max(1);
+        self.bos.rec_kappa = self.em.kappa;
+        self.bos.rec_v = self.higgs.v;
+        self.bos.rec_lambda = self.higgs.lambda;
         self.bos.rec_chalf.clear();
         self.bos.rec_phi.clear();
         self.bos.rec_amp = vec![self.bos_radial_amplitude(higgs_mode_k as usize)];
@@ -590,10 +616,10 @@ impl QuantumSpacetimeUniverse {
         if self.bos.rec_amp.is_empty() || self.w == 0 {
             return vec![0.0];
         }
-        let s = self.em.substeps.max(1) as usize;
+        let s = self.bos.rec_substeps.max(1) as usize;
         let dt = 1.0 / s as f64;
         let steps = self.bos.rec_amp.len().saturating_sub(1);
-        let (kap, v, lam) = (self.em.kappa, self.higgs.v, self.higgs.lambda);
+        let (kap, v, lam) = (self.bos.rec_kappa, self.bos.rec_v, self.bos.rec_lambda);
         let k = 2.0 * PI * self.bos.wc_k as f64 / self.w as f64;
         let kh2 = 4.0 * (0.5 * k).sin().powi(2);
         let (mut h, mut p) = (self.bos.wc_seed, 0.0f64);
@@ -654,6 +680,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         self.higgs = crate::higgs::HiggsField::new();
+        self.bos.record = false;
         self.fl = crate::flavour::Flavour::new();
         self.e_cap = 0.0;
         self.sync_engine();
@@ -754,12 +781,15 @@ impl QuantumSpacetimeUniverse {
         if self.higgs.mode != 2 || self.higgs.phi.len() < 4 * self.n {
             return 0.0;
         }
-        (0..self.n).map(|i| self.higgs.phi[4 * i].hypot(self.higgs.phi[4 * i + 1])).fold(0.0, f64::max)
+        (0..self.n)
+            .map(|i| self.higgs.phi[4 * i].hypot(self.higgs.phi[4 * i + 1]))
+            .fold(0.0, crate::util::max_propagating_nan)
     }
 
     /// Máximo de |Ẽ|, |E| y |Π|: con un fondo estático y sin semilla, la fuerza tras un paso.
     pub fn field_max_abs(&self) -> f64 {
-        let m = |v: &[f64]| v.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-        m(&self.ym.e).max(m(&self.em.e)).max(m(&self.higgs.pi))
+        let m = |v: &[f64]| v.iter().fold(0.0f64, |a, x| crate::util::max_propagating_nan(a, x.abs()));
+        let m1 = crate::util::max_propagating_nan(m(&self.ym.e), m(&self.em.e));
+        crate::util::max_propagating_nan(m1, m(&self.higgs.pi))
     }
 }

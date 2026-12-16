@@ -94,22 +94,25 @@ impl QuantumSpacetimeUniverse {
         if self.nc < 2 || self.buffer_read.len() < n * stride {
             return 0.0;
         }
+        let mut up = std::mem::take(&mut self.cbuf);
+        let mut dn = std::mem::take(&mut self.em.cbuf);
+        if !crate::util::try_resize_vec(&mut up, n, Complex::new(0.0, 0.0))
+            || !crate::util::try_resize_vec(&mut dn, n, Complex::new(0.0, 0.0))
+        {
+            self.cbuf = up;
+            self.em.cbuf = dn;
+            return 0.0;
+        }
         let mut fft = self.em_fft();
         let m = self.mass as f64;
         let (mut tot, mut plus) = (0.0, 0.0);
         for col in 0..nco {
-            let mut up: Vec<Complex<f64>> = (0..n)
-                .map(|i| {
-                    let o = i * stride + 2 * col;
-                    Complex::new(self.buffer_read[o] as f64, self.buffer_read[o + 1] as f64)
-                })
-                .collect();
-            let mut dn: Vec<Complex<f64>> = (0..n)
-                .map(|i| {
-                    let o = i * stride + 2 * (nco + col);
-                    Complex::new(self.buffer_read[o] as f64, self.buffer_read[o + 1] as f64)
-                })
-                .collect();
+            for i in 0..n {
+                let o_u = i * stride + 2 * col;
+                let o_d = i * stride + 2 * (nco + col);
+                up[i] = Complex::new(self.buffer_read[o_u] as f64, self.buffer_read[o_u + 1] as f64);
+                dn[i] = Complex::new(self.buffer_read[o_d] as f64, self.buffer_read[o_d + 1] as f64);
+            }
             fft.forward(&mut up);
             fft.forward(&mut dn);
             for i in 0..n {
@@ -123,6 +126,8 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.em.fft = Some(fft);
+        self.cbuf = up;
+        self.em.cbuf = dn;
         if tot > 0.0 {
             plus / tot
         } else {

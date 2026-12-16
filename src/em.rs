@@ -40,7 +40,7 @@ pub struct EmField {
     pub has_absorb: bool,
     pub energy_density: Vec<f32>,
     pub markers: Vec<f32>,
-    pub fft: Option<FftN<f64>>,
+    pub fft: Option<FftN>,
     pub cbuf: Vec<Complex<f64>>,
     pub compact: bool,
     /// Fotón oscuro U(1)_D con mezcla cinética ε y masa m_A' (Fase 14; vacío mientras dp_active = false).
@@ -734,15 +734,15 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    pub(crate) fn em_fft(&mut self) -> FftN<f64> {
+    pub(crate) fn em_fft(&mut self) -> FftN {
         match self.em.fft.take() {
             Some(f) => f,
-            None => FftN::<f64>::new(self.w, self.h, self.d),
+            None => FftN::new(self.w, self.h, self.d),
         }
     }
 
     /// Resuelve in-place −∇²_red φ = Re(buf) − ⟨Re(buf)⟩ en el toro (salida en `buf[i].re`).
-    pub(crate) fn poisson_solve_torus_inplace(&self, buf: &mut [Complex<f64>], fft: &mut FftN<f64>) {
+    pub(crate) fn poisson_solve_torus_inplace(&self, buf: &mut [Complex<f64>], fft: &mut FftN) {
         let n = self.n;
         if n == 0 || buf.len() < n {
             return;
@@ -886,7 +886,9 @@ impl QuantumSpacetimeUniverse {
             .collect();
         let mut tmp = [0.0f64; 8];
         if self.higgs.mode == 2 {
-            self.ensure_em_buffers();
+            if !self.ensure_em_buffers() || self.em.a.len() < dim * n {
+                return;
+            }
             if self.higgs.phi.len() < 4 * n || self.higgs.pi.len() < 4 * n {
                 return;
             }
@@ -1020,6 +1022,8 @@ impl QuantumSpacetimeUniverse {
                 self.em.invalidate_phases();
             }
         }
+        let prev_kappa = self.em.kappa;
+        let prev_lambda = self.higgs.lambda;
         if kappa.is_finite() {
             let s = self.em.substeps.max(1) as f64;
             self.em.kappa = (kappa as f64).clamp(0.0, s * s / self.dim as f64);
@@ -1035,6 +1039,9 @@ impl QuantumSpacetimeUniverse {
             } else {
                 self.em_init_gauss();
             }
+        }
+        if self.bos.record && (self.em.mode != 2 || self.em.kappa != prev_kappa || self.higgs.lambda != prev_lambda) {
+            self.bos.record = false;
         }
         if mode == 0 {
             self.em.uniform_e = [0.0; 3];
@@ -1063,11 +1070,19 @@ impl QuantumSpacetimeUniverse {
         if self.sm.active {
             return;
         }
+        let prev_substeps = self.em.substeps;
+        let prev_kappa = self.em.kappa;
+        let prev_lambda = self.higgs.lambda;
         self.em.substeps = s.clamp(1, 4);
         let sf = self.em.substeps as f64;
         self.em.kappa = self.em.kappa.min(sf * sf / self.dim as f64);
         if self.higgs.mode > 0 {
             self.higgs_enforce_cfl();
+        }
+        if self.bos.record
+            && (self.em.substeps != prev_substeps || self.em.kappa != prev_kappa || self.higgs.lambda != prev_lambda)
+        {
+            self.bos.record = false;
         }
         if self.em.dp_active {
             self.enforce_dark_photon_cfl();

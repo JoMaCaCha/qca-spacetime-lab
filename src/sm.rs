@@ -24,7 +24,6 @@ use crate::sun::{Mat, C};
 use crate::util::min_image;
 use crate::yangmills::YmField;
 use crate::QuantumSpacetimeUniverse;
-use std::f64::consts::PI;
 use wasm_bindgen::prelude::*;
 
 /// Amplitudes complejas por generación.
@@ -1078,8 +1077,19 @@ impl QuantumSpacetimeUniverse {
         sm.g = g;
         sm.gp = g_prime;
         sm.gs = g_s;
-        sm.psi = vec![0.0; 2 * NGF * ng * n];
-        sm.tmp = sm.psi.clone();
+        let Some(psi_len) = n.checked_mul(2 * NGF).and_then(|v| v.checked_mul(ng)) else {
+            self.set_message("Dimensiones del Modelo Estándar fuera de rango.");
+            return;
+        };
+        let (Some(psi), Some(tmp)) = (
+            crate::util::try_alloc_vec(psi_len, 0.0f64),
+            crate::util::try_alloc_vec(psi_len, 0.0f64),
+        ) else {
+            self.set_message("Memoria insuficiente para los fermiones del Modelo Estándar.");
+            return;
+        };
+        sm.psi = psi;
+        sm.tmp = tmp;
         // el campo de SU(3) solo se reserva con color dinámico y en forma mínima (sin búferes duplicados)
         sm.ym3 = YmField::new_minimal(3, self.dim, if quarks && colour_dynamic { n } else { 0 });
         sm.active = true;
@@ -1089,7 +1099,14 @@ impl QuantumSpacetimeUniverse {
         self.ncol = 1;
         self.ym = YmField::new_minimal(2, self.dim, n);
         self.em = crate::em::EmField::new(self.w, self.h, self.d);
-        self.ensure_em_buffers();
+        if !self.ensure_em_buffers() {
+            self.sm = Sm::new();
+            self.ym = YmField::new(1, self.dim, 0);
+            self.em = crate::em::EmField::new(self.w, self.h, self.d);
+            self.higgs = crate::higgs::HiggsField::new();
+            self.sync_engine();
+            return;
+        }
         self.em.mode = 2;
         self.em.kappa = 0.25;
         self.higgs.g = g;
@@ -1368,19 +1385,20 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let a = (axis as usize).min(2);
-        let l = [self.w as f64, self.h as f64, self.d as f64][a];
-        let (mut cs, mut sn) = (0.0, 0.0);
+        let l_len = [self.w, self.h, self.d][a];
+        if l_len == 0 {
+            return f64::NAN;
+        }
+        let mut marg = vec![0.0f64; l_len];
         for i in 0..self.n {
             let e = self.sm_species_density(i, species as usize);
             if e == 0.0 {
                 continue;
             }
             let (x, y, z) = self.coords(i);
-            let th = 2.0 * PI * [x as f64, y as f64, z as f64][a] / l;
-            cs += e * th.cos();
-            sn += e * th.sin();
+            marg[[x, y, z][a]] += e;
         }
-        crate::util::circular_mean_trig(sn, cs, l)
+        crate::util::circular_mean_marginal(&marg)
     }
 
     /// Residuos de Gauss [SU(3), SU(2), U(1)_Y] respecto de la referencia guardada.
@@ -1671,8 +1689,8 @@ impl QuantumSpacetimeUniverse {
                 let ov_d: C = d_vecs[i].iter().zip(&d_vecs[j]).map(|(x, y)| x.conj() * (gz_d * y)).sum();
                 let ov_u: C = u_vecs[i].iter().zip(&u_vecs[j]).map(|(x, y)| x.conj() * (gz_u * y)).sum();
                 if i == j {
-                    gz_diag_min = gz_diag_min.min(ov_d.re);
-                    gz_diag_max = gz_diag_max.max(ov_d.re);
+                    gz_diag_min = crate::util::min_propagating_nan(gz_diag_min, ov_d.re);
+                    gz_diag_max = crate::util::max_propagating_nan_ord(gz_diag_max, ov_d.re);
                 } else {
                     max_z_d = crate::util::max_propagating_nan(max_z_d, ov_d.norm());
                     max_z_u = crate::util::max_propagating_nan(max_z_u, ov_u.norm());

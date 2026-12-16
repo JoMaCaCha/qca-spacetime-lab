@@ -255,6 +255,7 @@ impl QuantumSpacetimeUniverse {
         if self.dmass.active {
             self.clear_dirac_mass();
         }
+        self.conf.clear();
         let ang: Vec<f64> = angles.iter().map(|a| *a as f64).collect();
         self.fl.nf = nf;
         self.fl.masses = masses.iter().map(|m| *m as f64).collect();

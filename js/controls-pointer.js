@@ -158,7 +158,7 @@ export function bindPointerAndResizeControls(setPlacement) {
     if (S.pointerId !== null || S.shiftDrag || S.rightDown || S.pointer) return;
     if (e.button !== 0 && e.button !== 2) return;
     const c = cellOf(e);
-    if (e.button === 2) {
+    if (e.button === 2 || (e.button === 0 && e.altKey)) {
       S.rightDown = true;
       paintBarrier(c);
       captureIfDragging(e.pointerId);

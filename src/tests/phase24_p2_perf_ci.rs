@@ -319,7 +319,7 @@ fn t264_p2_render_scratch_phase_cache_and_sm_parity() {
     assert!(uc.max_density_in_sphere(5.0, 7.0, 0.0, 2.0).is_nan());
 
     // 7. FftN::new valida checked_mul(TILE) antes de planificar
-    let bad_fft = crate::fftn::FftN::<f64>::new(1, usize::MAX / 2, 1);
+    let bad_fft = crate::fftn::FftN::new(1, usize::MAX / 2, 1);
     assert_eq!(bad_fft.w, 0);
 }
 
@@ -736,14 +736,14 @@ fn t275_p2_audit_round3_fixes() {
     assert!(max_diff < 1e-13, "P2-8: maxwell_3d_substeps_scratch difiere de referencia: {max_diff:e}");
 
     // 8. P2-8: FftN 1D sin tile_buf y 2D/3D con padding de stride potencia de 2 exactos
-    let mut f1 = FftN::<f64>::new(32, 1, 1);
+    let mut f1 = FftN::new(32, 1, 1);
     let mut d1: Vec<Complex<f64>> = (0..32).map(|i| Complex::new((i as f64 * 0.2).sin(), (i as f64 * 0.1).cos())).collect();
     let d1_ref = d1.clone();
     f1.forward(&mut d1);
     f1.inverse(&mut d1);
     let err1 = d1.iter().zip(&d1_ref).map(|(a, b)| (*a - *b).norm()).fold(0.0f64, f64::max);
     assert!(err1 < 1e-13, "P2-8: FftN 1D roundtrip err={err1:e}");
-    let mut f3 = FftN::<f64>::new(16, 16, 16);
+    let mut f3 = FftN::new(16, 16, 16);
     let mut d3: Vec<Complex<f64>> = (0..4096)
         .map(|i| Complex::new(((i % 19) as f64 * 0.3).sin(), ((i % 13) as f64 * 0.2).cos()))
         .collect();
@@ -1144,6 +1144,7 @@ fn t257_ola3_p2_io_checkpoints_and_perf_invariants() {
         binder_min_main: 0.5,
         beta_zero_idx: 0,
         replicas: Vec::new(),
+        checkpoint_io_errors: 0,
     };
     let bad_tag_meta = PtCheckpointMeta { tag: "bad/tag", n_elem: 2, matter_mode: 0, sweeps: 1, rng_seed: 42 };
     assert!(save_pt_checkpoint_result(bad_tag_meta, &[0.0], &[vec![0, 1]], &[vec![1, -1]], &dummy_res).is_err());
@@ -1173,7 +1174,7 @@ fn t257_ola3_p2_io_checkpoints_and_perf_invariants() {
     um3.boost_field(std::f32::consts::FRAC_PI_8, -std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_4);
     let p_1d = [um3.total_momentum(0), um3.total_momentum(1), um3.total_momentum(2)];
     assert!(um3.cbuf.is_empty(), "total_momentum 1D no debe reservar self.cbuf");
-    let mut fft3 = crate::fftn::FftN::<f64>::new(um3.w, um3.h, um3.d);
+    let mut fft3 = crate::fftn::FftN::new(um3.w, um3.h, um3.d);
     let mut buf3 = vec![C::new(0.0, 0.0); um3.n];
     let stride3 = um3.stride();
     let namp3 = um3.nc * um3.ncol;
@@ -1337,4 +1338,196 @@ fn t257_ola3_p2_io_checkpoints_and_perf_invariants() {
     assert!(usp.sw.ph_valid && em0.is_finite());
     let em1 = usp.spinor_matter_energy();
     assert!((em0 - em1).abs() < 1e-13, "spinor_matter_energy con ph_valid cacheado debe coincidir: {em0} vs {em1}");
+}
+
+#[test]
+fn t280_ola3_p2_tdvp_workspace_mps_memory_and_hot_loops() {
+    use crate::mps::Mps;
+    use crate::spinor::cx;
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, tdvp_2site_step_ws, TdvpWorkspace, U1Cmps,
+    };
+
+    // 1. A-9: TdvpWorkspace persistente reproduce exactamente tdvp_2site_step y conserva rollback atómico
+    let mpo = schwinger_2f_exact_mpo(3, 1.0, 0.45, 0.4);
+    let (_, gs) = run_u1_dmrg(&mpo, 12, 4);
+    let mut psi_ref = U1Cmps::from_real(&gs);
+    let mut psi_ws = psi_ref.clone();
+    let l = psi_ref.l;
+    let init_envs = |psi: &U1Cmps| {
+        let mut le = vec![Vec::new(); l + 1];
+        let mut re = vec![Vec::new(); l + 1];
+        le[0] = vec![cx(1.0, 0.0)];
+        re[l] = vec![cx(1.0, 0.0)];
+        // Inicializar r_env vía tdvp_2site_step con dt = 0 no sirve; usamos energía inicial o build directo
+        for i in (0..l).rev() {
+            let dr = psi.q_bonds[i + 1].len();
+            let dl = psi.q_bonds[i].len();
+            let dw_r = mpo.sites[i].dr;
+            let dw_l = mpo.sites[i].dl;
+            let mut nxt = vec![cx(0.0, 0.0); dl * dw_l * dl];
+            let a = &psi.tensors[i];
+            for term in &mpo.sites[i].terms {
+                for s2 in 0..2 {
+                    for s1 in 0..2 {
+                        let op = term.c * term.op[s2][s1];
+                        if op == 0.0 {
+                            continue;
+                        }
+                        for al in 0..dl {
+                            for bl in 0..dl {
+                                let mut acc = cx(0.0, 0.0);
+                                for ar in 0..dr {
+                                    let va = a[(s2 * dl + al) * dr + ar].conj();
+                                    if va.re == 0.0 && va.im == 0.0 {
+                                        continue;
+                                    }
+                                    for br in 0..dr {
+                                        let vb = a[(s1 * dl + bl) * dr + br];
+                                        let rv = re[i + 1][(ar * dw_r + term.r) * dr + br];
+                                        acc += va * rv * vb;
+                                    }
+                                }
+                                nxt[(al * dw_l + term.l) * dl + bl] += acc * op;
+                            }
+                        }
+                    }
+                }
+            }
+            re[i] = nxt;
+        }
+        (le, re)
+    };
+    let (mut le_ref, mut re_ref) = init_envs(&psi_ref);
+    let (mut le_ws, mut re_ws) = (le_ref.clone(), re_ref.clone());
+    let mut ws = TdvpWorkspace::new();
+    for _ in 0..3 {
+        assert!(tdvp_2site_step(&mut psi_ref, &mpo, &mut le_ref, &mut re_ref, 0.08, 12));
+        assert!(tdvp_2site_step_ws(&mut psi_ws, &mpo, &mut le_ws, &mut re_ws, 0.08, 12, &mut ws));
+    }
+    let occ_ref = psi_ref.local_occupations_right_canonical();
+    let occ_ws = psi_ws.local_occupations_right_canonical();
+    for (a, b) in occ_ref.iter().zip(&occ_ws) {
+        assert!((a - b).abs() < 1e-12, "A-9: TdvpWorkspace divergió: {a} vs {b}");
+    }
+    // Rollback atómico ante dt = NaN
+    let snap = psi_ws.tensors.clone();
+    assert!(!tdvp_2site_step_ws(&mut psi_ws, &mpo, &mut le_ws, &mut re_ws, f64::NAN, 12, &mut ws));
+    assert_eq!(psi_ws.tensors, snap, "A-9: rollback atómico de TdvpWorkspace debe preservar tensores");
+
+    // 2. M-11: estimate_higgs_bytes incluye work_buf = nf*dim*n y plaq_buf = n_planes*n; envelope 1-frame exacto
+    let u3 = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, 0.0, 1.0);
+    let est4 = u3.estimate_higgs_bytes(4).expect("estimate_higgs_bytes(4)");
+    let min_work_and_plaq = (4 * 3 * u3.n + 3 * u3.n) * std::mem::size_of::<f64>();
+    assert!(est4 > min_work_and_plaq + 3 * 4 * u3.n * std::mem::size_of::<f64>(), "M-11: estimate_higgs_bytes subestimado: {est4}");
+
+    let env = crate::envelope::run_discover_envelope_equation(0.5, 0.08, 0.5, 0);
+    assert!(env.len() >= 14 && env.iter().all(|v| v.is_finite()), "M-11: envelope 1-frame no finito: {env:?}");
+    assert!(env[11] < 0.05, "M-11: residuo relativo de envelope demasiado alto: {}", env[11]);
+
+    // 3. M-12 (Tensor Networks): Mps::schwinger_energy fusionado coincide con expect_sz en canónica y no canónica
+    let mut mps = Mps::neel_vacuum(6);
+    let q_ext = vec![0i32; 6];
+    mps.canonicalize_and_normalize();
+    let sz_indep = mps.expect_sz();
+    let (e_rc, ef_rc) = mps.schwinger_energy(0.8, 0.25, 0.6, &q_ext);
+    let mut q_acc = 0.0;
+    for (i, &ef) in ef_rc.iter().enumerate() {
+        let stag = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+        q_acc += 0.5 * (sz_indep[i] + stag);
+        assert!((ef - q_acc).abs() < 1e-12, "M-12: e_field fusionado divergió en sitio {i}: {ef} vs {q_acc}");
+    }
+    mps.right_canonical = false;
+    let (e_nc, ef_nc) = mps.schwinger_energy(0.8, 0.25, 0.6, &q_ext);
+    assert!((e_rc - e_nc).abs() < 1e-12, "M-12: energía canónica vs no canónica divergió: {e_rc} vs {e_nc}");
+    for (a, b) in ef_rc.iter().zip(&ef_nc) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    // 4. M-12 (Higgs 2x2/cuaternión + boost sin clone + Skyrme charge 1-pass)
+    let build_ew = |gauge: bool| {
+        let mut u = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+        u.set_field_substeps(4);
+        u.set_em(2, 0.2, 0.25);
+        u.set_electroweak_couplings(0.6, 0.4);
+        u.set_higgs(2, 1.0, 0.02);
+        u.seed_higgs_wave(0, 1, 0.05);
+        u.add_higgs_noise(0.02, 77);
+        if gauge {
+            u.apply_random_gauge_transform(1.5, 91);
+        }
+        u
+    };
+    let mut uh2_a = build_ew(false);
+    let mut uh2_b = build_ew(true);
+    let e0_a = uh2_a.higgs_energy();
+    let e0_b = uh2_b.higgs_energy();
+    assert!((e0_a - e0_b).abs() < 1e-9, "M-12: energía inicial doblete debe ser invariante gauge: {e0_a} vs {e0_b}");
+    uh2_a.step_n(6);
+    uh2_b.step_n(6);
+    let res2_a = uh2_a.higgs_gauss_residuals();
+    let res2_b = uh2_b.higgs_gauss_residuals();
+    let e1_a = uh2_a.higgs_energy();
+    let e1_b = uh2_b.higgs_energy();
+    assert!(
+        res2_a[0] < 1e-11 && res2_a[1] < 1e-11 && res2_b[0] < 1e-11 && res2_b[1] < 1e-11,
+        "M-12: Higgs doblete 2x2 debe conservar ambas leyes de Gauss: a={res2_a:?}, b={res2_b:?}"
+    );
+    assert!(
+        (e1_a - e1_b).abs() < 1e-8 && e1_a.is_finite() && e1_a > 0.0,
+        "M-12: evolución doblete 2x2 debe conservar invariancia gauge de energía: {e1_a} vs {e1_b}"
+    );
+
+    let mut uh3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    uh3.set_field_substeps(2);
+    uh3.set_adjoint_higgs(0.5, 1.0, 0.02);
+    uh3.seed_thooft_polyakov(4.0, 4.0, 4.0);
+    let e_adj = uh3.higgs_energy();
+    assert!(e_adj.is_finite() && e_adj > 0.0, "M-12: higgs_grad2 modo 3 cuaterniónico debe dar energía finita: {e_adj}");
+
+    let mut usky = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    usky.set_scenario(8);
+    usky.skyrme_init(1, 0.25, 4.0);
+    let b_q = usky.skyrme_charge();
+    assert!(b_q.is_finite() && (b_q + 1.0).abs() < 0.05, "M-12: Skyrme::charge 1-pass inesperada: {b_q}");
+
+    // 5. M-12 (marginales 1D, band_population_2d con scratch y vortex_line_points_ptr/len)
+    let mut ud2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    ud2.set_scenario(2);
+    ud2.set_em(1, 0.5, 0.25);
+    ud2.inject_dirac_packet(8.0, 8.0, 2.5, 0.2, 0.0, 1);
+    let bp1 = ud2.dirac_band_population();
+    let ptr_cbuf = ud2.cbuf.as_ptr();
+    let ptr_em_cbuf = ud2.em.cbuf.as_ptr();
+    let bp2 = ud2.dirac_band_population();
+    assert!(
+        bp1 > 0.7 && bp1 <= 1.0 && (bp1 - bp2).abs() < 1e-12
+            && ud2.cbuf.as_ptr() == ptr_cbuf
+            && ud2.em.cbuf.as_ptr() == ptr_em_cbuf,
+        "A-13: band_population_2d reutilizable inconsistente: {bp1} vs {bp2}"
+    );
+
+    let mut ud3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, 0.0, 1.0);
+    ud3.set_scenario(2);
+    ud3.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.2, 0.0, 0.0, 1, 0);
+    let w_x = ud3.spinor_width(0);
+    assert!(w_x.is_finite() && w_x > 0.5 && w_x < 3.0, "M-12: spinor_width marginal 1D inválido: {w_x}");
+    let tube = ud3.spinor_tube_stats(4.0, 4.0, 3.0, 2);
+    assert!(tube.len() == 2 && tube[0] > 0.5 && (tube[1] - 4.0).abs() < 0.5, "M-12: spinor_tube_stats inválido: {tube:?}");
+
+    let mut uan = QuantumSpacetimeUniverse::new(16, 16, 16, 0.5, -0.03, 1.0);
+    uan.set_scenario(10);
+    uan.set_analog_setup(3);
+    let _ = uan.vortex_line_distance();
+    let pts_vec = uan.vortex_line_points();
+    let pts_len = uan.vortex_line_points_len();
+    let pts_ptr = uan.vortex_line_points_ptr();
+    assert_eq!(pts_vec.len(), pts_len, "M-12: vortex_line_points_len debe coincidir con Vec");
+    if pts_len > 0 {
+        let slice = unsafe {
+            // SAFETY: `vortex_line_points_ptr` apunta a `self.an.line_pts` de longitud `pts_len`.
+            std::slice::from_raw_parts(pts_ptr, pts_len)
+        };
+        assert_eq!(slice, pts_vec.as_slice(), "M-12: vista ptr/len debe coincidir bit a bit con Vec");
+    }
 }

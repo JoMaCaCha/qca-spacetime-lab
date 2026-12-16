@@ -2,7 +2,7 @@
 //! (Bethe y carga central CFT de Calabrese–Cardy) y estudio del flujo RG de restauración de Lorentz
 //! en teorías de dos especies acopladas (Collins et al., 2004 frente a Chadha y Nielsen, 1983).
 
-use crate::linalg::{lanczos_real_ground_into, svd_real_tall, LanczosWorkspace};
+use crate::linalg::{lanczos_real_ground_into, lq_real_thin, svd_real_tall, LanczosWorkspace};
 use crate::util::{clamp_finite, par_map};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
@@ -228,19 +228,22 @@ impl RealMps {
         if self.l == 0 {
             return;
         }
+        // Usa LQ delgada de Householder (`A = L·Q`, `Q·Q^T = I_k`) en lugar de SVD Jacobi (~10-20× más rápido, B-5).
+        let mut na_buf: Vec<f64> = Vec::new();
         for i in (1..self.l).rev() {
             let dl = self.dl[i];
             let cols = 2 * self.dr[i];
-            let (u, s, vt) = svd_real_tall(&self.a[i], dl, cols);
-            let k = s.len();
+            let k = dl.min(cols);
             if k == 0 {
                 continue;
             }
-            let sn = s.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
-            self.bond_s[i - 1] = s.iter().map(|v| v / sn).collect();
-            self.a[i] = vt;
+            let (l_mat, q_mat) = lq_real_thin(&self.a[i], dl, cols);
+            let lnorm = l_mat.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let inv_lnorm = if lnorm.is_finite() && lnorm > 1e-30 { 1.0 / lnorm } else { 1.0 };
+            self.a[i] = q_mat;
             let dlp = self.dl[i - 1];
-            let mut na = vec![0.0; dlp * 2 * k];
+            na_buf.clear();
+            na_buf.resize(dlp * 2 * k, 0.0);
             for l in 0..dlp {
                 for sp in 0..2 {
                     let src = (l * 2 + sp) * dl;
@@ -248,13 +251,13 @@ impl RealMps {
                     for c in 0..k {
                         let mut sum = 0.0;
                         for m in 0..dl {
-                            sum += self.a[i - 1][src + m] * u[m * k + c];
+                            sum += self.a[i - 1][src + m] * l_mat[m * k + c];
                         }
-                        na[dst + c] = sum * s[c];
+                        na_buf[dst + c] = sum * inv_lnorm;
                     }
                 }
             }
-            self.a[i - 1] = na;
+            std::mem::swap(&mut self.a[i - 1], &mut na_buf);
             self.dl[i] = k;
             self.dr[i - 1] = k;
         }
@@ -642,24 +645,24 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         if !sn.is_finite() || sn <= 1e-30 {
             return f64::NAN;
         }
-        mps.bond_s[i] = svals[..chi].iter().map(|v| v / sn).collect();
+        mps.bond_s[i].clear();
+        mps.bond_s[i].extend(svals[..chi].iter().map(|v| v / sn));
 
-        let mut na0 = vec![0.0; rows * chi];
-        let mut na1 = vec![0.0; chi * cols];
+        // Redimensionado in situ de `mps.a[i]` y `mps.a[i + 1]` sin nuevas asignaciones en régimen estacionario (B-5).
+        mps.a[i].resize(rows * chi, 0.0);
+        mps.a[i + 1].resize(chi * cols, 0.0);
         if move_right {
             for r in 0..rows {
                 for c in 0..chi {
-                    na0[r * chi + c] = u[r * k_full + c];
+                    mps.a[i][r * chi + c] = u[r * k_full + c];
                 }
             }
             for c in 0..chi {
                 let sv = svals[c] / sn;
                 for col in 0..cols {
-                    na1[c * cols + col] = vt[c * cols + col] * sv;
+                    mps.a[i + 1][c * cols + col] = vt[c * cols + col] * sv;
                 }
             }
-            mps.a[i] = na0;
-            mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
             mps.right_canonical = false;
@@ -668,16 +671,14 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         } else {
             for r in 0..rows {
                 for c in 0..chi {
-                    na0[r * chi + c] = u[r * k_full + c] * (svals[c] / sn);
+                    mps.a[i][r * chi + c] = u[r * k_full + c] * (svals[c] / sn);
                 }
             }
             for c in 0..chi {
                 for col in 0..cols {
-                    na1[c * cols + col] = vt[c * cols + col];
+                    mps.a[i + 1][c * cols + col] = vt[c * cols + col];
                 }
             }
-            mps.a[i] = na0;
-            mps.a[i + 1] = na1;
             mps.dr[i] = chi;
             mps.dl[i + 1] = chi;
             mps.right_canonical = false;

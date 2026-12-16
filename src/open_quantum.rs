@@ -51,7 +51,9 @@ fn mat_mul_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
     let Some(n2) = m.checked_mul(m) else {
         return;
     };
-    assert!(a.len() >= n2 && b.len() >= n2 && out.len() >= n2);
+    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
+        return;
+    }
     out[..n2].fill(cx(0.0, 0.0));
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -136,7 +138,9 @@ fn mat_mul_dag_hermitian_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
     let Some(n2) = m.checked_mul(m) else {
         return;
     };
-    assert!(a.len() >= n2 && b.len() >= n2 && out.len() >= n2);
+    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
+        return;
+    }
     for i in 0..m {
         let a_row = &a[i * m..(i + 1) * m];
         for j in i..m {
@@ -2425,9 +2429,11 @@ pub fn run_proper_time_superoscillation(lambda_ratio: f64, n_multi: usize) -> Ve
     let t0_m = 0.2 * tau_c;
     let tr_m = 0.1 * t0_m;
     let k_m = (alpha_bar + t0_m / tr_m) / delta;
-    let a1_m = (-0.5 * gamma * (t0_m + (alpha_bar - delta) * tr_m)).exp();
-    let a2_m = (-0.5 * gamma * (t0_m + (alpha_bar + delta) * tr_m)).exp();
-    let num_m = (0.5 * (a1_m + a2_m) + 0.5 * k_m * (a1_m - a2_m)).powi(2);
+    // Evaluar sin cancelación catastrófica en `λ_ratio ~ 1e6`: a₁ − a₂ = 2·a_mid·sinh(u)
+    let a_mid_m = (-0.5 * gamma * (t0_m + alpha_bar * tr_m)).exp();
+    let u_m = 0.5 * gamma * delta * tr_m;
+    let amp_m = a_mid_m * (u_m.cosh() + k_m * u_m.sinh());
+    let num_m = amp_m * amp_m;
     let den_m = 1.0 + 0.5 * (k_m * k_m - 1.0) * (-(-gamma * delta * tr_m).exp_m1());
     let p_exc_markov = num_m / den_m;
     let markov_margin = p_exc_markov - (-gamma * t0_m).exp();
@@ -2491,4 +2497,19 @@ pub fn run_proper_time_superoscillation(lambda_ratio: f64, n_multi: usize) -> Ve
     ]);
     out.extend_from_slice(&curve);
     out
+}
+
+#[cfg(test)]
+mod ola1_matmul_tests {
+    use super::*;
+
+    #[test]
+    fn matmul_undersized_slices_do_not_panic() {
+        let a = vec![cx(1.0, 0.0); 3];
+        let b = vec![cx(1.0, 0.0); 4];
+        let mut out = vec![cx(2.0, 0.0); 4];
+        mat_mul_into(&a, &b, 2, &mut out);
+        mat_mul_dag_hermitian_into(&a, &b, 2, &mut out);
+        assert_eq!(out[0], cx(2.0, 0.0));
+    }
 }

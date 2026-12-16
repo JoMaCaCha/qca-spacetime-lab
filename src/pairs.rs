@@ -291,7 +291,7 @@ impl Ring {
         let mut gauss = 0.0f64;
         for (x, ((&ex, &rx), &dx)) in self.e.iter().zip(&self.rho_ext).zip(&dens).enumerate().take(n) {
             let xm = if x == 0 { n - 1 } else { x - 1 };
-            gauss = gauss.max((ex - self.e[xm] - rx - self.q * (dx - 1.0)).abs());
+            gauss = crate::util::max_propagating_nan(gauss, (ex - self.e[xm] - rx - self.q * (dx - 1.0)).abs());
         }
         let energy = 0.5 * self.e.iter().map(|v| v * v).sum::<f64>();
         [inside, near(self.xp), near(self.xm), gauss, energy]
@@ -920,7 +920,8 @@ impl QuantumSpacetimeUniverse {
             ring.step();
             let d = ring.density();
             for (&dx, &jx) in d.iter().zip(&ring.j).take(n) {
-                worst = worst.max((dx - 1.0).abs()).max(jx.abs());
+                worst = crate::util::max_propagating_nan(worst, (dx - 1.0).abs());
+                worst = crate::util::max_propagating_nan(worst, jx.abs());
             }
         }
         worst

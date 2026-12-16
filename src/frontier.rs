@@ -523,11 +523,22 @@ pub fn run_discover_discrete_floquet_map(m: f64, g: f64, rho_bar: f64, seed: u64
         let q = 2.0 * PI * (j as f64 + 0.5) / nq as f64;
         let blk = bogoliubov_block(&c_learned, &u, w0, th_prime_learned, [q, 0.0, 0.0], [-q, 0.0, 0.0], 1);
         for ev in eigvals(blk, 8) {
+            if !(ev.re.is_finite() && ev.im.is_finite()) {
+                max_rate_learned = f64::NAN;
+                break;
+            }
             let r = ev.norm().ln();
+            if r.is_nan() {
+                max_rate_learned = f64::NAN;
+                break;
+            }
             if r > max_rate_learned {
                 max_rate_learned = r;
                 q_learned = q;
             }
+        }
+        if max_rate_learned.is_nan() {
+            break;
         }
     }
     let (exact_rate, q_ex) = parametric_rate_impl(m, g, rho_bar, emax, 1, nq, 0.0);

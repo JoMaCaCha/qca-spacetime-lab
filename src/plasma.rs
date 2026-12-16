@@ -33,7 +33,7 @@ impl QuantumSpacetimeUniverse {
         if !w0.is_finite() || w0 < 1e-9 {
             return f64::NAN;
         }
-        let h = 1e-3;
+        let h = (1e-3 * w0).clamp(1e-6, 1e-3);
         let mut kp = [0.0, 0.0, kz0];
         let ax = (axis as usize).min(2);
         kp[ax] += h;
@@ -285,11 +285,12 @@ impl QuantumSpacetimeUniverse {
         if !self.sw.active {
             return f64::NAN;
         }
-        let m = self.sw_omega([0.0; 3]);
+        let kz0 = if self.dim == 3 { 0.0 } else { self.sw.kz };
+        let m = self.sw_omega([0.0, 0.0, kz0]);
         if !m.is_finite() {
             return f64::NAN;
         }
-        let f = |k: f64| m + self.sw_omega([k, 0.0, 0.0]) - self.lattice_photon_omega_f64(k, 0.0, 0.0);
+        let f = |k: f64| m + self.sw_omega([k, 0.0, kz0]) - self.lattice_photon_omega_f64(k, 0.0, 0.0);
         let mut prev = (1e-3, f(1e-3));
         if prev.1.is_finite() && prev.1 == 0.0 {
             return prev.0;

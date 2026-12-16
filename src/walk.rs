@@ -567,6 +567,7 @@ impl QuantumSpacetimeUniverse {
         self.cap_touched = Vec::new();
         self.cap_touched_list = Vec::new();
         self.cap_stack = std::collections::VecDeque::new();
+        self.cap_last_iters = 0;
     }
 
     /// Paso 4: tope absoluto E_cap (§2.5). Una celda que lo supera conserva E_cap y reparte el

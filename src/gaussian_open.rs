@@ -67,14 +67,13 @@ impl QuantumSpacetimeUniverse {
     #[allow(clippy::too_many_arguments)]
     pub fn gaussian_desqueezing_run(&mut self, omega: f32, lambda_sq: f32, gamma_damp: f32, n_th: f32, gamma_diff: f32, t_max: f32, steps: u32) -> *const f64 {
         let ls = clamp_finite(lambda_sq as f64, -10.0, 10.0, 0.5);
-        let tm_cap = if ls.abs() > 1e-6 { (15.0 / ls.abs()).min(50.0) } else { 50.0 };
         let res = gaussian_two_mode_evolve(
             clamp_finite(omega as f64, -1e3, 1e3, 0.0),
             ls,
             clamp_finite(gamma_damp as f64, 0.0, 1e3, 0.0),
             clamp_finite(n_th as f64, 0.0, 1e6, 0.0),
             clamp_finite(gamma_diff as f64, 0.0, 1e3, 0.0),
-            clamp_finite(t_max as f64, 0.05, tm_cap, 2.0_f64.min(tm_cap)),
+            clamp_finite(t_max as f64, 0.05, 50.0, 2.0),
             (steps as usize).clamp(20, 4000),
         );
         self.an.out = res;
@@ -375,25 +374,66 @@ fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f6
     cov_from_coords(c0, c2, c3)
 }
 
+/// Invariantes analíticos exactos para `ω = 0` directamente desde `(s_+, s_-)`, evitando la
+/// cancelación `0.5·(s_+ − s_-)` para compresión alta (`r > 8.66`) y propagando `NaN` ante overflow.
+fn gaussian_invariants_omega0(
+    lambda_sq: f64,
+    gamma_damp: f64,
+    n_th: f64,
+    gamma_diff: f64,
+    t: f64,
+) -> (f64, f64, f64, f64, f64) {
+    if t <= 0.0 {
+        return (1.0, 0.0, 0.5, 0.5, 0.0);
+    }
+    let d_th = gamma_damp * (n_th + 0.5) + gamma_diff;
+    let ap = -gamma_damp + 2.0 * lambda_sq;
+    let am = -gamma_damp - 2.0 * lambda_sq;
+    let sp = 0.5 * (ap * t).exp() + d_th * t * phi1(ap * t);
+    let sm = 0.5 * (am * t).exp() + d_th * t * phi1(am * t);
+    if !(sp.is_finite() && sm.is_finite()) || sp <= 0.0 || sm <= 0.0 {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let s_min = sp.min(sm);
+    let s_max = sp.max(sm);
+    let log_prod = sp.ln() + sm.ln();
+    if !log_prod.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let purity = (-(log_prod + 4.0_f64.ln())).exp().min(1.0);
+    let nu_minus = (0.5 * log_prod).exp();
+    let nu_tilde = s_min;
+    let log_neg = if nu_tilde > 0.0 && nu_tilde < 0.5 { -(2.0 * nu_tilde).log2() } else { 0.0 };
+    let r_eff = (0.25 * (s_max.ln() - s_min.ln())).max(0.0);
+    (purity, r_eff, nu_minus, nu_tilde, log_neg)
+}
+
 fn gaussian_two_mode_evolve(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t_max: f64, steps: usize) -> Vec<f64> {
     let dt = t_max / steps as f64;
     let sample_every = (steps / 60).max(1);
     let mut series = Vec::new();
-    let sig0 = cov_from_coords(0.5, 0.0, 0.0);
-    let i0 = gaussian_invariants(&sig0);
+    let eval_inv = |gd: f64, nt: f64, gdiff: f64, t: f64| -> (f64, f64, f64, f64, f64) {
+        if omega == 0.0 {
+            gaussian_invariants_omega0(lambda_sq, gd, nt, gdiff, t)
+        } else {
+            let sig = gaussian_two_mode_state(omega, lambda_sq, gd, nt, gdiff, t);
+            gaussian_invariants(&sig)
+        }
+    };
+    let i0 = eval_inv(gamma_damp, n_th, gamma_diff, 0.0);
     series.extend_from_slice(&[0.0, i0.0, i0.1, i0.4]);
-    let mut sig = sig0;
+    let mut fin = i0;
     for step in 1..=steps {
         if step % sample_every == 0 || step == steps {
             let t = step as f64 * dt;
-            sig = gaussian_two_mode_state(omega, lambda_sq, gamma_damp, n_th, gamma_diff, t);
-            let inv = gaussian_invariants(&sig);
+            let inv = eval_inv(gamma_damp, n_th, gamma_diff, t);
             series.extend_from_slice(&[t, inv.0, inv.1, inv.4]);
+            if step == steps {
+                fin = inv;
+            }
         }
     }
-    let fin = gaussian_invariants(&sig);
-    let sig_free = gaussian_two_mode_state(omega, lambda_sq, 0.0, 0.0, 0.0, t_max);
-    let r_free = gaussian_invariants(&sig_free).1;
+    let r_free = eval_inv(0.0, 0.0, 0.0, t_max).1;
     let n_pts = (series.len() / 4) as f64;
     let mut out = vec![fin.0, fin.1, r_free, fin.2, fin.3, fin.4, n_pts];
     out.extend_from_slice(&series);

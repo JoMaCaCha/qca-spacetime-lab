@@ -225,6 +225,9 @@ fn exact_ir_structure_velocity(sec0: &LadderSector, e0: f64, gs0: &[f64], leg: u
 
     let (evals, vecs) = crate::linalg::diag_sym_tridiag(&alphas, &betas);
     let m = evals.len().min(vecs.len());
+    if !e0.is_finite() || m == 0 || !evals[..m].iter().all(|v| v.is_finite()) {
+        return f64::NAN;
+    }
     // Recopilamos polos físicos (ω_n = E_n − E_0 > 10⁻⁴, peso p_n = |y_{0,n}|²)
     let mut poles: Vec<(f64, f64)> = (0..m)
         .filter_map(|k| {
@@ -325,7 +328,12 @@ fn exact_flavor_transfer(sec0: &LadderSector, gs0: &[f64], sec1: &LadderSector, 
             nb_cur += p * nb_st;
             nrm_cur += p;
         }
-        max_tr = max_tr.max((nb_cur / nrm_cur.max(1e-30) - nb_init).abs());
+        let tr_val = if nrm_cur.is_finite() && nb_cur.is_finite() {
+            (nb_cur / nrm_cur.max(1e-30) - nb_init).abs()
+        } else {
+            f64::NAN
+        };
+        max_tr = crate::util::max_propagating_nan(max_tr, tr_val);
     }
     max_tr
 }
@@ -682,8 +690,8 @@ fn johnston_retarded_2d_into(prec: &[bool], n: usize, m: f64, gr: &mut [f64]) {
 
 /// Estudio 3 (Pregunta Abierta #3):
 /// Parte A: propagador retardado exacto de Johnston (PRL 2009) en espolvoreados 2D de Minkowski
-///   (N = 140, m = 0,8, 12 realizaciones) frente a ½ J₀(m τ), midiendo la varianza no local σ_G(τ).
-/// Parte B: Monte Carlo dinámico de gravedad + N_f campos escalares cuánticos en Ω_{2D} (N = 18):
+///   (N = 140, m = 0,8, 10 realizaciones) frente a ½ J₀(m τ), midiendo la varianza no local σ_G(τ).
+/// Parte B: Monte Carlo dinámico de gravedad + N_f campos escalares cuánticos en Ω_{2D} (`n_mc` elementos):
 ///   Z = Σ exp(+β S_BD − N_f S_mat) para N_f ∈ {0, 1, 2} y β ∈ {−0,25, 0,0, 0,4, 0,8, 1,3, 1,8},
 ///   con `n_seeds` semillas independientes para obtener barras de error (media ± SEM) reales!
 pub fn run_study3_causal_set_matter_backreaction(n_mc: usize, sweeps: usize, n_seeds: usize) -> Vec<f64> {

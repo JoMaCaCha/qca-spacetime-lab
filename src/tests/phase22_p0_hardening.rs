@@ -935,3 +935,133 @@ fn t253_p0_subnormal_scale_invariance_linalg_stats_and_mps() {
     assert!(pr1.iter().all(|v| v.is_finite()) && pr1[4] > 0.25 && pr1[4] < 0.32, "pr1={pr1:?}");
     assert!(pr2.iter().all(|v| v.is_finite()) && pr2[0] > 0.0, "pr2={pr2:?}");
 }
+
+#[test]
+fn t278_ola1_p0_io_abi_oom_guards_cap_and_asserts() {
+    use crate::research_io::escape_csv_field;
+    use crate::via_b_causal_pt::eval_2order_bd_only;
+
+    // 1. C-1: Constantes POSIX O_NOFOLLOW | O_NONBLOCK exactas por ABI (Linux ARM64 = 0x8000 | 0x0800, no O_DIRECT 0x10000)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::research_io::{unix_open_nofollow_nonblock_flags_for, windows_is_name_surrogate_reparse_tag};
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "aarch64"), 0x8000 | 0x0800);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "arm"), 0x8000 | 0x0800);
+        assert_ne!(unix_open_nofollow_nonblock_flags_for("linux", "aarch64") & 0x10000, 0x10000);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "x86_64"), 0x20000 | 0x0800);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "riscv64"), 0x20000 | 0x0800);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("macos", "aarch64"), 0x0100 | 0x0004);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("freebsd", "x86_64"), 0x0100 | 0x0004);
+
+        // 2. A-1: Clasificación de etiquetas de reparse point de Windows (symlinks/junctions bloqueados, OneDrive permitido)
+        assert!(windows_is_name_surrogate_reparse_tag(0xA000_000C), "IO_REPARSE_TAG_SYMLINK debe bloquearse");
+        assert!(windows_is_name_surrogate_reparse_tag(0xA000_0003), "IO_REPARSE_TAG_MOUNT_POINT (junction) debe bloquearse");
+        assert!(!windows_is_name_surrogate_reparse_tag(0x9000_001A), "IO_REPARSE_TAG_CLOUD_* (OneDrive) debe permitirse");
+        assert!(!windows_is_name_surrogate_reparse_tag(0x9000_101A), "IO_REPARSE_TAG_CLOUD_1 debe permitirse");
+        assert!(!windows_is_name_surrogate_reparse_tag(0x8000_0017), "IO_REPARSE_TAG_WOF debe permitirse");
+
+        // Lectura real sobre datos_investigacion/ (incluye OneDrive ReparsePoint en Windows)
+        let yee_res = crate::research_io::read_research_file_result("via_a_coupled_yee4.json");
+        assert!(yee_res.is_ok(), "read_research_file_result falló en datos_investigacion/: {yee_res:?}");
+        let ck_res = crate::research_io::read_research_file_result("checkpoints/via_b_N20_m0.json");
+        assert!(ck_res.is_ok(), "read_research_file_result falló en checkpoints/: {ck_res:?}");
+
+        // En Windows, verificar bloqueo efectivo de junction NTFS en base_dir
+        #[cfg(windows)]
+        {
+            use crate::research_io::{read_research_file_in_dir, write_research_file_in_dir};
+            let uniq = format!("qca_junction_test_{}", std::process::id());
+            let root = std::env::temp_dir().join(uniq);
+            let target = root.join("external_target");
+            let junction = root.join("junction_base");
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&target).expect("crear directorio destino temporal");
+            std::fs::write(target.join("secret.txt"), "top-secret").expect("escribir archivo destino");
+            let mk = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .output();
+            if mk.as_ref().is_ok_and(|o| o.status.success()) {
+                let r_err = read_research_file_in_dir(&junction, "secret.txt");
+                assert!(r_err.is_err(), "read_research_file_in_dir debe rechazar junction NTFS en base_dir");
+                let w_err = write_research_file_in_dir(&junction, "escape.json", "{}");
+                assert!(w_err.is_err(), "write_research_file_in_dir debe rechazar junction NTFS en base_dir");
+                let _ = std::fs::remove_dir(&junction);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    // 3. M-1: escape_csv_field neutraliza \t y \r iniciales antes de trim_start()
+    assert_eq!(escape_csv_field("\tfoo"), "'\tfoo");
+    assert_eq!(escape_csv_field("\t123"), "'\t123");
+    assert_eq!(escape_csv_field("\rfoo"), "\"'\rfoo\"");
+    assert_eq!(escape_csv_field("-1.25"), "-1.25");
+    assert_eq!(escape_csv_field("+3.5"), "+3.5");
+    assert_eq!(escape_csv_field("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+
+    // 4. A-2: Fallback OOM (image/potential/wall vacíos con n > 0) no entra en pánico en render_rgba ni seed.rs
+    let mut u_oom = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_oom.image = Vec::new();
+    u_oom.potential = Vec::new();
+    u_oom.wall = Vec::new();
+    u_oom.buffer_read = Vec::new();
+    u_oom.buffer_write = Vec::new();
+    u_oom.e_eff = Vec::new();
+    u_oom.has_potential = true;
+    u_oom.has_walls = true;
+    u_oom.render_rgba();
+    u_oom.add_barrier(0, 0, 0, 2, 2, 1, 0.5);
+    u_oom.add_wall(0, 0, 0, 2, 2, 1);
+    u_oom.add_gaussian_potential(4.0, 4.0, 0.0, 1.5, 0.3);
+    u_oom.set_harmonic_potential(0.01, 4.0, 4.0, 0.0);
+    u_oom.boost_field(0.1, 0.0, 0.0);
+    u_oom.translate_field(1, 1, 0);
+
+    // 5. A-3: Búferes vacíos en Higgs / SM / Spinor no provocan pánico OOB
+    let mut u_h = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h.set_higgs(1, 1.0, 0.1);
+    u_h.higgs.g_ref.clear();
+    assert_eq!(u_h.higgs_gauss_residual_parts(), [0.0, 0.0]);
+    u_h.em.a.clear();
+    u_h.seed_higgs_wave(0, 1, 0.05);
+
+    let mut u_sp = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_sp.set_scenario(2);
+    u_sp.em.mode = 1;
+    u_sp.em.a.clear();
+    u_sp.sw.ph.clear();
+    u_sp.sw.ph_valid = false;
+    u_sp.inject_dirac_packet_3d(3.0, 3.0, 3.0, 1.5, 0.1, 0.0, 0.0, 1, 0);
+    assert!(u_sp.spinor_matter_energy().is_finite());
+
+    let mut u_sm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_sm.set_scenario(6);
+    u_sm.sm.psi.clear();
+    u_sm.render_rgba();
+
+    // 6. A-4: cap_last_iters se limpia en reset_capacity_stats, clear, set_capacity(0), release_cap_buffers y step
+    let mut u_cap = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_cap.cap_last_iters = 12_345;
+    u_cap.reset_capacity_stats();
+    assert_eq!(u_cap.capacity_last_iterations(), 0);
+
+    u_cap.cap_last_iters = 12_345;
+    u_cap.clear();
+    assert_eq!(u_cap.capacity_last_iterations(), 0);
+
+    u_cap.cap_last_iters = 12_345;
+    u_cap.set_capacity(0.0);
+    assert_eq!(u_cap.capacity_last_iterations(), 0);
+
+    u_cap.cap_last_iters = 12_345;
+    u_cap.set_scenario(2);
+    assert_eq!(u_cap.step_n(5), 5);
+    assert_eq!(u_cap.capacity_last_iterations(), 0);
+
+    // 7. M-5: eval_2order_bd_only no entra en pánico con N == 0 ni N > 128
+    assert_eq!(eval_2order_bd_only(&[]), (0.0, 0, 0));
+    let (s_big, nrel_big, n1_big) = eval_2order_bd_only(&vec![0usize; 129]);
+    assert!(s_big.is_nan() && nrel_big == 0 && n1_big == 0);
+}

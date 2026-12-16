@@ -35,7 +35,43 @@ pub fn build_provenance_json_fields() -> String {
     )
 }
 
-/// Media y desviación estándar muestral (con denominador `n - 1`).
+/// Calcula la media compensada en dos pasadas y la desviación máxima `max |x − μ|` sin overflow
+/// en `~1e308` ni underflow en subnormales. Devuelve `None` si alguna entrada es no finita.
+fn scaled_mean_and_max_dev(xs: &[f64]) -> Option<(f64, f64)> {
+    let n = xs.len();
+    if n == 0 {
+        return Some((0.0, 0.0));
+    }
+    if xs.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    if n == 1 || xs.iter().all(|&x| x == xs[0]) {
+        return Some((xs[0], 0.0));
+    }
+    let abs_max = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    if !abs_max.is_finite() {
+        return None;
+    }
+    if abs_max == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let nf = n as f64;
+    let mu0 = (xs.iter().map(|&x| x / abs_max).sum::<f64>() / nf) * abs_max;
+    if !mu0.is_finite() {
+        return None;
+    }
+    let mu = mu0 + (xs.iter().map(|&x| (x - mu0) / abs_max).sum::<f64>() / nf) * abs_max;
+    if !mu.is_finite() {
+        return None;
+    }
+    let dev_scale = xs.iter().fold(0.0f64, |acc, &x| acc.max((x - mu).abs()));
+    if !dev_scale.is_finite() {
+        return None;
+    }
+    Some((mu, dev_scale))
+}
+
+/// Media y desviación estándar muestral (con denominador `n - 1`), resistente a overflow en `~1e308`.
 ///
 /// ```
 /// let (mu, std) = qca_spacetime_lab::research_io::mean_and_std(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
@@ -46,10 +82,22 @@ pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     if xs.is_empty() {
         return (0.0, 0.0);
     }
-    let n = xs.len() as f64;
-    let mu = xs.iter().sum::<f64>() / n;
-    let var = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / (n - 1.0).max(1.0);
-    (mu, var.sqrt())
+    let Some((mu, dev_scale)) = scaled_mean_and_max_dev(xs) else {
+        return (f64::NAN, f64::NAN);
+    };
+    if xs.len() <= 1 || dev_scale == 0.0 {
+        return (mu, 0.0);
+    }
+    let denom = (xs.len() as f64 - 1.0).max(1.0);
+    let var_s = xs
+        .iter()
+        .map(|&x| {
+            let d = (x - mu) / dev_scale;
+            d * d
+        })
+        .sum::<f64>()
+        / denom;
+    (mu, var_s.max(0.0).sqrt() * dev_scale)
 }
 
 /// Media y error estándar de la media (`std / √n`).
@@ -202,31 +250,29 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     if !xs.iter().all(|v| v.is_finite()) {
         return (f64::NAN, f64::NAN);
     }
-    if n < 4 {
-        let (m, s) = mean_and_std(xs);
-        return (m, s / (n.max(1) as f64).sqrt());
-    }
-    let mu = xs.iter().sum::<f64>() / n as f64;
-    if !mu.is_finite() {
+    let Some((mu, dev_scale)) = scaled_mean_and_max_dev(xs) else {
         return (f64::NAN, f64::NAN);
-    }
-    if n_boot < 2 {
+    };
+    if n < 4 || n_boot < 2 {
         let (_, s) = mean_and_std(xs);
-        return (mu, s / (n as f64).sqrt());
+        return (mu, s / (n.max(1) as f64).sqrt());
+    }
+    if dev_scale == 0.0 {
+        return (mu, 0.0);
     }
     let b = block_len.clamp(1, (n / 2).max(1));
     let n_blocks = n.div_ceil(b);
     let max_start = n - b + 1;
-    // Sumas prefijas centradas en μ: eliminan cancelación catastrófica y reducen cada bloque a O(1).
+    // Sumas prefijas centradas en μ y normalizadas por `dev_scale`: eliminan cancelación y overflow en ~1e308.
     let mut prefix = Vec::with_capacity(n + 1);
     prefix.push(0.0f64);
     let mut run = 0.0f64;
     for &x in xs {
-        run += x - mu;
+        run += (x - mu) / dev_scale;
         prefix.push(run);
     }
     let mut rng = SplitMix64::new(seed ^ 0xB007_574A);
-    // Varianza en línea de Welford en memoria O(1) sobre desplazamientos centrados respecto a μ.
+    // Varianza en línea de Welford en memoria O(1) sobre desplazamientos adimensionales respecto a μ.
     let mut w_mean = 0.0f64;
     let mut w_m2 = 0.0f64;
     let inv_n = 1.0 / n as f64;
@@ -248,7 +294,7 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     if !w_m2.is_finite() {
         return (mu, f64::NAN);
     }
-    let err = (w_m2 / (n_boot - 1) as f64).max(0.0).sqrt();
+    let err = (w_m2 / (n_boot - 1) as f64).max(0.0).sqrt() * dev_scale;
     (mu, err)
 }
 
@@ -277,9 +323,11 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     }
     m2_s /= n as f64;
     m4_s /= n as f64;
-    let m2 = m2_s * dev_scale * dev_scale;
-    let chi = m2 / n_elem.max(1) as f64;
-    let cv = beta * beta * chi;
+    let inv_sqrt_n = 1.0 / (n_elem.max(1) as f64).sqrt();
+    let root_chi = m2_s.max(0.0).sqrt() * (dev_scale * inv_sqrt_n);
+    let chi = root_chi * root_chi;
+    let root_cv = beta.abs() * root_chi;
+    let cv = root_cv * root_cv;
     let binder = if !m2_s.is_finite() || !m4_s.is_finite() {
         f64::NAN
     } else if m2_s > 1e-24 {
@@ -588,6 +636,79 @@ fn is_windows_reserved_name(seg: &str) -> bool {
     )
 }
 
+#[cfg(any(windows, test))]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn windows_is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    // WinNT `IsReparseTagNameSurrogate(tag)` (`(tag & 0x2000_0000) != 0`), incluyendo
+    // `IO_REPARSE_TAG_SYMLINK` (0xA000_000C) y `IO_REPARSE_TAG_MOUNT_POINT` (0xA000_0003, junctions NTFS).
+    // Permite puntos de reanálisis de filtro no sustitutos como OneDrive / Cloud Files (`0x9000xxxx`).
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    (tag & REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+        || tag == IO_REPARSE_TAG_SYMLINK
+        || tag == IO_REPARSE_TAG_MOUNT_POINT
+}
+
+#[cfg(windows)]
+fn windows_handle_is_name_surrogate(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileAttributeTagInfo {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9; // Win32 FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            h_file: *mut core::ffi::c_void,
+            file_information_class: i32,
+            lp_file_information: *mut core::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+    }
+
+    let mut info = FileAttributeTagInfo {
+        file_attributes: 0,
+        reparse_tag: 0,
+    };
+    // SAFETY: `file.as_raw_handle()` es un HANDLE Win32 válido durante toda la llamada;
+    // `info` tiene layout `#[repr(C)]` de 8 bytes coincidente con `FILE_ATTRIBUTE_TAG_INFO`
+    // para `FileAttributeTagInfo` (clase 9) y no se conserva ningún puntero tras el retorno.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO_CLASS,
+            (&mut info as *mut FileAttributeTagInfo).cast(),
+            core::mem::size_of::<FileAttributeTagInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && windows_is_name_surrogate_reparse_tag(info.reparse_tag))
+}
+
+#[cfg(windows)]
+fn windows_path_is_name_surrogate(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // `access_mode(0)` + `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` abre metadatos
+    // de archivos y directorios sin seguir symlinks/junctions ni hidratar archivos en la nube.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    windows_handle_is_name_surrogate(&handle)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn reject_if_symlink(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
@@ -595,7 +716,29 @@ fn reject_if_symlink(path: &std::path::Path) -> std::io::Result<()> {
             std::io::ErrorKind::InvalidInput,
             format!("refusing symlink in research path '{}'", path.display()),
         )),
-        Ok(_) => Ok(()),
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    match windows_path_is_name_surrogate(path) {
+                        Ok(true) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("refusing junction or surrogate reparse point in research path '{}'", path.display()),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = meta;
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -818,13 +961,14 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
 /// assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
 /// ```
 pub fn escape_csv_field(field: &str) -> String {
+    let starts_raw_ctrl = field.bytes().next().is_some_and(|b| matches!(b, b'\t' | b'\r'));
     let trimmed = field.trim_start();
-    let starts_formula = trimmed
+    let starts_formula_trimmed = trimmed
         .bytes()
         .next()
-        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@'));
     let is_numeric = !trimmed.is_empty() && field.trim().parse::<f64>().is_ok_and(f64::is_finite);
-    let safe_cow: std::borrow::Cow<'_, str> = if starts_formula && !is_numeric {
+    let safe_cow: std::borrow::Cow<'_, str> = if starts_raw_ctrl || (starts_formula_trimmed && !is_numeric) {
         std::borrow::Cow::Owned(format!("'{field}"))
     } else {
         std::borrow::Cow::Borrowed(field)
@@ -850,27 +994,22 @@ pub fn escape_csv_field(field: &str) -> String {
 pub const MAX_RESEARCH_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Banderas POSIX `O_NOFOLLOW | O_NONBLOCK` para impedir TOCTOU de enlaces simbólicos y bloqueo en FIFOs.
+/// Verifica valores exactos por ABI de kernel: en Linux `aarch64`/`arm`, `O_NOFOLLOW` es `0100000` octal
+/// (`0x8000`, `1 << 15`), mientras `0x10000` es `O_DIRECT`.
+#[cfg(any(unix, test))]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn unix_open_nofollow_nonblock_flags_for(os: &str, arch: &str) -> i32 {
+    match (os.as_bytes(), arch.as_bytes()) {
+        (b"linux", b"x86_64" | b"x86" | b"riscv64" | b"s390x" | b"loongarch64") => 0x20000 | 0x0800,
+        (b"linux", b"aarch64" | b"arm") => 0x8000 | 0x0800,
+        (b"macos" | b"freebsd" | b"openbsd" | b"netbsd", _) => 0x0100 | 0x0004,
+        _ => 0,
+    }
+}
+
 #[cfg(unix)]
 fn unix_open_nofollow_nonblock_flags() -> i32 {
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
-    {
-        0x20000 | 0x0800
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        0x10000 | 0x0800
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100 | 0x0004
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "aarch64", target_arch = "arm")),
-        target_os = "macos"
-    )))]
-    {
-        0
-    }
+    unix_open_nofollow_nonblock_flags_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Lectura segura y acotada en tamaño de un archivo dentro de `base_dir` (solo nativo).
@@ -878,16 +1017,8 @@ fn unix_open_nofollow_nonblock_flags() -> i32 {
 pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &str) -> std::io::Result<String> {
     use std::io::Read;
 
+    // `safe_research_path_in_dir` ya validó `reject_if_symlink` en `base_dir` y cada componente relativo.
     let p = safe_research_path_in_dir(base_dir, rel_path)?;
-    // Verificar ausencia de enlaces simbólicos sobre `base_dir` y cada componente relativo ANTES de canonizar.
-    let mut cur = base_dir.to_path_buf();
-    reject_if_symlink(&cur)?;
-    if let Ok(sub) = p.strip_prefix(base_dir) {
-        for comp in sub.components() {
-            cur.push(comp);
-            reject_if_symlink(&cur)?;
-        }
-    }
     let canon_base = std::fs::canonicalize(base_dir)?;
     let canon_p = std::fs::canonicalize(&p)?;
     if !canon_p.starts_with(&canon_base) {
@@ -936,16 +1067,20 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let post_link_meta = std::fs::symlink_metadata(&canon_p)?;
-        if post_link_meta.file_type().is_symlink()
-            || (post_link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        let post_is_surrogate = post_link_meta.file_type().is_symlink()
+            || ((post_link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && windows_path_is_name_surrogate(&canon_p)?);
+        let handle_is_surrogate = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && windows_handle_is_name_surrogate(&file)?;
+        if post_is_surrogate
+            || handle_is_surrogate
             || meta.len() != pre_meta.len()
             || meta.creation_time() != pre_meta.creation_time()
             || meta.last_write_time() != pre_meta.last_write_time()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "research file changed concurrently or is a reparse point during open",
+                "research file changed concurrently or is a surrogate reparse point during open",
             ));
         }
     }
