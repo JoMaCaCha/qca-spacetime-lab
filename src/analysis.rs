@@ -274,6 +274,9 @@ impl QuantumSpacetimeUniverse {
     /// Con `window = Some((centro, radio))` solo cuentan las celdas a menos de ese radio (en una sola
     /// pasada sobre la caja acotada cuando `radio < 0.49·L`, normalizando `e / emax` para evitar overflow).
     pub(crate) fn centroid_axis(&self, axis: usize, weight_pow: i32, window: Option<([f64; 3], f64)>) -> f64 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let l = dims[axis];
         let p = weight_pow.clamp(1, 16);
@@ -312,6 +315,11 @@ impl QuantumSpacetimeUniverse {
             }
             return (center[axis].rem_euclid(l) + s1 / sw).rem_euclid(l);
         }
+        let axis_len = [self.w, self.h, self.d][axis];
+        let trig: Vec<(f64, f64)> = (0..axis_len)
+            .map(|k| (2.0 * PI * k as f64 / l).sin_cos())
+            .collect();
+        let (w_len, h_len, d_len) = (self.w, self.h, if self.dim == 3 { self.d } else { 1 });
         let mut emax = 0.0f64;
         let (mut sc, mut ss, mut sw) = (0.0f64, 0.0f64, 0.0f64);
         let mut acc_circ = |i: usize, c: [usize; 3]| {
@@ -331,17 +339,22 @@ impl QuantumSpacetimeUniverse {
             } else {
                 pow_unit(e / emax)
             };
-            let th = 2.0 * PI * c[axis] as f64 / l;
-            sc += w * th.cos();
-            ss += w * th.sin();
+            let (sn, cs) = trig[c[axis]];
+            sc += w * cs;
+            ss += w * sn;
             sw += w;
         };
         match window {
             Some((center, radius)) => self.for_sphere_cells(center, radius, |i, c, _| acc_circ(i, c)),
             None => {
-                for i in 0..self.n {
-                    let (x, y, z) = self.coords(i);
-                    acc_circ(i, [x, y, z]);
+                let mut i = 0usize;
+                for z in 0..d_len {
+                    for y in 0..h_len {
+                        for x in 0..w_len {
+                            acc_circ(i, [x, y, z]);
+                            i += 1;
+                        }
+                    }
                 }
             }
         }
@@ -364,9 +377,14 @@ impl QuantumSpacetimeUniverse {
         match window {
             Some((center, radius)) => self.for_sphere_cells(center, radius, |i, c, _| acc_lin(i, c)),
             None => {
-                for i in 0..self.n {
-                    let (x, y, z) = self.coords(i);
-                    acc_lin(i, [x, y, z]);
+                let mut i = 0usize;
+                for z in 0..d_len {
+                    for y in 0..h_len {
+                        for x in 0..w_len {
+                            acc_lin(i, [x, y, z]);
+                            i += 1;
+                        }
+                    }
                 }
             }
         }
@@ -703,6 +721,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Máximo de E en la malla.
     pub fn max_density(&self) -> f32 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let mut m = 0.0f32;
         for i in 0..self.n {
             m = crate::util::max_propagating_nan_f32(m, self.density(i));
@@ -712,6 +733,9 @@ impl QuantumSpacetimeUniverse {
 
     /// IPR = N_celdas·ΣE²/(ΣE)²: ≈ 1 + 1/n_c para ruido, ≈ 2 para un campo gaussiano.
     pub fn ipr(&self) -> f64 {
+        if !self.has_matter_read() {
+            return 0.0;
+        }
         let (mut s1, mut s2) = (0.0f64, 0.0f64);
         for i in 0..self.n {
             let e = self.density(i) as f64;

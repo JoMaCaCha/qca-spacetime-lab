@@ -58,32 +58,8 @@ pub fn run_noncubic_lattice_lv_map() -> Vec<f64> {
         let f = (f_sc + 2.0 * f_fcc) / 3.0;
         (2.0 * f).max(0.0).sqrt()
     };
-    // Caminata unitaria BCC de orden fijo en SU(2): producto de 4 saltos a lo largo de d_m = (±1,±1,±1)/√3
-    let omega_bcc_fixed = |k: [f64; 3]| -> f64 {
-        let s3 = 1.0 / 3.0f64.sqrt();
-        let axes = [
-            [s3, s3, s3],
-            [s3, -s3, -s3],
-            [-s3, s3, -s3],
-            [-s3, -s3, s3],
-        ];
-        // Multiplicamos cuaterniones unitarios q_m = (cos(θ_m), −sin(θ_m) d_m) con θ_m = (√3/4)(k·d_m)
-        // Nota: Σ_m (d_m ⊗ d_m) = (4/3) I ⇒ con ángulo θ_m = (3/4)(k·d_m) el límite k→0 da ω = |k| exacto!
-        let mut q = [1.0, 0.0, 0.0, 0.0];
-        for ax in axes {
-            let kd = k[0] * ax[0] + k[1] * ax[1] + k[2] * ax[2];
-            let th = 0.75 * kd;
-            let (st, ct) = th.sin_cos();
-            let qm = [ct, -st * ax[0], -st * ax[1], -st * ax[2]];
-            q = [
-                q[0] * qm[0] - q[1] * qm[1] - q[2] * qm[2] - q[3] * qm[3],
-                q[0] * qm[1] + q[1] * qm[0] + q[2] * qm[3] - q[3] * qm[2],
-                q[0] * qm[2] - q[1] * qm[3] + q[2] * qm[0] + q[3] * qm[1],
-                q[0] * qm[3] + q[1] * qm[2] - q[2] * qm[1] + q[3] * qm[0],
-            ];
-        }
-        crate::util::acos_quat(q)
-    };
+    // Caminata unitaria BCC de orden fijo en SU(2) (helper canónico compartido con studies y via_a_qca4)
+    let omega_bcc_fixed = |k: [f64; 3]| -> f64 { crate::util::omega_bcc_fixed(k) };
 
     // Mide el coeficiente A₂(n̂) = (ω(k n̂)/k − 1) / k² en k = 0,04 y su dispersión direccional (max − min)
     // además de la asimetría CPT-impar |ω(k) − ω(−k)| en k = (0,18; 0,13; 0,09).
@@ -486,12 +462,10 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
     let dx_5sig_worst = (25.0 / s_min).sqrt();
     let dx_95_med = (3.8414588 / s_med).sqrt();
 
-    // 3. Catálogo de neutrinos UHE (Cohen–Glashow conservador usando el extremo inferior al 90 % CL
-    //    de KM3-230213A: E_lo = 110 PeV = 1,1e8 GeV, frente al nominal 220 PeV y IceCube 6,05 PeV):
-    let a1_nu = 2.0 / 105.0f64.sqrt();
-    let me = 0.51099895e-3;
-    let dx_nu_km3_cons = 4.0 * me * me * E_PLANCK / (a1_nu * (1.1e8f64).powi(3));
-    let dx_nu_icecube = 4.0 * me * me * E_PLANCK / (a1_nu * (6.05e6f64).powi(3));
+    // 3. Catálogo de neutrinos UHE (Cohen–Glashow canónico: extremo conservador 90 % CL de KM3-230213A
+    //    E_lo = 110 PeV frente al nominal 220 PeV de `frontier.rs`, e IceCube Glashow 6,05 PeV):
+    let dx_nu_km3_cons = crate::util::cohen_glashow_dx_bound(crate::util::E_KM3NET_LO90_GEV);
+    let dx_nu_icecube = crate::util::cohen_glashow_dx_bound(crate::util::E_ICECUBE_GLASHOW_GEV);
 
     // Curva de perfil χ²(log10(Δx/ℓ_P)) para graficar (log10 x ∈ [−7,5, −4,5])
     let n_grid = 25usize;

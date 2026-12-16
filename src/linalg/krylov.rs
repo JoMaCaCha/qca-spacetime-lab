@@ -1,6 +1,8 @@
 //! Subespacios de Krylov y tridiagonalización de Lanczos (real y compleja hermítica) con DGKS de 2 pasadas.
 
-use super::{cz, diag_sym_tridiag, reorth_complex_dgks, reorth_real_dgks, C};
+use super::{
+    cz, diag_sym_tridiag, reorth_complex_dgks, reorth_real_dgks, reorth_real_dgks_flat, C,
+};
 
 fn coprime_stride(dim: usize) -> usize {
     if dim <= 1 {
@@ -25,6 +27,7 @@ fn coprime_stride(dim: usize) -> usize {
 
 /// Vector de reinicio determinista ortogonal a `basis` cuando Lanczos alcanza un subespacio invariante.
 /// Usa paso coprimo con `dim` para garantizar cobertura de coordenadas aunque `11 | dim`.
+#[cfg(test)]
 pub fn lanczos_restart_vec(dim: usize, step: usize, basis: &[Vec<f64>]) -> Option<Vec<f64>> {
     if dim == 0 {
         return None;
@@ -54,20 +57,95 @@ pub fn lanczos_restart_vec(dim: usize, step: usize, basis: &[Vec<f64>]) -> Optio
     None
 }
 
-/// Eigensolucionador Lanczos real para el estado fundamental con DGKS 2-pasadas y reinicio ortogonal.
-pub fn lanczos_real_ground<F>(dim: usize, init: &[f64], max_iter: usize, mut matvec: F) -> (f64, Vec<f64>)
+/// Workspace plano reutilizable para `lanczos_real_ground_into` que elimina reservas por enlace en DMRG.
+#[derive(Default)]
+pub struct LanczosWorkspace {
+    vs: Vec<f64>,
+    w: Vec<f64>,
+    cand: Vec<f64>,
+    alphas: Vec<f64>,
+    betas: Vec<f64>,
+}
+
+impl LanczosWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn lanczos_restart_flat(
+    dim: usize,
+    step: usize,
+    basis: &[f64],
+    count: usize,
+    cand: &mut Vec<f64>,
+) -> bool {
+    if dim == 0 {
+        return false;
+    }
+    let stride = coprime_stride(dim);
+    cand.resize(dim, 0.0);
+    for attempt in 0..(2 + dim) {
+        if attempt < 2 {
+            for (i, x) in cand.iter_mut().enumerate() {
+                *x = (((i.wrapping_mul(17 + attempt * 6) + attempt * 31 + step * 13 + 5) % 29) as f64)
+                    - 14.0;
+            }
+        } else {
+            cand.fill(0.0);
+            let idx = (step.wrapping_mul(7) + (attempt - 2).wrapping_mul(stride)) % dim;
+            cand[idx] = 1.0;
+        }
+        let nrm = reorth_real_dgks_flat(cand, basis, dim, count);
+        if nrm.is_finite() && nrm > 1e-10 {
+            let inv = 1.0 / nrm;
+            for x in cand.iter_mut() {
+                *x *= inv;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Eigensolucionador Lanczos real para el estado fundamental reutilizando un `LanczosWorkspace` plano
+/// (una única reserva contigua `kmax × dim` reutilizada entre enlaces) y escribiendo el autovector en `out`.
+pub fn lanczos_real_ground_into<F>(
+    dim: usize,
+    init: &[f64],
+    max_iter: usize,
+    ws: &mut LanczosWorkspace,
+    out: &mut Vec<f64>,
+    mut matvec: F,
+) -> f64
 where
     F: FnMut(&[f64], &mut [f64]),
 {
     if dim == 0 {
-        return (0.0, Vec::new());
+        out.clear();
+        return 0.0;
     }
     let kmax = max_iter.min(dim).max(1);
-    let mut v0 = if init.len() == dim {
-        init.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect::<Vec<f64>>()
-    } else {
-        vec![0.0; dim]
+    let Some(vs_cap) = kmax.checked_mul(dim) else {
+        out.clear();
+        out.resize(dim, f64::NAN);
+        return f64::NAN;
     };
+    if ws.vs.len() < vs_cap {
+        ws.vs.resize(vs_cap, 0.0);
+    }
+    ws.w.resize(dim, 0.0);
+    ws.alphas.clear();
+    ws.betas.clear();
+
+    let v0 = &mut ws.vs[..dim];
+    if init.len() == dim {
+        for (dst, &x) in v0.iter_mut().zip(init) {
+            *dst = if x.is_finite() { x } else { 0.0 };
+        }
+    } else {
+        v0.fill(0.0);
+    }
     let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
     if !n0.is_finite() || n0 < 1e-15 {
         for (i, x) in v0.iter_mut().enumerate() {
@@ -75,39 +153,42 @@ where
         }
     }
     let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    for x in &mut v0 {
+    for x in v0.iter_mut() {
         *x /= n0;
     }
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
-    vs.push(v0);
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![0.0; dim];
+
+    let mut n_basis = 1usize;
     let mut failed = false;
     let mut op_scale = 0.0f64;
 
     for j in 0..kmax {
-        w.fill(0.0);
-        matvec(&vs[j], &mut w);
-        let alpha: f64 = vs[j].iter().zip(&w).map(|(a, b)| a * b).sum();
+        ws.w.fill(0.0);
+        let vj_off = j * dim;
+        matvec(&ws.vs[vj_off..vj_off + dim], &mut ws.w);
+        let alpha: f64 = ws.vs[vj_off..vj_off + dim]
+            .iter()
+            .zip(&ws.w)
+            .map(|(a, b)| a * b)
+            .sum();
         if !alpha.is_finite() {
             failed = true;
             break;
         }
         op_scale = op_scale.max(alpha.abs());
-        alphas.push(alpha);
-        for (wi, &vi) in w.iter_mut().zip(&vs[j]) {
+        ws.alphas.push(alpha);
+        for (wi, &vi) in ws.w.iter_mut().zip(&ws.vs[vj_off..vj_off + dim]) {
             *wi -= alpha * vi;
         }
         if j > 0 {
-            let bp = betas[j - 1];
+            let bp = ws.betas[j - 1];
             if bp != 0.0 {
-                for (wi, &vi) in w.iter_mut().zip(&vs[j - 1]) {
+                let vp_off = (j - 1) * dim;
+                for (wi, &vi) in ws.w.iter_mut().zip(&ws.vs[vp_off..vp_off + dim]) {
                     *wi -= bp * vi;
                 }
             }
         }
-        let beta = reorth_real_dgks(&mut w, &vs);
+        let beta = reorth_real_dgks_flat(&mut ws.w, &ws.vs, dim, n_basis);
         if !beta.is_finite() {
             failed = true;
             break;
@@ -117,50 +198,71 @@ where
             break;
         }
         let tol_beta = 1e-12 * op_scale.max(1e-30);
+        let next_off = n_basis * dim;
         if beta < tol_beta {
-            if let Some(cand) = lanczos_restart_vec(dim, j, &vs) {
-                betas.push(0.0);
-                vs.push(cand);
+            if lanczos_restart_flat(dim, j, &ws.vs, n_basis, &mut ws.cand) {
+                ws.betas.push(0.0);
+                ws.vs[next_off..next_off + dim].copy_from_slice(&ws.cand[..dim]);
+                n_basis += 1;
             } else {
                 break;
             }
         } else {
-            betas.push(beta);
+            ws.betas.push(beta);
             let inv = 1.0 / beta;
-            vs.push(w.iter().map(|x| x * inv).collect());
+            for (dst, &wi) in ws.vs[next_off..next_off + dim].iter_mut().zip(&ws.w) {
+                *dst = wi * inv;
+            }
+            n_basis += 1;
         }
     }
 
-    if failed || alphas.is_empty() {
-        return (f64::NAN, vec![f64::NAN; dim]);
+    out.resize(dim, 0.0);
+    if failed || ws.alphas.is_empty() {
+        out.fill(f64::NAN);
+        return f64::NAN;
     }
-    let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
+    let (evals, vecs) = diag_sym_tridiag(&ws.alphas, &ws.betas);
     if evals.is_empty()
         || vecs.is_empty()
         || !evals.iter().all(|v| v.is_finite())
         || !vecs[0].iter().all(|v| v.is_finite())
     {
-        return (f64::NAN, vec![f64::NAN; dim]);
+        out.fill(f64::NAN);
+        return f64::NAN;
     }
-    let mut out = vec![0.0; dim];
-    for (&yk, vk) in vecs[0].iter().zip(&vs) {
+    out.fill(0.0);
+    for (k, &yk) in vecs[0].iter().enumerate().take(n_basis) {
+        let vk = &ws.vs[k * dim..(k + 1) * dim];
         for (oi, &vi) in out.iter_mut().zip(vk) {
             *oi += yk * vi;
         }
     }
     let nrm = out.iter().map(|x| x * x).sum::<f64>().sqrt();
     if !nrm.is_finite() {
-        return (f64::NAN, vec![f64::NAN; dim]);
+        out.fill(f64::NAN);
+        return f64::NAN;
     }
     if nrm > 1e-30 {
-        for x in &mut out {
+        for x in out.iter_mut() {
             *x /= nrm;
         }
     } else {
         out.fill(0.0);
         out[0] = 1.0;
     }
-    (evals[0], out)
+    evals[0]
+}
+
+/// Eigensolucionador Lanczos real para el estado fundamental con DGKS 2-pasadas y reinicio ortogonal.
+pub fn lanczos_real_ground<F>(dim: usize, init: &[f64], max_iter: usize, matvec: F) -> (f64, Vec<f64>)
+where
+    F: FnMut(&[f64], &mut [f64]),
+{
+    let mut ws = LanczosWorkspace::new();
+    let mut out = Vec::new();
+    let e0 = lanczos_real_ground_into(dim, init, max_iter, &mut ws, &mut out, matvec);
+    (e0, out)
 }
 
 /// Construye la tridiagonal de Krylov real (sin reinicio, DGKS 2-pasadas) a partir de `v0` unitario.

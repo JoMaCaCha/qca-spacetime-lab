@@ -313,14 +313,20 @@ def main() -> int:
     json_sc = data_dir / "via_c_scaling_resumen.json"
     sc_meta = load_json(json_sc)
     for key in ("v_geom", "v_inf_lin", "mis_uv", "mis_3d_coulomb_ir", "rg_factor_3d_phot", "mis_1d_schwinger_ir"):
-        check(key in sc_meta and math.isfinite(float(sc_meta[key])), f"Invalid or missing {key} in {json_sc}")
-    check(abs(float(sc_meta["v_geom"]) - v_geom) < 1e-5, f"v_geom mismatch in {json_sc}: {sc_meta['v_geom']}")
+        check(key in sc_meta, f"Missing {key} in {json_sc}")
+        require_finite(sc_meta[key], f"via_c_scaling.{key}")
+    sc_v_geom = require_finite(sc_meta["v_geom"], "via_c_scaling.v_geom")
+    sc_rg = require_finite(sc_meta["rg_factor_3d_phot"], "via_c_scaling.rg_factor_3d_phot")
+    sc_mis_uv = require_finite(sc_meta["mis_uv"], "via_c_scaling.mis_uv")
+    sc_mis_3d = require_finite(sc_meta["mis_3d_coulomb_ir"], "via_c_scaling.mis_3d_coulomb_ir")
+    sc_mis_1d = require_finite(sc_meta["mis_1d_schwinger_ir"], "via_c_scaling.mis_1d_schwinger_ir")
+    check(abs(sc_v_geom - v_geom) < 1e-5, f"v_geom mismatch in {json_sc}: {sc_v_geom}")
     check(
-        abs(float(sc_meta["rg_factor_3d_phot"]) - 0.7171) < 0.01,
-        f"Stale rg_factor_3d_phot in {json_sc}: expected ~0.7171 (N_f=1 QED RG), got {sc_meta['rg_factor_3d_phot']}",
+        abs(sc_rg - 0.7171) < 0.01,
+        f"Stale rg_factor_3d_phot in {json_sc}: expected ~0.7171 (N_f=1 QED RG), got {sc_rg}",
     )
     check(
-        float(sc_meta["mis_3d_coulomb_ir"]) > 0.65 * float(sc_meta["mis_uv"]) and float(sc_meta["mis_1d_schwinger_ir"]) < 1e-3,
+        sc_mis_uv > 0.0 and sc_mis_3d > 0.65 * sc_mis_uv and 0.0 <= sc_mis_1d < 1e-3,
         f"3+1D vs 1+1D IR contrast failed in {json_sc}",
     )
 

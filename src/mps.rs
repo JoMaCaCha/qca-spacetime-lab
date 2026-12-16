@@ -16,7 +16,7 @@
 //!    cadena cuántica interactuante (fermiones sin espín / modelo XXZ-Thirring) donde el acoplamiento
 //!    Δ modifica la velocidad efectiva del frente de correlación respecto al límite libre Δ = 0.
 
-use crate::linalg::svd_complex_tall;
+use crate::linalg::{lq_complex_thin, qr_complex_thin, svd_complex_tall};
 use crate::util::{clamp_finite, cx};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -154,19 +154,22 @@ impl Mps {
         self.right_canonical = false;
     }
 
-    /// Desplaza el centro de ortogonalidad un sitio hacia la derecha (`i → i + 1`) mediante SVD/QR.
+    /// Desplaza el centro de ortogonalidad un sitio hacia la derecha (`i → i + 1`) mediante QR de Householder.
     fn move_center_right(&mut self, i: usize) {
         if i + 1 >= self.l {
             return;
         }
         let rows = self.dl[i] * 2;
         let cols = self.dr[i];
-        let (u, s, vt) = complex_svd(&self.a[i], rows, cols);
-        let k = s.len();
+        let k = rows.min(cols);
         if k == 0 {
             return;
         }
-        // Absorber S · V† en a[i + 1] reutilizando `scratch.tmp`
+        let (q_mat, r_mat) = qr_complex_thin(&self.a[i], rows, cols);
+        if q_mat.len() != rows * k || r_mat.len() != k * cols {
+            return;
+        }
+        // Absorber R (trapezoidal superior) en a[i + 1] reutilizando `scratch.tmp`
         let dr_next = self.dr[i + 1];
         let nb_len = k * 2 * dr_next;
         self.scratch.tmp.clear();
@@ -174,9 +177,8 @@ impl Mps {
         let nb = &mut self.scratch.tmp;
         let a_next = &self.a[i + 1];
         for c in 0..k {
-            let sv = s[c];
-            for m in 0..cols {
-                let f = vt[c * cols + m] * sv;
+            for m in c..cols {
+                let f = r_mat[c * cols + m];
                 if f.re == 0.0 && f.im == 0.0 {
                     continue;
                 }
@@ -189,60 +191,91 @@ impl Mps {
                 }
             }
         }
-        self.a[i] = u;
+        self.a[i] = q_mat;
         std::mem::swap(&mut self.a[i + 1], &mut self.scratch.tmp);
         self.dr[i] = k;
         self.dl[i + 1] = k;
         self.right_canonical = false;
     }
 
-    /// Desplaza el centro de ortogonalidad un sitio hacia la izquierda (`i → i - 1`) mediante SVD/LQ.
+    /// Desplaza el centro de ortogonalidad un sitio hacia la izquierda (`i → i - 1`).
+    /// Usa LQ de Householder cuando `record_bond == false` y SVD complejo solo si se requiere el espectro de Schmidt.
     fn move_center_left(&mut self, i: usize, record_bond: bool) {
         if i == 0 || i >= self.l {
             return;
         }
         let dl = self.dl[i];
         let cols = 2 * self.dr[i];
-        let (u, s, vt) = complex_svd(&self.a[i], dl, cols);
-        let k = s.len();
+        let k = dl.min(cols);
         if k == 0 {
             return;
         }
-        if record_bond && i - 1 < self.bond_s.len() {
-            let s_nrm = slice_real_norm(&s);
-            let slot = &mut self.bond_s[i - 1];
-            slot.clear();
-            if s_nrm > 0.0 && s_nrm.is_finite() {
-                slot.extend(s.iter().map(|v| v / s_nrm));
-            } else {
-                slot.resize(k, 0.0);
-            }
-        }
-        // Absorber U · S en a[i - 1] reutilizando `scratch.tmp`
         let dl_prev = self.dl[i - 1];
         let na_len = dl_prev * 2 * k;
         self.scratch.tmp.clear();
         self.scratch.tmp.resize(na_len, cx(0.0, 0.0));
-        let na = &mut self.scratch.tmp;
         let a_prev = &self.a[i - 1];
-        for l in 0..dl_prev {
-            for s_idx in 0..2 {
-                let src_off = (l * 2 + s_idx) * dl;
-                let dst_off = (l * 2 + s_idx) * k;
-                for c in 0..k {
-                    let sv = s[c];
-                    let mut sum = cx(0.0, 0.0);
-                    for m in 0..dl {
-                        sum += a_prev[src_off + m] * u[m * k + c];
-                    }
-                    na[dst_off + c] = sum * sv;
+        if record_bond {
+            let (u, s, vt) = complex_svd(&self.a[i], dl, cols);
+            let k_svd = s.len();
+            if k_svd == 0 {
+                return;
+            }
+            if i - 1 < self.bond_s.len() {
+                let s_nrm = slice_real_norm(&s);
+                let slot = &mut self.bond_s[i - 1];
+                slot.clear();
+                if s_nrm > 0.0 && s_nrm.is_finite() {
+                    slot.extend(s.iter().map(|v| v / s_nrm));
+                } else {
+                    slot.resize(k_svd, 0.0);
                 }
             }
+            let na_svd_len = dl_prev * 2 * k_svd;
+            self.scratch.tmp.resize(na_svd_len, cx(0.0, 0.0));
+            let na = &mut self.scratch.tmp;
+            for l in 0..dl_prev {
+                for s_idx in 0..2 {
+                    let src_off = (l * 2 + s_idx) * dl;
+                    let dst_off = (l * 2 + s_idx) * k_svd;
+                    for c in 0..k_svd {
+                        let sv = s[c];
+                        let mut sum = cx(0.0, 0.0);
+                        for m in 0..dl {
+                            sum += a_prev[src_off + m] * u[m * k_svd + c];
+                        }
+                        na[dst_off + c] = sum * sv;
+                    }
+                }
+            }
+            self.a[i] = vt;
+            std::mem::swap(&mut self.a[i - 1], &mut self.scratch.tmp);
+            self.dl[i] = k_svd;
+            self.dr[i - 1] = k_svd;
+        } else {
+            let (l_mat, q_mat) = lq_complex_thin(&self.a[i], dl, cols);
+            if l_mat.len() != dl * k || q_mat.len() != k * cols {
+                return;
+            }
+            let na = &mut self.scratch.tmp;
+            for l in 0..dl_prev {
+                for s_idx in 0..2 {
+                    let src_off = (l * 2 + s_idx) * dl;
+                    let dst_off = (l * 2 + s_idx) * k;
+                    for c in 0..k {
+                        let mut sum = cx(0.0, 0.0);
+                        for m in c..dl {
+                            sum += a_prev[src_off + m] * l_mat[m * k + c];
+                        }
+                        na[dst_off + c] = sum;
+                    }
+                }
+            }
+            self.a[i] = q_mat;
+            std::mem::swap(&mut self.a[i - 1], &mut self.scratch.tmp);
+            self.dl[i] = k;
+            self.dr[i - 1] = k;
         }
-        self.a[i] = vt;
-        std::mem::swap(&mut self.a[i - 1], &mut self.scratch.tmp);
-        self.dl[i] = k;
-        self.dr[i - 1] = k;
         self.right_canonical = false;
     }
 
@@ -1057,6 +1090,11 @@ impl Mps {
         let norm2 = r_env[0][0].re.max(1e-30);
         let mut total = 0.0;
         let mut l_env = vec![cx(1.0, 0.0)];
+        let mut tk: Vec<C> = Vec::new();
+        let mut tb: Vec<C> = Vec::new();
+        let mut lt: Vec<C> = Vec::new();
+        let mut next_l: Vec<C> = Vec::new();
+        let mut m1: Vec<C> = Vec::new();
         for i in 0..(self.l - 1) {
             let dl = self.dl[i];
             let dm = self.dr[i];
@@ -1065,8 +1103,11 @@ impl Mps {
             let a1 = &self.a[i + 1];
             let rn = &r_env[i + 2];
             // Por hermiticidad de L y R, ⟨σ⁻_i σ⁺_{i+1}⟩ = ⟨σ⁺_i σ⁻_{i+1}⟩* ⇒ 2·Re⟨01 ← 10⟩
-            let mut tk = vec![cx(0.0, 0.0); dl * dr];
-            let mut tb = vec![cx(0.0, 0.0); dl * dr];
+            let dldr = dl * dr;
+            tk.resize(dldr, cx(0.0, 0.0));
+            tk[..dldr].fill(cx(0.0, 0.0));
+            tb.resize(dldr, cx(0.0, 0.0));
+            tb[..dldr].fill(cx(0.0, 0.0));
             for l in 0..dl {
                 for m in 0..dm {
                     let v0k = a0[(l * 2 + 1) * dm + m];
@@ -1084,7 +1125,8 @@ impl Mps {
                 }
             }
             // Σ_{l',l,r',r} L[l',l] tb*[l',r'] tk[l,r] R[r',r]
-            let mut lt = vec![cx(0.0, 0.0); dl * dr];
+            lt.resize(dldr, cx(0.0, 0.0));
+            lt[..dldr].fill(cx(0.0, 0.0));
             for lp in 0..dl {
                 for l in 0..dl {
                     let lv = l_env[lp * dl + l];
@@ -1110,10 +1152,14 @@ impl Mps {
             }
             total += 2.0 * val.re;
 
-            // Avanzar l_env al sitio i + 1
-            let mut next_l = vec![cx(0.0, 0.0); dm * dm];
+            // Avanzar l_env al sitio i + 1 reutilizando `next_l` y `m1`
+            let dm2 = dm * dm;
+            next_l.resize(dm2, cx(0.0, 0.0));
+            next_l[..dm2].fill(cx(0.0, 0.0));
+            let dldm = dl * dm;
+            m1.resize(dldm, cx(0.0, 0.0));
             for s in 0..2 {
-                let mut m1 = vec![cx(0.0, 0.0); dl * dm];
+                m1[..dldm].fill(cx(0.0, 0.0));
                 for lp in 0..dl {
                     for l in 0..dl {
                         let lv = l_env[lp * dl + l];
@@ -1135,7 +1181,7 @@ impl Mps {
                     }
                 }
             }
-            l_env = next_l;
+            std::mem::swap(&mut l_env, &mut next_l);
         }
         total / norm2
     }

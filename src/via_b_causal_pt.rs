@@ -496,19 +496,7 @@ pub fn run_parallel_tempering_2d(
             eval_2order_fast_scratch(&p, m_scalar, matter_mode > 0, &mut sc)
         };
         if !(sb.is_finite() && mt.is_finite()) {
-            return PtRunResult {
-                n_elem: n,
-                matter_mode,
-                swap_acceptance: f64::NAN,
-                min_pair_swap: f64::NAN,
-                beta_c_est: f64::NAN,
-                chi_peak: f64::NAN,
-                beta_c_main: f64::NAN,
-                chi_peak_main: f64::NAN,
-                binder_min_main: f64::NAN,
-                beta_zero_idx: 0,
-                replicas: Vec::new(),
-            };
+            return pt_nan_result(n, matter_mode, 0);
         }
         perms.push(p);
         spins.push(sp);
@@ -536,14 +524,13 @@ pub fn run_parallel_tempering_2d(
     };
     let n_meas = sweeps - therm;
     let mut s_hist = vec![Vec::with_capacity(n_meas); m_rep];
-    let mut sn_hist = vec![Vec::with_capacity(n_meas); m_rep];
     let mut d_hist = vec![Vec::with_capacity(n_meas); m_rep];
-    let mut m_hist = vec![Vec::with_capacity(n_meas); m_rep];
+    let mut m_sum = vec![0.0f64; m_rep];
     let mut pair_tries = vec![0usize; m_rep.saturating_sub(1)];
     let mut pair_accs = vec![0usize; m_rep.saturating_sub(1)];
 
     for sw in 0..sweeps {
-        pt_sweep_once(
+        if !pt_sweep_once(
             sw,
             &sweep_params,
             &betas,
@@ -552,13 +539,14 @@ pub fn run_parallel_tempering_2d(
             &mut pair_accs,
             &mut sc,
             &mut rng,
-        );
+        ) {
+            return pt_nan_result(n, matter_mode, 0);
+        }
         if sw >= therm {
             for r in 0..m_rep {
                 s_hist[r].push(ens.s_cur[r]);
-                sn_hist[r].push(ens.s_cur[r] / n as f64);
                 d_hist[r].push(mm_dim_2d(2.0 * ens.r_cur[r] as f64 / pairs_tot));
-                m_hist[r].push(ens.m_cur[r] / n as f64);
+                m_sum[r] += ens.m_cur[r] / n as f64;
             }
         }
     }
@@ -569,9 +557,8 @@ pub fn run_parallel_tempering_2d(
         betas: &betas,
         fixed_zero_idx: None,
         s_hist: &s_hist,
-        sn_hist: &sn_hist,
         d_hist: &d_hist,
-        m_hist: &m_hist,
+        m_sum: &m_sum,
         pair_tries: &pair_tries,
         pair_accs: &pair_accs,
         seed,
@@ -690,8 +677,27 @@ struct PtSweepParams {
     moves_per_sweep: usize,
 }
 
+/// Construye un `PtRunResult` fallido (campos escalares en `NaN` y sin réplicas) cuando
+/// una evaluación de acción/materia resulta no finita.
+pub(crate) fn pt_nan_result(n_elem: usize, matter_mode: i32, beta_zero_idx: usize) -> PtRunResult {
+    PtRunResult {
+        n_elem,
+        matter_mode,
+        swap_acceptance: f64::NAN,
+        min_pair_swap: f64::NAN,
+        beta_c_est: f64::NAN,
+        chi_peak: f64::NAN,
+        beta_c_main: f64::NAN,
+        chi_peak_main: f64::NAN,
+        binder_min_main: f64::NAN,
+        beta_zero_idx,
+        replicas: Vec::new(),
+    }
+}
+
 /// Ejecuta un barrido completo de Parallel Tempering: movimientos locales de Metropolis + espines Ising
 /// (si `matter_mode < 0`) + intercambios par/impar entre réplicas adyacentes con balance detallado exacto.
+/// Devuelve `false` si cualquier evaluación propuesta produce un valor no finito (`NaN`/`Inf`).
 #[allow(clippy::too_many_arguments)]
 fn pt_sweep_once(
     sw: usize,
@@ -702,7 +708,7 @@ fn pt_sweep_once(
     pair_accs: &mut [usize],
     sc: &mut OrderEvalScratch,
     rng: &mut SplitMix64,
-) {
+) -> bool {
     let is_ising = params.matter_mode < 0;
     let need_sj = params.matter_mode > 0;
     for (r, &beta) in betas_ref.iter().enumerate().take(params.m_rep) {
@@ -718,11 +724,19 @@ fn pt_sweep_once(
             } else {
                 eval_2order_fast_scratch(&ens.perms[r], params.m_scalar, need_sj, sc)
             };
+            if !(sn.is_finite() && mn.is_finite()) {
+                ens.perms[r].swap(a, b);
+                return false;
+            }
             let dw = if is_ising {
                 beta * (sn - ens.s_cur[r]) - params.j_ising * (mn - ens.m_cur[r])
             } else {
                 beta * (sn - ens.s_cur[r]) - params.nf * (mn - ens.m_cur[r])
             };
+            if !dw.is_finite() {
+                ens.perms[r].swap(a, b);
+                return false;
+            }
             if dw >= 0.0 || rng.next_f64() < dw.exp() {
                 ens.s_cur[r] = sn;
                 ens.m_cur[r] = mn;
@@ -743,11 +757,17 @@ fn pt_sweep_once(
                 params.j_ising,
                 rng,
             );
+            if !ens.m_cur[r].is_finite() {
+                return false;
+            }
         }
     }
     let mut r = sw % 2;
     while r + 1 < params.m_rep {
         let dw = (betas_ref[r + 1] - betas_ref[r]) * (ens.s_cur[r] - ens.s_cur[r + 1]);
+        if !dw.is_finite() {
+            return false;
+        }
         pair_tries[r] += 1;
         if dw >= 0.0 || rng.next_f64() < dw.exp() {
             ens.perms.swap(r, r + 1);
@@ -762,6 +782,7 @@ fn pt_sweep_once(
         }
         r += 2;
     }
+    true
 }
 
 /// Entradas para resumir series de Parallel Tempering (autocorrelación, block bootstrap, χ_S, C_V y Binder).
@@ -771,9 +792,8 @@ struct PtSummaryInput<'a> {
     betas: &'a [f64],
     fixed_zero_idx: Option<usize>,
     s_hist: &'a [Vec<f64>],
-    sn_hist: &'a [Vec<f64>],
     d_hist: &'a [Vec<f64>],
-    m_hist: &'a [Vec<f64>],
+    m_sum: &'a [f64],
     pair_tries: &'a [usize],
     pair_accs: &'a [usize],
     seed: u64,
@@ -781,6 +801,7 @@ struct PtSummaryInput<'a> {
 
 fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let m_rep = inp.betas.len();
+    let inv_n = 1.0 / inp.n.max(1) as f64;
     let mut replicas = Vec::with_capacity(m_rep);
     let (mut best_chi, mut best_beta_c) = (-1.0f64, 0.0);
     let (mut best_chi_main, mut best_beta_c_main) = (-1.0f64, 0.0);
@@ -788,12 +809,13 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let mut beta_zero_idx = inp.fixed_zero_idx.unwrap_or(0);
     let mut best_zero_dist = f64::INFINITY;
     for r in 0..m_rep {
-        let tau = integrated_autocorr_time(&inp.sn_hist[r]);
+        let tau = integrated_autocorr_time(&inp.s_hist[r]);
         let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
-        let (sm, se) = block_bootstrap_mean_err(&inp.sn_hist[r], blk, 160, inp.seed ^ (r as u64 * 131));
+        let (sm_raw, se_raw) = block_bootstrap_mean_err(&inp.s_hist[r], blk, 160, inp.seed ^ (r as u64 * 131));
+        let (sm, se) = (sm_raw * inv_n, se_raw * inv_n);
         let (dm, de) = block_bootstrap_mean_err(&inp.d_hist[r], blk, 160, inp.seed ^ (r as u64 * 997));
         let (chi, cv, binder) = susceptibility_cv_binder(&inp.s_hist[r], inp.betas[r], inp.n);
-        let mm = inp.m_hist[r].iter().sum::<f64>() / inp.m_hist[r].len().max(1) as f64;
+        let mm = inp.m_sum[r] / inp.s_hist[r].len().max(1) as f64;
         if inp.fixed_zero_idx.is_none() && inp.betas[r].abs() < best_zero_dist {
             best_zero_dist = inp.betas[r].abs();
             beta_zero_idx = r;
@@ -977,19 +999,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             eval_2order_fast_scratch(&perms[r], m_scalar, matter_mode > 0, &mut sc)
         };
         if !(sb.is_finite() && mt.is_finite()) {
-            return PtRunResult {
-                n_elem: n,
-                matter_mode,
-                swap_acceptance: f64::NAN,
-                min_pair_swap: f64::NAN,
-                beta_c_est: f64::NAN,
-                chi_peak: f64::NAN,
-                beta_c_main: f64::NAN,
-                chi_peak_main: f64::NAN,
-                binder_min_main: f64::NAN,
-                beta_zero_idx: zero_idx,
-                replicas: Vec::new(),
-            };
+            return pt_nan_result(n, matter_mode, zero_idx);
         }
         s_cur[r] = sb;
         m_cur[r] = mt;
@@ -1027,7 +1037,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             let mut w_tries = vec![0usize; m_rep - 1];
             let mut w_accs = vec![0usize; m_rep - 1];
             for sw in 0..warmup {
-                pt_sweep_once(
+                if !pt_sweep_once(
                     sw,
                     &sweep_params,
                     &betas,
@@ -1036,7 +1046,9 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                     &mut w_accs,
                     &mut sc,
                     &mut rng,
-                );
+                ) {
+                    return pt_nan_result(n, matter_mode, zero_idx);
+                }
             }
             let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
             adapt_beta_segment(&mut betas, &w_rates, 0, zero_idx);
@@ -1048,14 +1060,13 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     let therm = (sweeps / 4).max(30);
     let n_meas = sweeps.saturating_sub(therm).max(40);
     let mut s_hist = vec![Vec::with_capacity(n_meas); m_rep];
-    let mut sn_hist = vec![Vec::with_capacity(n_meas); m_rep];
     let mut d_hist = vec![Vec::with_capacity(n_meas); m_rep];
-    let mut m_hist = vec![Vec::with_capacity(n_meas); m_rep];
+    let mut m_sum = vec![0.0f64; m_rep];
     let mut pair_tries = vec![0usize; m_rep - 1];
     let mut pair_accs = vec![0usize; m_rep - 1];
 
     for sw in 0..(therm + n_meas) {
-        pt_sweep_once(
+        if !pt_sweep_once(
             sw,
             &sweep_params,
             &betas,
@@ -1064,13 +1075,14 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             &mut pair_accs,
             &mut sc,
             &mut rng,
-        );
+        ) {
+            return pt_nan_result(n, matter_mode, zero_idx);
+        }
         if sw >= therm {
             for r in 0..m_rep {
                 s_hist[r].push(ens.s_cur[r]);
-                sn_hist[r].push(ens.s_cur[r] / n as f64);
                 d_hist[r].push(mm_dim_2d(2.0 * ens.r_cur[r] as f64 / pairs_tot));
-                m_hist[r].push(ens.m_cur[r] / n as f64);
+                m_sum[r] += ens.m_cur[r] / n as f64;
             }
         }
     }
@@ -1081,9 +1093,8 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         betas: &betas,
         fixed_zero_idx: Some(zero_idx),
         s_hist: &s_hist,
-        sn_hist: &sn_hist,
         d_hist: &d_hist,
-        m_hist: &m_hist,
+        m_sum: &m_sum,
         pair_tries: &pair_tries,
         pair_accs: &pair_accs,
         seed,
@@ -1124,6 +1135,48 @@ pub struct FssModeFit {
 /// (con paralelismo acotado en nativo y checkpoints deterministas por defecto) y extrae los ajustes FSS.
 pub fn run_via_b_fss_suite(sizes: &[usize], sweeps_per_size: &[usize], save_ckpt: bool) -> (Vec<PtRunResult>, Vec<FssModeFit>) {
     run_via_b_fss_suite_ex(sizes, sweeps_per_size, save_ckpt, false)
+}
+
+/// Valida rápidamente todos los checkpoints existentes de `via-b-fss` antes de lanzar la suite PT.
+/// Devuelve la lista de errores detectados (corrupción o escalera β incompatible) para fallar
+/// rápido en `--resume` en lugar de descartar la corrida completa al final.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_via_b_fss_checkpoints(sizes: &[usize]) -> Vec<String> {
+    let modes = [0i32, 1, 2, -1];
+    let m_rep = VIA_B_BETAS_20.len();
+    let expected_lo = VIA_B_BETAS_20[0];
+    let expected_hi = VIA_B_BETAS_20[m_rep - 1];
+    let mut errs = Vec::new();
+    let mut unique_sizes: Vec<usize> = sizes.iter().map(|&n| n.clamp(12, 96)).collect();
+    unique_sizes.sort_unstable();
+    unique_sizes.dedup();
+    for n in unique_sizes {
+        for &m in &modes {
+            let tag = format!(
+                "via_b_N{}_m{}",
+                n,
+                if m < 0 { "ising".to_string() } else { m.to_string() }
+            );
+            match load_pt_checkpoint_states(&tag, n, m, m_rep) {
+                CkptLoadOutcome::NotFound => {}
+                CkptLoadOutcome::Corrupt(reason) => {
+                    errs.push(format!("checkpoint '{tag}' corrupto: {reason}"));
+                }
+                CkptLoadOutcome::Loaded(ck) => {
+                    let loaded_has_zero = ck.betas.iter().any(|b| b.abs() < 1e-12);
+                    let endpoints_ok = ck.betas.len() == m_rep
+                        && (ck.betas[0] - expected_lo).abs() <= 1e-6
+                        && (ck.betas[m_rep - 1] - expected_hi).abs() <= 1e-6;
+                    if !endpoints_ok || !loaded_has_zero {
+                        errs.push(format!(
+                            "checkpoint '{tag}' incompatible con extremos [{expected_lo:.4}, {expected_hi:.4}] o sin β=0"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    errs
 }
 
 /// Versión extendida de `run_via_b_fss_suite` con reanudación explícita (`resume: bool`).
@@ -1227,19 +1280,15 @@ pub fn run_via_b_fss_suite_ex(
     (runs, fits)
 }
 
-/// Versión compacta para WASM / test de la Fase 19 (Vía B): 20 réplicas adaptativas sobre
-/// N ∈ {16, 22, 28} × 4 modelos con ajuste explícito de tamaño finito (γ, d_∞, β_c(∞), swap_acc).
-pub fn run_via_b_adaptive_fss_compact(sweeps: usize) -> Vec<f64> {
-    let sw = sweeps.clamp(160, 600);
-    let sizes = [16usize, 22, 28];
-    let sws = [sw, sw, (sw * 4 / 5).max(150)];
-    let (runs, fits) = run_via_b_fss_suite(&sizes, &sws, false);
+/// Empaqueta el resumen compacto FSS (sin indexación directa a `replicas` para tolerar
+/// corridas fallidas con `replicas` vacío y propagar `NaN`).
+pub(crate) fn pack_via_b_adaptive_fss(runs: &[PtRunResult], fits: &[FssModeFit]) -> Vec<f64> {
     // Salida:
     // Cabecera (2): [n_fits (4), n_runs (12)]
     // 4 × FssModeFit (8 floats): [mode, gamma_chi, r2_chi, dmm_inf, dmm_slope, beta_c_inf, min_swap, binder_min_largest]
     // 12 × RunSummary (8 floats): [N, mode, swap_acc, min_pair_swap, beta_c_main, chi_peak_main, dmm_b0, dmm_b0_err]
     let mut out = vec![fits.len() as f64, runs.len() as f64];
-    for f in &fits {
+    for f in fits {
         out.extend_from_slice(&[
             f.matter_mode as f64,
             f.gamma_chi,
@@ -1251,8 +1300,11 @@ pub fn run_via_b_adaptive_fss_compact(sweeps: usize) -> Vec<f64> {
             f.binder_min_largest,
         ]);
     }
-    for r in &runs {
-        let r0 = &r.replicas[r.beta_zero_idx];
+    for r in runs {
+        let (dmm_b0, dmm_b0_err) = r
+            .replicas
+            .get(r.beta_zero_idx)
+            .map_or((f64::NAN, f64::NAN), |r0| (r0.dmm_mean, r0.dmm_err));
         out.extend_from_slice(&[
             r.n_elem as f64,
             r.matter_mode as f64,
@@ -1260,11 +1312,21 @@ pub fn run_via_b_adaptive_fss_compact(sweeps: usize) -> Vec<f64> {
             r.min_pair_swap,
             r.beta_c_main,
             r.chi_peak_main,
-            r0.dmm_mean,
-            r0.dmm_err,
+            dmm_b0,
+            dmm_b0_err,
         ]);
     }
     out
+}
+
+/// Versión compacta para WASM / test de la Fase 19 (Vía B): 20 réplicas adaptativas sobre
+/// N ∈ {16, 22, 28} × 4 modelos con ajuste explícito de tamaño finito (γ, d_∞, β_c(∞), swap_acc).
+pub fn run_via_b_adaptive_fss_compact(sweeps: usize) -> Vec<f64> {
+    let sw = sweeps.clamp(160, 600);
+    let sizes = [16usize, 22, 28];
+    let sws = [sw, sw, (sw * 4 / 5).max(150)];
+    let (runs, fits) = run_via_b_fss_suite(&sizes, &sws, false);
+    pack_via_b_adaptive_fss(&runs, &fits)
 }
 
 /// Ejecuta la **Vía B** completa (Parallel Tempering + escalado de tamaño finito + control Ising):
@@ -1298,17 +1360,32 @@ pub fn run_via_b_causal_pt_scaling(n_small: usize, n_large: usize, sweeps: usize
             run.beta_c_est,
             run.chi_peak,
         ]);
-        for rep in &run.replicas {
-            out.extend_from_slice(&[
-                rep.beta,
-                rep.s_mean,
-                rep.s_err,
-                rep.dmm_mean,
-                rep.dmm_err,
-                rep.chi_s,
-                rep.binder,
-                rep.tau_int,
-            ]);
+        if run.replicas.len() == VIA_B_BETAS.len() {
+            for rep in &run.replicas {
+                out.extend_from_slice(&[
+                    rep.beta,
+                    rep.s_mean,
+                    rep.s_err,
+                    rep.dmm_mean,
+                    rep.dmm_err,
+                    rep.chi_s,
+                    rep.binder,
+                    rep.tau_int,
+                ]);
+            }
+        } else {
+            for &beta in &VIA_B_BETAS {
+                out.extend_from_slice(&[
+                    beta,
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                ]);
+            }
         }
     }
     out
@@ -1943,10 +2020,28 @@ pub fn run_via_b_multichain_rhat(
     let therm = sw / 3;
     let moves = (n / 2).max(6);
     let pairs_tot = (n * (n - 1)) as f64;
-    let ms = if m_scalar.is_finite() { m_scalar.clamp(-4.0, 4.0) } else { 0.80 };
+    let nan_out = || {
+        vec![
+            n as f64,
+            nf as f64,
+            nc as f64,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ]
+    };
+    if !m_scalar.is_finite() {
+        return nan_out();
+    }
+    let ms = m_scalar.clamp(-4.0, 4.0);
 
+    type ChainSample = (Vec<f64>, Vec<f64>, f64);
     let chain_ids: Vec<usize> = (0..nc).collect();
-    let chains_data: Vec<(Vec<f64>, Vec<f64>, f64)> = par_map(&chain_ids, |&cid| {
+    let chains_data: Vec<Option<ChainSample>> = par_map(&chain_ids, |&cid| {
         let mut rng = SplitMix64::new(seed ^ ((cid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let mut perm: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
@@ -1955,6 +2050,9 @@ pub fn run_via_b_multichain_rhat(
         }
         let mut sc = OrderEvalScratch::new(n, nf > 0);
         let (mut s_cur, mut m_cur, mut r_cur) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
+        if !(s_cur.is_finite() && m_cur.is_finite()) {
+            return None;
+        }
         let mut d_hist = Vec::with_capacity(sw - therm);
         let mut s_hist = Vec::with_capacity(sw - therm);
         for step in 0..sw {
@@ -1966,8 +2064,14 @@ pub fn run_via_b_multichain_rhat(
                 }
                 perm.swap(a, b);
                 let (sn, mn, rn) = eval_2order_fast_scratch(&perm, ms, nf > 0, &mut sc);
+                if !(sn.is_finite() && mn.is_finite()) {
+                    return None;
+                }
                 let dw = -(nf as f64) * (mn - m_cur);
-                if dw.is_finite() && (dw >= 0.0 || rng.next_f64() < dw.exp()) {
+                if !dw.is_finite() {
+                    return None;
+                }
+                if dw >= 0.0 || rng.next_f64() < dw.exp() {
                     s_cur = sn;
                     m_cur = mn;
                     r_cur = rn;
@@ -1981,21 +2085,26 @@ pub fn run_via_b_multichain_rhat(
             }
         }
         let tau = integrated_autocorr_time(&d_hist);
-        (d_hist, s_hist, tau)
+        Some((d_hist, s_hist, tau))
     });
 
-    let d_refs: Vec<&[f64]> = chains_data.iter().map(|(d, _, _)| d.as_slice()).collect();
-    let s_refs: Vec<&[f64]> = chains_data.iter().map(|(_, s, _)| s.as_slice()).collect();
+    if chains_data.iter().any(Option::is_none) {
+        return nan_out();
+    }
+    let chains_ok: Vec<(Vec<f64>, Vec<f64>, f64)> = chains_data.into_iter().flatten().collect();
+
+    let d_refs: Vec<&[f64]> = chains_ok.iter().map(|(d, _, _)| d.as_slice()).collect();
+    let s_refs: Vec<&[f64]> = chains_ok.iter().map(|(_, s, _)| s.as_slice()).collect();
     let rhat_dmm = crate::research_io::gelman_rubin_rhat(&d_refs);
     let split_rhat_dmm = crate::research_io::split_gelman_rubin_rhat(&d_refs);
     let rhat_s = crate::research_io::gelman_rubin_rhat(&s_refs);
     let split_rhat_s = crate::research_io::split_gelman_rubin_rhat(&s_refs);
-    let chain_means: Vec<f64> = chains_data
+    let chain_means: Vec<f64> = chains_ok
         .iter()
         .map(|(d, _, _)| d.iter().sum::<f64>() / d.len().max(1) as f64)
         .collect();
     let (dmm_mean, dmm_sem) = crate::research_io::mean_and_sem(&chain_means);
-    let tau_mean = chains_data.iter().map(|(_, _, t)| *t).sum::<f64>() / nc as f64;
+    let tau_mean = chains_ok.iter().map(|(_, _, t)| *t).sum::<f64>() / nc as f64;
 
     vec![
         n as f64,

@@ -322,7 +322,10 @@ fn t231_p0_dmrg_u1mpo_validation_par_map_and_parallel_io() {
     };
     let mut le = vec![vec![Complex::new(1.0, 0.0)]; 3];
     let mut re = vec![vec![Complex::new(1.0, 0.0)]; 3];
-    tdvp_2site_step(&mut cmps, &bad_mpo, &mut le, &mut re, 0.1, 8);
+    assert!(
+        !tdvp_2site_step(&mut cmps, &bad_mpo, &mut le, &mut re, 0.1, 8),
+        "tdvp_2site_step debe devolver false ante U1Mpo malformado",
+    );
 
     // 3. par_map_indexed propaga panics de hilos trabajadores en vez de descartar resultados
     let caught = std::panic::catch_unwind(|| {
@@ -680,4 +683,104 @@ fn t246_p0_krylov_invariant_and_spinor_gravity_step_n() {
         max_dist_diff < 1e-6 && dist_moved > 1e-4,
         "step_n(6) con sw.distinct debe coincidir con 6×step() y evolucionar Φ: diff={max_dist_diff}, moved={dist_moved}"
     );
+}
+
+#[test]
+fn t239_p0_audit_round4_via_b_via_c_and_step_n() {
+    use rustfft::num_complex::Complex;
+    use crate::via_b_causal_pt::{
+        pack_via_b_adaptive_fss, pt_nan_result, run_via_b_multichain_rhat,
+    };
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps,
+    };
+
+    // 1. pack_via_b_adaptive_fss no hace panic OOB si una corrida PT falló (replicas vacío, beta_zero_idx = 4)
+    let failed_run = pt_nan_result(28, 1, 4);
+    let packed = pack_via_b_adaptive_fss(&[failed_run], &[]);
+    assert_eq!(packed.len(), 2 + 8);
+    assert_eq!(packed[0], 0.0);
+    assert_eq!(packed[1], 1.0);
+    assert_eq!(packed[2], 28.0);
+    assert_eq!(packed[3], 1.0);
+    assert!(packed[8].is_nan() && packed[9].is_nan(), "dmm_b0 y dmm_b0_err deben ser NaN sin panic OOB");
+
+    // 2. run_via_b_multichain_rhat propaga NaN explícitamente si m_scalar no es finito
+    let rhat_nan = run_via_b_multichain_rhat(16, 1, f64::NAN, 120, 2, 0x2606_B001);
+    assert_eq!(rhat_nan.len(), 10);
+    assert!(
+        rhat_nan[3..].iter().all(|v| v.is_nan()),
+        "run_via_b_multichain_rhat con m_scalar=NaN debe propagar NaN: {rhat_nan:?}"
+    );
+
+    // 3. tdvp_2site_step devuelve true en un estado válido y false ante tensor no finito o sector U(1) vacío
+    let mpo = schwinger_2f_exact_mpo(2, 1.0, 0.5, 0.5);
+    let (_, gs) = run_u1_dmrg(&mpo, 8, 3);
+    let mut gs_ok = U1Cmps::from_real(&gs);
+    let l = gs_ok.l;
+    let build_envs = |mps: &U1Cmps| {
+        let mut l_env = vec![Vec::new(); l + 1];
+        let mut r_env = vec![Vec::new(); l + 1];
+        l_env[0] = vec![Complex::new(1.0, 0.0)];
+        r_env[l] = vec![Complex::new(1.0, 0.0)];
+        for i in (0..l).rev() {
+            let dli = mps.q_bonds[i].len();
+            let dri = mps.q_bonds[i + 1].len();
+            let w = &mpo.sites[i];
+            let mut rn = vec![Complex::new(0.0, 0.0); dli * w.dl * dli];
+            let rnext = &r_env[i + 1];
+            let a = &mps.tensors[i];
+            for t in &w.terms {
+                for s2 in 0..2 {
+                    for s1 in 0..2 {
+                        let c = t.c * t.op[s2][s1];
+                        if c == 0.0 {
+                            continue;
+                        }
+                        for al in 0..dli {
+                            for bl in 0..dli {
+                                let mut sum = Complex::new(0.0, 0.0);
+                                for ar in 0..dri {
+                                    let av = a[(s2 * dli + al) * dri + ar].conj();
+                                    for br in 0..dri {
+                                        sum += av * rnext[(ar * w.dr + t.r) * dri + br] * a[(s1 * dli + bl) * dri + br];
+                                    }
+                                }
+                                rn[(al * w.dl + t.l) * dli + bl] += sum * c;
+                            }
+                        }
+                    }
+                }
+            }
+            r_env[i] = rn;
+        }
+        (l_env, r_env)
+    };
+    let (mut le_ok, mut re_ok) = build_envs(&gs_ok);
+    assert!(
+        tdvp_2site_step(&mut gs_ok, &mpo, &mut le_ok, &mut re_ok, 0.1, 8),
+        "tdvp_2site_step debe devolver true en estado válido"
+    );
+
+    let mut gs_nan = U1Cmps::from_real(&gs);
+    gs_nan.tensors[0][0] = Complex::new(f64::NAN, 0.0);
+    let (mut le_nan, mut re_nan) = build_envs(&gs_ok);
+    assert!(
+        !tdvp_2site_step(&mut gs_nan, &mpo, &mut le_nan, &mut re_nan, 0.1, 8),
+        "tdvp_2site_step debe devolver false si Krylov recibe o genera NaN"
+    );
+
+    let mut gs_empty_sector = U1Cmps::from_real(&gs);
+    gs_empty_sector.q_bonds[2] = vec![999];
+    let (mut le_es, mut re_es) = build_envs(&gs_ok);
+    assert!(
+        !tdvp_2site_step(&mut gs_empty_sector, &mpo, &mut le_es, &mut re_es, 0.1, 8),
+        "tdvp_2site_step debe devolver false si el sector de carga U(1) es vacío (n_val == 0)"
+    );
+
+    // 4. step_n devuelve el número real de pasos ejecutados
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    assert_eq!(u.step_n(0), 0);
+    assert_eq!(u.step_n(7), 7);
+    assert_eq!(u.time_step(), 7);
 }

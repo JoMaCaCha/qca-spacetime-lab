@@ -5,8 +5,12 @@ use super::{cz, pow2_scale, Complex, C};
 trait DgksScalar: Copy {
     fn zero() -> Self;
     fn one() -> Self;
+    fn nan() -> Self;
+    fn is_zero(self) -> bool;
+    fn is_finite_val(self) -> bool;
     fn conj(self) -> Self;
     fn abs_max(self) -> f64;
+    fn abs_hypot(self) -> f64;
     fn norm_sqr(self) -> f64;
     fn mul(self, rhs: Self) -> Self;
     fn add_assign(&mut self, rhs: Self);
@@ -24,11 +28,27 @@ impl DgksScalar for f64 {
         1.0
     }
     #[inline(always)]
+    fn nan() -> Self {
+        f64::NAN
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0.0
+    }
+    #[inline(always)]
+    fn is_finite_val(self) -> bool {
+        self.is_finite()
+    }
+    #[inline(always)]
     fn conj(self) -> Self {
         self
     }
     #[inline(always)]
     fn abs_max(self) -> f64 {
+        self.abs()
+    }
+    #[inline(always)]
+    fn abs_hypot(self) -> f64 {
         self.abs()
     }
     #[inline(always)]
@@ -63,12 +83,28 @@ impl DgksScalar for C {
         Complex::new(1.0, 0.0)
     }
     #[inline(always)]
+    fn nan() -> Self {
+        Complex::new(f64::NAN, f64::NAN)
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self.re == 0.0 && self.im == 0.0
+    }
+    #[inline(always)]
+    fn is_finite_val(self) -> bool {
+        self.re.is_finite() && self.im.is_finite()
+    }
+    #[inline(always)]
     fn conj(self) -> Self {
         Complex::conj(&self)
     }
     #[inline(always)]
     fn abs_max(self) -> f64 {
         self.re.abs().max(self.im.abs())
+    }
+    #[inline(always)]
+    fn abs_hypot(self) -> f64 {
+        self.re.hypot(self.im)
     }
     #[inline(always)]
     fn norm_sqr(self) -> f64 {
@@ -129,6 +165,31 @@ impl<T: DgksScalar> DgksBasis<T> for [Vec<T>] {
             if vk.len() != w.len() {
                 continue;
             }
+            let mut dot = T::zero();
+            for (&vi, &wi) in vk.iter().zip(w.iter()) {
+                dot.add_assign(vi.conj().mul(wi));
+            }
+            for (wi, &vi) in w.iter_mut().zip(vk.iter()) {
+                wi.sub_assign(vi.mul(dot));
+            }
+        }
+    }
+}
+
+struct FlatBasis<'a, T> {
+    data: &'a [T],
+    dim: usize,
+    count: usize,
+}
+
+impl<T: DgksScalar> DgksBasis<T> for FlatBasis<'_, T> {
+    #[inline]
+    fn project_out(&self, w: &mut [T]) {
+        if self.dim == 0 || w.len() != self.dim {
+            return;
+        }
+        for k in 0..self.count {
+            let vk = &self.data[k * self.dim..(k + 1) * self.dim];
             let mut dot = T::zero();
             for (&vi, &wi) in vk.iter().zip(w.iter()) {
                 dot.add_assign(vi.conj().mul(wi));
@@ -264,7 +325,9 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
     }
     if max_abs == 0.0 {
         let mut u = vec![0.0; mn];
-        complete_real_isometry(&mut u, m, n, 0);
+        for j in 0..n {
+            u[j * n + j] = 1.0;
+        }
         return (u, vec![0.0; n], vcols);
     }
     let (inv_scale, scale_back) = pow2_scale(max_abs);
@@ -420,7 +483,9 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
     }
     if max_abs == 0.0 {
         let mut u = vec![cz(); mn];
-        complete_complex_isometry(&mut u, m, n, 0);
+        for j in 0..n {
+            u[j * n + j] = Complex::new(1.0, 0.0);
+        }
         return (u, vec![0.0; n], vcols);
     }
     let (inv_scale, scale_back) = pow2_scale(max_abs);
@@ -581,7 +646,223 @@ pub fn reorth_real_dgks(w: &mut [f64], basis: &[Vec<f64>]) -> f64 {
     reorth_dgks_core(w, basis)
 }
 
+/// Reortogonalización DGKS real contra una base contigua plana (`count × dim`).
+pub(crate) fn reorth_real_dgks_flat(w: &mut [f64], basis: &[f64], dim: usize, count: usize) -> f64 {
+    reorth_dgks_core(w, &FlatBasis { data: basis, dim, count })
+}
+
 /// Reortogonalización Gram–Schmidt modificada compleja con segunda pasada DGKS.
 pub fn reorth_complex_dgks(w: &mut [C], basis: &[Vec<C>]) -> f64 {
     reorth_dgks_core(w, basis)
+}
+
+/// Reortogonalización DGKS compleja contra una base contigua plana (`count × dim`).
+pub(crate) fn reorth_complex_dgks_flat(w: &mut [C], basis: &[C], dim: usize, count: usize) -> f64 {
+    reorth_dgks_core(w, &FlatBasis { data: basis, dim, count })
+}
+
+/// Factorización QR delgada de Householder `A = Q · R` (`m × n`, fila mayor) con `k = min(m, n)`,
+/// `Q` (`m × k`, `Q† Q = I_k`) y `R` (`k × n`, trapezoidal superior). Escala por potencia exacta de 2
+/// ante rangos extremos para evitar desbordamiento/subdesbordamiento.
+fn qr_thin_core<T: DgksScalar>(a: &[T], m: usize, n: usize) -> (Vec<T>, Vec<T>) {
+    let Some(mn) = m.checked_mul(n) else {
+        return (Vec::new(), Vec::new());
+    };
+    if m == 0 || n == 0 || a.len() < mn {
+        return (Vec::new(), Vec::new());
+    }
+    let k = m.min(n);
+    let mut max_abs = 0.0f64;
+    for &val in &a[..mn] {
+        if !val.is_finite_val() {
+            return (vec![T::nan(); m * k], vec![T::nan(); k * n]);
+        }
+        let am = val.abs_max();
+        if am > max_abs {
+            max_abs = am;
+        }
+    }
+    if max_abs == 0.0 {
+        let mut q = vec![T::zero(); m * k];
+        for j in 0..k {
+            q[j * k + j] = T::one();
+        }
+        return (q, vec![T::zero(); k * n]);
+    }
+    let (inv_scale, scale_back) = pow2_scale(max_abs);
+    let mut work: Vec<T> = a[..mn].iter().map(|&v| v.scale_f64(inv_scale)).collect();
+    let mut taus = vec![0.0f64; k];
+    let mut dots = vec![T::zero(); n.max(k)];
+
+    for j in 0..k {
+        if j + 1 >= m {
+            break;
+        }
+        let mut sigma = 0.0f64;
+        for r in (j + 1)..m {
+            sigma += work[r * n + j].norm_sqr();
+        }
+        if sigma == 0.0 {
+            continue;
+        }
+        let x0 = work[j * n + j];
+        let ax0 = x0.abs_hypot();
+        let xnorm = ax0.hypot(sigma.sqrt());
+        if !xnorm.is_finite() || xnorm == 0.0 {
+            continue;
+        }
+        let phase = if ax0 > 0.0 { x0.scale_f64(1.0 / ax0) } else { T::one() };
+        let alpha = phase.scale_f64(-xnorm);
+        let inv_v0 = phase.conj().scale_f64(1.0 / (ax0 + xnorm));
+
+        let mut v_norm2 = 1.0f64;
+        for r in (j + 1)..m {
+            let vr = work[r * n + j].mul(inv_v0);
+            work[r * n + j] = vr;
+            v_norm2 += vr.norm_sqr();
+        }
+        let tau = 2.0 / v_norm2;
+        taus[j] = tau;
+        work[j * n + j] = alpha;
+
+        let rem_cols = n - (j + 1);
+        if rem_cols > 0 {
+            let d = &mut dots[..rem_cols];
+            let row_j = j * n + (j + 1);
+            d.copy_from_slice(&work[row_j..row_j + rem_cols]);
+            for r in (j + 1)..m {
+                let vr_conj = work[r * n + j].conj();
+                if vr_conj.is_zero() {
+                    continue;
+                }
+                let row_r = r * n + (j + 1);
+                for c in 0..rem_cols {
+                    d[c].add_assign(vr_conj.mul(work[row_r + c]));
+                }
+            }
+            for dc in d.iter_mut() {
+                *dc = dc.scale_f64(tau);
+            }
+            for c in 0..rem_cols {
+                work[row_j + c].sub_assign(d[c]);
+            }
+            for r in (j + 1)..m {
+                let vr = work[r * n + j];
+                if vr.is_zero() {
+                    continue;
+                }
+                let row_r = r * n + (j + 1);
+                for c in 0..rem_cols {
+                    work[row_r + c].sub_assign(vr.mul(d[c]));
+                }
+            }
+        }
+    }
+
+    // Acumulación retrógrada exacta de Q = H_0 · H_1 · ... · H_{k-1} · [I_k; 0]
+    let mut q = vec![T::zero(); m * k];
+    for j in 0..k {
+        q[j * k + j] = T::one();
+    }
+    for j in (0..k).rev() {
+        let tau = taus[j];
+        if tau == 0.0 {
+            continue;
+        }
+        let rem_cols = k - j;
+        let d = &mut dots[..rem_cols];
+        let q_row_j = j * k + j;
+        d.copy_from_slice(&q[q_row_j..q_row_j + rem_cols]);
+        for r in (j + 1)..m {
+            let vr_conj = work[r * n + j].conj();
+            if vr_conj.is_zero() {
+                continue;
+            }
+            let q_row_r = r * k + j;
+            for c in 0..rem_cols {
+                d[c].add_assign(vr_conj.mul(q[q_row_r + c]));
+            }
+        }
+        for dc in d.iter_mut() {
+            *dc = dc.scale_f64(tau);
+        }
+        for c in 0..rem_cols {
+            q[q_row_j + c].sub_assign(d[c]);
+        }
+        for r in (j + 1)..m {
+            let vr = work[r * n + j];
+            if vr.is_zero() {
+                continue;
+            }
+            let q_row_r = r * k + j;
+            for c in 0..rem_cols {
+                q[q_row_r + c].sub_assign(vr.mul(d[c]));
+            }
+        }
+    }
+
+    let mut r_mat = vec![T::zero(); k * n];
+    for i in 0..k {
+        for c in i..n {
+            r_mat[i * n + c] = work[i * n + c].scale_f64(scale_back);
+        }
+    }
+    (q, r_mat)
+}
+
+/// Factorización LQ delgada `A = L · Q` (`m × n`, fila mayor) con `k = min(m, n)`,
+/// `L` (`m × k`, trapezoidal inferior) y `Q` (`k × n`, `Q Q† = I_k`) mediante QR de `A†`.
+fn lq_thin_core<T: DgksScalar>(a: &[T], m: usize, n: usize) -> (Vec<T>, Vec<T>) {
+    let Some(mn) = m.checked_mul(n) else {
+        return (Vec::new(), Vec::new());
+    };
+    if m == 0 || n == 0 || a.len() < mn {
+        return (Vec::new(), Vec::new());
+    }
+    let mut ah = vec![T::zero(); mn];
+    for i in 0..m {
+        for j in 0..n {
+            ah[j * m + i] = a[i * n + j].conj();
+        }
+    }
+    let (qt, rt) = qr_thin_core(&ah, n, m);
+    let k = m.min(n);
+    if qt.len() != n * k || rt.len() != k * m {
+        return (Vec::new(), Vec::new());
+    }
+    let mut l_mat = vec![T::zero(); m * k];
+    for i in 0..m {
+        let c_end = (i + 1).min(k);
+        for c in 0..c_end {
+            l_mat[i * k + c] = rt[c * m + i].conj();
+        }
+    }
+    let mut q_mat = vec![T::zero(); k * n];
+    for c in 0..k {
+        for j in 0..n {
+            q_mat[c * n + j] = qt[j * k + c].conj();
+        }
+    }
+    (l_mat, q_mat)
+}
+
+/// Factorización QR delgada real de Householder (`A = Q · R`, `Q^T Q = I_k`).
+#[cfg(test)]
+pub fn qr_real_thin(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
+    qr_thin_core(a, m, n)
+}
+
+/// Factorización LQ delgada real de Householder (`A = L · Q`, `Q Q^T = I_k`).
+pub fn lq_real_thin(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
+    lq_thin_core(a, m, n)
+}
+
+/// Factorización QR delgada compleja de Householder (`A = Q · R`, `Q† Q = I_k`).
+pub fn qr_complex_thin(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<C>) {
+    qr_thin_core(a, m, n)
+}
+
+/// Factorización LQ delgada compleja de Householder (`A = L · Q`, `Q Q† = I_k`).
+pub fn lq_complex_thin(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<C>) {
+    lq_thin_core(a, m, n)
 }

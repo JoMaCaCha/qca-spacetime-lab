@@ -131,11 +131,12 @@ export function updateHUD() {
   const cap = u.capacity();
   const hm = S.scenario === 6 ? 0 : u.higgs_mode();
   const needBaseNorms = hm === 0 && (S.scenario === 0 || S.scenario === 1);
-  const totalNorm = (needBaseNorms || S.scenario === 2) ? u.total_norm() : 0;
+  const isDirac2D = S.scenario === 2 && S.dim === 2;
+  const totalNorm = (needBaseNorms || isDirac2D) ? u.total_norm() : 0;
   const maxDens = needBaseNorms ? u.max_density() : 0;
   const capAct = needBaseNorms ? u.capacity_activity() : 0;
   const effMass = needBaseNorms ? u.effective_mass() : 0;
-  const ipr = S.hist.length ? S.hist[S.hist.length - 1].ipr : u.ipr();
+  const ipr = S.hist.length ? S.hist[S.hist.length - 1].ipr : (needBaseNorms ? u.ipr() : 0);
   const iprInf = 1 + 1 / S.nc;
   const ratio = m > 0 ? g * emax / m : Infinity;
   const thalf = ratio > 0 && Number.isFinite(ratio) ? 1e3 * Math.pow(1 / ratio, 2.8) : Infinity;
@@ -172,7 +173,7 @@ export function updateHUD() {
       `superfluid: ξ = ${xiStr}   c_s = ${csStr}   (sound acts as "light" at speed c_s)`,
     ));
   }
-  if (S.scenario === 2) {
+  if (isDirac2D) {
     const dNorm = fmt(totalNorm, 6);
     const dCx = fmt(u.center_of_mass(0), 2);
     const dCy = fmt(u.center_of_mass(1), 2);

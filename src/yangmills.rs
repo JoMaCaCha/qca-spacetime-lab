@@ -30,6 +30,8 @@ pub struct YmField {
     pub mag_density: Vec<f32>,
     pub sol_colour: Vec<f32>,
     pub reunit_counter: u32,
+    /// Contador monotónico de revisiones de `u`/`e` para invalidar la caché de densidades de renderizado.
+    pub rev: u64,
 }
 
 impl YmField {
@@ -73,7 +75,13 @@ impl YmField {
             mag_density: Vec::new(),
             sol_colour: Vec::new(),
             reunit_counter: 0,
+            rev: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_rev(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
     }
 
     #[inline(always)]
@@ -86,6 +94,7 @@ impl YmField {
     pub fn set_link(&mut self, l: usize, m: &Mat) {
         let m2 = 2 * self.n * self.n;
         m.store(&mut self.u[l * m2..(l + 1) * m2]);
+        self.bump_rev();
     }
 
     /// Restablece enlaces a U = I y pone a cero campos eléctricos, corrientes, fuerzas y densidades.
@@ -109,6 +118,7 @@ impl YmField {
         self.elec_density.fill(0.0);
         self.mag_density.fill(0.0);
         self.reunit_counter = 0;
+        self.bump_rev();
     }
 
     /// Incrementa el contador y reunitariza todos los enlaces cada 100 pasos (SU(2) por cuaterniones, SU(3) por Gram–Schmidt).
@@ -329,6 +339,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.ym.reunitarize_periodic(links);
+        self.ym.bump_rev();
     }
 
     /// Paso del campo tras la materia (modo dinámico): Ẽ −= q²·J y los subpasos.
@@ -720,6 +731,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.em.cbuf = buf;
         self.em.fft = Some(fft);
+        self.ym.bump_rev();
     }
 
     /// U = 1 y Ẽ con la ley de Gauss de la materia y de las cargas externas (§2.11).
@@ -748,6 +760,7 @@ impl QuantumSpacetimeUniverse {
         }
         self.ym_add_gradient(&src);
         self.ym_store_gauss_ref();
+        self.ym.bump_rev();
     }
 
     /// Estima la huella en bytes de activar `ncol` colores (búferes de materia opcionales + YmField + espinores).
@@ -1294,6 +1307,7 @@ impl QuantumSpacetimeUniverse {
                 *ev += s * nv;
             }
             self.ym_store_gauss_ref();
+            self.ym.bump_rev();
         } else {
             self.ensure_em_buffers();
             for (ev, &nv) in self.em.e.iter_mut().zip(&noise).take(dim * n) {

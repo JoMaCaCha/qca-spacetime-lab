@@ -249,25 +249,43 @@ pub fn unitary_eigen(mat: Vec<C>, d: usize) -> (Vec<f64>, Vec<Vec<C>>) {
     let vals: Vec<f64> = order.iter().map(|&i| eps[i]).collect();
     let raw: Vec<Vec<C>> = order.iter().map(|&i| e.vectors[i].clone()).collect();
 
-    // Ortonormalizar EXCLUSIVAMENTE dentro de cada bloque degenerado i..j para que ningún bloque
-    // colapsado desplace los autovectores de los autovalores posteriores.
-    let mut vecs: Vec<Option<Vec<C>>> = vec![None; d];
-    let mut missing: Vec<usize> = Vec::new();
+    // Ortonormalizar EXCLUSIVAMENTE dentro de cada bloque degenerado (módulo 2π en el corte ±π)
+    // para que ningún bloque colapsado desplace los autovectores de los autovalores posteriores.
+    let ang_dist = |a: f64, b: f64| ((a - b + PI).rem_euclid(2.0 * PI) - PI).abs();
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
     let mut i = 0usize;
     while i < d {
         let mut j = i + 1;
-        while j < d && (vals[j] - vals[i]).abs() < 1e-8 {
+        while j < d && ang_dist(vals[j], vals[i]) < 1e-8 {
             j += 1;
         }
-        let ortho = crate::linalg::orthonormalize_columns(&raw[i..j], 1e-12);
-        let kept = ortho.len().min(j - i);
-        for (k, v) in ortho.into_iter().take(kept).enumerate() {
-            vecs[i + k] = Some(v);
+        clusters.push((i..j).collect());
+        i = j;
+    }
+    if clusters.len() >= 2 {
+        let first_v = vals[clusters[0][0]];
+        let last_v = clusters
+            .last()
+            .and_then(|cl| cl.last())
+            .map_or(f64::NAN, |&slot| vals[slot]);
+        if ang_dist(first_v, last_v) < 1e-8 {
+            if let Some(last_cl) = clusters.pop() {
+                clusters[0].extend(last_cl);
+            }
         }
-        for slot in (i + kept)..j {
+    }
+    let mut vecs: Vec<Option<Vec<C>>> = vec![None; d];
+    let mut missing: Vec<usize> = Vec::new();
+    for cluster in clusters {
+        let cluster_raw: Vec<Vec<C>> = cluster.iter().map(|&slot| raw[slot].clone()).collect();
+        let ortho = crate::linalg::orthonormalize_columns(&cluster_raw, 1e-12);
+        let kept = ortho.len().min(cluster.len());
+        for (k, v) in ortho.into_iter().take(kept).enumerate() {
+            vecs[cluster[k]] = Some(v);
+        }
+        for &slot in &cluster[kept..] {
             missing.push(slot);
         }
-        i = j;
     }
 
     // Completar únicamente las ranuras colapsadas en el complemento ortogonal de los demás bloques
@@ -520,6 +538,13 @@ impl QuantumSpacetimeUniverse {
             self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
             return;
         }
+        // Huella estimada: psi (4 C = 64 B/celda) + e/a/j/g_ref (10 f64 = 80 B/celda) = 144 B/celda
+        let est_twd = self
+            .n
+            .checked_mul(4 * std::mem::size_of::<C>() + 10 * std::mem::size_of::<f64>());
+        if !self.check_mode_budget(est_twd, "el escenario Wilson–Dirac 3D") {
+            return;
+        }
         if self.scenario != 7 {
             self.set_scenario_core(7, false);
         }
@@ -742,7 +767,8 @@ impl QuantumSpacetimeUniverse {
                 neg.sort_by(|&a, &b| eps[b].total_cmp(&eps[a]));
                 let mut occ: Vec<Vec<C>> = neg.iter().take(2).map(|&i| vecs[i].clone()).collect();
                 for t in 0..steps {
-                    let loc = gates.local(mf + dm * (mh * t as f64 * dt).cos());
+                    // Punto medio (t + 0.5)·dt para preservar la simetría temporal de 2.º orden O(dt²) de Strang
+                    let loc = gates.local(mf + dm * (mh * (t as f64 + 0.5) * dt).cos());
                     for v in occ.iter_mut() {
                         matvec_into(&pm, v, &mut buf_a);
                         for (i, (&za, dst)) in buf_a.iter().zip(buf_b.iter_mut()).enumerate() {
@@ -945,7 +971,15 @@ impl QuantumSpacetimeUniverse {
         }
         let mf = clamp_finite(m as f64, -10.0, 10.0, 0.0);
         let gates = TwdGates::new(mf, 1.0, dt);
-        let qb = 2.0 * PI * flux as f64 / (l * l) as f64;
+        let area = (l * l) as i64;
+        let mut flux_eff = (flux as i64).rem_euclid(area);
+        if flux_eff * 2 > area {
+            flux_eff -= area;
+        }
+        if flux_eff == 0 {
+            return f64::NAN;
+        }
+        let qb = 2.0 * PI * flux_eff as f64 / (l * l) as f64;
         #[cfg(target_arch = "wasm32")]
         let nzz = (nz as usize).clamp(1, (576 / (l * l)).clamp(1, 24));
         #[cfg(not(target_arch = "wasm32"))]

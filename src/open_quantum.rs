@@ -418,23 +418,53 @@ fn inv_sqrt_hermitian_near_id(r: &[C], m: usize, sc: &mut LindbladScratch) -> Op
     }
 }
 
-/// Integrador GKLS/Lindblad de 2.º orden **exactamente CPTP** (completamente positivo y preservador
-/// de traza a precisión de máquina) basado en la forma de Kraus simetrizada:
-///   `Φ̃(h)(ρ) = K₀ [ ρ₁ + h J(ρ₁) + (h²/2) J²(ρ₁) ] K₀†`,   `ρ₁ = K_in ρ K_in†`,
-/// con `K₀ = exp(−i (h/2) H − (h/4) Σ γ_k L_k†L_k)` y `K_in = K₀ R(h)^{-1/2}` donde
-/// `R(h) = Φ†(h)(I) = I + O(h³)` normaliza el canal en el dual de Heisenberg (`Σ M_μ† M_μ = I`).
-struct CptpLindbladStepper {
-    nf: usize,
+/// Entrada cacheada de operadores de Kraus `(K₀, K_in)` para un tamaño de paso `h` concreto.
+struct CptpStepSlot {
     cached_h: f64,
     is_diag: bool,
     k0_diag: Vec<C>,
     k_in_diag: Vec<C>,
     k0: Vec<C>,
     k_in: Vec<C>,
+}
+
+impl CptpStepSlot {
+    fn new(nf: usize) -> Self {
+        let nf2 = nf * nf;
+        Self {
+            cached_h: -1.0,
+            is_diag: false,
+            k0_diag: vec![cx(0.0, 0.0); nf],
+            k_in_diag: vec![cx(0.0, 0.0); nf],
+            k0: vec![cx(0.0, 0.0); nf2],
+            k_in: vec![cx(0.0, 0.0); nf2],
+        }
+    }
+
+    #[inline]
+    fn matches(&self, step_h: f64) -> bool {
+        self.cached_h > 0.0 && (step_h - self.cached_h).abs() <= 1e-15 * step_h.max(1.0)
+    }
+}
+
+/// Integrador GKLS/Lindblad de 2.º orden **exactamente CPTP** (completamente positivo y preservador
+/// de traza a precisión de máquina) basado en la forma de Kraus simetrizada:
+///   `Φ̃(h)(ρ) = K₀ [ ρ₁ + h J(ρ₁) + (h²/2) J²(ρ₁) ] K₀†`,   `ρ₁ = K_in ρ K_in†`,
+/// con `K₀ = exp(−i (h/2) H − (h/4) Σ γ_k L_k†L_k)` y `K_in = K₀ R(h)^{-1/2}` donde
+/// `R(h) = Φ†(h)(I) = I + O(h³)` normaliza el canal en el dual de Heisenberg (`Σ M_μ† M_μ = I`).
+/// Mantiene un caché LRU de 2 tamaños de paso (`h` principal + subpaso residual) para evitar
+/// recomputar `expm_c64` y Newton–Schulz en cambios de segmento temporal.
+struct CptpLindbladStepper {
+    nf: usize,
+    slots: [CptpStepSlot; 2],
+    active: usize,
+    gen: Vec<C>,
     rho1: Vec<C>,
     j1: Vec<C>,
     j2: Vec<C>,
     mix: Vec<C>,
+    #[cfg(test)]
+    prepare_recomputes: usize,
 }
 
 impl CptpLindbladStepper {
@@ -442,16 +472,15 @@ impl CptpLindbladStepper {
         let nf2 = nf * nf;
         Self {
             nf,
-            cached_h: -1.0,
-            is_diag: false,
-            k0_diag: vec![cx(0.0, 0.0); nf],
-            k_in_diag: vec![cx(0.0, 0.0); nf],
-            k0: vec![cx(0.0, 0.0); nf2],
-            k_in: vec![cx(0.0, 0.0); nf2],
+            slots: [CptpStepSlot::new(nf), CptpStepSlot::new(nf)],
+            active: 0,
+            gen: vec![cx(0.0, 0.0); nf2],
             rho1: vec![cx(0.0, 0.0); nf2],
             j1: vec![cx(0.0, 0.0); nf2],
             j2: vec![cx(0.0, 0.0); nf2],
             mix: vec![cx(0.0, 0.0); nf2],
+            #[cfg(test)]
+            prepare_recomputes: 0,
         }
     }
 
@@ -462,14 +491,28 @@ impl CptpLindbladStepper {
         jumps: &[LindbladJump<'_>],
         sc: &mut LindbladScratch,
     ) -> bool {
-        if (step_h - self.cached_h).abs() <= 1e-15 * step_h.max(1.0) {
+        if self.slots[self.active].matches(step_h) {
             return true;
+        }
+        let other = 1 - self.active;
+        if self.slots[other].matches(step_h) {
+            self.active = other;
+            return true;
+        }
+        let dst = if self.slots[self.active].cached_h <= 0.0 {
+            self.active
+        } else {
+            other
+        };
+        #[cfg(test)]
+        {
+            self.prepare_recomputes += 1;
         }
         let nf = self.nf;
         let nf2 = nf * nf;
-        let mut gen = vec![cx(0.0, 0.0); nf2];
+        self.gen.fill(cx(0.0, 0.0));
         if let Some(h_mat) = h_op {
-            for (g, &hv) in gen.iter_mut().zip(h_mat) {
+            for (g, &hv) in self.gen.iter_mut().zip(h_mat) {
                 *g += cx(0.0, -0.5 * step_h) * hv;
             }
         }
@@ -478,7 +521,7 @@ impl CptpLindbladStepper {
                 continue;
             }
             let c = -0.25 * step_h * jump.rate;
-            for (g, &ll) in gen.iter_mut().zip(jump.ldag_l) {
+            for (g, &ll) in self.gen.iter_mut().zip(jump.ldag_l) {
                 *g += ll * c;
             }
         }
@@ -489,7 +532,7 @@ impl CptpLindbladStepper {
             .iter()
             .all(|jp| !jp.rate.is_finite() || jp.rate <= 0.0 || !matches!(jp.kind, JumpKind::PositionQ));
         let gen_is_diag = jumps_preserve_diag && (0..nf).all(|i| {
-            (0..nf).all(|j| i == j || (gen[i * nf + j].re == 0.0 && gen[i * nf + j].im == 0.0))
+            (0..nf).all(|j| i == j || (self.gen[i * nf + j].re == 0.0 && self.gen[i * nf + j].im == 0.0))
         });
         if gen_is_diag {
             let mut rate_down = 0.0f64;
@@ -505,16 +548,17 @@ impl CptpLindbladStepper {
                 }
             }
             let mut a0 = vec![0.0f64; nf];
-            for i in 0..nf {
-                let kv = gen[i * nf + i].exp();
+            let slot = &mut self.slots[dst];
+            for (i, a0_i) in a0.iter_mut().enumerate().take(nf) {
+                let kv = self.gen[i * nf + i].exp();
                 if !(kv.re.is_finite() && kv.im.is_finite()) {
                     return false;
                 }
-                self.k0_diag[i] = kv;
-                a0[i] = kv.norm_sqr();
+                slot.k0_diag[i] = kv;
+                *a0_i = kv.norm_sqr();
             }
-            let apply_diag_dual = |src: &[f64], dst: &mut [f64]| {
-                for (i, d) in dst.iter_mut().enumerate().take(nf) {
+            let apply_diag_dual = |src: &[f64], dst_v: &mut [f64]| {
+                for (i, d) in dst_v.iter_mut().enumerate().take(nf) {
                     let mut v = 0.0;
                     if i > 0 && rate_down > 0.0 {
                         v += rate_down * (i as f64) * src[i - 1];
@@ -535,18 +579,19 @@ impl CptpLindbladStepper {
                 if !r_ii.is_finite() || r_ii <= 0.0 || (r_ii - 1.0).abs() > 0.25 {
                     return false;
                 }
-                let kin = self.k0_diag[i] / r_ii.sqrt();
+                let kin = slot.k0_diag[i] / r_ii.sqrt();
                 if !(kin.re.is_finite() && kin.im.is_finite()) {
                     return false;
                 }
-                self.k_in_diag[i] = kin;
+                slot.k_in_diag[i] = kin;
             }
-            self.is_diag = true;
-            self.cached_h = step_h;
+            slot.is_diag = true;
+            slot.cached_h = step_h;
+            self.active = dst;
             return true;
         }
 
-        let k0 = expm_c64(&gen, nf);
+        let k0 = expm_c64(&self.gen, nf);
         if k0.len() != nf2 || !k0.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             return false;
         }
@@ -570,24 +615,27 @@ impl CptpLindbladStepper {
         let Some(r_inv_sqrt) = inv_sqrt_hermitian_near_id(&self.rho1, nf, sc) else {
             return false;
         };
-        mat_mul_into(&k0, &r_inv_sqrt, nf, &mut self.k_in);
-        if !self.k_in.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        let slot = &mut self.slots[dst];
+        mat_mul_into(&k0, &r_inv_sqrt, nf, &mut slot.k_in);
+        if !slot.k_in.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             return false;
         }
-        self.k0 = k0;
-        self.is_diag = false;
-        self.cached_h = step_h;
+        slot.k0 = k0;
+        slot.is_diag = false;
+        slot.cached_h = step_h;
+        self.active = dst;
         true
     }
 
     fn step(&mut self, rho: &[C], cand: &mut [C], step_h: f64, jumps: &[LindbladJump<'_>], sc: &mut LindbladScratch) {
         let nf = self.nf;
         let h2_half = 0.5 * step_h * step_h;
-        if self.is_diag {
+        let slot = &self.slots[self.active];
+        if slot.is_diag {
             for i in 0..nf {
-                let ki = self.k_in_diag[i];
+                let ki = slot.k_in_diag[i];
                 for j in i..nf {
-                    let v = ki * rho[i * nf + j] * self.k_in_diag[j].conj();
+                    let v = ki * rho[i * nf + j] * slot.k_in_diag[j].conj();
                     if i == j {
                         self.rho1[i * nf + i] = cx(v.re, 0.0);
                     } else {
@@ -599,11 +647,11 @@ impl CptpLindbladStepper {
             apply_jump_superop(&self.rho1, &mut self.j1, jumps, nf, sc);
             apply_jump_superop(&self.j1, &mut self.j2, jumps, nf, sc);
             for i in 0..nf {
-                let k0i = self.k0_diag[i];
+                let k0i = slot.k0_diag[i];
                 for j in i..nf {
                     let idx = i * nf + j;
                     let m_ij = self.rho1[idx] + self.j1[idx] * step_h + self.j2[idx] * h2_half;
-                    let v = k0i * m_ij * self.k0_diag[j].conj();
+                    let v = k0i * m_ij * slot.k0_diag[j].conj();
                     if i == j {
                         cand[idx] = cx(v.re, 0.0);
                     } else {
@@ -615,8 +663,8 @@ impl CptpLindbladStepper {
             return;
         }
         // ρ₁ = K_in ρ K_in† (hermítica: solo triángulo superior en el segundo producto)
-        mat_mul_into(&self.k_in, rho, nf, &mut sc.t1);
-        mat_mul_dag_hermitian_into(&sc.t1, &self.k_in, nf, &mut self.rho1);
+        mat_mul_into(&slot.k_in, rho, nf, &mut sc.t1);
+        mat_mul_dag_hermitian_into(&sc.t1, &slot.k_in, nf, &mut self.rho1);
         // mix = ρ₁ + h J(ρ₁) + (h²/2) J(J(ρ₁))
         apply_jump_superop(&self.rho1, &mut self.j1, jumps, nf, sc);
         apply_jump_superop(&self.j1, &mut self.j2, jumps, nf, sc);
@@ -630,9 +678,26 @@ impl CptpLindbladStepper {
             *dst = r1 + v1 * step_h + v2 * h2_half;
         }
         // cand = K₀ mix K₀† (hermítica exacta sin pasada extra de hermitización)
-        mat_mul_into(&self.k0, &self.mix, nf, &mut sc.t1);
-        mat_mul_dag_hermitian_into(&sc.t1, &self.k0, nf, cand);
+        mat_mul_into(&slot.k0, &self.mix, nf, &mut sc.t1);
+        mat_mul_dag_hermitian_into(&sc.t1, &slot.k0, nf, cand);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_cptp_two_slot_cache_recomputes() -> usize {
+    let nf = 8usize;
+    let fock = FockBasisOps::new(nf);
+    let jumps = [
+        LindbladJump { kind: JumpKind::PositionQ, ldag_l: &fock.q2, rate: 0.2 },
+        LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: 0.15 },
+    ];
+    let mut sc = LindbladScratch::new(nf);
+    let mut stepper = CptpLindbladStepper::new(nf);
+    for k in 0..40 {
+        let h = if k % 2 == 0 { 0.02 } else { 0.007 };
+        assert!(stepper.prepare(h, Some(&fock.n_op), &jumps, &mut sc));
+    }
+    stepper.prepare_recomputes
 }
 
 /// Busca el máximo de barrera y los dos mínimos de V(φ) = λ(φ² − v²)² − ε·φ (con 0 ≤ ε < ε_spin).
@@ -1361,7 +1426,6 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         let mut cand = vec![cx(0.0, 0.0); nf2];
         let mut total_substeps = 0usize;
         let mut h = dt_outer / n_sub_init as f64;
-        let mut stop_integration = false;
         let mut truncated = false;
 
         let rhs_full = |r: &[C], dr: &mut [C], sc_r: &mut LindbladScratch| {
@@ -1378,54 +1442,48 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
             }
         };
 
-        for outer in 0..n_outer {
-            if stop_integration {
+        // Bucle continuo directo sobre [0, t_max]: al no registrar serie temporal intermedia, evita
+        // recortes residuales repetidos por paso externo y mantiene el caché de `stepper` caliente.
+        let mut t_cur = 0.0f64;
+        let mut halvings = 0usize;
+        while t_cur + 1e-14 * t_max < t_max {
+            if total_substeps >= MAX_TOTAL_SUBSTEPS {
+                truncated = true;
                 break;
             }
-            let mut t_in = 0.0f64;
-            let mut halvings = 0usize;
-            while t_in + 1e-14 * dt_outer < dt_outer {
-                if total_substeps >= MAX_TOTAL_SUBSTEPS {
-                    truncated = true;
-                    stop_integration = true;
+            let step_h = h.min(t_max - t_cur);
+            // Detección periódica de estado estacionario (evita miles de pasos superfluos una vez relajado)
+            if total_substeps.is_multiple_of(32) {
+                rhs_full(&rho, &mut k1, &mut sc);
+                let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                let t_rem = (t_max - t_cur).max(0.0);
+                if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
                     break;
                 }
-                let step_h = h.min(dt_outer - t_in);
-                // Detección periódica de estado estacionario (evita miles de pasos superfluos una vez relajado)
-                if total_substeps.is_multiple_of(32) {
-                    rhs_full(&rho, &mut k1, &mut sc);
-                    let k1_norm = k1.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-                    let t_rem = (t_max - (outer as f64 * dt_outer + t_in)).max(0.0);
-                    if k1_norm.is_finite() && k1_norm * (nf as f64).sqrt() * t_rem < 1e-13 {
-                        stop_integration = true;
-                        break;
-                    }
-                }
+            }
 
-                let step_ok = cptp_try_step(
-                    &mut stepper,
-                    &rho,
-                    &mut cand,
-                    step_h,
-                    Some(&h_op),
-                    &jumps,
-                    nf,
-                    &mut sc,
-                );
-                if step_ok {
-                    rho.copy_from_slice(&cand);
-                    t_in += step_h;
-                    halvings = 0;
-                    total_substeps += 1;
-                } else {
-                    halvings += 1;
-                    if halvings > 12 {
-                        truncated = true;
-                        stop_integration = true;
-                        break;
-                    }
-                    h *= 0.5;
+            let step_ok = cptp_try_step(
+                &mut stepper,
+                &rho,
+                &mut cand,
+                step_h,
+                Some(&h_op),
+                &jumps,
+                nf,
+                &mut sc,
+            );
+            if step_ok {
+                rho.copy_from_slice(&cand);
+                t_cur += step_h;
+                halvings = 0;
+                total_substeps += 1;
+            } else {
+                halvings += 1;
+                if halvings > 12 {
+                    truncated = true;
+                    break;
                 }
+                h *= 0.5;
             }
         }
         if truncated {

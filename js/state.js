@@ -315,6 +315,22 @@ export function showFatalBanner(err) {
   }
 }
 
+function lockUiAfterCrash() {
+  if (typeof document === 'undefined') return;
+  if (typeof document.querySelectorAll === 'function') {
+    for (const b of document.querySelectorAll('button[data-exp]')) b.disabled = true;
+    for (const b of document.querySelectorAll('#lang-seg button')) b.disabled = true;
+  }
+  if (typeof document.querySelector === 'function') {
+    const aside = document.querySelector('aside');
+    if (aside && typeof aside.querySelectorAll === 'function') {
+      for (const el of aside.querySelectorAll('button, select, input')) {
+        el.disabled = true;
+      }
+    }
+  }
+}
+
 export function haltWithFatalError(err) {
   S.crashed = true;
   S.paused = true;
@@ -344,6 +360,7 @@ export function haltWithFatalError(err) {
     cancelAnimationFrame(S.rafId);
     S.rafId = null;
   }
+  lockUiAfterCrash();
   showFatalBanner(err);
 }
 
@@ -481,11 +498,68 @@ export function clearAnalogTimer() {
   if (S.anTimer !== null) {
     clearTimeout(S.anTimer);
     S.anTimer = null;
+    if (S.an && S.an.probeState === 'pending') {
+      S.an.probeState = 'failed';
+      S.lastHudText = '';
+      if (typeof document !== 'undefined') {
+        const el = $('an-out');
+        if (el && (el.textContent.startsWith('calculando la tasa') || el.textContent.startsWith('computing background'))) {
+          el.textContent = '';
+        }
+      }
+    }
+  }
+}
+
+/** Invalidates cached WASM RGBA memory views (call after recreating or freeing `S.u`). */
+export function resetRenderViewCache() {
+  S.memBuf = null;
+  S.imageData = null;
+  S.imgPtr = 0;
+  S.imgW = 0;
+  S.imgH = 0;
+}
+
+/**
+ * Resets transient per-scenario overlay/tracking state in one canonical place so
+ * universe recreation, fallback recovery, and scenario switches never leak stale fields.
+ */
+export function resetScenarioSubstate({ keepAnalog = false, clearConfigs = false } = {}) {
+  if (!keepAnalog) {
+    clearAnalogTimer();
+    S.an = null;
+  }
+  S.vort = [];
+  S.hvort = [];
+  S.vortCharge = 0;
+  S.vortImprinted = 0;
+  S.wallX = null;
+  S.wallTrack = null;
+  S.lightTraj = [];
+  S.nordHist = [];
+  S.nordKind = 0;
+  S.stringOn = false;
+  S.flavourOn = false;
+  S.flavourN = 0;
+  S.autoSpec = null;
+  S.autoCollect = 0;
+  S.diagSeries = null;
+  S.bandPop = undefined;
+  S.skyB = undefined;
+  if (clearConfigs) {
+    S.smCfg = null;
+    S.smYseed = undefined;
+    S.twdCfg = null;
+    S.kapCfg = null;
+    S.skyCentered = false;
+    S.relaxLeft = 0;
+    S.bath = false;
   }
 }
 
 export function resetHistory() {
   S.hist = [];
+  S.diagSeries = null;
   S.firstSeen.clear();
   S.inspectId = null;
   const insp = $('insp-body');

@@ -36,6 +36,9 @@ pub struct Light {
     pub metric_amp: f64,
     pub metric_period: f64,
     pub rounds: u32,
+    /// Caché incremental (t, a(t)) del integrador RK4 FLRW (`metric_kind` 3 y 4).
+    pub flrw_t: f64,
+    pub flrw_a: f64,
     /// Centroide sin envolver (seguido de ronda en ronda) y el último centroide circular.
     pub unwrapped: [f64; 2],
     pub last: [f64; 2],
@@ -60,6 +63,8 @@ impl Light {
             metric_amp: 0.0,
             metric_period: 1.0,
             rounds: 0,
+            flrw_t: 0.0,
+            flrw_a: 1.0,
             unwrapped: [0.0; 2],
             last: [0.0; 2],
             tracking: false,
@@ -72,6 +77,70 @@ impl Light {
         self.sn[half][i] = th.sin();
         self.ch[half][i] = (0.5 * th).cos();
         self.sh[half][i] = (0.5 * th).sin();
+    }
+
+    pub(crate) fn flrw_reset(&mut self) {
+        self.flrw_t = 0.0;
+        self.flrw_a = 1.0;
+    }
+
+    fn flrw_integrate_a(&self, t_start: f64, a_start: f64, t_end: f64) -> f64 {
+        let a_max = self.metric_amp.max(1.0);
+        if t_end <= t_start || a_start >= a_max {
+            return a_start.min(a_max);
+        }
+        let model = if self.metric_kind == 4 {
+            crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
+        } else {
+            crate::noncubic_pheno::FlrwModel::desi_lcdm()
+        };
+        let z_init = 2.0f64;
+        let e_init = model.e_of_z(z_init).max(1e-12);
+        let h_init = (2.0 / 3.0) / self.metric_period.max(1e-9);
+        let rhs = |av: f64| -> f64 {
+            let z = ((1.0 + z_init) / av.max(1e-6) - 1.0).max(-0.999);
+            h_init * av * (model.e_of_z(z) / e_init)
+        };
+        // Paso máximo acotado por estabilidad RK4 (H·dt <= 0.05 << 2.78) sin tope fijo en `steps`:
+        // como H(a) >= 0.25·h_init en los modelos ΛCDM/QCD-DE, `cur` alcanza `a_max` en ≤ ~2000 pasos.
+        let dt_max = (0.05 / h_init.max(1e-9)).clamp(1e-6, 2.0);
+        let span = t_end - t_start;
+        let steps_f = (span / dt_max).ceil();
+        let steps = if steps_f.is_finite() {
+            (steps_f as usize).clamp(1, 100_000)
+        } else {
+            100_000
+        };
+        let dt = span / steps as f64;
+        let mut cur = a_start.max(1.0);
+        for _ in 0..steps {
+            let k1 = rhs(cur);
+            let k2 = rhs(cur + 0.5 * dt * k1);
+            let k3 = rhs(cur + 0.5 * dt * k2);
+            let k4 = rhs(cur + dt * k3);
+            cur += (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+            if !cur.is_finite() || cur >= a_max {
+                return a_max;
+            }
+        }
+        cur.min(a_max)
+    }
+
+    /// Avanza incrementalmente la caché RK4 FLRW hasta `t` y devuelve `(θ_x, θ_y)`.
+    pub(crate) fn advance_metric_thetas(&mut self, t: f64) -> (f64, f64) {
+        if matches!(self.metric_kind, 3 | 4) && t.is_finite() {
+            let t_pos = t.max(0.0);
+            if t_pos >= self.flrw_t {
+                self.flrw_a = self.flrw_integrate_a(self.flrw_t, self.flrw_a, t_pos);
+                self.flrw_t = t_pos;
+            } else {
+                self.flrw_a = self.flrw_integrate_a(0.0, 1.0, t_pos);
+                self.flrw_t = t_pos;
+            }
+            let th = (self.theta0.cos() / self.flrw_a).clamp(-1.0, 1.0).acos();
+            return (th, th);
+        }
+        self.metric_thetas(t)
     }
 
     /// θ_x y θ_y uniformes de la métrica que depende del tiempo, en el instante t (rondas).
@@ -94,38 +163,13 @@ impl Light {
                 ((c0 / (1.0 + h).sqrt()).clamp(-1.0, 1.0).acos(), (c0 / (1.0 - h).sqrt()).clamp(-1.0, 1.0).acos())
             }
             3 | 4 => {
-                let a_max = self.metric_amp.max(1.0);
                 let t_pos = t.max(0.0);
                 let a = if t_pos == 0.0 {
                     1.0
+                } else if t_pos >= self.flrw_t {
+                    self.flrw_integrate_a(self.flrw_t, self.flrw_a, t_pos)
                 } else {
-                    let model = if self.metric_kind == 4 {
-                        crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
-                    } else {
-                        crate::noncubic_pheno::FlrwModel::desi_lcdm()
-                    };
-                    let z_init = 2.0f64;
-                    let e_init = model.e_of_z(z_init).max(1e-12);
-                    let h_init = (2.0 / 3.0) / self.metric_period.max(1e-9);
-                    let rhs = |av: f64| -> f64 {
-                        let z = ((1.0 + z_init) / av.max(1e-6) - 1.0).max(-0.999);
-                        h_init * av * (model.e_of_z(z) / e_init)
-                    };
-                    let steps = ((t_pos * 0.5).ceil() as usize).clamp(8, 128);
-                    let dt = t_pos / steps as f64;
-                    let mut cur = 1.0f64;
-                    for _ in 0..steps {
-                        let k1 = rhs(cur);
-                        let k2 = rhs(cur + 0.5 * dt * k1);
-                        let k3 = rhs(cur + 0.5 * dt * k2);
-                        let k4 = rhs(cur + dt * k3);
-                        cur += (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
-                        if !cur.is_finite() || cur >= a_max {
-                            cur = a_max;
-                            break;
-                        }
-                    }
-                    cur.min(a_max)
+                    self.flrw_integrate_a(0.0, 1.0, t_pos)
                 };
                 let th = (c0 / a).clamp(-1.0, 1.0).acos();
                 (th, th)
@@ -206,7 +250,7 @@ impl QuantumSpacetimeUniverse {
             // En métricas uniformes dependientes del tiempo (metric_kind != 0), usar los ángulos
             // escalares directamente sin rellenar 10 arreglos de tamaño `n` en cada ronda.
             let uni = if l.metric_kind != 0 {
-                let (tx, ty) = l.metric_thetas(l.rounds as f64 + 0.5);
+                let (tx, ty) = l.advance_metric_thetas(l.rounds as f64 + 0.5);
                 let (snx, csx) = tx.sin_cos();
                 let (shx, chx) = (0.5 * tx).sin_cos();
                 let (sny, csy) = ty.sin_cos();
@@ -515,6 +559,7 @@ impl QuantumSpacetimeUniverse {
             l.metric_amp = clamp_finite(amplitude as f64, -1e6, 1e6, 0.0);
             l.metric_period = clamp_finite(period as f64, 1e-6, 1e9, 1.0);
             l.rounds = 0;
+            l.flrw_reset();
         }
         if kind == 0 {
             self.set_light_index(0.0, 0.0, 0.0, 4.0);

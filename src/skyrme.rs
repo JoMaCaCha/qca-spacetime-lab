@@ -628,8 +628,15 @@ impl QuantumSpacetimeUniverse {
         let half = clamp_finite(half_box as f64, 1.0, 20.0, 5.0);
         let n_raw = (2.0 * half / h).round() as usize + 1;
         let n = n_raw.clamp(5, 61);
-        if n != n_raw {
-            h = 2.0 * half / (n - 1) as f64;
+        // Ajustar siempre h = 2·half/(n - 1) para garantizar caja simétrica exacta [-half, +half]
+        h = 2.0 * half / (n - 1) as f64;
+        // Huella estimada: psi (4 f64) + grad (4 f64) + dens (f32) + free (bool) + historial L-BFGS (~64 f64)
+        let est_sky = n
+            .checked_mul(n)
+            .and_then(|n2| n2.checked_mul(n))
+            .and_then(|np| np.checked_mul(72 * std::mem::size_of::<f64>() + std::mem::size_of::<f32>() + 1));
+        if !self.check_mode_budget(est_sky, "el modelo de Skyrme") {
+            return;
         }
         let mut sky = Skyrme::new();
         sky.n = n;
@@ -781,7 +788,7 @@ impl QuantumSpacetimeUniverse {
             return vec![0.0; 5];
         }
         let n = s.n;
-        let (mut w, mut m) = (0.0, [0.0f64; 3]);
+        let (mut w, mut cen) = (0.0, [0.0f64; 3]);
         let mut dmax = 0.0f64;
         for z in 0..n {
             for y in 0..n {
@@ -790,7 +797,7 @@ impl QuantumSpacetimeUniverse {
                     let c = [-s.half + x as f64 * s.h, -s.half + y as f64 * s.h, -s.half + z as f64 * s.h];
                     w += d;
                     for a in 0..3 {
-                        m[a] += d * c[a] * c[a];
+                        cen[a] += d * c[a];
                     }
                     dmax = dmax.max(d);
                 }
@@ -799,6 +806,22 @@ impl QuantumSpacetimeUniverse {
         let c = n / 2;
         let center_d = s.dens[(c * n + c) * n + c] as f64;
         if w > 1e-30 {
+            for ca in &mut cen {
+                *ca /= w;
+            }
+            let mut m = [0.0f64; 3];
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        let d = s.dens[(z * n + y) * n + x] as f64;
+                        let pos = [-s.half + x as f64 * s.h, -s.half + y as f64 * s.h, -s.half + z as f64 * s.h];
+                        for a in 0..3 {
+                            let da = pos[a] - cen[a];
+                            m[a] += d * da * da;
+                        }
+                    }
+                }
+            }
             vec![m[0] / w, m[1] / w, m[2] / w, center_d, dmax]
         } else {
             vec![0.0, 0.0, 0.0, center_d, dmax]

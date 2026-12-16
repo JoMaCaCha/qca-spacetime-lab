@@ -244,6 +244,17 @@ impl QuantumSpacetimeUniverse {
         if !delta.is_finite() || !masses.iter().all(|v| v.is_finite()) || !angles.iter().all(|v| v.is_finite()) {
             return;
         }
+        let est_fl = self
+            .w
+            .checked_mul(self.h)
+            .and_then(|wh| wh.checked_mul(2 * nf))
+            .and_then(|elems| elems.checked_mul(2 * std::mem::size_of::<rustfft::num_complex::Complex<f64>>()));
+        if !self.check_mode_budget(est_fl, "la mezcla de sabores") {
+            return;
+        }
+        if self.dmass.active {
+            self.clear_dirac_mass();
+        }
         let ang: Vec<f64> = angles.iter().map(|a| *a as f64).collect();
         self.fl.nf = nf;
         self.fl.masses = masses.iter().map(|m| *m as f64).collect();

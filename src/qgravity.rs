@@ -495,11 +495,12 @@ pub fn run_su2_4d_topological_mc(
         let mut p_cool_h = Vec::with_capacity(n_meas);
         let mut q_h = Vec::with_capacity(n_meas);
         let mut q2_h = Vec::with_capacity(n_meas);
+        let mut cooled = Lattice4D { l: lat.l, links: lat.links.clone() };
         for _ in 0..n_meas {
             lat.heatbath_sweep(b, &mut rng);
             lat.heatbath_sweep(b, &mut rng);
             p_raw_h.push(lat.mean_plaquette());
-            let mut cooled = Lattice4D { l: lat.l, links: lat.links.clone() };
+            cooled.links.copy_from_slice(&lat.links);
             for _ in 0..n_cool {
                 cooled.cool_sweep();
             }
@@ -680,14 +681,26 @@ impl QuantumSpacetimeUniverse {
     /// de Benincasa–Dowker S_BD = N − 2 N₁ + 4 N₂ − 2 N₃ bajo peso exp(+β S_BD).
     /// Devuelve `[S0/N, dMM0, R0, Shi/N, dMM_hi, R_hi, Sneg/N, N1_neg/N, n_betas, β, S/N, χ_S, dMM, R, N1/N, …]`.
     pub fn causal_set_bd_mc(&mut self, n_pts: u32, sweeps: u32, seed: u32) -> Vec<f64> {
-        run_causal_set_bd_mc(n_pts as usize, sweeps as usize, seed as u64)
+        #[cfg(target_arch = "wasm32")]
+        let (n, sw) = ((n_pts as usize).clamp(16, 28), (sweeps as usize).clamp(200, 1200));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (n, sw) = (n_pts as usize, sweeps as usize);
+        run_causal_set_bd_mc(n, sw, seed as u64)
     }
 
     /// Fase 16 (Creutz 1980; Kennedy–Pendleton 1985): Monte Carlo cuántico de Yang–Mills SU(2) en
     /// 3+1D euclídeo (malla L⁴): plaqueta media ⟨P(β)⟩ y razón de Creutz χ(2, 2) (confinamiento).
     /// Devuelve `[P(1), P_fuerte(1), P(3), P_débil(3), χ22(1,5), χ22(2,0), n_betas, β, P, Pf, Pd, χ22, …]`.
     pub fn lattice_su2_4d_mc(&mut self, l: u32, therm: u32, meas: u32, seed: u32) -> Vec<f64> {
-        run_su2_4d_mc(l as usize, therm as usize, meas as usize, seed as u64)
+        #[cfg(target_arch = "wasm32")]
+        let (ll, th, ms) = (
+            (l as usize).clamp(4, 5),
+            (therm as usize).clamp(12, 30),
+            (meas as usize).clamp(20, 60),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (ll, th, ms) = (l as usize, therm as usize, meas as usize);
+        run_su2_4d_mc(ll, th, ms, seed as u64)
     }
 
     /// Fase 16 (Fierz–Pauli y Weinberg–Witten 1980): verificación de polarizaciones de espín 2,

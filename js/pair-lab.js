@@ -100,7 +100,9 @@ export async function plCompute() {
   if (p === 'sch') {
     const c = u.lazy_walk_c_eff(m, th);
     const mult = th > 0 ? 1 : 2;
-    const qs = [0.005, 0.01, 0.02, 0.04, qe].sort((a, b) => a - b);
+    const qs = [0.005, 0.01, 0.02, 0.04];
+    if (!qs.some((v) => Math.abs(v - qe) <= 1e-9)) qs.push(qe);
+    qs.sort((a, b) => a - b);
     const meas = [];
     const maxOccs = [];
     const pred = [];
@@ -112,7 +114,7 @@ export async function plCompute() {
       pred.push(mult * schPred(m, x, c));
       checkStop();
     }
-    const i = qs.indexOf(qe);
+    const i = qs.findIndex((v) => Math.abs(v - qe) <= 1e-9);
     const ratioSch = pred[i] > 0 ? meas[i] / pred[i] : NaN;
     const safeLog10 = (v) => (Number.isFinite(v) && v > 0 ? Math.log10(Math.max(v, 1e-30)) : NaN);
     st.textContent = bi(
@@ -194,37 +196,41 @@ export async function plCompute() {
   } else if (p === 'str') {
     const q = readFinite('pl-q', 0.4, 0.01, 2);
     const d = readInt('pl-d', 48, 2, 100);
-    u.string_breaking_start(128, m, th, q, d);
-    const info = u.string_breaking_info();
-    const N = info[0];
-    for (let k = 0; k < 300; k++) {
+    await runInWorker('string_breaking_start', [128, m, th, q, d]);
+    checkStop();
+    // 1200 pasos totales repartidos en tramos progresivos dentro del Worker (evita bloquear el hilo principal).
+    const chunks = [4];
+    for (let k = 0; k < 59; k++) chunks.push(20);
+    chunks.push(16);
+    let doneSteps = 0;
+    for (const chunk of chunks) {
       checkStop();
-      const oPtr = u.string_breaking_step(4);
-      const oLen = typeof u.string_breaking_out_len === 'function' ? Math.min(5, u.string_breaking_out_len()) : 5;
-      const o = Array.from(f64view(oPtr, oLen));
-      if (k % 5 === 0) {
-        const prPtr = u.string_breaking_profiles_ptr();
-        const prLen = typeof u.string_breaking_profiles_len === 'function' ? u.string_breaking_profiles_len() : 2 * N;
-        const half = Math.floor(prLen / 2);
-        const pr = Array.from(f64view(prPtr, 2 * half));
-        const xs = pr.slice(0, half).map((_, i) => i);
+      const { out: o, profiles: pr } = await runInWorker('string_breaking_step', [chunk]);
+      checkStop();
+      doneSteps += chunk;
+      const half = Math.floor(pr.length / 2);
+      if (half > 0) {
+        const eArr = Array.from(pr.subarray(0, half));
+        const nArr = Array.from(pr.subarray(half, 2 * half), (v) => 5 * v);
+        const xs = eArr.map((_, idx) => idx);
         drawPlot(cv, {
           xlabel: bi(`x (anillo de ${half} celdas)`, `x (${half}-cell ring)`),
           ylabel: bi('E(x) y 5·(n − 1)', 'E(x) and 5·(n − 1)'),
           series: [
-            { x: xs, y: pr.slice(0, half), label: 'E(x)' },
-            { x: xs, y: pr.slice(half).map((v) => 5 * v), label: '5·(n(x) − 1)', color: '#f0883e' },
+            { x: xs, y: eArr, label: 'E(x)' },
+            { x: xs, y: nArr, label: '5·(n(x) − 1)', color: '#f0883e' },
           ],
         });
-        st.textContent = bi(
-          `paso ${4 * (k + 1)}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
-          `step ${4 * (k + 1)}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
-        );
-        await nextFrame();
-        checkStop();
       }
+      st.textContent = bi(
+        `paso ${doneSteps}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
+        `step ${doneSteps}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
+      );
+      await nextFrame();
+      checkStop();
     }
-    const pe = u.string_breaking_pairs();
+    const pe = await runInWorker('string_breaking_pairs', []);
+    checkStop();
     st.textContent += bi(
       `; pares (diagonalizando el operador de 256×256) = ${fmt(pe[0], 3)}`,
       `; pairs (diagonalizing 256×256 operator) = ${fmt(pe[0], 3)}`,

@@ -529,6 +529,9 @@ impl QuantumSpacetimeUniverse {
         }
         let saved_kz = self.sw.kz;
         let saved_track = self.sw.track_flux;
+        #[cfg(target_arch = "wasm32")]
+        let steps = steps.min(20_000);
+        #[cfg(not(target_arch = "wasm32"))]
         let steps = steps.min(200_000);
         if self.em.mode != 0 {
             self.sw_refresh_phases();

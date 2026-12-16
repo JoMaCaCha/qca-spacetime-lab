@@ -190,17 +190,19 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
                 let inv_r = 1.0 / rr;
                 let (cx_n, cy_n) = (x * inv_r, y * inv_r);
                 rots.push((cx_n, cy_n));
-                for j in k..n {
+                let col_end = if want_vectors { n } else { hi + 1 };
+                for j in k..col_end {
                     let (u, w) = (a[idx(k, j)], a[idx(k + 1, j)]);
                     a[idx(k, j)] = cx_n.conj() * u + cy_n.conj() * w;
                     a[idx(k + 1, j)] = -cy_n * u + cx_n * w;
                 }
                 a[idx(k + 1, k)] = cz();
             }
+            let row_start = if want_vectors { 0 } else { lo };
             for (t, k) in (lo..hi).enumerate() {
                 let (cx_n, cy_n) = rots[t];
                 let top = (k + 2).min(hi);
-                for i in 0..=top {
+                for i in row_start..=top {
                     let (u, w) = (a[idx(i, k)], a[idx(i, k + 1)]);
                     a[idx(i, k)] = cx_n * u + cy_n * w;
                     a[idx(i, k + 1)] = -cy_n.conj() * u + cx_n.conj() * w;
@@ -403,6 +405,15 @@ fn hermitian_tridiag_core(mut a: Vec<C>, n: usize, want_vectors: bool) -> (Vec<f
             *z *= inv_scale;
         }
     }
+    // Hermitizar explícitamente A ← ½(A + A†) (igual que `jacobi_symmetric` simetriza en real)
+    for i in 0..n {
+        a[idx(i, i)] = Complex::new(a[idx(i, i)].re, 0.0);
+        for j in (i + 1)..n {
+            let h = (a[idx(i, j)] + a[idx(j, i)].conj()) * 0.5;
+            a[idx(i, j)] = h;
+            a[idx(j, i)] = h.conj();
+        }
+    }
     let mut q = if want_vectors {
         let mut mat = vec![cz(); n2];
         for i in 0..n {
@@ -459,15 +470,21 @@ fn hermitian_tridiag_core(mut a: Vec<C>, n: usize, want_vectors: bool) -> (Vec<f
             }
             *pi = s;
         }
-        let kk: C = (k + 1..n).map(|i| v[i].conj() * p[i]).sum();
+        let kk: f64 = (k + 1..n).map(|i| (v[i].conj() * p[i]).re).sum();
         for i in k..n {
-            w[i] = p[i] - kk * v[i];
+            w[i] = p[i] - v[i] * kk;
         }
+        // A es hermítica: actualizar solo el triángulo superior (j >= i) y reflejar el conjugado (2× menos ops).
         for i in k..n {
             let vi = v[i];
             let wi = w[i];
-            for j in k..n {
-                a[idx(i, j)] -= (vi * w[j].conj() + wi * v[j].conj()) * 2.0;
+            let diag = (vi * wi.conj() + wi * vi.conj()).re * 2.0;
+            a[idx(i, i)] = Complex::new(a[idx(i, i)].re - diag, 0.0);
+            for j in (i + 1)..n {
+                let delta = (vi * w[j].conj() + wi * v[j].conj()) * 2.0;
+                let nv = a[idx(i, j)] - delta;
+                a[idx(i, j)] = nv;
+                a[idx(j, i)] = nv.conj();
             }
         }
         if want_vectors {
@@ -534,6 +551,12 @@ fn hermitian_tridiag_core(mut a: Vec<C>, n: usize, want_vectors: bool) -> (Vec<f
     // V = Q · U (z_real está almacenada por columnas: columna `old_col` en `z_real[old_col*n .. (old_col+1)*n]`)
     let mut vecs = vec![cz(); n2];
     for (new_col, &old_col) in order.iter().enumerate() {
+        if !d[old_col].is_finite() {
+            for row in 0..n {
+                vecs[idx(row, new_col)] = Complex::new(f64::NAN, f64::NAN);
+            }
+            continue;
+        }
         let u_col = &z_real[old_col * n..(old_col + 1) * n];
         for row in 0..n {
             let q_row = &q[row * n..(row + 1) * n];
@@ -568,8 +591,13 @@ pub fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
         let (evals, vecs) = jacobi_symmetric(&real_a, n);
         let mut v = vec![C::new(0.0, 0.0); n2];
         for (col, col_vec) in vecs.iter().enumerate() {
+            let nan_col = !evals.get(col).copied().unwrap_or(f64::NAN).is_finite();
             for (row, &val) in col_vec.iter().enumerate() {
-                v[row * n + col] = C::new(val, 0.0);
+                v[row * n + col] = if nan_col || !val.is_finite() {
+                    C::new(f64::NAN, f64::NAN)
+                } else {
+                    C::new(val, 0.0)
+                };
             }
         }
         return (evals, v);
@@ -590,7 +618,7 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     let mut a = a_in[..n2].to_vec();
     let scale = a.iter().fold(0.0f64, |acc, &x| if x.is_finite() { acc.max(x.abs()) } else { f64::NAN });
     if !scale.is_finite() {
-        return (vec![f64::NAN; n], vec![vec![0.0; n]; n]);
+        return (vec![f64::NAN; n], vec![vec![f64::NAN; n]; n]);
     }
     if n == 1 {
         return (vec![a[0]], vec![vec![1.0]]);
@@ -749,7 +777,7 @@ fn sym_tridiag_ql_with_z(
         0
     };
     if !d.iter().all(|v| v.is_finite()) || !e[..n].iter().all(|v| v.is_finite()) {
-        return (vec![f64::NAN; n], vec![0.0; z_len]);
+        return (vec![f64::NAN; n], vec![f64::NAN; z_len]);
     }
     e[n - 1] = 0.0;
     let mut z = if want_vecs {
@@ -808,6 +836,9 @@ fn sym_tridiag_ql_with_z(
             }
             if non_finite {
                 d[l] = f64::NAN;
+                if want_vecs {
+                    z[l * n..(l + 1) * n].fill(f64::NAN);
+                }
                 break;
             }
             if m == l {
@@ -816,6 +847,9 @@ fn sym_tridiag_ql_with_z(
             iter += 1;
             if iter > 100 {
                 d[l] = f64::NAN;
+                if want_vecs {
+                    z[l * n..(l + 1) * n].fill(f64::NAN);
+                }
                 break;
             }
             if e[l] == 0.0 {

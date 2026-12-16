@@ -66,22 +66,43 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     if xs.iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
-    let scale = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    if !scale.is_finite() {
-        return f64::NAN;
-    }
-    if scale == 0.0 {
+    if xs.iter().all(|&x| x == xs[0]) {
         return 0.5;
     }
-    let inv_scale = 1.0 / scale;
-    let mu_s = xs.iter().map(|&x| x * inv_scale).sum::<f64>() / n as f64;
-    if !mu_s.is_finite() {
+    let abs_max = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    if !abs_max.is_finite() {
         return f64::NAN;
     }
-    let c0: f64 = xs.iter().map(|&x| {
-        let d = x * inv_scale - mu_s;
-        d * d
-    }).sum::<f64>() / n as f64;
+    if abs_max == 0.0 {
+        return 0.5;
+    }
+    // Media compensada en dos pasadas (sin overflow en |x| ~ 1e307) y centrado ANTES de escalar
+    // para que un offset grande respecto a las fluctuaciones (μ >> σ) no colapse la varianza.
+    let inv_abs = 1.0 / abs_max;
+    let mu0 = (xs.iter().map(|&x| x * inv_abs).sum::<f64>() / n as f64) * abs_max;
+    if !mu0.is_finite() {
+        return f64::NAN;
+    }
+    let mu = mu0 + xs.iter().map(|&x| (x - mu0) * inv_abs).sum::<f64>() / n as f64 * abs_max;
+    if !mu.is_finite() {
+        return f64::NAN;
+    }
+    let dev_scale = xs.iter().fold(0.0f64, |acc, &x| acc.max((x - mu).abs()));
+    if !dev_scale.is_finite() {
+        return f64::NAN;
+    }
+    if dev_scale <= 4.0 * f64::EPSILON * abs_max {
+        return 0.5;
+    }
+    let inv_dev = 1.0 / dev_scale;
+    let c0: f64 = xs
+        .iter()
+        .map(|&x| {
+            let d = (x - mu) * inv_dev;
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
     if !c0.is_finite() {
         return f64::NAN;
     }
@@ -96,7 +117,7 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
         };
         let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n_fft];
         for (i, &x) in xs.iter().enumerate() {
-            buf[i].re = x * inv_scale - mu_s;
+            buf[i].re = (x - mu) * inv_dev;
         }
         let fwd = crate::fftn::plan_fft_forward_f64(n_fft);
         let inv = crate::fftn::plan_fft_inverse_f64(n_fft);
@@ -128,7 +149,7 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
             let mut num = 0.0;
             let cnt = n - lag;
             for i in 0..cnt {
-                num += (xs[i] * inv_scale - mu_s) * (xs[i + lag] * inv_scale - mu_s);
+                num += ((xs[i] - mu) * inv_dev) * ((xs[i + lag] - mu) * inv_dev);
             }
             let rho = (num / cnt as f64) / c0;
             if !rho.is_finite() {
@@ -216,29 +237,46 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     if !beta.is_finite() || !s_total.iter().all(|v| v.is_finite()) {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let s_scale = s_total.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    if !s_scale.is_finite() {
-        return (f64::NAN, f64::NAN, f64::NAN);
-    }
-    if s_scale == 0.0 {
+    if s_total.iter().all(|&x| x == s_total[0]) {
         return (0.0, 0.0, 0.0);
     }
-    let inv_s = 1.0 / s_scale;
-    let mu_s = s_total.iter().map(|&x| x * inv_s).sum::<f64>() / n as f64;
-    if !mu_s.is_finite() {
+    let abs_max = s_total.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    if !abs_max.is_finite() {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
+    if abs_max == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    // Centrar antes de escalar por `dev_scale = max(|x - μ|)` para evitar pérdida de precisión en Binder B_4
+    // cuando la media es mucho mayor que las fluctuaciones (μ >> σ).
+    let inv_abs = 1.0 / abs_max;
+    let mu0 = (s_total.iter().map(|&x| x * inv_abs).sum::<f64>() / n as f64) * abs_max;
+    if !mu0.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let mu = mu0 + s_total.iter().map(|&x| (x - mu0) * inv_abs).sum::<f64>() / n as f64 * abs_max;
+    if !mu.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let dev_scale = s_total.iter().fold(0.0f64, |acc, &x| acc.max((x - mu).abs()));
+    if !dev_scale.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    if dev_scale <= 4.0 * f64::EPSILON * abs_max {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv_dev = 1.0 / dev_scale;
     let mut m2_s = 0.0;
     let mut m4_s = 0.0;
     for &x in s_total {
-        let d = x * inv_s - mu_s;
+        let d = (x - mu) * inv_dev;
         let d2 = d * d;
         m2_s += d2;
         m4_s += d2 * d2;
     }
     m2_s /= n as f64;
     m4_s /= n as f64;
-    let m2 = m2_s * s_scale * s_scale;
+    let m2 = m2_s * dev_scale * dev_scale;
     let chi = m2 / n_elem.max(1) as f64;
     let cv = beta * beta * chi;
     let binder = if !m2_s.is_finite() || !m4_s.is_finite() {
@@ -273,27 +311,87 @@ pub fn gelman_rubin_rhat(chains: &[&[f64]]) -> f64 {
     if n < 4 {
         return f64::NAN;
     }
-    let mut means = Vec::with_capacity(m);
-    let mut vars = Vec::with_capacity(m);
-    let nf = n as f64;
-    let nf_m1 = (n - 1) as f64;
+    let mut abs_max = 0.0f64;
+    let first_val = chains[0][chains[0].len() - n];
+    let mut all_equal = true;
     for &c in chains {
         let tail = &c[c.len() - n..];
-        if tail.iter().any(|v| !v.is_finite()) {
-            return f64::NAN;
+        for &v in tail {
+            if !v.is_finite() {
+                return f64::NAN;
+            }
+            if v != first_val {
+                all_equal = false;
+            }
+            abs_max = abs_max.max(v.abs());
         }
-        let mu = tail.iter().sum::<f64>() / nf;
-        let v = tail.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / nf_m1;
+    }
+    if all_equal || abs_max == 0.0 {
+        return 1.0;
+    }
+    if !abs_max.is_finite() {
+        return f64::NAN;
+    }
+    let nf = n as f64;
+    let nf_m1 = (n - 1) as f64;
+    let mf = m as f64;
+    // Media global compensada y normalización por `dev_scale = max(|x - grand_mean|)` para invarianza
+    // exacta de escala (tanto en observables diminutos ~1e-20 como en escalas enormes ~1e200).
+    let inv_abs = 1.0 / abs_max;
+    let mut grand_s = 0.0f64;
+    for &c in chains {
+        let tail = &c[c.len() - n..];
+        grand_s += tail.iter().map(|&x| x * inv_abs).sum::<f64>() / nf;
+    }
+    let grand0 = (grand_s / mf) * abs_max;
+    if !grand0.is_finite() {
+        return f64::NAN;
+    }
+    let mut corr_s = 0.0f64;
+    for &c in chains {
+        let tail = &c[c.len() - n..];
+        corr_s += tail.iter().map(|&x| (x - grand0) * inv_abs).sum::<f64>() / nf;
+    }
+    let grand = grand0 + (corr_s / mf) * abs_max;
+    if !grand.is_finite() {
+        return f64::NAN;
+    }
+    let mut dev_scale = 0.0f64;
+    for &c in chains {
+        let tail = &c[c.len() - n..];
+        for &x in tail {
+            dev_scale = dev_scale.max((x - grand).abs());
+        }
+    }
+    if !dev_scale.is_finite() {
+        return f64::NAN;
+    }
+    if dev_scale <= 4.0 * f64::EPSILON * abs_max {
+        return 1.0;
+    }
+    let inv_dev = 1.0 / dev_scale;
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+    for &c in chains {
+        let tail = &c[c.len() - n..];
+        let mu = tail.iter().map(|&x| (x - grand) * inv_dev).sum::<f64>() / nf;
+        let v = tail
+            .iter()
+            .map(|&x| {
+                let d = (x - grand) * inv_dev - mu;
+                d * d
+            })
+            .sum::<f64>()
+            / nf_m1;
         if !(mu.is_finite() && v.is_finite()) {
             return f64::NAN;
         }
         means.push(mu);
         vars.push(v);
     }
-    let mf = m as f64;
-    let grand_mean = means.iter().sum::<f64>() / mf;
+    let grand_z = means.iter().sum::<f64>() / mf;
     let w = vars.iter().sum::<f64>() / mf;
-    let b = nf * means.iter().map(|&mu| (mu - grand_mean) * (mu - grand_mean)).sum::<f64>() / (mf - 1.0);
+    let b = nf * means.iter().map(|&mu| (mu - grand_z) * (mu - grand_z)).sum::<f64>() / (mf - 1.0);
     if !(w.is_finite() && b.is_finite()) {
         return f64::NAN;
     }

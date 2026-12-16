@@ -234,7 +234,7 @@ export function bindPreBootUI() {
 
   document.querySelectorAll('#lang-seg button').forEach((b) => {
     b.addEventListener('click', () => {
-      if (isBusy()) return;
+      if (S.crashed || isBusy()) return;
       applyLang(b.dataset.lang);
     });
   });
@@ -378,6 +378,7 @@ function bindEmAndGaugeControls(setPlacement) {
   $('btn-clear-em').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     S.u.clear_em();
+    S.diagSeries = null;
     markDirty();
   });
   $('gauge-group').addEventListener('change', () => {
@@ -399,6 +400,7 @@ function bindEmAndGaugeControls(setPlacement) {
     higgsUI(hm);
     if (actual === 1) { emDefaults(); applyCap(); }
     applyGroupUI();
+    S.diagSeries = null;
     if (actual === n) seedSoup();
     markDirty();
   });
@@ -665,7 +667,7 @@ function bindGravityAndSimControls() {
     S.u.step();
     markDirty();
   });
-  $('btn-clear').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; S.u.clear(); resetHistory(); });
+  $('btn-clear').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; S.u.clear(); S.diagSeries = null; resetHistory(); });
   $('btn-clear-bar').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; S.u.clear_barriers(); markDirty(); });
   $('btn-col-in').addEventListener('click', () => collision(0));
   $('btn-col-anti').addEventListener('click', () => collision(Math.PI));

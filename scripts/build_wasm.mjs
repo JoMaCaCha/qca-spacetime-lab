@@ -47,18 +47,64 @@ function parseArgs(argv) {
   return { mode, requireWasmOpt };
 }
 
+function stripTomlComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
 function readWasmOptFlags() {
-  const txt = fs.readFileSync(CARGO_TOML, 'utf8');
-  const secMatch = txt.match(/\[package\.metadata\.wasm-pack\.profile\.release\]([\s\S]*?)(?=\r?\n\[|$)/);
-  const m = secMatch && secMatch[1].match(/wasm-opt\s*=\s*\[([^\]]*)\]/);
-  if (!m) {
+  const lines = fs.readFileSync(CARGO_TOML, 'utf8').split(/\r?\n/);
+  let inSection = false;
+  let collecting = false;
+  let arraySrc = '';
+  for (const rawLine of lines) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    if (line.startsWith('[') && !collecting) {
+      inSection = line === '[package.metadata.wasm-pack.profile.release]';
+      continue;
+    }
+    if (!inSection) continue;
+    if (!collecting) {
+      const m = line.match(/^wasm-opt\s*=\s*(\[.*)$/);
+      if (m) {
+        collecting = true;
+        arraySrc = m[1];
+        if (arraySrc.includes(']')) break;
+      }
+    } else {
+      arraySrc += ` ${line}`;
+      if (line.includes(']')) break;
+    }
+  }
+  const inner = arraySrc.match(/^\[([\s\S]*?)\]/);
+  if (!inner) {
     throw new Error('Could not find wasm-opt flags in [package.metadata.wasm-pack.profile.release] of Cargo.toml');
   }
   const flags = [];
-  const itemRe = /"([^"]+)"/g;
+  const itemRe = /"((?:\\.|[^"\\])+)"|'([^']+)'/g;
   let hit;
-  while ((hit = itemRe.exec(m[1])) !== null) {
-    flags.push(hit[1]);
+  while ((hit = itemRe.exec(inner[1])) !== null) {
+    flags.push(hit[1] !== undefined ? hit[1].replace(/\\(.)/g, '$1') : hit[2]);
   }
   if (flags.length === 0) {
     throw new Error('Empty wasm-opt flag list in Cargo.toml');
@@ -66,30 +112,60 @@ function readWasmOptFlags() {
   return flags;
 }
 
+function probeWasmOptVersion(bin) {
+  const res = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (res.status !== 0) return null;
+  const m = String(res.stdout || '').match(/version[_\s]+(\d+)/i);
+  return m ? Number(m[1]) : 0;
+}
+
 function findWasmOpt() {
   const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
-  const probe = spawnSync(exe, ['--version'], { stdio: 'ignore' });
-  if (probe.status === 0) return exe;
+  if (probeWasmOptVersion(exe) !== null) return exe;
 
   const cacheRoots = [];
   if (process.env.LOCALAPPDATA) cacheRoots.push(path.join(process.env.LOCALAPPDATA, '.wasm-pack'));
+  if (process.env.XDG_CACHE_HOME) cacheRoots.push(path.join(process.env.XDG_CACHE_HOME, '.wasm-pack'));
   cacheRoots.push(path.join(os.homedir(), '.cache', '.wasm-pack'));
   cacheRoots.push(path.join(os.homedir(), 'Library', 'Caches', '.wasm-pack'));
 
+  const seen = new Set();
+  const candidates = [];
   for (const dir of cacheRoots) {
-    if (!fs.existsSync(dir)) continue;
-    const entries = fs
-      .readdirSync(dir)
-      .filter((entry) => entry.startsWith('wasm-opt-'))
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    for (const entry of entries) {
-      const cand = path.join(dir, entry, 'bin', exe);
-      if (fs.existsSync(cand) && spawnSync(cand, ['--version'], { stdio: 'ignore' }).status === 0) {
-        return cand;
-      }
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved) || !fs.existsSync(resolved)) continue;
+    seen.add(resolved);
+    for (const entry of fs.readdirSync(resolved)) {
+      if (!entry.startsWith('wasm-opt-')) continue;
+      const cand = path.join(resolved, entry, 'bin', exe);
+      if (!fs.existsSync(cand)) continue;
+      const ver = probeWasmOptVersion(cand);
+      if (ver === null) continue;
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(cand).mtimeMs; } catch (_) { /* ignore */ }
+      candidates.push({ cand, ver, mtimeMs });
     }
   }
-  return null;
+  candidates.sort((a, b) => (b.ver - a.ver) || (b.mtimeMs - a.mtimeMs));
+  return candidates.length > 0 ? candidates[0].cand : null;
+}
+
+function sleepMs(ms) {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
+function renameWithRetry(src, dst) {
+  const transient = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      if (!err || !transient.has(err.code) || attempt === 4) throw err;
+      sleepMs(40 * (1 << attempt));
+    }
+  }
 }
 
 function runStep(cmd, args) {
@@ -124,13 +200,17 @@ try {
   const wasmOptFlags = readWasmOptFlags();
   const wasmOptBin = findWasmOpt();
   if (wasmOptBin) {
-    const tmpOut = `${PKG_WASM}.opt.${process.pid}.${Date.now()}.tmp`;
+    if (fs.lstatSync(PKG_WASM).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink destination: ${PKG_WASM}`);
+    }
+    const tmpDir = fs.mkdtempSync(path.join(path.dirname(PKG_WASM), '.wasm-opt-'));
+    const tmpOut = path.join(tmpDir, 'out.wasm');
     console.log(`[build_wasm] ${wasmOptBin} ${wasmOptFlags.join(' ')} ${path.relative(ROOT, PKG_WASM)}`);
     try {
       runStep(wasmOptBin, [...wasmOptFlags, PKG_WASM, '-o', tmpOut]);
-      fs.renameSync(tmpOut, PKG_WASM);
+      renameWithRetry(tmpOut, PKG_WASM);
     } finally {
-      try { fs.rmSync(tmpOut, { force: true }); } catch (_) { /* ignore */ }
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     }
   } else if (requireWasmOpt) {
     const err = new Error('[build_wasm] ERROR: wasm-opt not found (required by --require-wasm-opt)');

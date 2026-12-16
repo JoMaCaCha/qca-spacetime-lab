@@ -225,8 +225,13 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
     check(fits_doc.get("via") == "B-FSS", f"Unexpected via tag: {fits_doc.get('via')}")
     check(fits_doc.get("sizes") == expected_sizes, f"Unexpected sizes: {fits_doc.get('sizes')}")
 
-    for entry in fits_doc["fits"]:
+    fits_list = fits_doc.get("fits")
+    if not isinstance(fits_list, list) or len(fits_list) < 4:
+        raise AssertionError(f"Missing or incomplete fits list in {fits_path}: {fits_list!r}")
+    seen_fit_modes: set[str] = set()
+    for entry in fits_list:
         mode = entry["mode"]
+        seen_fit_modes.add(mode)
         check(mode in by_mode, f"Missing mode {mode!r} in {summary_path}")
         rows = sorted(by_mode[mode], key=lambda r: r["N"])
         actual_sizes = [int(r["N"]) for r in rows]
@@ -272,6 +277,10 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
         else:
             check(dmm_inf < 1.85, f"{mode}: Ising control should shift dmm_inf below 1.85, got {dmm_inf:.4f}")
         print(f"  {mode:13s}: gamma_chi={gamma_chi:.4f}, dmm_inf={dmm_inf:.4f}, beta_c_inf={beta_c_inf:.4f} [MATCH]")
+    check(
+        seen_fit_modes == set(by_mode.keys()),
+        f"Incomplete modes in {fits_path}: seen={sorted(seen_fit_modes)} vs expected={sorted(by_mode.keys())}",
+    )
 
 
 def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:

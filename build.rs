@@ -24,8 +24,27 @@ fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Resuelve el directorio `.git` tanto en repositorios estándar, subdirectorios como en *worktrees*.
+/// Verifica que `CARGO_MANIFEST_DIR` coincida con la raíz del repositorio Git (`--show-toplevel`)
+/// para que un tarball empaquetado (p. ej. Zenodo) dentro de otro repo nunca herede un SHA ajeno.
+fn is_own_git_repo() -> bool {
+    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
+        return false;
+    };
+    let Some(top) = run_trimmed("git", &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    match (std::fs::canonicalize(&manifest), std::fs::canonicalize(&top)) {
+        (Ok(m), Ok(t)) => m == t,
+        _ => Path::new(&manifest) == Path::new(&top),
+    }
+}
+
+/// Resuelve el directorio `.git` tanto en repositorios estándar como en *worktrees*,
+/// únicamente si el repositorio pertenece al propio paquete (`CARGO_MANIFEST_DIR`).
 fn resolve_git_dir() -> Option<PathBuf> {
+    if !is_own_git_repo() {
+        return None;
+    }
     if let Some(dir) = run_trimmed("git", &["rev-parse", "--git-dir"]) {
         let p = PathBuf::from(dir);
         if p.exists() {
@@ -46,18 +65,37 @@ fn resolve_git_dir() -> Option<PathBuf> {
     None
 }
 
-/// Emite `cargo:rerun-if-changed` sobre `HEAD`, la referencia activa (`refs/heads/...`) y
-/// `packed-refs` (incluyendo `commondir` en *worktrees* y `refs/heads` cuando el ref está empaquetado),
-/// evitando que `QCA_GIT_SHA` quede congelado tras nuevos commits en la misma rama.
-fn watch_git_head() {
-    let Some(git_dir) = resolve_git_dir() else {
+/// Registra recursivamente `cargo:rerun-if-changed` sobre `src/*.rs` para que editar o revertir
+/// cualquier fuente actualice el sufijo `-dirty` de `QCA_GIT_SHA` (Cargo ya recompila el crate
+/// en esos casos, por lo que no introduce recompilaciones innecesarias en árboles sin cambios).
+fn watch_source_tree(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            watch_source_tree(&p);
+        } else if p.extension().is_some_and(|ext| ext == "rs") {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+}
+
+/// Emite `cargo:rerun-if-changed` sobre `HEAD`, `index`, la referencia activa (`refs/heads/...`) y
+/// `packed-refs` (incluyendo `commondir` en *worktrees* y `refs/heads` cuando el ref está empaquetado),
+/// evitando que `QCA_GIT_SHA` quede congelado tras nuevos commits o cambios en el índice.
+fn watch_git_head(git_dir: &Path) {
     let head_path = git_dir.join("HEAD");
     if !head_path.exists() {
         return;
     }
     println!("cargo:rerun-if-changed={}", head_path.display());
+    let index_path = git_dir.join("index");
+    if index_path.exists() {
+        println!("cargo:rerun-if-changed={}", index_path.display());
+    }
 
     // En git worktrees, `refs/` y `packed-refs` viven en `commondir`.
     let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
@@ -112,18 +150,29 @@ fn watch_git_head() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    watch_git_head();
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    watch_source_tree(Path::new("src"));
 
-    let git_sha = match run_trimmed("git", &["rev-parse", "--short=12", "HEAD"]) {
-        Some(sha) => {
-            let is_dirty = Command::new("git")
-                .args(["status", "--porcelain", "--untracked-files=no"])
-                .output()
-                .ok()
-                .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
-            if is_dirty { format!("{sha}-dirty") } else { sha }
+    let git_dir = resolve_git_dir();
+    if let Some(ref gd) = git_dir {
+        watch_git_head(gd);
+    }
+
+    let git_sha = if git_dir.is_some() {
+        match run_trimmed("git", &["rev-parse", "--short=12", "HEAD"]) {
+            Some(sha) => {
+                let is_dirty = Command::new("git")
+                    .args(["status", "--porcelain", "--untracked-files=no"])
+                    .output()
+                    .ok()
+                    .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+                if is_dirty { format!("{sha}-dirty") } else { sha }
+            }
+            None => "unknown".to_string(),
         }
-        None => "unknown".to_string(),
+    } else {
+        "unknown".to_string()
     };
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rustc_version = run_trimmed(&rustc, &["--version"])

@@ -290,18 +290,22 @@ export async function runExperiment(id) {
         if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
         const t0 = performance.now();
         const kk = Math.min(k, n - done);
+        let ran = 0;
         if (each) {
           for (let i = 0; i < kk; i++) {
             S.u.step();
             done++;
+            ran++;
             each(done);
           }
         } else {
-          S.u.step_n(kk);
-          done += kk;
+          const r = S.u.step_n(kk);
+          ran = (typeof r === 'number' && Number.isFinite(r) && r >= 0) ? r : kk;
+          done += ran;
         }
+        if (ran === 0) break;
         const dt = performance.now() - t0;
-        if (dt > 0) k = Math.max(1, Math.min(4 * per + 64, Math.round(kk * 40 / dt)));
+        if (dt > 0) k = Math.max(1, Math.min(4 * per + 64, Math.round(ran * 40 / dt)));
         markDirty();
         await nextFrame();
         if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
@@ -363,6 +367,7 @@ export function applyLang(lang) {
   document.documentElement.lang = cur;
   setSegActive(document.querySelectorAll('#lang-seg button'), (b) => b.dataset.lang === cur);
   document.querySelectorAll('[data-i18n]').forEach((el) => {
+    if (el.id === 'hud' && (S.crashed || S.u)) return;
     if (!el.dataset.es) el.dataset.es = el.textContent;
     const k = el.dataset.i18n;
     el.textContent = (cur === 'en' && Object.hasOwn(I18N_EN, k)) ? I18N_EN[k] : el.dataset.es;

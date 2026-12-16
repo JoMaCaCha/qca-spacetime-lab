@@ -470,23 +470,51 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Multiplica todo el campo por e^{i(k·r)} (empujón brusco a un estado ya relajado).
+    /// Multiplica todo el campo por e^{i(k·r)} (empujón brusco a un estado ya relajado),
+    /// usando tablas 1D de fases `O(W+H+D)` sin divisiones ni trigonométricas por celda.
     pub fn boost_field(&mut self, kx: f32, ky: f32, kz: f32) {
         if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) || !self.is_matter_buffer_engine() {
             return;
         }
+        let (w, h, d) = (self.w, self.h, if self.dim == 3 { self.d } else { 1 });
+        let (kxf, kyf, kzf) = (kx as f64, ky as f64, kz as f64);
+        let ex: Vec<(f64, f64)> = (0..w)
+            .map(|x| {
+                let (s, c) = (kxf * x as f64).sin_cos();
+                (c, s)
+            })
+            .collect();
+        let ey: Vec<(f64, f64)> = (0..h)
+            .map(|y| {
+                let (s, c) = (kyf * y as f64).sin_cos();
+                (c, s)
+            })
+            .collect();
+        let ez: Vec<(f64, f64)> = (0..d)
+            .map(|z| {
+                let (s, c) = (kzf * z as f64).sin_cos();
+                (c, s)
+            })
+            .collect();
         let stride = self.stride();
         let namp = self.namp();
-        for i in 0..self.n {
-            let (x, y, z) = self.coords(i);
-            let th = kx as f64 * x as f64 + ky as f64 * y as f64 + kz as f64 * z as f64;
-            let (c, s) = (th.cos() as f32, th.sin() as f32);
-            let b = i * stride;
-            for k in 0..namp {
-                let re = self.buffer_read[b + 2 * k];
-                let im = self.buffer_read[b + 2 * k + 1];
-                self.buffer_read[b + 2 * k] = re * c - im * s;
-                self.buffer_read[b + 2 * k + 1] = re * s + im * c;
+        let mut i = 0usize;
+        for &(cz_v, sz_v) in &ez {
+            for &(cy_v, sy_v) in &ey {
+                let cyz = cz_v * cy_v - sz_v * sy_v;
+                let syz = cz_v * sy_v + sz_v * cy_v;
+                for &(cx_v, sx_v) in &ex {
+                    let c = (cyz * cx_v - syz * sx_v) as f32;
+                    let s = (cyz * sx_v + syz * cx_v) as f32;
+                    let b = i * stride;
+                    for k in 0..namp {
+                        let re = self.buffer_read[b + 2 * k];
+                        let im = self.buffer_read[b + 2 * k + 1];
+                        self.buffer_read[b + 2 * k] = re * c - im * s;
+                        self.buffer_read[b + 2 * k + 1] = re * s + im * c;
+                    }
+                    i += 1;
+                }
             }
         }
         self.sol.reset();
@@ -553,6 +581,8 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Copia el campo de otro universo con la misma malla y los mismos canales.
+    /// Enmascara los muros locales (`wall != 0`), invalida cachés/análisis derivados y resincroniza
+    /// la ley de Gauss si el campo electromagnético o de Yang–Mills dinámico está activo.
     pub fn copy_field_from(&mut self, other: &QuantumSpacetimeUniverse) {
         if self.is_matter_buffer_engine()
             && other.is_matter_buffer_engine()
@@ -560,9 +590,32 @@ impl QuantumSpacetimeUniverse {
             && other.buffer_read.len() == self.buffer_read.len()
         {
             self.buffer_read.copy_from_slice(&other.buffer_read);
+            if self.has_walls && self.wall.len() == self.n {
+                let stride = self.stride();
+                for i in 0..self.n {
+                    if self.wall[i] != 0 {
+                        self.buffer_read[i * stride..(i + 1) * stride].fill(0.0);
+                    }
+                }
+            }
             self.t = other.t;
             self.theta_ref = other.theta_ref;
             self.sol.reset();
+            self.render_scratch.ym_dens_key = None;
+            self.ym.bump_rev();
+            self.autocorr.active = false;
+            self.autocorr.count = 0;
+            self.autocorr.spec_count = 0;
+            self.autocorr.bins = 0;
+            self.autocorr.psi0.clear();
+            self.modes.frames.clear();
+            if self.em.mode == 2 {
+                if self.ncol > 1 {
+                    self.ym_init_gauss();
+                } else {
+                    self.em_init_gauss();
+                }
+            }
         }
     }
 

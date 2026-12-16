@@ -29,14 +29,18 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   });
 }
 
-async function compileSharedWasmModule() {
+export async function compileSharedWasmModule() {
   if (typeof fetch !== 'function' || typeof WebAssembly.compile !== 'function') return null;
   const url = new URL('../pkg/qca_spacetime_lab_bg.wasm', import.meta.url);
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Failed to fetch WebAssembly binary (${resp.status})`);
   if (typeof WebAssembly.compileStreaming === 'function') {
     try {
-      return await WebAssembly.compileStreaming(resp.clone());
+      const mod = await WebAssembly.compileStreaming(resp.clone());
+      if (resp.body && typeof resp.body.cancel === 'function') {
+        resp.body.cancel().catch(() => {});
+      }
+      return mod;
     } catch (_) {
       // Fall back to ArrayBuffer compilation when the server omits application/wasm MIME.
     }

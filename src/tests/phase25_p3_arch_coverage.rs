@@ -1844,3 +1844,66 @@ fn t249_p3_audit_round3_arch_dedup() {
     });
     assert!((e_gs - 1.0).abs() < 1e-12 && (v_gs[0] - v_gs[1]).abs() < 1e-11);
 }
+
+#[test]
+fn t251_p3_round4_unification_and_modularization() {
+    use crate::frontier::fermion_cpt_cohen_glashow_bounds;
+    use crate::noncubic_pheno::run_real_catalog_lv_likelihood;
+    use crate::util::{
+        cohen_glashow_dx_bound, omega_bcc_fixed, quat_axis, E_ICECUBE_GLASHOW_GEV, E_KM3NET_LO90_GEV,
+        E_KM3NET_NOMINAL_GEV,
+    };
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_1f_theta_exact_ed, schwinger_2f_exact_mpo, U1Cmps,
+    };
+
+    // 1. Primitivas canónicas `quat_axis` y `omega_bcc_fixed` (única fuente para BCC de orden fijo)
+    let q = quat_axis([1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0], 0.6);
+    let q_norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    assert!((q_norm - 1.0).abs() < 1e-15, "quat_axis debe devolver cuaternión unitario");
+    assert_eq!(omega_bcc_fixed([0.0, 0.0, 0.0]), 0.0);
+    let k_obl = [0.21, 0.13, 0.07];
+    let om_pos = omega_bcc_fixed(k_obl);
+    let om_neg = omega_bcc_fixed([-k_obl[0], -k_obl[1], -k_obl[2]]);
+    assert!(om_pos.is_finite() && om_pos > 0.0 && om_neg.is_finite() && om_neg > 0.0);
+    assert!(
+        (om_pos - om_neg).abs() > 1e-4,
+        "BCC de orden fijo debe romper simetría k → -k: {om_pos} vs {om_neg}"
+    );
+
+    // 2. Paridad exacta de cotas de Cohen–Glashow entre `util`, `frontier` y `noncubic_pheno`
+    assert!(cohen_glashow_dx_bound(0.0).is_nan());
+    assert!(cohen_glashow_dx_bound(-5.0).is_nan());
+    assert!(cohen_glashow_dx_bound(f64::NAN).is_nan());
+    let dx_ic = cohen_glashow_dx_bound(E_ICECUBE_GLASHOW_GEV);
+    let dx_km_nom = cohen_glashow_dx_bound(E_KM3NET_NOMINAL_GEV);
+    let dx_km_lo90 = cohen_glashow_dx_bound(E_KM3NET_LO90_GEV);
+    assert!(dx_km_nom < dx_km_lo90 && dx_km_lo90 < dx_ic);
+    assert!(((dx_km_lo90 / dx_km_nom) - 8.0).abs() < 1e-12, "(220/110)^3 == 8 exacto");
+
+    let flv = fermion_cpt_cohen_glashow_bounds();
+    let lik = run_real_catalog_lv_likelihood(60);
+    assert!((flv[2] - dx_ic).abs() < 1e-18, "frontier IceCube debe coincidir con util");
+    assert!((flv[3] - dx_km_nom).abs() < 1e-22, "frontier KM3NeT nominal debe coincidir con util");
+    assert!((lik[3] - dx_km_lo90).abs() < 1e-21, "noncubic_pheno KM3NeT 90% CL debe coincidir con util");
+    assert!((lik[4] - flv[2]).abs() < 1e-18, "IceCube debe ser idéntico en frontier y noncubic_pheno");
+
+    // 3. Re-exportaciones y coherencia de submódulos de `src/via_c_schwinger2f/`
+    let mpo = schwinger_2f_exact_mpo(4, 1.0, 0.5, 0.25);
+    let (e_dmrg, mps) = run_u1_dmrg(&mpo, 12, 4);
+    assert!(e_dmrg.is_finite());
+    let cmps = U1Cmps::from_real(&mps);
+    assert_eq!(cmps.l, 8);
+    let e_th = schwinger_1f_theta_exact_ed(4, 0.5, 0.25, 0.4, 0.0);
+    assert!(e_th.is_finite());
+
+    // 4. Ciclo de vida refactorizado `set_scenario_core` y `clear` en `QuantumSpacetimeUniverse`
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    for sc in [2u32, 6, 8, 0] {
+        u.set_scenario(sc);
+        assert_eq!(u.scenario(), sc);
+        u.clear();
+        assert_eq!(u.time_step(), 0);
+    }
+    assert!(u.buffer_read.len() == 8 * 8 * 8 * 6 * 2);
+}

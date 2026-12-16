@@ -240,4 +240,17 @@ mod tests {
         assert_eq!(ctx3.check_count_and_len("trunc", &[0.0; 10], 4, 2.0, 5), None);
         assert!(ctx3.had_err);
     }
+
+    #[test]
+    fn cli_ctx_rejects_non_finite_and_unsafe_paths() {
+        let mut ctx = CliCtx::new();
+        assert!(ctx.check_all_finite("finite", &[0.0, -1.5, 42.0]));
+        assert!(!ctx.had_err);
+        assert!(!ctx.check_all_finite("nan", &[0.0, f64::NAN]));
+        assert!(ctx.had_err);
+
+        let mut ctx2 = CliCtx::new();
+        assert!(!ctx2.save_research("../escape.json", "{}"));
+        assert!(ctx2.had_err);
+    }
 }

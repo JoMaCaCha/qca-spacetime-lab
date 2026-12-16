@@ -528,17 +528,15 @@ pub fn fermion_cpt_cohen_glashow_bounds() -> Vec<f64> {
     // En la caminata de Weyl de orden fijo (Fase 13), ω(k) = |k| − s·k²·Δx con s = n_x·n_y·n_z:
     // coeficiente de velocidad de grupo A₁ = −2s (rms = 2/√105 = 0,19518), mientras que el exceso
     // de energía de dispersión es ΔE = ½·|A₁|·E²/E_P ⇒ parámetro de Cohen–Glashow δ_CG = |A₁|·E/E_P.
-    let a1_rms = 2.0 / (105.0f64).sqrt();
-    let m_e = 0.51099895e-3f64; // GeV
-    let e_planck = crate::util::E_PLANCK_GEV; // GeV
+    let a1_rms = crate::util::WEYL_FIXED_A1_RMS;
+    let m_e = crate::util::M_ELECTRON_GEV;
+    let e_planck = crate::util::E_PLANCK_GEV;
     // Umbral de Cohen–Glashow (PRL 107, 181803, 2011): ν → ν e⁺ e⁻ cuando δ_CG(E) ≥ 4 m_e² / E²
     // ⇒ E_th = (4 m_e² · E_P / (|A₁| · dx_lP))^{1/3}
     let e_th_at_lp = (4.0 * m_e * m_e * e_planck / a1_rms).cbrt();
-    // Si observamos un neutrino de energía E_obs sin pérdida por emisión de pares:
-    // Δx/ℓ_P < 4 m_e² · E_P / (|A₁| · E_obs³)
-    let bound_dx = |e_obs_gev: f64| 4.0 * m_e * m_e * e_planck / (a1_rms * e_obs_gev.powi(3));
-    let dx_icecube = bound_dx(6.0e6); // 6 PeV (resonancia de Glashow / eventos PeV de IceCube)
-    let dx_km3net = bound_dx(2.2e8); // 220 PeV (KM3-230213A)
+    // Cotas canónicas compartidas con `noncubic_pheno.rs` (IceCube Glashow 6,05 PeV y KM3-230213A nominal 220 PeV)
+    let dx_icecube = crate::util::cohen_glashow_dx_bound(crate::util::E_ICECUBE_GLASHOW_GEV);
+    let dx_km3net = crate::util::cohen_glashow_dx_bound(crate::util::E_KM3NET_NOMINAL_GEV);
     // Verificación numérica directa de la asimetría ω(k) − ω(−k) en k = (0,15; 0,11; 0,09)
     let k = [0.15, 0.11, 0.09];
     let eval_alt = |kk: [f64; 3]| -> f64 {

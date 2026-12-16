@@ -108,9 +108,11 @@ export function createExperimentHelpers(api) {
     let done = 0;
     while (done < total) {
       const n = Math.min(chunk, total - done);
-      u.step_n(n);
-      done += n;
-      if (onFrac) onFrac(done / total);
+      const r = u.step_n(n);
+      const ran = (typeof r === 'number' && Number.isFinite(r) && r >= 0) ? r : n;
+      if (ran === 0) break;
+      done += ran;
+      if (onFrac) onFrac(Math.min(1, done / total));
       await api.yieldFrame();
     }
   }

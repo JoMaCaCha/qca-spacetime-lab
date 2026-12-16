@@ -13,15 +13,19 @@ pub use eigen::{
     diag_sym_tridiag, eig, eigvals, hermitian_eig, hermitian_eigvals, jacobi_symmetric,
 };
 pub(crate) use eigen::sym_tridiag_ql;
-pub use krylov::{lanczos_complex_tridiag, lanczos_real_ground, lanczos_real_tridiag};
+pub use krylov::{
+    lanczos_complex_tridiag, lanczos_real_ground, lanczos_real_ground_into, lanczos_real_tridiag,
+    LanczosWorkspace,
+};
 #[cfg(test)]
 pub use krylov::lanczos_restart_vec;
 pub use svd::{
-    complete_complex_isometry, orthonormalize_columns, reorth_complex_dgks, reorth_real_dgks,
-    svd_complex_tall, svd_real_tall,
+    complete_complex_isometry, lq_complex_thin, lq_real_thin, orthonormalize_columns,
+    qr_complex_thin, reorth_complex_dgks, reorth_real_dgks, svd_complex_tall, svd_real_tall,
 };
+pub(crate) use svd::{reorth_complex_dgks_flat, reorth_real_dgks_flat};
 #[cfg(test)]
-pub use svd::complete_real_isometry;
+pub use svd::{complete_real_isometry, qr_real_thin};
 
 use rustfft::num_complex::Complex;
 
@@ -136,18 +140,116 @@ pub fn random_rotation_so3(u: [f64; 3]) -> [[f64; 3]; 3] {
 /// Matriz compleja fija 8×8 (compuerta unitaria de dos sitios para QCA Wilson–Dirac / Iso-SC+FCC).
 pub type G8 = [[C; 8]; 8];
 
-/// Exponencial `exp(A)` de una matriz compleja 8×8 delegada a `expm_c64`.
+/// Coeficientes `1 / k!` para Paterson–Stockmeyer de grado 15 (error < 1e-18 con `‖B‖∞ ≤ 0.5`).
+const EXPM_INV_FACT: [f64; 16] = [
+    1.0,
+    1.0,
+    0.5,
+    1.0 / 6.0,
+    1.0 / 24.0,
+    1.0 / 120.0,
+    1.0 / 720.0,
+    1.0 / 5_040.0,
+    1.0 / 40_320.0,
+    1.0 / 362_880.0,
+    1.0 / 3_628_800.0,
+    1.0 / 39_916_800.0,
+    1.0 / 479_001_600.0,
+    1.0 / 6_227_020_800.0,
+    1.0 / 87_178_291_200.0,
+    1.0 / 1_307_674_368_000.0,
+];
+
+/// Exponencial `exp(A)` de una matriz compleja 8×8 enteramente en stack (`[C; 64]`, cero reservas
+/// en heap), equivalente bit a bit al esquema Paterson–Stockmeyer de grado 15 de `expm_c64`.
 pub(crate) fn expm8(a: &G8) -> G8 {
-    let mut flat = [cz(); 64];
+    let mut nrm = 0.0f64;
+    for row in a {
+        let mut rs = 0.0f64;
+        for &z in row {
+            if !(z.re.is_finite() && z.im.is_finite()) {
+                return [[Complex::new(f64::NAN, f64::NAN); 8]; 8];
+            }
+            rs += z.re.hypot(z.im);
+        }
+        if !rs.is_finite() {
+            return [[Complex::new(f64::NAN, f64::NAN); 8]; 8];
+        }
+        nrm = nrm.max(rs);
+    }
+    if nrm == 0.0 {
+        let mut id = [[cz(); 8]; 8];
+        for (i, row) in id.iter_mut().enumerate() {
+            row[i] = Complex::new(1.0, 0.0);
+        }
+        return id;
+    }
+    let s_raw = if nrm > 0.5 { (nrm / 0.5).log2().ceil() } else { 0.0 };
+    if !s_raw.is_finite() || s_raw > 64.0 {
+        return [[Complex::new(f64::NAN, f64::NAN); 8]; 8];
+    }
+    let s = s_raw.max(0.0) as u32;
+    let scale = 0.5f64.powi(s as i32);
+    let mut b1 = [cz(); 64];
     for (i, row) in a.iter().enumerate() {
-        flat[i * 8..(i + 1) * 8].copy_from_slice(row);
+        for (j, &z) in row.iter().enumerate() {
+            b1[i * 8 + j] = z * scale;
+        }
     }
-    let out = expm_c64(&flat, 8);
-    let mut res = [[cz(); 8]; 8];
-    for (i, row) in res.iter_mut().enumerate() {
-        row.copy_from_slice(&out[i * 8..(i + 1) * 8]);
+    #[inline]
+    fn mul8(x: &[C; 64], y: &[C; 64], out: &mut [C; 64]) {
+        out.fill(cz());
+        for i in 0..8 {
+            let out_row = &mut out[i * 8..(i + 1) * 8];
+            for k in 0..8 {
+                let xik = x[i * 8 + k];
+                if xik.re == 0.0 && xik.im == 0.0 {
+                    continue;
+                }
+                let y_row = &y[k * 8..(k + 1) * 8];
+                for (oj, &ykj) in out_row.iter_mut().zip(y_row.iter()) {
+                    *oj += xik * ykj;
+                }
+            }
+        }
     }
-    res
+    let mut b2 = [cz(); 64];
+    let mut b3 = [cz(); 64];
+    let mut b4 = [cz(); 64];
+    mul8(&b1, &b1, &mut b2);
+    mul8(&b2, &b1, &mut b3);
+    mul8(&b2, &b2, &mut b4);
+
+    let add_block = |dst: &mut [C; 64], c0: f64, c1: f64, c2: f64, c3: f64| {
+        for k in 0..64 {
+            dst[k] += b1[k] * c1 + b2[k] * c2 + b3[k] * c3;
+        }
+        for i in 0..8 {
+            dst[i * 8 + i].re += c0;
+        }
+    };
+    let mut res = [cz(); 64];
+    let mut next = [cz(); 64];
+    add_block(&mut res, EXPM_INV_FACT[12], EXPM_INV_FACT[13], EXPM_INV_FACT[14], EXPM_INV_FACT[15]);
+    mul8(&res, &b4, &mut next);
+    std::mem::swap(&mut res, &mut next);
+    add_block(&mut res, EXPM_INV_FACT[8], EXPM_INV_FACT[9], EXPM_INV_FACT[10], EXPM_INV_FACT[11]);
+    mul8(&res, &b4, &mut next);
+    std::mem::swap(&mut res, &mut next);
+    add_block(&mut res, EXPM_INV_FACT[4], EXPM_INV_FACT[5], EXPM_INV_FACT[6], EXPM_INV_FACT[7]);
+    mul8(&res, &b4, &mut next);
+    std::mem::swap(&mut res, &mut next);
+    add_block(&mut res, EXPM_INV_FACT[0], EXPM_INV_FACT[1], EXPM_INV_FACT[2], EXPM_INV_FACT[3]);
+
+    for _ in 0..s {
+        mul8(&res, &res, &mut next);
+        std::mem::swap(&mut res, &mut next);
+    }
+    let mut out = [[cz(); 8]; 8];
+    for (i, row) in out.iter_mut().enumerate() {
+        row.copy_from_slice(&res[i * 8..(i + 1) * 8]);
+    }
+    out
 }
 
 /// Exponencial matricial `exp(A)` para matrices complejas `n×n` (fila mayor) por escalado y
@@ -207,25 +309,6 @@ pub fn expm_c64(a: &[C], n: usize) -> Vec<C> {
             }
         }
     };
-    // Paterson–Stockmeyer (m = 4, grado 15): 6 multiplicaciones totales para error < 1e-18 con ‖B‖∞ ≤ 0,5
-    const INV_FACT: [f64; 16] = [
-        1.0,
-        1.0,
-        0.5,
-        1.0 / 6.0,
-        1.0 / 24.0,
-        1.0 / 120.0,
-        1.0 / 720.0,
-        1.0 / 5_040.0,
-        1.0 / 40_320.0,
-        1.0 / 362_880.0,
-        1.0 / 3_628_800.0,
-        1.0 / 39_916_800.0,
-        1.0 / 479_001_600.0,
-        1.0 / 6_227_020_800.0,
-        1.0 / 87_178_291_200.0,
-        1.0 / 1_307_674_368_000.0,
-    ];
     let mut b2 = vec![cz(); n2];
     let mut b3 = vec![cz(); n2];
     let mut b4 = vec![cz(); n2];
@@ -243,16 +326,16 @@ pub fn expm_c64(a: &[C], n: usize) -> Vec<C> {
     };
     let mut res = vec![cz(); n2];
     let mut next = vec![cz(); n2];
-    add_block(&mut res, INV_FACT[12], INV_FACT[13], INV_FACT[14], INV_FACT[15]);
+    add_block(&mut res, EXPM_INV_FACT[12], EXPM_INV_FACT[13], EXPM_INV_FACT[14], EXPM_INV_FACT[15]);
     mul(&res, &b4, &mut next);
     std::mem::swap(&mut res, &mut next);
-    add_block(&mut res, INV_FACT[8], INV_FACT[9], INV_FACT[10], INV_FACT[11]);
+    add_block(&mut res, EXPM_INV_FACT[8], EXPM_INV_FACT[9], EXPM_INV_FACT[10], EXPM_INV_FACT[11]);
     mul(&res, &b4, &mut next);
     std::mem::swap(&mut res, &mut next);
-    add_block(&mut res, INV_FACT[4], INV_FACT[5], INV_FACT[6], INV_FACT[7]);
+    add_block(&mut res, EXPM_INV_FACT[4], EXPM_INV_FACT[5], EXPM_INV_FACT[6], EXPM_INV_FACT[7]);
     mul(&res, &b4, &mut next);
     std::mem::swap(&mut res, &mut next);
-    add_block(&mut res, INV_FACT[0], INV_FACT[1], INV_FACT[2], INV_FACT[3]);
+    add_block(&mut res, EXPM_INV_FACT[0], EXPM_INV_FACT[1], EXPM_INV_FACT[2], EXPM_INV_FACT[3]);
 
     for _ in 0..s {
         mul(&res, &res, &mut next);

@@ -160,12 +160,21 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Activa el campo de masa con la masa global en todas las celdas (si no lo estaba).
-    fn dmass_ensure(&mut self) {
+    /// Devuelve `false` si excede el presupuesto de memoria `MAX_MODE_BYTES`.
+    fn dmass_ensure(&mut self) -> bool {
         if !self.dmass.active || self.dmass.m.len() != self.n {
+            let est = self
+                .n
+                .checked_mul(3 * std::mem::size_of::<f32>())
+                .and_then(|b| b.checked_add(self.n.checked_mul(3 * std::mem::size_of::<f64>())?));
+            if !self.check_mode_budget(est, "la masa variable de Dirac") {
+                return false;
+            }
             self.dmass.m = vec![self.mass; self.n];
             self.dmass.cs = vec![0.0; 2 * self.n];
             self.dmass.active = true;
         }
+        true
     }
 
     pub(crate) fn dmass_refresh(&mut self) {
@@ -250,11 +259,13 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// §2.13: masa de Dirac m en el rectángulo [x, x + w) × [y, y + h) (m < 0 crea paredes).
     pub fn paint_dirac_mass(&mut self, x: i32, y: i32, w: u32, h: u32, m: f32) {
-        if !m.is_finite() {
+        if !m.is_finite() || self.scenario != 2 || self.dim != 2 {
             return;
         }
         let m = m.clamp(-10.0, 10.0);
-        self.dmass_ensure();
+        if !self.dmass_ensure() {
+            return;
+        }
         let ww = w.min(self.w as u32) as i32;
         let hh = h.min(self.h as u32) as i32;
         let x0 = crate::util::wrap_i(x, self.w) as i32;
@@ -272,11 +283,13 @@ impl QuantumSpacetimeUniverse {
 
     /// m = +m en x < W/2 y −m en el resto: paredes en x = 0 y x = W/2.
     pub fn set_domain_walls(&mut self, m: f32) {
-        if !m.is_finite() {
+        if !m.is_finite() || self.scenario != 2 || self.dim != 2 {
             return;
         }
         let m = m.clamp(-10.0, 10.0);
-        self.dmass_ensure();
+        if !self.dmass_ensure() {
+            return;
+        }
         for i in 0..self.n {
             let (x, _, _) = self.coords(i);
             self.dmass.m[i] = if x < self.w / 2 { m } else { -m };
@@ -291,10 +304,12 @@ impl QuantumSpacetimeUniverse {
     /// r(φ) = size·(1 + 0,2·cos 3φ + 0,1·sin 5φ). 3 = canal de masa m₀ fuera y 0 dentro, de
     /// anchura `size` a lo largo de y (control no quiral).
     pub fn set_dirac_mass_shape(&mut self, kind: u32, m0: f32, size: f32, width: f32) {
-        if !(m0.is_finite() && size.is_finite() && width.is_finite()) {
+        if !(m0.is_finite() && size.is_finite() && width.is_finite()) || self.scenario != 2 || self.dim != 2 {
             return;
         }
-        self.dmass_ensure();
+        if !self.dmass_ensure() {
+            return;
+        }
         let (cx0, cy0) = (self.w as f64 / 2.0, self.h as f64 / 2.0);
         let (m0, r0) = ((m0 as f64).clamp(-10.0, 10.0), (size as f64).clamp(0.0, 1e6));
         for i in 0..self.n {
@@ -383,7 +398,9 @@ impl QuantumSpacetimeUniverse {
             self.fl = crate::flavour::Flavour::new();
             self.sync_engine();
         }
-        self.dmass_ensure();
+        if !self.dmass_ensure() {
+            return;
+        }
         if self.dmass.phi.len() != self.n || self.dmass.yukawa == 0 {
             self.dmass.phi = vec![self.dmass.v; self.n];
             self.dmass.pi = vec![0.0; self.n];

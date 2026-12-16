@@ -865,12 +865,7 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let has_nb = self.em.nbm.len() == self.dim * n && self.em.nbp.len() == self.dim * n;
-        for i in 0..n {
-            let (im_, ip) = if has_nb {
-                (self.em.nbm[a * n + i] as usize, self.em.nbp[a * n + i] as usize)
-            } else {
-                (self.nb(i, a, -1), self.nb(i, a, 1))
-            };
+        let shift_cell = |i: usize, im_: usize, ip: usize, dst: &mut [f64]| {
             let o = i * st_;
             for k in 0..ns {
                 let sg = sub.sign[k];
@@ -880,9 +875,7 @@ impl QuantumSpacetimeUniverse {
                         // de r − â con U_a(r − â)
                         let so = im_ * st_ + ko;
                         if !gauge {
-                            for c in 0..2 * NC {
-                                dst[o + ko + c] = src[so + c];
-                            }
+                            dst[o + ko..o + ko + 2 * NC].copy_from_slice(&src[so..so + 2 * NC]);
                         } else if NC == 1 {
                             let l = a * n + im_;
                             let (c, s) = (self.sw.ph[2 * l], self.sw.ph[2 * l + 1]);
@@ -898,9 +891,7 @@ impl QuantumSpacetimeUniverse {
                         // de r + â con U_a(r)†
                         let so = ip * st_ + ko;
                         if !gauge {
-                            for c in 0..2 * NC {
-                                dst[o + ko + c] = src[so + c];
-                            }
+                            dst[o + ko..o + ko + 2 * NC].copy_from_slice(&src[so..so + 2 * NC]);
                         } else if NC == 1 {
                             let l = a * n + i;
                             let (c, s) = (self.sw.ph[2 * l], -self.sw.ph[2 * l + 1]);
@@ -913,8 +904,60 @@ impl QuantumSpacetimeUniverse {
                         }
                     }
                     _ => {
-                        for c in 0..2 * NC {
-                            dst[o + ko + c] = src[o + ko + c];
+                        dst[o + ko..o + ko + 2 * NC].copy_from_slice(&src[o + ko..o + ko + 2 * NC]);
+                    }
+                }
+            }
+        };
+        if has_nb {
+            let nbm = &self.em.nbm[a * n..(a + 1) * n];
+            let nbp = &self.em.nbp[a * n..(a + 1) * n];
+            for i in 0..n {
+                shift_cell(i, nbm[i] as usize, nbp[i] as usize, dst);
+            }
+        } else {
+            // Bucle anidado por ejes sin divisiones ni módulos enteros vía `coords(i)`.
+            let (w, h) = (self.w, self.h);
+            let wh = w * h;
+            let d = if self.dim == 3 { self.d } else { 1 };
+            match a {
+                0 => {
+                    for z in 0..d {
+                        let zoff = z * wh;
+                        for y in 0..h {
+                            let row = zoff + y * w;
+                            for x in 0..w {
+                                let xm = if x == 0 { w - 1 } else { x - 1 };
+                                let xp = if x + 1 == w { 0 } else { x + 1 };
+                                shift_cell(row + x, row + xm, row + xp, dst);
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    for z in 0..d {
+                        let zoff = z * wh;
+                        for y in 0..h {
+                            let ym = if y == 0 { h - 1 } else { y - 1 };
+                            let yp = if y + 1 == h { 0 } else { y + 1 };
+                            let row = zoff + y * w;
+                            let row_m = zoff + ym * w;
+                            let row_p = zoff + yp * w;
+                            for x in 0..w {
+                                shift_cell(row + x, row_m + x, row_p + x, dst);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for z in 0..d {
+                        let zm = if z == 0 { d - 1 } else { z - 1 };
+                        let zp = if z + 1 == d { 0 } else { z + 1 };
+                        let plane = z * wh;
+                        let plane_m = zm * wh;
+                        let plane_p = zp * wh;
+                        for p in 0..wh {
+                            shift_cell(plane + p, plane_m + p, plane_p + p, dst);
                         }
                     }
                 }
@@ -1306,16 +1349,16 @@ impl QuantumSpacetimeUniverse {
     /// Suma un búfer al estado (y, en el modo por partes, lo guarda como parte propia, hasta 16 partes).
     pub(crate) fn sw_add_buffer(&mut self, b: Vec<f64>, center: [f64; 3]) {
         const MAX_SW_PARTS: usize = 16;
+        if self.sw.parts_mode && self.sw.parts.len() >= MAX_SW_PARTS {
+            self.set_message("Límite de 16 partes simultáneas en modo espinores alcanzado.");
+            return;
+        }
         for (p, v) in self.sw.psi.iter_mut().zip(b.iter()) {
             *p += *v;
         }
         if self.sw.parts_mode {
-            if self.sw.parts.len() < MAX_SW_PARTS {
-                self.sw.parts.push(b);
-                self.sw.part_centers.push(center);
-            } else {
-                self.set_message("Límite de 16 partes simultáneas en modo espinores alcanzado.");
-            }
+            self.sw.parts.push(b);
+            self.sw.part_centers.push(center);
         }
         self.sw.center = center;
         self.sw_mirror();

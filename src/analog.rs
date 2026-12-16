@@ -15,7 +15,7 @@ use crate::util::{clamp_finite, wrap_angle};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::Fft;
 use std::f64::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wasm_bindgen::prelude::*;
 
 #[inline]
@@ -311,6 +311,9 @@ pub struct Strip {
     pub hist: Vec<f32>,
     pub hist_rows: usize,
     pub hist_every: u32,
+    /// Caché perezosa `(pr_sub, pr_sup)` de `parametric_rate_grid` para evitar recomputar
+    /// hasta 16 384 QR 8×8 complejos en cada consulta de `strip_info()`.
+    pr_cache: OnceLock<(f64, f64)>,
 }
 
 impl Strip {
@@ -374,6 +377,7 @@ impl Strip {
             hist: Vec::new(),
             hist_rows: 0,
             hist_every: 50,
+            pr_cache: OnceLock::new(),
         }
     }
 
@@ -779,56 +783,45 @@ impl HawkingJob {
     }
 
     /// Propaga hacia atrás la fila x (caminata) y devuelve Â′(q, canal) = Σ_x α̂(x)·e^{iqx}
-    /// para los canales N (= S), E y W.
+    /// para los canales N (= S), E y W, usando índices desplazados directos sin `rotate_*`/`memmove`.
     fn walk_row(&self, x0: usize) -> [Vec<C>; 3] {
         let w = self.w;
         let u = self.u;
         let ub = [u[0].conj(), u[2].conj(), u[3].conj()];
         // α̂ inicial = δ_{x,x0}·ū (N = S)
-        let mut an_r = vec![0.0f64; w];
-        let mut an_i = vec![0.0f64; w];
-        let mut ae_r = vec![0.0f64; w];
-        let mut ae_i = vec![0.0f64; w];
-        let mut aw_r = vec![0.0f64; w];
-        let mut aw_i = vec![0.0f64; w];
-        an_r[x0] = ub[0].re;
-        an_i[x0] = ub[0].im;
-        ae_r[x0] = ub[1].re;
-        ae_i[x0] = ub[1].im;
-        aw_r[x0] = ub[2].re;
-        aw_i[x0] = ub[2].im;
+        let mut an = vec![cz(); w];
+        let mut ae = vec![cz(); w];
+        let mut aw = vec![cz(); w];
+        let mut ae_next = vec![cz(); w];
+        let mut aw_next = vec![cz(); w];
+        an[x0] = ub[0];
+        ae[x0] = ub[1];
+        aw[x0] = ub[2];
         let (dn, de, dw, kc) = (self.d_ns, self.d_e, self.d_w, self.kappa_c);
         let (un, ue, uw) = (u[0], u[2], u[3]);
         for n in (0..self.t as usize).rev() {
             let sr = self.ramp_s[n];
-            // dispersión (traspuesta del gather): E ← x − 1, W ← x + 1
-            ae_r.rotate_right(1);
-            ae_i.rotate_right(1);
-            aw_r.rotate_left(1);
-            aw_i.rotate_left(1);
+            // dispersión (traspuesta del gather): E ← x − 1, W ← x + 1 sin memmove
             for x in 0..w {
-                let bn = C::new(an_r[x], an_i[x]) * dn;
-                let be = C::new(ae_r[x], ae_i[x]) * de;
-                let bw = C::new(aw_r[x], aw_i[x]) * dw;
+                let xm = if x == 0 { w - 1 } else { x - 1 };
+                let xp = if x + 1 == w { 0 } else { x + 1 };
+                let bn = an[x] * dn;
+                let be = ae[xm] * de;
+                let bw = aw[xp] * dw;
                 let kap = kc * (bn * 2.0 + be + bw);
                 let gn = bn + kap;
                 let ge = be + kap;
                 let gw = bw + kap;
                 let p = (gn * un * 2.0 + ge * ue + gw * uw).im;
                 let s = 2.0 * (self.th_base[x] + self.th_delta[x] * sr) * p;
-                an_r[x] = gn.re - s * un.re;
-                an_i[x] = gn.im + s * un.im;
-                ae_r[x] = ge.re - s * ue.re;
-                ae_i[x] = ge.im + s * ue.im;
-                aw_r[x] = gw.re - s * uw.re;
-                aw_i[x] = gw.im + s * uw.im;
+                an[x] = C::new(gn.re - s * un.re, gn.im + s * un.im);
+                ae_next[x] = C::new(ge.re - s * ue.re, ge.im + s * ue.im);
+                aw_next[x] = C::new(gw.re - s * uw.re, gw.im + s * uw.im);
             }
+            std::mem::swap(&mut ae, &mut ae_next);
+            std::mem::swap(&mut aw, &mut aw_next);
         }
-        let mut out: [Vec<C>; 3] = [
-            (0..w).map(|x| C::new(an_r[x], an_i[x])).collect(),
-            (0..w).map(|x| C::new(ae_r[x], ae_i[x])).collect(),
-            (0..w).map(|x| C::new(aw_r[x], aw_i[x])).collect(),
-        ];
+        let mut out: [Vec<C>; 3] = [an, ae, aw];
         for v in out.iter_mut() {
             self.inv.process(v);
         }
@@ -1090,13 +1083,16 @@ impl QuantumSpacetimeUniverse {
         };
         let (cs, cp) = (s.sound(s.g_sub), s.sound(s.g_super));
         let (xb, xw) = s.horizons(1.0);
-        // los q de la propia tira (2πj/W): una resonancia más estrecha que 2π/W no tiene modo en ella
-        let pr_sub = parametric_rate_grid(ParametricGridCfg {
-            m: s.mass, g: s.g_sub, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
-        }).0;
-        let pr_sup = parametric_rate_grid(ParametricGridCfg {
-            m: s.mass, g: s.g_super, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
-        }).0;
+        // Caché por tira de las tasas paramétricas en los modos q = 2πj/W (inmutables tras `Strip::new`).
+        let &(pr_sub, pr_sup) = s.pr_cache.get_or_init(|| {
+            let sub = parametric_rate_grid(ParametricGridCfg {
+                m: s.mass, g: s.g_sub, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
+            }).0;
+            let sup = parametric_rate_grid(ParametricGridCfg {
+                m: s.mass, g: s.g_super, rho: s.rho, emax: s.emax, dim: 1, nq: s.w, k0: s.k0, offset: 0.0,
+            }).0;
+            (sub, sup)
+        });
         vec![
             s.w as f64,
             s.vg,

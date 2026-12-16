@@ -2,7 +2,7 @@
 //! (Bethe y carga central CFT de Calabrese–Cardy) y estudio del flujo RG de restauración de Lorentz
 //! en teorías de dos especies acopladas (Collins et al., 2004 frente a Chadha y Nielsen, 1983).
 
-use crate::linalg::{lanczos_real_ground, svd_real_tall};
+use crate::linalg::{lanczos_real_ground_into, svd_real_tall, LanczosWorkspace};
 use crate::util::{clamp_finite, par_map};
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
@@ -553,6 +553,8 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     l_envs[0] = vec![1.0];
     r_envs[l] = vec![1.0];
     let mut heff_scratch = HeffScratch::new();
+    let mut lanczos_ws = LanczosWorkspace::new();
+    let mut theta_opt: Vec<f64> = Vec::new();
     for i in (0..l).rev() {
         let (left_part, right_part) = r_envs.split_at_mut(i + 1);
         update_right_env_into(
@@ -573,6 +575,8 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
                          l_envs: &mut [Vec<f64>],
                          r_envs: &mut [Vec<f64>],
                          scratch: &mut HeffScratch,
+                         lanczos_ws: &mut LanczosWorkspace,
+                         theta_opt: &mut Vec<f64>,
                          i: usize,
                          move_right: bool,
                          chi_cap: usize|
@@ -614,9 +618,16 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             dw: [dw_l, dw_m, dw_r],
             d: [dl, dr],
         };
-        let (e0, theta_opt) = lanczos_real_ground(th_len, &theta0[..th_len], 14, |x, y| {
-            apply_two_site_heff(x, y, &heff_ctx, scratch);
-        });
+        let e0 = lanczos_real_ground_into(
+            th_len,
+            &theta0[..th_len],
+            14,
+            lanczos_ws,
+            theta_opt,
+            |x, y| {
+                apply_two_site_heff(x, y, &heff_ctx, scratch);
+            },
+        );
         scratch.theta0 = theta0;
         // Comprobar finitud de e0 y theta_opt ANTES de sobrescribir los tensores MPS.
         if !e0.is_finite() || theta_opt.len() < th_len || !theta_opt[..th_len].iter().all(|v| v.is_finite()) {
@@ -624,7 +635,7 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         }
         let rows = dl * 2;
         let cols = 2 * dr;
-        let (u, svals, vt) = svd_real_tall(&theta_opt, rows, cols);
+        let (u, svals, vt) = svd_real_tall(&theta_opt[..th_len], rows, cols);
         let k_full = svals.len();
         if k_full == 0 || !svals.iter().all(|v| v.is_finite()) {
             return f64::NAN;
@@ -690,7 +701,17 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     for sw in 0..total_sweeps {
         let chi_cap = if sw == 0 && total_sweeps > 1 { (chi_max / 2).max(8).min(chi_max) } else { chi_max };
         for i in 0..(l - 1) {
-            let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, true, chi_cap);
+            let e = optimize_bond(
+                &mut mps,
+                &mut l_envs,
+                &mut r_envs,
+                &mut heff_scratch,
+                &mut lanczos_ws,
+                &mut theta_opt,
+                i,
+                true,
+                chi_cap,
+            );
             if !e.is_finite() {
                 return (f64::NAN, mps);
             }
@@ -699,7 +720,17 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
             }
         }
         for i in (0..(l - 1)).rev() {
-            let e = optimize_bond(&mut mps, &mut l_envs, &mut r_envs, &mut heff_scratch, i, false, chi_cap);
+            let e = optimize_bond(
+                &mut mps,
+                &mut l_envs,
+                &mut r_envs,
+                &mut heff_scratch,
+                &mut lanczos_ws,
+                &mut theta_opt,
+                i,
+                false,
+                chi_cap,
+            );
             if !e.is_finite() {
                 return (f64::NAN, mps);
             }

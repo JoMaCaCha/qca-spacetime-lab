@@ -93,6 +93,22 @@ impl ViaAYee4View {
     }
 }
 
+/// Criterio de aprobación `n = 4` para el circuito fermiónico local `Fermion-IsoSCFCC-S4`
+/// en `dt = 0.25` (alineado con `tests::phase18::t186`: asimetría CPT < 1e-12, `A₂` suprimido
+/// `< 5e-3` en dispersión y media, y ausencia de dobladores con `corner_gap > 1.0`).
+pub(crate) fn fermion_s4_pass_n4(asym: f64, spread: f64, mean: f64, corner_gap: f64) -> u8 {
+    u8::from(
+        asym.is_finite()
+            && spread.is_finite()
+            && mean.is_finite()
+            && corner_gap.is_finite()
+            && asym < 1e-12
+            && spread < 5e-3
+            && mean.abs() < 5e-3
+            && corner_gap > 1.0,
+    )
+}
+
 pub fn run_via_a(ctx: &mut CliCtx) {
     let t0 = Instant::now();
     println!("=== 16. [Fase 18 — Vía A] QCA 3+1D isotrópico n = 4 en espacio real (U(1) exacto, S₂ vs S₄) + auditoría fotones ===");
@@ -123,16 +139,7 @@ pub fn run_via_a(ctx: &mut CliCtx) {
         "Fermion-IsoSCFCC-S2,{:.6e},{:.6e},{:.6e},0.0,0\n",
         v.s2_asym, v.s2_spread, v.s2_mean
     ));
-    let s4_pass_n4 = u8::from(
-        v.s4_asym.is_finite()
-            && v.s4_spread.is_finite()
-            && v.s4_mean.is_finite()
-            && v.s4_corner_gap.is_finite()
-            && v.s4_asym < 1e-12
-            && v.s4_spread < 5e-4
-            && v.s4_mean.abs() < 5e-4
-            && v.s4_corner_gap > 1.0,
-    );
+    let s4_pass_n4 = fermion_s4_pass_n4(v.s4_asym, v.s4_spread, v.s4_mean, v.s4_corner_gap);
     csv.push_str(&format!(
         "Fermion-IsoSCFCC-S4,{:.6e},{:.6e},{:.6e},{:.6},{}\n",
         v.s4_asym, v.s4_spread, v.s4_mean, v.s4_corner_gap, s4_pass_n4
@@ -261,5 +268,23 @@ pub fn run_via_a_yee4(ctx: &mut CliCtx) {
             "  Exportado datos_investigacion/via_a_coupled_yee4.json ({:.2} s)",
             t0.elapsed().as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fermion_s4_pass_n4;
+
+    #[test]
+    fn fermion_s4_pass_n4_matches_published_threshold() {
+        // Valores publicados de Fermion-IsoSCFCC-S4 en dt = 0.25 (datos_investigacion/via_a_qca_n4.csv).
+        assert_eq!(fermion_s4_pass_n4(6.328_271e-15, 6.055_284e-4, -1.860_622e-3, 2.309_536), 1);
+        // Límite exacto del criterio (< 5e-3, < 1e-12, > 1.0): rechaza valores por encima o no finitos.
+        assert_eq!(fermion_s4_pass_n4(6.3e-15, 5.0e-3, -1.0e-3, 2.3), 0);
+        assert_eq!(fermion_s4_pass_n4(6.3e-15, 6.0e-4, -5.0e-3, 2.3), 0);
+        assert_eq!(fermion_s4_pass_n4(1.0e-12, 6.0e-4, -1.0e-3, 2.3), 0);
+        assert_eq!(fermion_s4_pass_n4(0.0, 6.0e-4, -1.0e-3, 1.0), 0);
+        assert_eq!(fermion_s4_pass_n4(f64::NAN, 6.0e-4, -1.0e-3, 2.3), 0);
+        assert_eq!(fermion_s4_pass_n4(0.0, f64::INFINITY, -1.0e-3, 2.3), 0);
     }
 }

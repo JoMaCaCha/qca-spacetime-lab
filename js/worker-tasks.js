@@ -14,6 +14,9 @@ export const ALLOWED_TASKS = Object.freeze({
   pair_rate_decay_window: Object.freeze({ mode: 'scalar' }),
   pair_rate_schwinger: Object.freeze({ mode: 'pairSchwinger' }),
   pair_rate_colour_schwinger: Object.freeze({ mode: 'scalar' }),
+  string_breaking_start: Object.freeze({ mode: 'stringStart' }),
+  string_breaking_step: Object.freeze({ mode: 'stringStep', lenGetter: 'string_breaking_out_len' }),
+  string_breaking_pairs: Object.freeze({ mode: 'typedArray' }),
   sea_inertness: Object.freeze({ mode: 'scalar' }),
   homogeneous_sea_run: Object.freeze({ mode: 'argMulPtr', argIdx: 5, mul: 2, maxArg: 20_000, lenGetter: 'homogeneous_sea_len' }),
   lorentz_violation_coefficients: Object.freeze({ mode: 'fixedPtr', len: 10, lenGetter: 'lorentz_violation_coefficients_len' }),
@@ -189,6 +192,30 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}) {
     case 'pairSchwinger': {
       const maxOcc = typeof u.pair_max_occupation === 'function' ? u.pair_max_occupation() : NaN;
       return { out: { rate: res, maxOcc }, transfer: [] };
+    }
+
+    case 'stringStart': {
+      const infoRaw = typeof u.string_breaking_info === 'function' ? u.string_breaking_info() : new Float64Array(0);
+      const info = ownTypedArray(infoRaw);
+      return { out: info, transfer: [info.buffer] };
+    }
+
+    case 'stringStep': {
+      const actualLen = authoritativeLen();
+      const oLen = actualLen !== null ? Math.min(5, actualLen) : 5;
+      const out = oLen > 0 ? readF64Slice(mem.buffer, res, oLen) : new Float64Array(0);
+      const prLenRaw = typeof u.string_breaking_profiles_len === 'function' ? u.string_breaking_profiles_len() : 0;
+      if (!Number.isInteger(prLenRaw) || prLenRaw < 0 || prLenRaw > 10_000_000) {
+        throw new RangeError(`Invalid string_breaking profiles length: ${prLenRaw}`);
+      }
+      const prPtr = prLenRaw > 0 && typeof u.string_breaking_profiles_ptr === 'function'
+        ? u.string_breaking_profiles_ptr()
+        : 0;
+      const profiles = prLenRaw > 0 ? readF64Slice(mem.buffer, prPtr, prLenRaw) : new Float64Array(0);
+      return {
+        out: { out, profiles },
+        transfer: [out.buffer, profiles.buffer],
+      };
     }
 
     case 'typedArray': {

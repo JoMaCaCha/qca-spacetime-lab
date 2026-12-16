@@ -89,6 +89,26 @@ pub fn e_eff_sat(e: f32, e_max: f32) -> f32 {
 
 /// Energía de Planck en GeV (constante física compartida entre módulos de fenomenología LV).
 pub const E_PLANCK_GEV: f64 = 1.22089e19;
+/// Masa del electrón en GeV (CODATA 2022 / PDG).
+pub const M_ELECTRON_GEV: f64 = 0.510_998_95e-3;
+/// Coeficiente RMS de asimetría CPT-impar para la caminata Weyl 3D de orden fijo (`2 / √105`).
+pub const WEYL_FIXED_A1_RMS: f64 = 0.195_180_014_589_706_64;
+/// Energía del evento de resonancia de Glashow de IceCube (6,05 PeV en GeV, Nature 591, 220, 2021).
+pub const E_ICECUBE_GLASHOW_GEV: f64 = 6.05e6;
+/// Energía nominal de KM3-230213A (220 PeV en GeV, Nature 638, 376, 2025).
+pub const E_KM3NET_NOMINAL_GEV: f64 = 2.2e8;
+/// Extremo inferior conservador al 90 % CL de KM3-230213A (110 PeV en GeV).
+pub const E_KM3NET_LO90_GEV: f64 = 1.1e8;
+
+/// Cota de Cohen–Glashow (PRL 107, 181803, 2011) sobre `Δx / ℓ_P` para un neutrino observado
+/// con energía `e_obs_gev` (GeV) sin pérdida por emisión de pares `ν → ν e⁺ e⁻`.
+#[inline]
+pub fn cohen_glashow_dx_bound(e_obs_gev: f64) -> f64 {
+    if !e_obs_gev.is_finite() || e_obs_gev <= 0.0 {
+        return f64::NAN;
+    }
+    4.0 * M_ELECTRON_GEV * M_ELECTRON_GEV * E_PLANCK_GEV / (WEYL_FIXED_A1_RMS * e_obs_gev.powi(3))
+}
 
 /// (cos x, sin x) con reducción de rango a [−π/4, π/4] y polinomios de Taylor de grado 8/9.
 /// El par se renormaliza para que |e^{ix}| = 1 a precisión de f32: así la fase no lineal
@@ -467,6 +487,33 @@ pub fn fit_linear(xs: &[f64], ys: &[f64]) -> (f64, f64) {
 #[inline]
 pub fn acos_quat(q: [f64; 4]) -> f64 {
     q[1].hypot(q[2]).hypot(q[3]).atan2(q[0])
+}
+
+/// Cuaternión unitario `exp(−i angle · ax·σ) = (cos angle, −sin angle · ax)` para eje unitario `ax` (`‖ax‖ = 1`).
+#[inline]
+pub fn quat_axis(ax: [f64; 3], angle: f64) -> [f64; 4] {
+    let (s, c) = angle.sin_cos();
+    [c, -s * ax[0], -s * ax[1], -s * ax[2]]
+}
+
+/// Relación de dispersión canónica de la caminata unitaria BCC de orden fijo en `SU(2)`:
+/// producto ordenado de operadores `U₄ U₃ U₂ U₁` sobre los 4 ejes `(±1, ±1, ±1)/√3` con `θ_m = ¾(k·d_m)`.
+/// Unifica el orden de multiplicación entre `studies`, `noncubic_pheno` y `via_a_qca4`.
+pub fn omega_bcc_fixed(k: [f64; 3]) -> f64 {
+    let s3 = 1.0 / 3.0f64.sqrt();
+    let axes = [
+        [s3, s3, s3],
+        [s3, -s3, -s3],
+        [-s3, s3, -s3],
+        [-s3, -s3, s3],
+    ];
+    let mut q = [1.0, 0.0, 0.0, 0.0];
+    for ax in axes {
+        let th = 0.75 * (k[0] * ax[0] + k[1] * ax[1] + k[2] * ax[2]);
+        let qm = quat_axis(ax, th);
+        q = crate::sun::quat_mul_hamilton(&qm, &q);
+    }
+    acos_quat(q)
 }
 
 /// `arccos(cos(a) · cos(b))` exacto sin cancelación `1 − cos` cerca de `a = b = 0`.

@@ -581,22 +581,8 @@ fn published_photon_omega(model: usize, k: [f64; 3]) -> f64 {
             2.0 * crate::util::acos_sc_fixed(0.5 * kx, 0.5 * ky, 0.5 * kz)
         }
         1 => {
-            // BCC compuesto: 4 ejes (±1,±1,±1)/√3 en orden fijo (mismo patrón j = 3 CPT-impar)
-            let s3 = 1.0 / 3.0f64.sqrt();
-            let axes = [[s3, s3, s3], [s3, -s3, -s3], [-s3, s3, -s3], [-s3, -s3, s3]];
-            let mut q = [1.0, 0.0, 0.0, 0.0];
-            for ax in axes {
-                let ang = 0.75 * (kx * ax[0] + ky * ax[1] + kz * ax[2]);
-                let (s, c) = ang.sin_cos();
-                let b = [c, -s * ax[0], -s * ax[1], -s * ax[2]];
-                q = [
-                    q[0] * b[0] - q[1] * b[1] - q[2] * b[2] - q[3] * b[3],
-                    q[0] * b[1] + q[1] * b[0] + q[2] * b[3] - q[3] * b[2],
-                    q[0] * b[2] - q[1] * b[3] + q[2] * b[0] + q[3] * b[1],
-                    q[0] * b[3] + q[1] * b[2] - q[2] * b[1] + q[3] * b[0],
-                ];
-            }
-            crate::util::acos_quat(q)
+            // BCC compuesto: helper canónico compartido con studies y noncubic_pheno
+            crate::util::omega_bcc_fixed(k)
         }
         3 => {
             // Eon et al. palindrómico: salto de rana cúbico SC (sin dobladores, CPT-par, anisótropo O(k²))
@@ -1292,51 +1278,6 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
 
     // --- Parte 2: Propagación real en 3D (isotropía a igual |k| = π/8 Yee-2 vs Yee-4 S₄ + birrefringencia 45° en 16³) ---
     let dk16 = 2.0 * PI / 16.0;
-    let sym3_eigs = |mut d: [[f64; 3]; 3]| -> ([f64; 3], [[f64; 3]; 3]) {
-        let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        for _ in 0..24 {
-            for &(p, q) in &[(0usize, 1usize), (0, 2), (1, 2)] {
-                let apq = d[p][q];
-                if apq.abs() < 1e-16 {
-                    continue;
-                }
-                let tau = (d[q][q] - d[p][p]) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                let app = d[p][p];
-                let aqq = d[q][q];
-                d[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-                d[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-                d[p][q] = 0.0;
-                d[q][p] = 0.0;
-                let r = 3 - p - q;
-                let arp = d[r][p];
-                let arq = d[r][q];
-                d[r][p] = c * arp - s * arq;
-                d[p][r] = d[r][p];
-                d[r][q] = s * arp + c * arq;
-                d[q][r] = d[r][q];
-                for row in &mut v {
-                    let vrp = row[p];
-                    let vrq = row[q];
-                    row[p] = c * vrp - s * vrq;
-                    row[q] = s * vrp + c * vrq;
-                }
-            }
-        }
-        let evals = [d[0][0], d[1][1], d[2][2]];
-        let cols = [
-            [v[0][0], v[1][0], v[2][0]],
-            [v[0][1], v[1][1], v[2][1]],
-            [v[0][2], v[1][2], v[2][2]],
-        ];
-        (evals, cols)
-    };
 
     let measure_mode_speed = |dims: [usize; 3], m_vec: [isize; 3], use_yee4: bool, mix_45: bool| -> (f64, f64, f64) {
         let bx_m = TwdBox {
@@ -1368,17 +1309,16 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
             }
         }
         let q2 = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2];
-        let mut dmat = [[0.0f64; 3]; 3];
+        let mut dmat = [0.0f64; 9];
         for a in 0..3 {
             for b in 0..3 {
-                dmat[a][b] = alpha[a] * alpha[b] * if a == b { q2 - qv[a] * qv[a] } else { -qv[a] * qv[b] };
+                dmat[a * 3 + b] = alpha[a] * alpha[b] * if a == b { q2 - qv[a] * qv[a] } else { -qv[a] * qv[b] };
             }
         }
-        let (evals, cols) = sym3_eigs(dmat);
-        let mut order = [0usize, 1, 2];
-        order.sort_by(|&i, &j| evals[j].total_cmp(&evals[i]));
-        let v1 = cols[order[0]];
-        let v2 = cols[order[1]];
+        // `jacobi_symmetric` devuelve autovalores ascendentes: índices 2 y 1 son los 2 modos transversos (ω² > 0).
+        let (_evals, vecs) = crate::linalg::jacobi_symmetric(&dmat, 3);
+        let v1 = [vecs[2][0], vecs[2][1], vecs[2][2]];
+        let v2 = [vecs[1][0], vecs[1][1], vecs[1][2]];
         let inv_sq2 = std::f64::consts::FRAC_1_SQRT_2;
         let v_init = if mix_45 {
             [

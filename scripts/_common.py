@@ -74,7 +74,9 @@ def escape_latex(text: str) -> str:
 
 
 def require_finite(val: float | str, label: str = "value") -> float:
-    """Parse a float and fail fast on NaN/Inf before plotting or emitting LaTeX."""
+    """Parse a float and fail fast on bool/NaN/Inf before plotting or emitting LaTeX."""
+    if isinstance(val, bool):
+        raise ValueError(f"Boolean is not a valid numeric value for {label}: {val!r}")
     num = float(val)
     if not math.isfinite(num):
         raise ValueError(f"Non-finite numeric value for {label}: {val!r}")
@@ -156,14 +158,20 @@ def set_pub_style(
 
 
 def _default_file_mode() -> int:
-    """Compute standard file permissions honoring the current POSIX process umask."""
-    mask = os.umask(0o022)
-    os.umask(mask)
-    return 0o666 & ~mask
+    """Compute standard file permissions without mutating the process-global umask."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("Umask:"):
+                    mask = int(line.split(":", 1)[1].strip(), 8)
+                    return 0o666 & ~mask
+    except OSError:
+        pass
+    return 0o644
 
 
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 LF text via a sibling temporary file + os.replace."""
+    """Atomically write UTF-8 LF text via a sibling temporary file + fsync + os.replace."""
     if path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink destination: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +180,8 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         if os.name != "nt":
             os.chmod(tmp_path, _default_file_mode())
         os.replace(tmp_path, path)

@@ -7,7 +7,8 @@ use qca_spacetime_lab::research_io::{
 };
 use qca_spacetime_lab::via_b_causal_pt::{
     pt_checkpoint_io_error_count, run_parallel_tempering_2d, run_via_b_fss_suite_ex,
-    run_via_b_large_nf_point, run_via_b_matter_mass_nf_sweep, run_via_b_wang_landau_2d, VIA_B_BETAS,
+    run_via_b_large_nf_point, run_via_b_matter_mass_nf_sweep, run_via_b_wang_landau_2d,
+    validate_via_b_fss_checkpoints, VIA_B_BETAS,
 };
 use std::time::Instant;
 
@@ -136,6 +137,16 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
     );
     let sizes = [20usize, 28, 36, 48, 64];
     let sweeps = [1600usize, 1400, 1200, 950, 650];
+    if resume {
+        let pre_errs = validate_via_b_fss_checkpoints(&sizes);
+        if !pre_errs.is_empty() {
+            for e in &pre_errs {
+                eprintln!("Error [via-b-fss --resume]: {e}");
+            }
+            ctx.had_err = true;
+            return;
+        }
+    }
     let ckpt_errs_before = pt_checkpoint_io_error_count();
     let (runs, fits) = run_via_b_fss_suite_ex(&sizes, &sweeps, true, resume);
     let ckpt_errs_new = pt_checkpoint_io_error_count().saturating_sub(ckpt_errs_before);

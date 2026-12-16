@@ -425,9 +425,9 @@ fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     crate::sun::quat_mul_hamilton(&a, &b)
 }
 
+#[inline(always)]
 fn q_axis(ax: [f64; 3], angle: f64) -> [f64; 4] {
-    let (s, c) = angle.sin_cos();
-    [c, -s * ax[0], -s * ax[1], -s * ax[2]]
+    crate::util::quat_axis(ax, angle)
 }
 
 /// Evalúa la cuasi-energía positiva ω(k) de cada una de las 8 familias de QCA 3+1D locales y unitarias:
@@ -455,14 +455,8 @@ fn qca3d_omega(family: usize, k: [f64; 3]) -> f64 {
             0.5 * crate::util::acos_quat(q)
         }
         2 => {
-            // BCC Weyl orden fijo: 4 ejes (±1, ±1, ±1)/√3, θ_m = (3/4)(k·d_m)
-            let s3 = 1.0 / 3.0f64.sqrt();
-            let axes = [[s3, s3, s3], [s3, -s3, -s3], [-s3, s3, -s3], [-s3, -s3, s3]];
-            let mut q = [1.0, 0.0, 0.0, 0.0];
-            for ax in axes {
-                q = qmul(q_axis(ax, 0.75 * (kx * ax[0] + ky * ax[1] + kz * ax[2])), q);
-            }
-            crate::util::acos_quat(q)
+            // BCC Weyl orden fijo: helper canónico compartido con noncubic_pheno y via_a_qca4
+            crate::util::omega_bcc_fixed(k)
         }
         3 => {
             // BCC Weyl palindrómico (2 pasos)
@@ -548,6 +542,16 @@ pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
         let asym = (qca3d_omega(fam, kt) - qca3d_omega(fam, [-kt[0], -kt[1], -kt[2]])).abs();
 
         // (ii) Búsqueda de dobladores en [−π, π)³ fuera de |k| < 0,35 + refinamiento local en 4 niveles
+        //      (incluyendo cierre de hueco Floquet tanto en ε = 0 como en el borde de zona ε = π/T)
+        let omega_edge = match fam {
+            1 | 3 | 4 => 0.5 * PI,
+            6 | 7 => PI / 0.25,
+            _ => PI,
+        };
+        let doubler_dist = |k_vec: [f64; 3]| -> f64 {
+            let e = qca3d_omega(fam, k_vec);
+            e.min((omega_edge - e).max(0.0))
+        };
         let dk = 2.0 * PI / ng as f64;
         let mut eps_min = f64::INFINITY;
         let mut k_best = [PI, 0.0, 0.0];
@@ -560,7 +564,7 @@ pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
                     if (kx * kx + ky * ky + kz * kz).sqrt() < 0.35 {
                         continue;
                     }
-                    let e = qca3d_omega(fam, [kx, ky, kz]);
+                    let e = doubler_dist([kx, ky, kz]);
                     if e < eps_min {
                         eps_min = e;
                         k_best = [kx, ky, kz];
@@ -581,7 +585,7 @@ pub fn run_study2_3d_qca_triple_classification(grid_n: usize) -> Vec<f64> {
                         if (wx * wx + wy * wy + wz * wz).sqrt() < 0.35 {
                             continue;
                         }
-                        let e = qca3d_omega(fam, [wx, wy, wz]);
+                        let e = doubler_dist([wx, wy, wz]);
                         if e < eps_min {
                             eps_min = e;
                             k_best = [wx, wy, wz];

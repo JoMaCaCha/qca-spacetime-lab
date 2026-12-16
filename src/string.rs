@@ -127,6 +127,10 @@ impl QuantumSpacetimeUniverse {
         let winding = winding.clamp(-4, 4);
         let m0 = crate::util::clamp_finite(m0 as f64, 0.0, 1.5, 0.6);
         let xi = crate::util::clamp_finite(xi as f64, 0.2, 100.0, 1.5);
+        let est_str = self.n.checked_mul(3).and_then(|v| v.checked_mul(std::mem::size_of::<f64>()));
+        if !self.check_mode_budget(est_str, "la cuerda de Higgs") {
+            return;
+        }
         let cores = self.string_cores();
         let th = self.string_phase_plane(winding, cores);
         let (w, h) = (self.w, self.h);

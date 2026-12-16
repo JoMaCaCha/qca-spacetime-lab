@@ -526,7 +526,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Asegura o libera los búferes de materia (`buffer_read`, `buffer_write`, `e_eff`) según el
     /// motor activo para evitar memoria ociosa en escenarios autónomos (SM, Higgs, Twd, Skyrme…).
-    /// Libera el búfer previo antes de asignar el nuevo para eliminar picos transitorios en `wasm32`.
+    /// Verifica `check_mode_budget` y usa `try_reserve_exact` para evitar abortos OOM en `wasm32`.
     pub(crate) fn ensure_matter_buffers(&mut self, need_read: bool, need_write: bool, need_e_eff: bool) {
         let Some(len) = self
             .n
@@ -539,10 +539,35 @@ impl QuantumSpacetimeUniverse {
             self.e_eff = Vec::new();
             return;
         };
+        let need_any = need_read || need_write || need_e_eff;
+        if need_any {
+            let f32_sz = std::mem::size_of::<f32>();
+            let est = Some(0usize)
+                .and_then(|acc| if need_read { acc.checked_add(len.checked_mul(f32_sz)?) } else { Some(acc) })
+                .and_then(|acc| if need_write { acc.checked_add(len.checked_mul(f32_sz)?) } else { Some(acc) })
+                .and_then(|acc| if need_e_eff { acc.checked_add(self.n.checked_mul(f32_sz)?) } else { Some(acc) });
+            if !self.check_mode_budget(est, "los búferes de materia") {
+                self.buffer_read = Vec::new();
+                self.buffer_write = Vec::new();
+                self.e_eff = Vec::new();
+                return;
+            }
+        }
+        let alloc_zeros = |count: usize| -> Option<Vec<f32>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(count).ok()?;
+            v.resize(count, 0.0);
+            Some(v)
+        };
         if need_read {
             if self.buffer_read.len() != len {
                 self.buffer_read = Vec::new();
-                self.buffer_read = vec![0.0; len];
+                if let Some(v) = alloc_zeros(len) {
+                    self.buffer_read = v;
+                } else {
+                    self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+                    return;
+                }
             }
         } else {
             self.buffer_read = Vec::new();
@@ -550,7 +575,14 @@ impl QuantumSpacetimeUniverse {
         if need_write {
             if self.buffer_write.len() != len {
                 self.buffer_write = Vec::new();
-                self.buffer_write = vec![0.0; len];
+                if let Some(v) = alloc_zeros(len) {
+                    self.buffer_write = v;
+                } else {
+                    self.buffer_read = Vec::new();
+                    self.e_eff = Vec::new();
+                    self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+                    return;
+                }
             }
         } else {
             self.buffer_write = Vec::new();
@@ -558,7 +590,13 @@ impl QuantumSpacetimeUniverse {
         if need_e_eff {
             if self.e_eff.len() != self.n {
                 self.e_eff = Vec::new();
-                self.e_eff = vec![0.0; self.n];
+                if let Some(v) = alloc_zeros(self.n) {
+                    self.e_eff = v;
+                } else {
+                    self.buffer_read = Vec::new();
+                    self.buffer_write = Vec::new();
+                    self.set_message("Memoria insuficiente para asignar el búfer E_eff.");
+                }
             }
         } else {
             self.e_eff = Vec::new();
@@ -650,8 +688,16 @@ impl QuantumSpacetimeUniverse {
                 return;
             }
         }
-        // Reinicia los subsistemas mutuamente excluyentes antes de configurar el nuevo escenario
-        // para que `set_em(0, ...)` nunca choque con un Higgs/SM residual ni filtre estado previo.
+        // 1. Limpieza de subsistemas mutuamente excluyentes y liberación previa de búferes ociosos.
+        self.reset_scenario_subsystems(scenario);
+        // 2. Parámetros físicos y activación de motores de escenario.
+        self.configure_scenario_parameters(scenario, init_defaults);
+        // 3. Sincronización del motor activo, borrado inicial y valores por defecto opcionales.
+        self.finalize_scenario_transition(init_defaults);
+    }
+
+    /// Reinicia los subsistemas mutuamente excluyentes y libera memoria ociosa antes de entrar en `scenario`.
+    fn reset_scenario_subsystems(&mut self, scenario: u32) {
         let was_sm = self.sm.active;
         let was_higgs = self.higgs.mode != 0;
         self.sm = sm::Sm::new();
@@ -713,6 +759,10 @@ impl QuantumSpacetimeUniverse {
             self.em.dp_e.clear();
             self.em.dp_force.clear();
         }
+    }
+
+    /// Configura parámetros base (`nc`, masa, `g`, `e_cap`, `render_mode`) del escenario seleccionado.
+    fn configure_scenario_parameters(&mut self, scenario: u32, init_defaults: bool) {
         match scenario {
             0 => {
                 self.scenario = 0;
@@ -829,7 +879,10 @@ impl QuantumSpacetimeUniverse {
         if self.e_cap == 0.0 {
             self.release_cap_buffers();
         }
-        // Activa espinores 3D/Weyl cuando el escenario lo requiere.
+    }
+
+    /// Activa espinores, sincroniza motor/búferes y opcionalmente inicializa configuraciones por defecto.
+    fn finalize_scenario_transition(&mut self, init_defaults: bool) {
         match self.scenario {
             2 if self.dim == 3 => self.sw_activate(4, false),
             3 => self.sw_activate(2, true),
@@ -847,21 +900,16 @@ impl QuantumSpacetimeUniverse {
             self.clear();
         }
         if init_defaults {
-            if self.scenario == 6 {
-                self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
-            }
-            if self.scenario == 7 {
-                self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false);
-            }
-            if self.scenario == 8 {
-                self.skyrme_init(1, 0.2, 5.0);
-            }
-            if self.scenario == 9 {
-                self.floquet_anomalous_init(0, 20, 0.0);
-                self.floquet_inject(0, 11);
-            }
-            if self.scenario == 10 {
-                self.set_analog_setup(if self.dim == 3 { 3 } else { 0 });
+            match self.scenario {
+                6 => self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8),
+                7 => self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false),
+                8 => self.skyrme_init(1, 0.2, 5.0),
+                9 => {
+                    self.floquet_anomalous_init(0, 20, 0.0);
+                    self.floquet_inject(0, 11);
+                }
+                10 => self.set_analog_setup(if self.dim == 3 { 3 } else { 0 }),
+                _ => {}
             }
         }
         self.sync_engine();
@@ -1091,6 +1139,15 @@ impl QuantumSpacetimeUniverse {
             return n.min(cap);
         }
         const MAX_WASM_SITE_OPS: usize = 64_000_000;
+        let dim_factor = if self.dim == 3 { 2usize } else { 1usize };
+        let substeps = self.em.substeps.max(1) as usize;
+        let grav_cost = if self.grav.mode == 1 { 6usize } else { 0usize };
+        let em_cost = if self.em.mode == 2 {
+            substeps.saturating_mul(if self.ncol > 1 { 4 } else { 2 })
+        } else {
+            0usize
+        };
+        let cap_cost = if self.e_cap > 0.0 { 4usize } else { 0usize };
         let (sites, cost_per_site, max_cap) = match self.engine {
             ActiveEngine::Skyrme => {
                 let s = self
@@ -1110,12 +1167,30 @@ impl QuantumSpacetimeUniverse {
                 let s = self.scenario_state.kaplan().map(|k| k.ls).unwrap_or(self.n).max(1);
                 (s, 1usize, 50_000usize)
             }
-            ActiveEngine::StandardModel => (self.n.max(1), 8usize, 50_000usize),
-            ActiveEngine::Higgs | ActiveEngine::WilsonDirac3d => (self.n.max(1), 4usize, 50_000usize),
-            ActiveEngine::Spinor => (self.n.max(1), 2usize, 50_000usize),
-            ActiveEngine::Grover => (self.n.max(1), self.ncol.max(1), 50_000usize),
-            ActiveEngine::Dirac2d
-            | ActiveEngine::Flavour
+            ActiveEngine::StandardModel => (self.n.max(1), 8usize.saturating_mul(substeps), 50_000usize),
+            ActiveEngine::Higgs => (self.n.max(1), 4usize.saturating_mul(substeps), 50_000usize),
+            ActiveEngine::WilsonDirac3d => (self.n.max(1), 4usize, 50_000usize),
+            ActiveEngine::Spinor => (
+                self.n.max(1),
+                2usize.saturating_add(grav_cost).saturating_add(em_cost),
+                50_000usize,
+            ),
+            ActiveEngine::Grover => (
+                self.n.max(1),
+                self.ncol
+                    .max(1)
+                    .saturating_mul(dim_factor)
+                    .saturating_add(grav_cost)
+                    .saturating_add(em_cost)
+                    .saturating_add(cap_cost),
+                50_000usize,
+            ),
+            ActiveEngine::Dirac2d => (
+                self.n.max(1),
+                self.ncol.max(1).saturating_add(grav_cost).saturating_add(em_cost),
+                50_000usize,
+            ),
+            ActiveEngine::Flavour
             | ActiveEngine::Light
             | ActiveEngine::AnalogBatch
             | ActiveEngine::Floquet => (self.n.max(1), 1usize, 50_000usize),
@@ -1126,9 +1201,10 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Varios pasos por frame en una sola llamada JS → wasm.
-    pub fn step_n(&mut self, n: u32) {
+    /// Devuelve el número real de pasos ejecutados tras aplicar la cota de seguridad por llamada.
+    pub fn step_n(&mut self, n: u32) -> u32 {
         if n == 0 {
-            return;
+            return 0;
         }
         #[cfg(target_arch = "wasm32")]
         let n = self.wasm_step_n_cap(n);
@@ -1149,6 +1225,7 @@ impl QuantumSpacetimeUniverse {
             self.sw.defer_mirror = false;
             self.sw_mirror();
         }
+        n
     }
 
     /// Último mensaje de aviso o rechazo (por ejemplo, de `set_scenario`).
@@ -1309,6 +1386,12 @@ impl QuantumSpacetimeUniverse {
     /// Pone el campo a cero; conserva barreras y muros.
     pub fn clear(&mut self) {
         self.engine = self.compute_engine();
+        self.clear_base_matter_and_stats();
+        self.clear_active_engine_state();
+        self.clear_dynamic_gravity_and_resync_gauss();
+    }
+
+    fn clear_base_matter_and_stats(&mut self) {
         self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
         self.buffer_write.iter_mut().for_each(|v| *v = 0.0);
         self.e_eff.iter_mut().for_each(|v| *v = 0.0);
@@ -1325,6 +1408,12 @@ impl QuantumSpacetimeUniverse {
         self.autocorr.bins = 0;
         self.autocorr.psi0.clear();
         self.modes.frames.clear();
+        self.bos.rec_chalf.clear();
+        self.bos.rec_phi.clear();
+        self.bos.rec_amp.clear();
+    }
+
+    fn clear_active_engine_state(&mut self) {
         match self.engine {
             ActiveEngine::Spinor => self.sw_clear(),
             ActiveEngine::StandardModel => {
@@ -1352,6 +1441,7 @@ impl QuantumSpacetimeUniverse {
                     }
                     light.tracking = false;
                     light.rounds = 0;
+                    light.flrw_reset();
                 }
             }
             ActiveEngine::Kaplan => {
@@ -1430,9 +1520,9 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.bos.rec_chalf.clear();
-        self.bos.rec_phi.clear();
-        self.bos.rec_amp.clear();
+    }
+
+    fn clear_dynamic_gravity_and_resync_gauss(&mut self) {
         // Limpiar campos dinámicos de gravedad (evita ondas gravitatorias fantasma tras borrar la materia)
         if self.grav.mode != 0 {
             self.grav.phi.fill(0.0);
@@ -1502,18 +1592,18 @@ impl QuantumSpacetimeUniverse {
     pub fn get_image_len(&self) -> u32 {
         self.image.len() as u32
     }
-}
 
-impl QuantumSpacetimeUniverse {
     pub fn reset_capacity_stats(&mut self) {
         self.cap_steps_active = 0;
         self.steps_total = 0;
     }
 
+    /// Puntero al búfer volumétrico 3D `E_eff` (`f32`, rellenado cuando `dim == 3 && view == 2`).
     pub fn e_eff_ptr(&self) -> *const f32 {
         self.e_eff.as_ptr()
     }
 
+    /// Longitud en elementos `f32` de `e_eff` (`width * height * depth` cuando está asignado).
     pub fn e_eff_len(&self) -> u32 {
         self.e_eff.len() as u32
     }

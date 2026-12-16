@@ -63,18 +63,24 @@ impl QuantumSpacetimeUniverse {
     pub fn clear_field_snapshots(&mut self) {
         self.modes.frames.clear();
     }
+    /// Frecuencia del fotón de red en `f64` (sin cuantización `f32`) para bisección interna.
+    pub(crate) fn lattice_photon_omega_f64(&self, kx: f64, ky: f64, kz: f64) -> f64 {
+        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) {
+            return f64::NAN;
+        }
+        let s = self.em.substeps.max(1) as f64;
+        let k2 = (kx / 2.0).sin().powi(2)
+            + (ky / 2.0).sin().powi(2)
+            + if self.dim == 3 { (kz / 2.0).sin().powi(2) } else { 0.0 };
+        2.0 * s * ((self.em.kappa.max(0.0).sqrt() / s) * k2.sqrt()).min(1.0).asin()
+    }
 }
 
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// Frecuencia del fotón de red en k: 2s·arcsin((√κ/s)·√(Σ_a sin²(k_a/2))).
     pub fn lattice_photon_omega(&self, kx: f32, ky: f32, kz: f32) -> f64 {
-        if !(kx.is_finite() && ky.is_finite() && kz.is_finite()) {
-            return f64::NAN;
-        }
-        let s = self.em.substeps.max(1) as f64;
-        let k2 = ((kx as f64) / 2.0).sin().powi(2) + ((ky as f64) / 2.0).sin().powi(2) + if self.dim == 3 { ((kz as f64) / 2.0).sin().powi(2) } else { 0.0 };
-        2.0 * s * ((self.em.kappa.max(0.0).sqrt() / s) * k2.sqrt()).min(1.0).asin()
+        self.lattice_photon_omega_f64(kx as f64, ky as f64, kz as f64)
     }
 
     /// Guarda una instantánea de E (todos los enlaces) para el análisis del modo que crece.

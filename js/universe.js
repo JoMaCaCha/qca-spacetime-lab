@@ -22,6 +22,8 @@ import {
   U,
   setCanvasAspect,
   clearAnalogTimer,
+  resetRenderViewCache,
+  resetScenarioSubstate,
   resetHistory,
   updateSeedPlaceholder,
   resizeOverlay,
@@ -194,23 +196,10 @@ export function createUniverse(grid, opts = {}) {
         nc: S.u.channels(),
         grid: '2d-128',
         scenario: 0,
-        memBuf: null,
-        imageData: null,
-        imgPtr: 0,
         place: null,
-        vort: [],
-        hvort: [],
-        autoSpec: null,
-        autoCollect: 0,
-        lightTraj: [],
-        nordHist: [],
-        flavourOn: false,
-        stringOn: false,
-        smCfg: null,
-        twdCfg: null,
-        kapCfg: null,
-        an: null,
       });
+      resetRenderViewCache();
+      resetScenarioSubstate({ clearConfigs: true });
       if ($('scenario')) $('scenario').value = '0';
       if ($('grid')) $('grid').value = '2d-128';
       if ($('view3d')) $('view3d').hidden = true;
@@ -280,12 +269,8 @@ export function createUniverse(grid, opts = {}) {
   if (fellBack && $('grid')) {
     $('grid').value = activeGrid;
   }
-  S.memBuf = null;
-  S.diagSeries = null;
-  S.wallX = null;
-  S.wallTrack = null;
-  S.nordKind = 0;
-  S.flavourN = 0;
+  resetRenderViewCache();
+  resetScenarioSubstate({ clearConfigs: true });
   if (viewCanvas) {
     viewCanvas.width = W;
     viewCanvas.height = H;
@@ -748,21 +733,8 @@ export function syncPanelsUI(sc) {
 }
 
 export function scenarioPanels(sc) {
-  if (sc !== 10) {
-    clearAnalogTimer();
-    S.an = null;
-  }
   syncPanelsUI(sc);
-  S.flavourOn = false;
-  S.flavourN = 0;
-  S.nordKind = 0;
-  S.autoSpec = null;
-  S.autoCollect = 0;
-  S.lightTraj = [];
-  S.nordHist = [];
-  S.stringOn = false;
-  S.bandPop = undefined;
-  S.skyB = undefined;
+  resetScenarioSubstate({ keepAnalog: sc === 10 });
 }
 
 export function weylWarning() {

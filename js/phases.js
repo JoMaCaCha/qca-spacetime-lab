@@ -152,14 +152,9 @@ export function applyScenario(sc, keepGrid = false) {
   $('higgs-mode').value = '0';
   higgsUI(0);
   $('mass-mode').value = '0';
-  S.wallX = null;
-  S.wallTrack = null;
-  S.nordKind = 0;
-  S.flavourN = 0;
   if ($('nord-kind')) $('nord-kind').value = '0';
   if ($('fl-n')) $('fl-n').value = '0';
   emDefaults();
-  S.vort = [];
   resetHistory();
   if (sc === 0) seedSoup();
   if (sc === 1) S.u.seed_uniform_background(0.5, 1e-3, (Math.random() * 2 ** 31) >>> 0);

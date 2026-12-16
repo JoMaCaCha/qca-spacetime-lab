@@ -14,7 +14,7 @@
 `index.html` ships a `<meta http-equiv="Content-Security-Policy">` baseline for static hosts (such as GitHub Pages) that do not allow custom response headers. Under CSP3, `frame-ancestors` is ignored inside `<meta>` tags, and Dedicated Web Workers loaded by URL (`js/worker.js`) do **not** inherit the document's `<meta>` CSP. When self-hosting behind Nginx, Cloudflare, Caddy, or another reverse proxy, configure the following HTTP response headers on both `index.html` and `js/worker.js`:
 
 ```http
-Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; frame-src 'none'; frame-ancestors 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'none'; frame-ancestors 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 Cross-Origin-Opener-Policy: same-origin

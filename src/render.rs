@@ -17,7 +17,10 @@ pub struct RenderScratch {
     pub gauge_b: Vec<f32>,
     pub kap_dens: Vec<f64>,
     pub kap_col: Vec<f32>,
-    pub ym_dens_key: Option<(u32, usize, usize, u32)>,
+    pub kap_h: Vec<usize>,
+    pub kap_bg_rgba: Vec<[u8; 4]>,
+    pub cell_rgba: Vec<[u8; 4]>,
+    pub ym_dens_key: Option<(u32, usize, usize, u32, u64)>,
 }
 
 impl RenderScratch {
@@ -32,6 +35,9 @@ impl RenderScratch {
             gauge_b: Vec::new(),
             kap_dens: Vec::new(),
             kap_col: Vec::new(),
+            kap_h: Vec::new(),
+            kap_bg_rgba: Vec::new(),
+            cell_rgba: Vec::new(),
             ym_dens_key: None,
         }
     }
@@ -81,6 +87,9 @@ impl RenderScratch {
         self.gauge_b = Vec::new();
         self.kap_dens = Vec::new();
         self.kap_col = Vec::new();
+        self.kap_h = Vec::new();
+        self.kap_bg_rgba = Vec::new();
+        self.cell_rgba = Vec::new();
         self.ym_dens_key = None;
     }
 }
@@ -112,13 +121,70 @@ fn apply_gamma(x: f32, gamma: f32) -> f32 {
     }
 }
 
+/// Razón segura en `[0, 1]` que evita `Inf / Inf = NaN` (mapeando `+Inf` a saturación `1.0`).
+#[inline(always)]
+fn safe_ratio01(num: f32, den: f32) -> f32 {
+    if num.is_finite() && den.is_finite() && den > 0.0 {
+        (num / den).clamp(0.0, 1.0)
+    } else if num > 0.0 && (num.is_infinite() || den.is_infinite()) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn safe_hue(y: f32, x: f32) -> f32 {
+    let h = y.atan2(x);
+    if h.is_finite() { h } else { 0.0 }
+}
+
+/// Brillo normalizado con protección frente a `Inf * 0.0 = NaN` cuando `emax` solo acumula celdas finitas.
+#[inline(always)]
+fn norm_brightness(e: f32, inv: f32, gamma: f32) -> f32 {
+    if e.is_infinite() && e > 0.0 {
+        return 1.0;
+    }
+    apply_gamma(e * inv, gamma)
+}
+
+#[inline(always)]
+fn safe_ym_rgb(el: f32, mg: f32, ym_max: f32, base: f32) -> (f32, f32, f32) {
+    let el_inf = el.is_infinite() && el > 0.0;
+    let mg_inf = mg.is_infinite() && mg > 0.0;
+    if el_inf || mg_inf {
+        return match (el_inf, mg_inf) {
+            (true, true) => (base + 0.5, base + 0.5, base + 1.0),
+            (true, false) => (base, base + 1.0, base + 1.0),
+            (false, true) => (base + 1.0, base, base + 1.0),
+            (false, false) => (base, base, base),
+        };
+    }
+    let el_p = if el.is_finite() { el.max(0.0) } else { 0.0 };
+    let mg_p = if mg.is_finite() { mg.max(0.0) } else { 0.0 };
+    let tot = el_p + mg_p;
+    if tot <= 0.0 || !tot.is_finite() {
+        return (base, base, base);
+    }
+    let s = safe_ratio01(tot, ym_max.max(1e-30)).sqrt();
+    (base + s * (mg_p / tot), base + s * (el_p / tot), base + s)
+}
+
+#[inline(always)]
+fn rgb_to_rgba(rgb: (f32, f32, f32)) -> [u8; 4] {
+    [
+        (rgb.0.clamp(0.0, 1.0) * 255.0) as u8,
+        (rgb.1.clamp(0.0, 1.0) * 255.0) as u8,
+        (rgb.2.clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ]
+}
+
 #[inline(always)]
 fn put_pixel_in(img: &mut [u8], px: usize, rgb: (f32, f32, f32)) {
     let o = px * 4;
-    img[o] = (rgb.0.clamp(0.0, 1.0) * 255.0) as u8;
-    img[o + 1] = (rgb.1.clamp(0.0, 1.0) * 255.0) as u8;
-    img[o + 2] = (rgb.2.clamp(0.0, 1.0) * 255.0) as u8;
-    img[o + 3] = 255;
+    let rgba = rgb_to_rgba(rgb);
+    img[o..o + 4].copy_from_slice(&rgba);
 }
 
 impl Default for RenderScratch {
@@ -165,18 +231,9 @@ impl QuantumSpacetimeUniverse {
                 hsv_to_rgb(hue, 0.85, vv)
             }
             4 if nco > 1 && self.em.mode != 0 && i < self.ym.elec_density.len() && i < self.ym.mag_density.len() => {
-                let el = self.ym.elec_density[i];
-                let mg = self.ym.mag_density[i];
-                let tot = el + mg;
-                let base = 0.25 * v;
-                if tot <= 0.0 {
-                    (base, base, base)
-                } else {
-                    let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
-                    (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
-                }
+                safe_ym_rgb(self.ym.elec_density[i], self.ym.mag_density[i], self.ym_dens_max, 0.25 * v)
             }
-            _ if e <= 0.0 => (0.0, 0.0, 0.0),
+            _ if e <= 0.0 || e.is_nan() => (0.0, 0.0, 0.0),
             5 if nco > 1 => self.colour_charge_rgb(i, v),
             1 if self.nc >= 4 => {
                 // J = (|ψ_E|² − |ψ_W|², |ψ_S|² − |ψ_N|²)
@@ -190,14 +247,22 @@ impl QuantumSpacetimeUniverse {
                 };
                 let jx = pw(3) - pw(2);
                 let jy = pw(1) - pw(0);
-                let hue = jy.atan2(jx);
-                let sat = ((jx * jx + jy * jy).sqrt() / e).clamp(0.0, 1.0);
-                hsv_to_rgb(hue, sat, v)
+                if !(e.is_finite() && jx.is_finite() && jy.is_finite()) {
+                    (v, v, v)
+                } else {
+                    let hue = safe_hue(jy, jx);
+                    let sat = safe_ratio01((jx * jx + jy * jy).sqrt(), e);
+                    hsv_to_rgb(hue, sat, v)
+                }
             }
             _ => {
-                let hue = si.atan2(sr) + self.theta_ref as f32;
-                let coh = ((sr * sr + si * si) / ((self.nc * nco) as f32 * e)).clamp(0.0, 1.0);
-                hsv_to_rgb(hue, coh, v)
+                if !(e.is_finite() && sr.is_finite() && si.is_finite()) {
+                    (v, v, v)
+                } else {
+                    let hue = safe_hue(si, sr) + self.theta_ref as f32;
+                    let coh = safe_ratio01(sr * sr + si * si, (self.nc * nco) as f32 * e);
+                    hsv_to_rgb(hue, coh, v)
+                }
             }
         }
     }
@@ -287,31 +352,26 @@ impl QuantumSpacetimeUniverse {
                     }
                 }
             }
-            let v = apply_gamma(e * inv, self.brightness_gamma);
+            let v = norm_brightness(e, inv, self.brightness_gamma);
             let rgb = if need_spin {
                 if v <= 0.0 {
                     (0.0, 0.0, 0.0)
+                } else if !(e.is_finite() && sx.is_finite() && sz.is_finite()) {
+                    (v, v, v)
                 } else {
-                    let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
-                    hsv_to_rgb(sx.atan2(sz), sat, v)
+                    let sat = safe_ratio01((sx * sx + sz * sz).sqrt(), e);
+                    hsv_to_rgb(safe_hue(sx, sz), sat, v)
                 }
             } else if ym_gauge && i < self.ym.elec_density.len() && i < self.ym.mag_density.len() {
-                let el = self.ym.elec_density[i];
-                let mg = self.ym.mag_density[i];
-                let tot = el + mg;
-                let base = 0.25 * v;
-                if tot <= 0.0 {
-                    (base, base, base)
-                } else {
-                    let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
-                    (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
-                }
+                safe_ym_rgb(self.ym.elec_density[i], self.ym.mag_density[i], self.ym_dens_max, 0.25 * v)
             } else if self.render_mode == 5 && nco > 1 {
                 self.colour_charge_rgb(i, v)
             } else if v <= 0.0 {
                 (0.0, 0.0, 0.0)
+            } else if !(ur_sum.is_finite() && ui_sum.is_finite()) {
+                (v, v, v)
             } else {
-                hsv_to_rgb(ui_sum.atan2(ur_sum), 0.8, v)
+                hsv_to_rgb(safe_hue(ui_sum, ur_sum), 0.8, v)
             };
             let rgb = if gauge { self.tint_gauge(rgb, self.render_scratch.gauge_b[i], bmax) } else { rgb };
             let rgb = if self.render_mode == 3 && self.dmass.active && self.dmass.m.len() == self.n {
@@ -399,7 +459,7 @@ impl QuantumSpacetimeUniverse {
         if use_mip {
             self.render_scratch.ensure_mip_pair(wh);
             self.render_scratch.best_e[..wh].fill(-1.0);
-            self.render_scratch.best_cell[..wh].fill(0);
+            self.render_scratch.best_cell[..wh].fill(usize::MAX);
             for z in 0..d {
                 let plane = z * wh;
                 for px in 0..wh {
@@ -439,23 +499,32 @@ impl QuantumSpacetimeUniverse {
                 } else {
                     self.idx(x, y, z_fixed)
                 };
+                if cell == usize::MAX {
+                    self.put_pixel(px, (0.0, 0.0, 0.0));
+                    continue;
+                }
                 let (e, sx, sz, re, im) = self.spinor_cell(cell);
-                let v = apply_gamma(e * inv, self.brightness_gamma);
+                let v = norm_brightness(e, inv, self.brightness_gamma);
                 let mut rgb = match self.render_mode {
                     3 => {
-                        let sat = if e > 0.0 { ((sx * sx + sz * sz).sqrt() / e).clamp(0.0, 1.0) } else { 0.0 };
-                        hsv_to_rgb(sx.atan2(sz), sat, v)
+                        if !(e.is_finite() && sx.is_finite() && sz.is_finite()) {
+                            (v, v, v)
+                        } else {
+                            let sat = safe_ratio01((sx * sx + sz * sz).sqrt(), e);
+                            hsv_to_rgb(safe_hue(sx, sz), sat, v)
+                        }
                     }
                     5 if self.ncol > 1 => self.colour_charge_rgb(cell, v),
                     4 if self.ncol > 1 && self.em.mode != 0 && cell < self.ym.elec_density.len() && cell < self.ym.mag_density.len() => {
-                        let el = self.ym.elec_density[cell];
-                        let mg = self.ym.mag_density[cell];
-                        let tot = (el + mg).max(1e-30);
-                        let s = (tot / self.ym_dens_max.max(1e-30)).sqrt().min(1.0);
-                        let base = 0.4 * v;
-                        (base + s * mg / tot, base + s * el / tot, base + s * (el + mg) / tot)
+                        safe_ym_rgb(self.ym.elec_density[cell], self.ym.mag_density[cell], self.ym_dens_max, 0.4 * v)
                     }
-                    _ => hsv_to_rgb(im.atan2(re), 0.8, v),
+                    _ => {
+                        if !(re.is_finite() && im.is_finite()) {
+                            (v, v, v)
+                        } else {
+                            hsv_to_rgb(safe_hue(im, re), 0.8, v)
+                        }
+                    }
                 };
                 if gauge {
                     rgb = self.tint_gauge(rgb, self.render_scratch.gauge_b[px], bmax);
@@ -510,7 +579,7 @@ impl QuantumSpacetimeUniverse {
         self.render_scratch.ensure_mip_pair(wh);
         if use_mip {
             self.render_scratch.best_e[..wh].fill(-1.0);
-            self.render_scratch.best_cell[..wh].fill(0);
+            self.render_scratch.best_cell[..wh].fill(usize::MAX);
             for z in 0..d {
                 let plane = z * wh;
                 for px in 0..wh {
@@ -542,18 +611,26 @@ impl QuantumSpacetimeUniverse {
             for x in 0..w {
                 let px = y * w + x;
                 let cell = self.render_scratch.best_cell[px];
-                let e = self.render_scratch.best_e[px];
-                let v = apply_gamma(e * inv, self.brightness_gamma);
-                let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-                if e > 0.0 {
-                    for (s, c) in COLS.iter().enumerate() {
-                        let f = self.sm_species_density(cell, s) as f32 / e;
-                        r += f * c.0;
-                        g += f * c.1;
-                        b += f * c.2;
-                    }
+                if cell == usize::MAX {
+                    self.put_pixel(px, (0.0, 0.0, 0.0));
+                    continue;
                 }
-                let mut rgb = (r * v, g * v, b * v);
+                let e = self.render_scratch.best_e[px];
+                let v = norm_brightness(e, inv, self.brightness_gamma);
+                let mut rgb = if e.is_infinite() && e > 0.0 {
+                    (v, v, v)
+                } else {
+                    let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                    if e > 0.0 {
+                        for (s, c) in COLS.iter().enumerate() {
+                            let f = safe_ratio01(self.sm_species_density(cell, s) as f32, e);
+                            r += f * c.0;
+                            g += f * c.1;
+                            b += f * c.2;
+                        }
+                    }
+                    (r * v, g * v, b * v)
+                };
                 if higgs {
                     let p = &self.higgs.phi[4 * cell..4 * cell + 4];
                     let a = ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt() / self.higgs.v.max(1e-12) - 1.0) as f32;
@@ -601,7 +678,7 @@ impl QuantumSpacetimeUniverse {
         self.render_scratch.ensure_mip_pair(wh);
         if use_mip {
             self.render_scratch.best_e[..wh].fill(-1.0);
-            self.render_scratch.best_cell[..wh].fill(0);
+            self.render_scratch.best_cell[..wh].fill(usize::MAX);
             for z in 0..d {
                 let plane = z * wh;
                 for px in 0..wh {
@@ -636,9 +713,17 @@ impl QuantumSpacetimeUniverse {
             for x in 0..w {
                 let px = y * w + x;
                 let cell = self.render_scratch.best_cell[px];
-                let v = apply_gamma(self.render_scratch.best_e[px] * inv, gamma);
+                if cell == usize::MAX {
+                    put_pixel_in(img, px, (0.0, 0.0, 0.0));
+                    continue;
+                }
+                let v = norm_brightness(self.render_scratch.best_e[px], inv, gamma);
                 let s: rustfft::num_complex::Complex<f64> = (0..4).map(|a| twd.psi[4 * cell + a]).sum();
-                let mut rgb = hsv_to_rgb(s.im.atan2(s.re) as f32, 0.8, v);
+                let mut rgb = if !(s.re.is_finite() && s.im.is_finite()) {
+                    (v, v, v)
+                } else {
+                    hsv_to_rgb(safe_hue(s.im as f32, s.re as f32), 0.8, v)
+                };
                 if has_dyn_e {
                     let e2: f64 = (0..3).map(|a| twd.e[a * n + cell].powi(2)).sum();
                     let t = ((e2.sqrt() * 4.0) as f32).min(1.0) * 0.4;
@@ -659,7 +744,12 @@ impl QuantumSpacetimeUniverse {
         if n == 0 || sky.dens.len() != n * n * n {
             return;
         }
-        let dmax = sky.dens.iter().copied().fold(1e-30f32, f32::max);
+        let dmax = sky
+            .dens
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(1e-30f32, f32::max);
         let n2 = n * n;
         let mut mip = std::mem::take(&mut self.render_scratch.best_e);
         if mip.len() < n2 {
@@ -680,18 +770,27 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
+        // Precalcular RGBA una vez por celda de la malla n×n (evita powf(0.6) por cada píxel de pantalla).
+        let mut cell_rgba = std::mem::take(&mut self.render_scratch.cell_rgba);
+        if cell_rgba.len() < n2 {
+            cell_rgba.resize(n2, [0, 0, 0, 255]);
+        }
+        for (dst, &val) in cell_rgba[..n2].iter_mut().zip(&mip[..n2]) {
+            let v = safe_ratio01(val, dmax).powf(0.6);
+            *dst = rgb_to_rgba((0.05 + 0.95 * v, 0.05 + 0.6 * v * v, 0.12 + 0.3 * v * (1.0 - v)));
+        }
         let img = &mut self.image;
         for y in 0..h {
             let sy = y * n / h;
             let srow = sy * n;
+            let prow = y * w;
             for x in 0..w {
                 let sx = x * n / w;
-                let val = mip[srow + sx];
-                let v = (val / dmax).clamp(0.0, 1.0).powf(0.6);
-                let rgb = (0.05 + 0.95 * v, 0.05 + 0.6 * v * v, 0.12 + 0.3 * v * (1.0 - v));
-                put_pixel_in(img, y * w + x, rgb);
+                let o = (prow + x) * 4;
+                img[o..o + 4].copy_from_slice(&cell_rgba[srow + sx]);
             }
         }
+        self.render_scratch.cell_rgba = cell_rgba;
         self.render_scratch.best_e = mip;
     }
 
@@ -797,22 +896,50 @@ impl QuantumSpacetimeUniverse {
         if l == 0 || flq.mask.len() < l2 || flq.psi.len() < l2 {
             return;
         }
-        let pmax = flq.psi.iter().map(|z| z.norm_sqr()).fold(1e-30, f64::max);
-        let img = &mut self.image;
-        for y in 0..h {
-            for x in 0..w {
-                let (sx, sy) = (x * l / w, l - 1 - y * l / h);
-                let i = sy * l + sx;
-                let rgb = if !flq.mask[i] {
-                    (0.12, 0.12, 0.14)
+        let pmax = flq
+            .psi
+            .iter()
+            .map(|z| z.norm_sqr())
+            .filter(|v| v.is_finite())
+            .fold(1e-30, f64::max);
+        // Precalcular RGBA una vez por sitio de la red l×l (evita sqrt por cada píxel de pantalla).
+        let mut cell_rgba = std::mem::take(&mut self.render_scratch.cell_rgba);
+        if cell_rgba.len() < l2 {
+            cell_rgba.resize(l2, [0, 0, 0, 255]);
+        }
+        let wall_rgba = rgb_to_rgba((0.12, 0.12, 0.14));
+        for sy in 0..l {
+            let srow = sy * l;
+            for sx in 0..l {
+                let i = srow + sx;
+                cell_rgba[i] = if !flq.mask[i] {
+                    wall_rgba
                 } else {
-                    let v = ((flq.psi[i].norm_sqr() / pmax) as f32).sqrt();
+                    let p = flq.psi[i].norm_sqr();
+                    let v = if p.is_infinite() && p > 0.0 {
+                        1.0
+                    } else if p.is_finite() && p > 0.0 {
+                        ((p / pmax).clamp(0.0, 1.0) as f32).sqrt()
+                    } else {
+                        0.0
+                    };
                     let base = if (sx + sy).is_multiple_of(2) { 0.03 } else { 0.06 };
-                    (base + 0.95 * v, base + 0.75 * v, base + 0.25 * v)
+                    rgb_to_rgba((base + 0.95 * v, base + 0.75 * v, base + 0.25 * v))
                 };
-                put_pixel_in(img, y * w + x, rgb);
             }
         }
+        let img = &mut self.image;
+        for y in 0..h {
+            let sy = l - 1 - y * l / h;
+            let srow = sy * l;
+            let prow = y * w;
+            for x in 0..w {
+                let sx = x * l / w;
+                let o = (prow + x) * 4;
+                img[o..o + 4].copy_from_slice(&cell_rgba[srow + sx]);
+            }
+        }
+        self.render_scratch.cell_rgba = cell_rgba;
     }
 
     /// Escenario luz (§4.4): brillo = |ψ|² (normalizado al máximo del frame) sobre un fondo teñido
@@ -879,44 +1006,75 @@ impl QuantumSpacetimeUniverse {
         for s in 0..ls {
             let d_s: f64 = (0..4).map(|c| kap.psi.get(4 * s + c).map_or(0.0, |v| v.norm_sqr())).sum();
             dens[s] = d_s;
-            if d_s > dmax {
+            if d_s.is_finite() && d_s > dmax {
                 dmax = d_s;
             }
             cols[s] = if has_psi {
                 let v = [kap.psi[4 * s], kap.psi[4 * s + 1], kap.psi[4 * s + 2], kap.psi[4 * s + 3]];
                 let gv = crate::spinor::m4_apply(&g5, &v);
                 let g: f64 = (0..4).map(|c| (v[c].conj() * gv[c]).re).sum();
-                (g / d_s.max(1e-300)) as f32
+                if g.is_finite() && d_s.is_finite() {
+                    (g / d_s.max(1e-300)) as f32
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
         }
-        // Recorrido contiguo fila-mayor `(y, x)` tras precalcular `dens`/`cols` una sola vez por sitio `s`.
+        // Precalcular altura y RGBA (barra/fondo) una sola vez por sitio `s` de la tira (evita sqrt y mass_at por píxel).
+        let mut bar_h = std::mem::take(&mut self.render_scratch.kap_h);
+        let mut bar_rgba = std::mem::take(&mut self.render_scratch.cell_rgba);
+        let mut bg_rgba = std::mem::take(&mut self.render_scratch.kap_bg_rgba);
+        if bar_h.len() < ls {
+            bar_h.resize(ls, 0);
+        }
+        if bar_rgba.len() < ls {
+            bar_rgba.resize(ls, [0, 0, 0, 255]);
+        }
+        if bg_rgba.len() < ls {
+            bg_rgba.resize(ls, [0, 0, 0, 255]);
+        }
+        let wall_rgba = rgb_to_rgba((0.85, 0.85, 0.85));
+        let bg_pos = rgb_to_rgba((0.05, 0.07, 0.14));
+        let bg_neg = rgb_to_rgba((0.14, 0.09, 0.03));
+        for s in 0..ls {
+            if s == ls / 4 || s == 3 * ls / 4 {
+                bar_h[s] = h;
+                bar_rgba[s] = wall_rgba;
+                bg_rgba[s] = wall_rgba;
+            } else {
+                let ds = dens[s];
+                let ratio = if ds.is_infinite() && ds > 0.0 {
+                    1.0
+                } else if ds.is_finite() && ds > 0.0 {
+                    (ds / dmax).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                bar_h[s] = (ratio.sqrt() * h as f64 * 0.9) as usize;
+                let col = cols[s];
+                let r = 0.5 + 0.5 * col.max(0.0);
+                let b = 0.5 + 0.5 * (-col).max(0.0);
+                bar_rgba[s] = rgb_to_rgba((r, 0.35, b));
+                bg_rgba[s] = if kap.mass_at(s) >= 0.0 { bg_pos } else { bg_neg };
+            }
+        }
+        // Recorrido contiguo fila-mayor `(y, x)` con copia directa de 4 bytes por píxel.
         let img = &mut self.image;
         for y in 0..h {
             let from_bottom = h - 1 - y;
             let row = y * w;
             for x in 0..w {
                 let s = (x * ls / w).min(ls - 1);
-                let wall = s == ls / 4 || s == 3 * ls / 4;
-                let rgb = if wall {
-                    (0.85, 0.85, 0.85)
-                } else {
-                    let height = ((dens[s] / dmax).sqrt() * h as f64 * 0.9) as usize;
-                    if from_bottom < height {
-                        let col = cols[s];
-                        let r = 0.5 + 0.5 * col.max(0.0);
-                        let b = 0.5 + 0.5 * (-col).max(0.0);
-                        (r, 0.35, b)
-                    } else if kap.mass_at(s) >= 0.0 {
-                        (0.05, 0.07, 0.14)
-                    } else {
-                        (0.14, 0.09, 0.03)
-                    }
-                };
-                put_pixel_in(img, row + x, rgb);
+                let rgba = if from_bottom < bar_h[s] { bar_rgba[s] } else { bg_rgba[s] };
+                let o = (row + x) * 4;
+                img[o..o + 4].copy_from_slice(&rgba);
             }
         }
+        self.render_scratch.kap_h = bar_h;
+        self.render_scratch.cell_rgba = bar_rgba;
+        self.render_scratch.kap_bg_rgba = bg_rgba;
         self.render_scratch.kap_dens = dens;
         self.render_scratch.kap_col = cols;
     }
@@ -937,16 +1095,21 @@ impl QuantumSpacetimeUniverse {
         c
     }
 
-    /// |φ|/v en una celda (cualquier modo del Higgs).
+    /// |φ|² en una celda (cualquier modo del Higgs), sin `sqrt` para comparaciones MIP 3D.
     #[inline]
-    fn higgs_rel_abs(&self, i: usize) -> f32 {
+    fn higgs_norm2(&self, i: usize) -> f64 {
         let nf = self.higgs.nf;
         let off = i.saturating_mul(nf);
         if nf == 0 || off.saturating_add(nf) > self.higgs.phi.len() {
             return 0.0;
         }
-        let a: f64 = self.higgs.phi[off..off + nf].iter().map(|v| v * v).sum::<f64>().sqrt();
-        (a / self.higgs.v.max(1e-9)) as f32
+        self.higgs.phi[off..off + nf].iter().map(|v| v * v).sum::<f64>()
+    }
+
+    /// |φ|/v en una celda (cualquier modo del Higgs).
+    #[inline]
+    fn higgs_rel_abs(&self, i: usize) -> f32 {
+        (self.higgs_norm2(i).sqrt() / self.higgs.v.max(1e-9)) as f32
     }
 
     /// B de la plaqueta xy que se superpone en el modo 6: abeliano y doblete, q·B (U(1), módulo 2π
@@ -987,28 +1150,34 @@ impl QuantumSpacetimeUniverse {
                     bright_buf[px] = (1.0 - self.higgs_rel_abs(i)).clamp(0.0, 1.0);
                     let b = self.higgs_b_display(i);
                     b_buf[px] = b;
-                    bmax = bmax.max(b.abs());
+                    if b.is_finite() {
+                        bmax = bmax.max(b.abs());
+                    }
                 }
             }
         } else {
-            bright_buf[..wh].fill(0.0);
+            // Maximizar `1 − |φ|/v` en z equivale a minimizar `r² = |φ|²/v² < 1`: evita `d` llamadas a `sqrt` por columna.
+            let v_eff = self.higgs.v.max(1e-9);
+            let inv_v2 = 1.0 / (v_eff * v_eff);
+            bright_buf[..wh].fill(1.0);
             b_buf[..wh].fill(0.0);
             for z in 0..d {
-                for y in 0..h {
-                    for x in 0..w {
-                        let px = y * w + x;
-                        let i = self.idx(x, y, z);
-                        let br = (1.0 - self.higgs_rel_abs(i)).clamp(0.0, 1.0);
-                        if br > bright_buf[px] {
-                            bright_buf[px] = br;
-                        }
-                        let v = self.higgs_b_display(i);
-                        if v.abs() > b_buf[px].abs() {
-                            b_buf[px] = v;
-                            bmax = bmax.max(v.abs());
-                        }
+                let plane = z * wh;
+                for px in 0..wh {
+                    let i = plane + px;
+                    let r2 = self.higgs_norm2(i) * inv_v2;
+                    if r2.is_finite() && r2 < bright_buf[px] as f64 {
+                        bright_buf[px] = r2.max(0.0) as f32;
+                    }
+                    let v = self.higgs_b_display(i);
+                    if v.is_finite() && v.abs() > b_buf[px].abs() {
+                        b_buf[px] = v;
+                        bmax = bmax.max(v.abs());
                     }
                 }
+            }
+            for br in &mut bright_buf[..wh] {
+                *br = (1.0 - br.sqrt()).clamp(0.0, 1.0);
             }
         }
         let gam = self.brightness_gamma.min(1.0);
@@ -1037,7 +1206,9 @@ impl QuantumSpacetimeUniverse {
                     let px = y * w + x;
                     let b = self.plaquette_b(self.idx(x, y, z), 0, 1) as f32;
                     gauge_b[px] = b;
-                    bmax = bmax.max(b.abs());
+                    if b.is_finite() {
+                        bmax = bmax.max(b.abs());
+                    }
                 }
             }
         } else {
@@ -1050,7 +1221,7 @@ impl QuantumSpacetimeUniverse {
                     let b12 = self.plaquette_b(i, 1, 2);
                     let b20 = self.plaquette_b(i, 2, 0);
                     let b2 = (b01 * b01 + b12 * b12 + b20 * b20) as f32;
-                    if b2 > *dst {
+                    if b2.is_finite() && b2 > *dst {
                         *dst = b2;
                     }
                 }
@@ -1058,7 +1229,9 @@ impl QuantumSpacetimeUniverse {
             for v in &mut gauge_b[..wh] {
                 let b = v.sqrt();
                 *v = b;
-                bmax = bmax.max(b);
+                if b.is_finite() {
+                    bmax = bmax.max(b);
+                }
             }
         }
         self.render_scratch.gauge_b = gauge_b;
@@ -1067,10 +1240,16 @@ impl QuantumSpacetimeUniverse {
 
     /// Modo 4: tiñe con B (rojo si B > 0, azul si B < 0), normalizado al máximo del frame.
     fn tint_gauge(&self, rgb: (f32, f32, f32), b: f32, bmax: f32) -> (f32, f32, f32) {
-        if bmax <= 0.0 {
+        if !b.is_finite() && !b.is_infinite() {
             return rgb;
         }
-        let a = (b.abs() / bmax).sqrt().min(1.0) * 0.8;
+        let a = if b.is_infinite() {
+            0.8
+        } else if bmax > 0.0 && bmax.is_finite() {
+            safe_ratio01(b.abs(), bmax).sqrt() * 0.8
+        } else {
+            return rgb;
+        };
         let (tr, tg, tb) = if b > 0.0 { (1.0, 0.2, 0.15) } else { (0.2, 0.45, 1.0) };
         (rgb.0 * (1.0 - a) + tr * a, rgb.1 * (1.0 - a) + tg * a, rgb.2 * (1.0 - a) + tb * a)
     }
@@ -1100,12 +1279,11 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Recalcula `ym.energy_density` y `ym_dens_max` filtrando no finitos y cacheando por paso `t > 0`
-    /// para evitar recomputar plaquetas 3×3 en cada frame mientras la simulación está en pausa.
+    /// Recalcula `ym.energy_density` y `ym_dens_max` filtrando no finitos y cacheando por
+    /// `(t, n, ncol, em.mode, ym.rev)` para evitar recomputar plaquetas 3×3 en pausa sin servir datos obsoletos.
     fn refresh_ym_densities_cached(&mut self) {
-        let key = (self.t, self.n, self.ncol, self.em.mode);
-        if self.t > 0
-            && self.render_scratch.ym_dens_key == Some(key)
+        let key = (self.t, self.n, self.ncol, self.em.mode, self.ym.rev);
+        if self.render_scratch.ym_dens_key == Some(key)
             && self.ym.energy_density.len() == self.n
         {
             return;
@@ -1156,7 +1334,7 @@ impl QuantumSpacetimeUniverse {
         let mut best_v = std::mem::take(&mut self.render_scratch.best_v);
         let mut any_wall = std::mem::take(&mut self.render_scratch.any_wall);
         best_e[..wh].fill(-1.0);
-        best_cell[..wh].fill(0);
+        best_cell[..wh].fill(usize::MAX);
         best_v[..wh].fill(0.0);
         any_wall[..wh].fill(false);
         let ym_mip = self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 && self.ym.energy_density.len() == self.n;
@@ -1177,7 +1355,7 @@ impl QuantumSpacetimeUniverse {
                     best_cell[px] = c;
                 }
                 let v = self.potential[c];
-                if v.abs() > best_v[px].abs() {
+                if v.is_finite() && v.abs() > best_v[px].abs() {
                     best_v[px] = v;
                 }
                 if self.has_walls && self.wall[c] != 0 {
@@ -1186,7 +1364,8 @@ impl QuantumSpacetimeUniverse {
             }
         }
         for px in 0..wh {
-            let c = self.matter_color(best_cell[px]);
+            let cell = best_cell[px];
+            let c = if cell == usize::MAX { (0.0, 0.0, 0.0) } else { self.matter_color(cell) };
             let c = if gauge { self.tint_gauge(c, self.render_scratch.gauge_b[px], bmax) } else { c };
             let c = self.blend_barrier(c, best_v[px], any_wall[px]);
             self.put_pixel(px, c);

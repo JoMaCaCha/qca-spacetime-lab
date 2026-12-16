@@ -1046,14 +1046,30 @@ impl QuantumSpacetimeUniverse {
         let g = crate::util::clamp_finite(g as f64, -10.0, 10.0, 0.6);
         let g_prime = crate::util::clamp_finite(g_prime as f64, -10.0, 10.0, 0.4);
         let g_s = crate::util::clamp_finite(g_s as f64, -10.0, 10.0, 0.8);
+        let n = self.n;
+        let ng = if generations >= 3 { 3 } else { 1 };
+        let f64_sz = std::mem::size_of::<f64>();
+        let est_sm = (|| -> Option<usize> {
+            let ferm = 4usize.checked_mul(NGF)?.checked_mul(ng)?.checked_mul(n)?.checked_mul(f64_sz)?;
+            let links = self.dim.checked_mul(n)?;
+            let ym2 = links.checked_mul(2 * 4 + 3 + 3)?.checked_mul(f64_sz)?;
+            let ym3 = if quarks && colour_dynamic {
+                links.checked_mul(2 * 9 + 8 + 8)?.checked_mul(f64_sz)?
+            } else {
+                0
+            };
+            let higgs = self.estimate_higgs_bytes(4)?;
+            ferm.checked_add(ym2)?.checked_add(ym3)?.checked_add(higgs)
+        })();
+        if !self.check_mode_budget(est_sm, "el Modelo Estándar") {
+            return;
+        }
         if self.scenario != 6 {
             // los ajustes comunes del escenario sin asignar el SM por defecto dos veces
             self.set_scenario_core(6, false);
         }
         self.scenario = 6;
         self.nc = 2;
-        let n = self.n;
-        let ng = if generations >= 3 { 3 } else { 1 };
         let mut sm = Sm::new();
         sm.ng = ng;
         sm.quarks = quarks;

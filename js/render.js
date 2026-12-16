@@ -266,7 +266,7 @@ export function shouldKeepLoopRunning() {
   if (S.crashed || !S.u) return false;
   if (typeof document !== 'undefined' && document.hidden) return false;
   if (isBusy()) return Boolean(S.dirty || S.overlayDirty);
-  return Boolean(!S.paused || S.pointer || S.dirty || S.overlayDirty || S.diagDirty);
+  return Boolean(!S.paused || S.pointer || S.dirty || S.overlayDirty || S.diagDirty || S.diagPending || S.spectrumPending);
 }
 
 export function scheduleFrame() {
@@ -292,10 +292,11 @@ export function frame(now) {
     if (!isBusy()) {
       if (applyPointer()) markLiveDirty();
       if (!S.paused) {
-        S.u.step_n(S.spf);
-        advanced = true;
-        if (S.relaxLeft > 0) {
-          S.relaxLeft -= S.spf;
+        const r = S.u.step_n(S.spf);
+        const ran = (typeof r === 'number' && Number.isFinite(r) && r >= 0) ? r : S.spf;
+        advanced = ran > 0;
+        if (S.relaxLeft > 0 && ran > 0) {
+          S.relaxLeft -= ran;
           if (S.relaxLeft <= 0) {
             S.relaxLeft = 0;
             S.u.set_relaxation(0);
@@ -342,7 +343,7 @@ export function frame(now) {
         }
         if (S.diagDirty || S.frame % 30 === 0) {
           const step = S.u.time_step();
-          if (step !== S.lastDiagStep || S.diagDirty || S.spectrumPending) {
+          if (step !== S.lastDiagStep || S.diagDirty || S.diagPending || S.spectrumPending) {
             if (S.spectrumPending) {
               S.spectrumDirty = true;
               S.spectrumPending = false;

@@ -196,15 +196,19 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    /// Estima la huella en bytes de los búferes del campo de Higgs para `nf` componentes.
+    /// Estima la huella en bytes de los búferes del campo de Higgs para `nf` componentes
+    /// (incluyendo campos `em` U(1) y búferes auxiliares `plaq_buf`/`work_buf`).
     pub(crate) fn estimate_higgs_bytes(&self, nf: usize) -> Option<usize> {
         let g_mult = if nf == 4 { 4 } else if nf == 3 { 3 } else { 1 };
+        let links = self.dim.checked_mul(self.n)?;
+        // phi, pi, pin_val, work_buf (4*nf*n) + string_b (3*n) + g_ref (g_mult*n) + plaq_buf (n)
+        // + ph (2*links) + em (e, a, j, etc. ~ 4*links)
         let f64_elems = self
             .n
-            .checked_mul(3 * nf + 3 + g_mult)?
-            .checked_add(self.dim.checked_mul(self.n)?.checked_mul(2)?)?;
+            .checked_mul(4 * nf + 4 + g_mult)?
+            .checked_add(links.checked_mul(6)?)?;
         let f32_elems = self.n;
-        let u8_elems = self.n.checked_add(self.dim.checked_mul(self.n)?)?;
+        let u8_elems = self.n.checked_add(links)?;
         f64_elems
             .checked_mul(std::mem::size_of::<f64>())?
             .checked_add(f32_elems.checked_mul(std::mem::size_of::<f32>())?)?

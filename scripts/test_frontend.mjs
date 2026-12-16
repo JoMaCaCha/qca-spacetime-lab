@@ -12,19 +12,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
 
+import {
+  ROOT,
+  WASM_PATH,
+  REQUIRE_WASM,
+  SKIP_WASM,
+  ensureWasmInit,
+  createMockCanvas2D,
+  createMockDocument,
+  withRestoredGlobals,
+  withRestoredState,
+} from './test_helpers.mjs';
 import { fmt, peakFreq, quadFit, linFit } from '../js/utils.js';
 import { readF32View, readF64View, readF64Slice } from '../js/wasm-mem.js';
 import { ALLOWED_TASKS, executeAllowedTask } from '../js/worker-tasks.js';
 import { createWorkerClient } from '../js/worker-client.js';
 import { setLangState } from '../js/i18n.js';
 import { drawPlot } from '../js/plots.js';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const WASM_PATH = path.join(ROOT, 'pkg', 'qca_spacetime_lab_bg.wasm');
-const REQUIRE_WASM = process.env.CI === 'true' || process.env.REQUIRE_WASM === '1';
-const SKIP_WASM = !fs.existsSync(WASM_PATH) && !REQUIRE_WASM;
 
 test('WASM artifact presence guard (fails fast in CI / REQUIRE_WASM=1)', () => {
   if (REQUIRE_WASM) {
@@ -127,81 +132,53 @@ test('worker-tasks allowlist, argument validation, and pointer bounds checks', (
   assert.equal(readF64Slice(mem.buffer, 4, 0).length, 0);
 });
 
-test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, and ImageData heatmap', () => {
-  const prevWindow = globalThis.window;
-  const prevDocument = globalThis.document;
+test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, and ImageData heatmap', async () => {
   const prevLang = setLangState('en');
+  const ops = [];
+  const offCtx = createMockCanvas2D({ ops });
   try {
-    globalThis.window = { devicePixelRatio: 2 };
-
-    const ops = [];
-    const makeCtx = () => ({
-      lineWidth: 1,
-      strokeStyle: '',
-      fillStyle: '',
-      font: '',
-      imageSmoothingEnabled: true,
-      clearRect: (...a) => ops.push(['clearRect', ...a]),
-      strokeRect: (...a) => ops.push(['strokeRect', ...a]),
-      fillRect: (...a) => ops.push(['fillRect', ...a]),
-      fillText: (...a) => ops.push(['fillText', ...a]),
-      beginPath: () => ops.push(['beginPath']),
-      rect: (...a) => ops.push(['rect', ...a]),
-      clip: () => ops.push(['clip']),
-      save: () => ops.push(['save']),
-      restore: () => ops.push(['restore']),
-      moveTo: () => {},
-      lineTo: () => {},
-      stroke: () => {},
-      setLineDash: () => {},
-      measureText: (s) => ({ width: String(s).length * 6 }),
-      createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData: (img, x, y) => ops.push(['putImageData', img.width, img.height, x, y]),
-      drawImage: (_img, x, y, w, h) => ops.push(['drawImage', x, y, w, h]),
-    });
-
-    const offCtx = makeCtx();
-    globalThis.document = {
-      createElement: (tag) => {
-        assert.equal(tag, 'canvas');
-        return { width: 0, height: 0, getContext: () => offCtx };
+    await withRestoredGlobals({
+      window: { devicePixelRatio: 2 },
+      document: {
+        createElement: (tag) => {
+          assert.equal(tag, 'canvas');
+          return { width: 0, height: 0, getContext: () => offCtx };
+        },
       },
-    };
+    }, () => {
+      let mainCtx = createMockCanvas2D({ ops });
+      const canvas = {
+        width: 0,
+        height: 0,
+        getBoundingClientRect: () => ({ width: 320, height: 180 }),
+        getContext: () => mainCtx,
+      };
 
-    const canvas = {
-      width: 0,
-      height: 0,
-      getBoundingClientRect: () => ({ width: 320, height: 180 }),
-      getContext: () => mainCtx,
-    };
+      // 1. Constant 1e17 series + clipping + DPR=2
+      drawPlot(canvas, {
+        xlabel: 'x',
+        ylabel: 'y',
+        series: [{ x: [1e17, 1e17], y: [1e17, 1e17], color: '#58a6ff', label: 'const' }],
+      });
+      assert.equal(canvas.width, 640);
+      assert.equal(canvas.height, 360);
+      assert.ok(ops.some((o) => o[0] === 'clip'), 'series plot must clip');
 
-    // 1. Constant 1e17 series + clipping + DPR=2
-    let mainCtx = makeCtx();
-    drawPlot(canvas, {
-      xlabel: 'x',
-      ylabel: 'y',
-      series: [{ x: [1e17, 1e17], y: [1e17, 1e17], color: '#58a6ff', label: 'const' }],
+      // 2. Heatmap uses ImageData + drawImage (zero N^2 fillRect) & localized EN label
+      ops.length = 0;
+      mainCtx = createMockCanvas2D({ ops });
+      drawPlot(canvas, {
+        xlabel: 'q',
+        ylabel: 'p',
+        heatmap: { n: 4, lim: 3.0, wmin: -0.25, data: Float64Array.from({ length: 16 }, (_, i) => (i - 8) * 0.05) },
+      });
+      assert.ok(ops.some((o) => o[0] === 'putImageData' && o[1] === 4 && o[2] === 4), 'heatmap should write ImageData');
+      assert.ok(ops.some((o) => o[0] === 'drawImage'), 'heatmap should blit via drawImage');
+      assert.equal(ops.filter((o) => o[0] === 'fillRect').length, 0, 'ImageData heatmap should emit 0 fillRect calls');
+      assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('min ')), 'EN localization expected');
     });
-    assert.equal(canvas.width, 640);
-    assert.equal(canvas.height, 360);
-    assert.ok(ops.some((o) => o[0] === 'clip'), 'series plot must clip');
-
-    // 2. Heatmap uses ImageData + drawImage (zero N^2 fillRect) & localized EN label
-    ops.length = 0;
-    mainCtx = makeCtx();
-    drawPlot(canvas, {
-      xlabel: 'q',
-      ylabel: 'p',
-      heatmap: { n: 4, lim: 3.0, wmin: -0.25, data: Float64Array.from({ length: 16 }, (_, i) => (i - 8) * 0.05) },
-    });
-    assert.ok(ops.some((o) => o[0] === 'putImageData' && o[1] === 4 && o[2] === 4), 'heatmap should write ImageData');
-    assert.ok(ops.some((o) => o[0] === 'drawImage'), 'heatmap should blit via drawImage');
-    assert.equal(ops.filter((o) => o[0] === 'fillRect').length, 0, 'ImageData heatmap should emit 0 fillRect calls');
-    assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('min ')), 'EN localization expected');
   } finally {
     setLangState(prevLang);
-    globalThis.window = prevWindow;
-    globalThis.document = prevDocument;
   }
 });
 
@@ -349,155 +326,94 @@ test('P0 regression: worker-client main-thread RuntimeError escalates via onFata
 });
 
 test('P0 regression: runExperiment finally unlocks UI on RuntimeError and createUniverse({ strict: true }) rethrows', async () => {
-  const prevDocument = globalThis.document;
-  const prevWindow = globalThis.window;
   const prevConsoleError = console.error;
+  const { doc, getEl } = createMockDocument({
+    autoCreate: true,
+    elementOpts: { rectWidth: 0, rectHeight: 0 },
+  });
   try {
     console.error = () => {};
-    const makeEl = (id) => {
-      const mockCtx = {
-        fillStyle: '',
-        strokeStyle: '',
-        lineWidth: 1,
-        font: '',
-        clearRect() {},
-        fillRect() {},
-        strokeRect() {},
-        beginPath() {},
-        moveTo() {},
-        lineTo() {},
-        stroke() {},
-        fillText() {},
-        setLineDash() {},
-        measureText() { return { width: 20 }; },
-        save() {},
-        restore() {},
-        rect() {},
-        clip() {},
-        arc() {},
-        ellipse() {},
-        putImageData() {},
-        drawImage() {},
-      };
-      const el = {
-        id,
-        width: 300,
-        height: 150,
-        hidden: false,
-        disabled: false,
-        value: '0',
-        textContent: '',
-        className: '',
-        dataset: {},
-        style: {},
-        children: [],
-        classList: { add() {}, remove() {} },
-        getContext() { return mockCtx; },
-        getBoundingClientRect() { return { width: 0, height: 0 }; },
-        dispatchEvent() {},
-        setAttribute() {},
-        addEventListener() {},
-        replaceChildren(...nodes) { this.children = nodes; },
-        append(...nodes) { this.children.push(...nodes); },
-        querySelectorAll() { return []; },
-        querySelector() { return null; },
-        closest() { return null; },
-      };
-      return el;
-    };
-    const elements = new Map();
-    const getEl = (id) => {
-      if (!elements.has(id)) elements.set(id, makeEl(id));
-      return elements.get(id);
-    };
-    globalThis.document = {
-      getElementById: getEl,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      createElement: (tag) => makeEl(tag),
-      createDocumentFragment: () => makeEl('frag'),
-      createTextNode: (t) => ({ textContent: t }),
-      documentElement: { lang: 'es' },
-    };
-    globalThis.window = { devicePixelRatio: 1 };
+    await withRestoredGlobals({
+      document: doc,
+      window: { devicePixelRatio: 1 },
+    }, async () => {
+      const stateMod = await import('../js/state.js');
+      const labUi = await import('../js/lab-ui.js');
+      const univMod = await import('../js/universe.js');
 
-    const stateMod = await import('../js/state.js');
-    const labUi = await import('../js/lab-ui.js');
-    const univMod = await import('../js/universe.js');
+      // 1. runExperiment catches WebAssembly.RuntimeError, sets S.crashed, shows fatal banner, and ALWAYS clears S.busy
+      const prevExpLen = labUi.EXP.length;
+      await withRestoredState(stateMod, async () => {
+        try {
+          stateMod.S.u = {
+            width() { throw new WebAssembly.RuntimeError('poisoned'); },
+            gauge_group() { throw new WebAssembly.RuntimeError('poisoned'); },
+            higgs_mode() { throw new WebAssembly.RuntimeError('poisoned'); },
+          };
+          stateMod.S.crashed = false;
+          stateMod.S.busy = false;
+          stateMod.S.labRunning = false;
+          stateMod.S.plBusy = false;
+          getEl('fatal-banner').hidden = true;
 
-    // 1. runExperiment catches WebAssembly.RuntimeError, sets S.crashed, shows fatal banner, and ALWAYS clears S.busy
-    const prevS = { ...stateMod.S };
-    const prevExpLen = labUi.EXP.length;
-    try {
-      stateMod.S.u = {
-        width() { throw new WebAssembly.RuntimeError('poisoned'); },
-        gauge_group() { throw new WebAssembly.RuntimeError('poisoned'); },
-        higgs_mode() { throw new WebAssembly.RuntimeError('poisoned'); },
-      };
-      stateMod.S.crashed = false;
-      stateMod.S.busy = false;
-      stateMod.S.labRunning = false;
-      stateMod.S.plBusy = false;
-      getEl('fatal-banner').hidden = true;
+          labUi.addExperiment({
+            id: 9999,
+            title: 'Trap Test',
+            desc: 'test',
+            async run() {
+              throw new WebAssembly.RuntimeError('unreachable');
+            },
+          });
+          await labUi.runExperiment(9999);
+          assert.equal(stateMod.S.crashed, true, 'S.crashed must be set on RuntimeError');
+          assert.equal(stateMod.S.busy, false, 'S.busy must be cleared even when WASM is poisoned');
+          assert.equal(stateMod.S.labRunning, false, 'S.labRunning must be cleared');
+          assert.equal(stateMod.S.u, null, 'S.u must be cleared after fatal WASM trap');
+          assert.equal(getEl('fatal-banner').hidden, false, 'fatal-banner must be shown on RuntimeError');
 
-      labUi.addExperiment({
-        id: 9999,
-        title: 'Trap Test',
-        desc: 'test',
-        async run() {
-          throw new WebAssembly.RuntimeError('unreachable');
-        },
+          // 2. createUniverse({ strict: true }) must throw on allocation failure instead of silently falling back
+          stateMod.S.crashed = false;
+          stateMod.S.u = null;
+          let calls = 0;
+          const mockFallback = () => ({
+            width: () => 128,
+            height: () => 128,
+            depth: () => 1,
+            dim: () => 2,
+            channels: () => 4,
+            free() {},
+          });
+          const strictFactory = (w) => {
+            calls++;
+            if (w === 256) throw new RangeError('simulated OOM');
+            return mockFallback();
+          };
+          assert.throws(
+            () => univMod.createUniverse('2d-256', { strict: true, factory: strictFactory }),
+            /simulated OOM/,
+          );
+          assert.equal(calls, 2, 'strict OOM should restore safe 128² fallback after rejecting');
+          assert.equal(stateMod.S.grid, '2d-128');
+
+          // 3. createUniverse({ strict: true }) must also throw when WASM silently clamps oversized geometry
+          if (fs.existsSync(WASM_PATH)) {
+            await ensureWasmInit();
+            assert.throws(
+              () => univMod.createUniverse('2d-4096x4096', { strict: true }),
+              RangeError,
+            );
+            assert.equal(stateMod.S.grid, '2d-128');
+          }
+        } finally {
+          if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {
+            try { stateMod.S.u.free(); } catch (_) { /* ignore */ }
+          }
+          labUi.EXP.length = prevExpLen;
+        }
       });
-      await labUi.runExperiment(9999);
-      assert.equal(stateMod.S.crashed, true, 'S.crashed must be set on RuntimeError');
-      assert.equal(stateMod.S.busy, false, 'S.busy must be cleared even when WASM is poisoned');
-      assert.equal(stateMod.S.labRunning, false, 'S.labRunning must be cleared');
-      assert.equal(stateMod.S.u, null, 'S.u must be cleared after fatal WASM trap');
-      assert.equal(getEl('fatal-banner').hidden, false, 'fatal-banner must be shown on RuntimeError');
-
-      // 2. createUniverse({ strict: true }) must throw on allocation failure instead of silently falling back
-      stateMod.S.crashed = false;
-      stateMod.S.u = null;
-      let calls = 0;
-      const mockFallback = () => ({
-        width: () => 128,
-        height: () => 128,
-        depth: () => 1,
-        dim: () => 2,
-        channels: () => 4,
-        free() {},
-      });
-      const strictFactory = (w) => {
-        calls++;
-        if (w === 256) throw new RangeError('simulated OOM');
-        return mockFallback();
-      };
-      assert.throws(
-        () => univMod.createUniverse('2d-256', { strict: true, factory: strictFactory }),
-        /simulated OOM/,
-      );
-      assert.equal(calls, 2, 'strict OOM should restore safe 128² fallback after rejecting');
-      assert.equal(stateMod.S.grid, '2d-128');
-
-      // 3. createUniverse({ strict: true }) must also throw when WASM silently clamps oversized geometry
-      if (fs.existsSync(WASM_PATH)) {
-        assert.throws(
-          () => univMod.createUniverse('2d-4096x4096', { strict: true }),
-          RangeError,
-        );
-        assert.equal(stateMod.S.grid, '2d-128');
-      }
-    } finally {
-      if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {
-        try { stateMod.S.u.free(); } catch (_) { /* ignore */ }
-      }
-      labUi.EXP.length = prevExpLen;
-      Object.assign(stateMod.S, prevS);
-    }
+    });
   } finally {
     console.error = prevConsoleError;
-    globalThis.document = prevDocument;
-    globalThis.window = prevWindow;
   }
 });
 
@@ -719,66 +635,24 @@ test('P1: classic js/file-guard.js activates on file:// and stays silent on http
 });
 
 test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-seg busy gating, and applyScenario S.an preservation', async () => {
+  const langBtns = [{ disabled: false, dataset: { lang: 'es' } }, { disabled: false, dataset: { lang: 'en' } }];
+  let diagStrokeCount = 0;
+  const diagCoords = [];
+  const { doc, getEl } = createMockDocument({
+    autoCreate: true,
+    querySelectorAll: (sel) => (sel === '#lang-seg button' ? langBtns : []),
+    elementOpts: {
+      ctxOpts: {
+        onMoveTo: (x, y) => diagCoords.push([x, y]),
+        onLineTo: (x, y) => diagCoords.push([x, y]),
+        onStroke: () => { diagStrokeCount++; },
+      },
+    },
+  });
   const prevDocument = globalThis.document;
   const prevWindow = globalThis.window;
   try {
-    const langBtns = [{ disabled: false, dataset: { lang: 'es' } }, { disabled: false, dataset: { lang: 'en' } }];
-    let diagStrokeCount = 0;
-    const diagCoords = [];
-    const makeMockCtx = () => ({
-      fillStyle: '',
-      strokeStyle: '',
-      lineWidth: 1,
-      font: '',
-      clearRect() {},
-      strokeRect() {},
-      fillRect() {},
-      fillText() {},
-      measureText: (s) => ({ width: String(s).length * 6 }),
-      beginPath() {},
-      moveTo(x, y) { diagCoords.push([x, y]); },
-      lineTo(x, y) { diagCoords.push([x, y]); },
-      stroke() { diagStrokeCount++; },
-      setLineDash() {},
-      save() {},
-      rect() {},
-      clip() {},
-      restore() {},
-      putImageData() {},
-    });
-    const elements = new Map();
-    const makeEl = (id) => {
-      const ctx2d = makeMockCtx();
-      return {
-        id,
-        width: 300,
-        height: 150,
-        hidden: false,
-        disabled: false,
-        value: '0',
-        textContent: '',
-        dataset: {},
-        classList: { add() {}, remove() {} },
-        getContext: () => ctx2d,
-        getBoundingClientRect: () => ({ width: 300, height: 150, left: 0, top: 0 }),
-        replaceChildren() {},
-        dispatchEvent() {},
-        querySelectorAll: () => [],
-        querySelector: () => null,
-        closest: () => null,
-      };
-    };
-    const getEl = (id) => {
-      if (!elements.has(id)) elements.set(id, makeEl(id));
-      return elements.get(id);
-    };
-    globalThis.document = {
-      getElementById: getEl,
-      querySelector: () => null,
-      querySelectorAll: (sel) => (sel === '#lang-seg button' ? langBtns : []),
-      createElement: makeEl,
-      documentElement: { lang: 'es' },
-    };
+    globalThis.document = doc;
     globalThis.window = { devicePixelRatio: 1 };
 
     const stateMod = await import('../js/state.js');
@@ -1143,40 +1017,14 @@ test('P1 audit regressions: Exp 140-143 research group, pure syncControlsFromUni
   }
 
   // 4. syncControlsFromUniverse does not mutate S.u or wipe overlays; setBusy(false) traps RuntimeError; HUD calls WASM once
-  const els = new Map();
-  const makeEl = (id, tag = 'div') => {
-    const el = {
-      id,
-      tagName: tag.toUpperCase(),
-      value: '0',
-      textContent: '',
-      hidden: false,
-      disabled: false,
-      checked: false,
-      max: '1',
-      dataset: {},
-      classList: { toggle() {}, add() {}, remove() {} },
-      options: [],
-      children: [],
-      append(...nodes) {
-        for (const n of nodes) {
-          if (n && n._isFrag) this.children.push(...n.children);
-          else this.children.push(n);
-        }
+  const { doc: syncDoc, elements: els, makeEl } = createMockDocument({
+    autoCreate: false,
+    elementOpts: {
+      onDispatch: (_ev, el) => {
+        throw new Error(`syncControlsFromUniverse must not dispatch synthetic events on #${el.id}`);
       },
-      replaceChildren(...nodes) {
-        this.children = [];
-        this.append(...nodes);
-      },
-      querySelector() { return null; },
-      querySelectorAll() { return []; },
-      addEventListener() {},
-      dispatchEvent() { throw new Error(`syncControlsFromUniverse must not dispatch synthetic events on #${id}`); },
-      closest() { return null; },
-    };
-    els.set(id, el);
-    return el;
-  };
+    },
+  });
   for (const id of [
     'hud', 'warnings', 'fatal-banner', 'fatal-msg', 'scenario', 'grid', 'gauge-group', 'dirac-colour',
     'higgs-mode', 'sun-tools', 'row-inj-colour', 'inj-colour', 's-cap', 's-q', 'o-q', 's-subs', 'o-subs',
@@ -1191,15 +1039,7 @@ test('P1 audit regressions: Exp 140-143 research group, pure syncControlsFromUni
   const prevDocument = globalThis.document;
   const prevWindow = globalThis.window;
   try {
-    globalThis.document = {
-      hidden: false,
-      getElementById: (id) => els.get(id) ?? null,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      createElement: (tag) => makeEl(`anon_${Math.random()}`, tag),
-      createDocumentFragment: () => ({ _isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
-      createTextNode: (t) => ({ nodeType: 3, textContent: t }),
-    };
+    globalThis.document = syncDoc;
     globalThis.window = { devicePixelRatio: 1 };
 
     const stateMod = await import('../js/state.js');
@@ -3371,4 +3211,522 @@ test('Phase 26 (Papers 2026): WASM execution of Exps 141-143, allowlisted tasks,
   } finally {
     u.free();
   }
+});
+
+test('P0 audit regressions (round 4): step_n accounting, analog cancel, diagSeries clear, paused diagPending flush, fatal UI lock, applyLang HUD guard, CI & SECURITY parity', async () => {
+  // 1. SECURITY.md CSP parity with index.html (img-src 'self' without data:) and CI workflow hardening
+  const secMd = fs.readFileSync(path.join(ROOT, 'SECURITY.md'), 'utf8');
+  assert.ok(secMd.includes("img-src 'self';"), 'SECURITY.md CSP must match index.html (img-src \'self\';)');
+  assert.ok(!secMd.includes("img-src 'self' data:"), 'SECURITY.md must not permit data: in img-src');
+
+  const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  const checkoutMatches = ciYml.match(/uses:\s*actions\/checkout@/g) || [];
+  const persistFalseMatches = ciYml.match(/persist-credentials:\s*false/g) || [];
+  assert.ok(checkoutMatches.length >= 4, 'ci.yml should have checkout steps');
+  assert.equal(
+    persistFalseMatches.length,
+    checkoutMatches.length,
+    `every actions/checkout step (${checkoutMatches.length}) must set persist-credentials: false (found ${persistFalseMatches.length})`,
+  );
+  assert.ok(
+    ciYml.includes('^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z]+)*$'),
+    'ci.yml must validate extracted wasm-bindgen version against strict semver regex',
+  );
+
+  // 2. Real WASM step_n return value (when WASM artifact exists)
+  if (fs.existsSync(WASM_PATH)) {
+    const { mod } = await ensureWasmInit();
+    const uWasm = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
+    try {
+      assert.equal(uWasm.step_n(0), 0, 'WASM step_n(0) must return 0');
+      assert.equal(uWasm.step_n(5), 5, 'WASM step_n(5) must return 5');
+      assert.equal(uWasm.time_step(), 5);
+    } finally {
+      uWasm.free();
+    }
+  }
+
+  // 3. stepChunked accounts for capped step_n return value and terminates safely on 0
+  const { createExperimentHelpers } = await import('../js/experiments/helpers.js');
+  const helpers = createExperimentHelpers({
+    S: {},
+    Universe: null,
+    sliderSet() {},
+    yieldFrame: async () => {},
+  });
+  let totalRan = 0;
+  let chunkCalls = 0;
+  await helpers.stepChunked({
+    step_n(n) {
+      chunkCalls++;
+      const cap = Math.min(n, 3);
+      totalRan += cap;
+      return cap;
+    },
+  }, 10, 8);
+  assert.equal(totalRan, 10, 'stepChunked must complete all 10 steps even when step_n is capped at 3');
+  assert.equal(chunkCalls, 4, 'stepChunked should issue 4 calls (3+3+3+1) for total=10 capped at 3');
+
+  let zeroCalls = 0;
+  await helpers.stepChunked({
+    step_n() { zeroCalls++; return 0; },
+  }, 10, 5);
+  assert.equal(zeroCalls, 1, 'stepChunked must break cleanly if step_n returns 0');
+
+  // 4. DOM-backed tests for ctx.run, S.relaxLeft, clearAnalogTimer, diagSeries, paused diagPending, haltWithFatalError & applyLang
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevImageData = globalThis.ImageData;
+  try {
+    globalThis.ImageData = class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } };
+    const { doc, makeEl, getEl } = createMockDocument({
+      autoCreate: true,
+      elementOpts: { width: 200, height: 100, ctxOpts: { charWidth: 7 } },
+    });
+    const expBtn = makeEl('btn-exp-p0r4', 'button');
+    const langBtn = makeEl('btn-lang-en-p0r4', 'button');
+    langBtn.dataset.lang = 'en';
+    const asideCtrl = makeEl('btn-aside-p0r4', 'button');
+    const hudEl = makeEl('hud', 'div');
+    hudEl.dataset.i18n = 'hud_loading';
+    hudEl.textContent = 'step 42 · norm 1.0000';
+    const popTable = makeEl('pop-table', 'table');
+    const popThead = makeEl('pop-thead', 'thead');
+    const popTbody = makeEl('pop-tbody', 'tbody');
+    popTable.querySelector = (sel) => (sel === 'thead' ? popThead : (sel === 'tbody' ? popTbody : null));
+    const asideEl = {
+      querySelectorAll: () => [asideCtrl],
+    };
+    doc.querySelector = (sel) => (sel === 'aside' ? asideEl : null);
+    doc.querySelectorAll = (sel) => {
+      if (sel === 'button[data-exp]') return [expBtn];
+      if (sel === '#lang-seg button') return [langBtn];
+      if (sel === '[data-i18n]') return [hudEl];
+      return [];
+    };
+    globalThis.window = { devicePixelRatio: 1, location: { reload() {} } };
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.document = doc;
+
+    const stateMod = await import('../js/state.js');
+    const renderMod = await import('../js/render.js');
+    const univMod = await import('../js/universe.js');
+    const labUi = await import('../js/lab-ui.js');
+    stateMod.refreshCanvasBindings();
+    const prevS = { ...stateMod.S };
+    const prevWasm = stateMod.getWasm();
+    try {
+      // 4a. clearAnalogTimer() must transition S.an.probeState from 'pending' -> 'failed' and clear #an-out
+      const anOut = getEl('an-out');
+      anOut.textContent = 'calculando la tasa paramétrica del fondo…';
+      stateMod.S.an = { setup: 2, probeState: 'pending' };
+      stateMod.S.anTimer = setTimeout(() => {}, 60000);
+      stateMod.clearAnalogTimer();
+      assert.equal(stateMod.S.anTimer, null);
+      assert.equal(stateMod.S.an.probeState, 'failed', 'clearAnalogTimer must clear stuck pending probeState');
+      assert.equal(anOut.textContent, '', 'clearAnalogTimer must clear stale computing text in #an-out');
+
+      // 4b. scenarioPanels() and resetHistory() must clear S.diagSeries
+      stateMod.S.diagSeries = { kind: 'cmb', title: 'test', t: [1], y: [2] };
+      univMod.scenarioPanels(0);
+      assert.equal(stateMod.S.diagSeries, null, 'scenarioPanels must clear S.diagSeries');
+      stateMod.S.diagSeries = { kind: 'hosc', title: 'test', t: [1], w: [1], z: [1], g: [1] };
+      stateMod.resetHistory();
+      assert.equal(stateMod.S.diagSeries, null, 'resetHistory must clear S.diagSeries');
+
+      // 4c. frame() decrements S.relaxLeft by actual step_n return value, and flushes paused diagPending cleanly
+      const fakeMem = new ArrayBuffer(1024);
+      stateMod.setWasm({ memory: { buffer: fakeMem } });
+      let spectrumCalls = 0;
+      let relaxCleared = false;
+      const uFake = {
+        time_step: () => 0,
+        step_n: (n) => Math.min(n, 3),
+        set_relaxation(v) { if (v === 0) relaxCleared = true; },
+        render_rgba() {},
+        get_image_ptr: () => 16,
+        get_image_len: () => 16,
+        width: () => 2,
+        height: () => 2,
+        depth: () => 1,
+        dim: () => 2,
+        channels: () => 4,
+        scenario: () => 0,
+        render_mode: () => 0,
+        em_mode: () => 0,
+        em_e: () => 0,
+        em_q: () => 1,
+        em_substeps: () => 1,
+        em_compact: () => false,
+        em_theta: () => 0,
+        higgs_mode: () => 0,
+        higgs_v: () => 0,
+        higgs_lambda: () => 0,
+        higgs_g: () => 0,
+        higgs_gp: () => 0,
+        higgs_q: () => 0,
+        compute_power_spectrum() { spectrumCalls++; },
+        spectrum_len: () => 0,
+        analyze_solitons: () => 0,
+        ipr: () => 1.0,
+        total_norm: () => 1.0,
+        max_density: () => 0.5,
+        gauge_group: () => 1,
+        gravity_mode: () => 0,
+        gravity_gamma: () => 0,
+        expansion_on: () => false,
+        expansion_model: () => 0,
+        capacity: () => 0,
+        capacity_mode: () => 0,
+        capacity_activity: () => 0,
+        capacity_last_iterations: () => 0,
+        neighbor_coupling: () => 0,
+        e_max: () => 1,
+        g: () => 0.1,
+        effective_mass: () => 1,
+        mass: () => 0.5,
+        alpha: () => 0.5,
+      };
+      Object.assign(stateMod.S, {
+        u: uFake, W: 2, H: 2, D: 1, dim: 2, nc: 4, ncol: 1, scenario: 0,
+        paused: false, spf: 8, relaxLeft: 5, pointer: null, crashed: false,
+        busy: false, labRunning: false, plBusy: false,
+        frame: 0, lastDiagStep: 0, lastSpectrumStep: 0, lastAnalysedStep: 0,
+        dirty: false, overlayDirty: false, diagDirty: false, spectrumDirty: false,
+        diagPending: false, spectrumPending: false, autoSpec: null, an: null, diagSeries: null,
+        memBuf: null, imageData: null, imgPtr: 0, imgW: 0, imgH: 0,
+      });
+      renderMod.frame(100);
+      assert.equal(stateMod.S.relaxLeft, 2, 'S.relaxLeft (5) must decrement by actual ran=3, leaving 2 (not 0)');
+      assert.equal(relaxCleared, false);
+      renderMod.frame(116);
+      assert.equal(stateMod.S.relaxLeft, 0);
+      assert.equal(relaxCleared, true);
+
+      // Paused markLiveDirty: shouldKeepLoopRunning stays true until frame 30 flushes diagnostics, then stops
+      stateMod.S.paused = true;
+      stateMod.S.frame = 0;
+      stateMod.S.dirty = false;
+      stateMod.S.overlayDirty = false;
+      stateMod.S.diagDirty = false;
+      stateMod.S.spectrumDirty = false;
+      stateMod.S.diagPending = false;
+      stateMod.S.spectrumPending = false;
+      spectrumCalls = 0;
+      stateMod.markLiveDirty();
+      renderMod.frame(200); // frame 1: paints canvas (dirty=false), diagPending remains true
+      assert.equal(stateMod.S.dirty, false);
+      assert.equal(stateMod.S.diagPending, true);
+      assert.equal(renderMod.shouldKeepLoopRunning(), true, 'paused loop must stay alive while diagPending is true');
+      for (let f = 2; f <= 30; f++) {
+        renderMod.frame(200 + f * 16);
+      }
+      assert.equal(stateMod.S.crashed, false, 'paused frame flush must not crash');
+      assert.equal(spectrumCalls, 1, 'paused diagPending/spectrumPending must flush compute_power_spectrum at frame 30');
+      assert.equal(stateMod.S.diagPending, false);
+      assert.equal(stateMod.S.spectrumPending, false);
+      assert.equal(renderMod.shouldKeepLoopRunning(), false, 'paused loop must return to idle after flushing diagPending');
+
+      // 4d. ctx.run inside runExperiment accounts for capped step_n return value
+      const prevExpLen = labUi.EXP.length;
+      let ctxRunTotal = 0;
+      let ctxRunCalls = 0;
+      const origStepN = uFake.step_n;
+      const origRaf = globalThis.requestAnimationFrame;
+      try {
+        globalThis.requestAnimationFrame = (cb) => { queueMicrotask(() => cb(performance.now())); return 1; };
+        uFake.step_n = (k) => {
+          ctxRunCalls++;
+          const ran = Math.min(k, 3);
+          ctxRunTotal += ran;
+          return ran;
+        };
+        stateMod.S.u = uFake;
+        stateMod.S.crashed = false;
+        stateMod.S.busy = false;
+        stateMod.S.labRunning = false;
+        stateMod.S.plBusy = false;
+        labUi.addExperiment({
+          id: 9998,
+          title: 'Capped step_n test',
+          desc: 'test',
+          async run(ctx) {
+            await ctx.run(10, 8);
+            return { id: 9998, rows: [{ label: 'steps', pred: '10', meas: String(ctxRunTotal), ok: ctxRunTotal === 10 }], note: '' };
+          },
+        });
+        await labUi.runExperiment(9998);
+        assert.equal(stateMod.S.crashed, false, 'runExperiment with capped step_n must complete cleanly');
+        assert.equal(ctxRunTotal, 10, 'ctx.run(10, 8) must execute 10 real steps when step_n is capped at 3');
+        assert.equal(ctxRunCalls, 4, 'ctx.run(10, 8) capped at 3 should issue 4 step_n calls (3+3+3+1)');
+      } finally {
+        uFake.step_n = origStepN;
+        globalThis.requestAnimationFrame = origRaf;
+        labUi.EXP.length = prevExpLen;
+      }
+
+      // 4e. haltWithFatalError locks interactive controls and applyLang does not overwrite #hud with hud_loading
+      expBtn.disabled = false;
+      langBtn.disabled = false;
+      asideCtrl.disabled = false;
+      stateMod.haltWithFatalError(new WebAssembly.RuntimeError('synthetic trap in frame'));
+      assert.equal(stateMod.S.crashed, true);
+      assert.equal(expBtn.disabled, true, 'haltWithFatalError must disable experiment buttons');
+      assert.equal(langBtn.disabled, true, 'haltWithFatalError must disable #lang-seg buttons');
+      assert.equal(asideCtrl.disabled, true, 'haltWithFatalError must disable aside controls');
+
+      hudEl.textContent = 'step 42 · norm 1.0000';
+      labUi.applyLang('en');
+      assert.equal(hudEl.textContent, 'step 42 · norm 1.0000', 'applyLang must not overwrite #hud with hud_loading when crashed');
+    } finally {
+      stateMod.setWasm(prevWasm);
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.ImageData = prevImageData;
+    const stateMod = await import('../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+});
+
+test('P1 audit regressions (round 4): WASM view=2 exports, pinned Binaryen SHA-256, and build_wasm hardening', async () => {
+  // 1. CI pins hash-verified Binaryen version_117 matching local wasm-pack
+  const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('VER="version_117"'), 'ci.yml must pin Binaryen version_117');
+  assert.ok(ciYml.includes('sha256sum -c -'), 'ci.yml must verify Binaryen tarball SHA-256');
+
+  // 2. build_wasm.mjs hardening: XDG_CACHE_HOME, mkdtempSync, symlink check, renameWithRetry
+  const bwSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build_wasm.mjs'), 'utf8');
+  assert.ok(bwSrc.includes('XDG_CACHE_HOME'), 'build_wasm.mjs must honor XDG_CACHE_HOME');
+  assert.ok(bwSrc.includes('mkdtempSync'), 'build_wasm.mjs must use mkdtempSync for temp wasm-opt output');
+  assert.ok(bwSrc.includes('isSymbolicLink'), 'build_wasm.mjs must refuse symlink destinations');
+  assert.ok(bwSrc.includes('renameWithRetry'), 'build_wasm.mjs must retry transient Windows rename errors');
+
+  // 3. WASM exports e_eff_ptr, e_eff_len, reset_capacity_stats so 3D view=2 is functional from JS
+  if (fs.existsSync(WASM_PATH)) {
+    const { mod, wasm } = await ensureWasmInit();
+    const u3 = new mod.QuantumSpacetimeUniverse(4, 4, 4, 0.5, 0.0, 1);
+    try {
+      assert.equal(typeof u3.e_eff_ptr, 'function');
+      assert.equal(typeof u3.e_eff_len, 'function');
+      assert.equal(typeof u3.reset_capacity_stats, 'function');
+      u3.set_view(2, 0);
+      u3.inject_energy_blob(2, 2, 2, 1.5, 2.0);
+      u3.render_rgba();
+      assert.equal(u3.e_eff_len(), 64);
+      const eff = readF32View(wasm.memory.buffer, u3.e_eff_ptr(), u3.e_eff_len());
+      assert.equal(eff.length, 64);
+      assert.ok(eff.some((v) => v > 0), '3D view=2 render_rgba must populate positive e_eff values');
+      u3.reset_capacity_stats();
+    } finally {
+      u3.free();
+    }
+  }
+});
+
+test('P2 audit regressions (round 4): string_breaking worker offload, qs dedup, Dirac3D HUD skips, wasm stream cancel & CI filters', async () => {
+  const { ALLOWED_TASKS, executeAllowedTask } = await import('../js/worker-tasks.js');
+  const { compileSharedWasmModule } = await import('../js/app.js');
+
+  // 1. Pair Lab string_breaking tasks are allowlisted and execute cleanly on real WASM
+  assert.equal(ALLOWED_TASKS.string_breaking_start.mode, 'stringStart');
+  assert.equal(ALLOWED_TASKS.string_breaking_step.mode, 'stringStep');
+  assert.equal(ALLOWED_TASKS.string_breaking_pairs.mode, 'typedArray');
+
+  if (fs.existsSync(WASM_PATH)) {
+    const { mod, wasm } = await ensureWasmInit();
+    const u = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
+    try {
+      const startRes = executeAllowedTask(u, wasm.memory, 'string_breaking_start', [32, 0.1, 0.3, 0.4, 10]);
+      assert.ok(startRes.out instanceof Float64Array && startRes.out.length >= 4 && startRes.out[0] === 32);
+      const stepRes = executeAllowedTask(u, wasm.memory, 'string_breaking_step', [4]);
+      assert.ok(stepRes.out.out instanceof Float64Array && stepRes.out.out.length === 5);
+      assert.ok(stepRes.out.profiles instanceof Float64Array && stepRes.out.profiles.length === 64);
+      const pairsRes = executeAllowedTask(u, wasm.memory, 'string_breaking_pairs', []);
+      assert.ok(pairsRes.out instanceof Float64Array && pairsRes.out.length >= 2 && Number.isFinite(pairsRes.out[0]));
+    } finally {
+      u.free();
+    }
+  }
+
+  // 2. pair-lab.js deduplicates default qe in qs and routes p === 'str' through runInWorker
+  const pairLabSrc = fs.readFileSync(path.join(ROOT, 'js', 'pair-lab.js'), 'utf8');
+  assert.ok(pairLabSrc.includes("qs.some((v) => Math.abs(v - qe)"), 'pair-lab.js must deduplicate qe in Schwinger qs');
+  assert.ok(pairLabSrc.includes("runInWorker('string_breaking_start'"), 'pair-lab.js must offload string_breaking_start');
+  assert.ok(pairLabSrc.includes("runInWorker('string_breaking_step'"), 'pair-lab.js must offload string_breaking_step');
+  assert.ok(pairLabSrc.includes("runInWorker('string_breaking_pairs'"), 'pair-lab.js must offload string_breaking_pairs');
+
+  // 3. app.js compileSharedWasmModule cancels resp.body after compileStreaming succeeds
+  const prevFetch = globalThis.fetch;
+  const prevCompileStreaming = WebAssembly.compileStreaming;
+  let cancelCalls = 0;
+  const fakeMod = { __fakeModule: true };
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      clone() { return { __cloned: true }; },
+      body: { cancel() { cancelCalls++; return Promise.resolve(); } },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    WebAssembly.compileStreaming = async () => fakeMod;
+    const modOut = await compileSharedWasmModule();
+    assert.equal(modOut, fakeMod);
+    assert.equal(cancelCalls, 1, 'compileSharedWasmModule must cancel unconsumed resp.body stream on streaming success');
+  } finally {
+    globalThis.fetch = prevFetch;
+    WebAssembly.compileStreaming = prevCompileStreaming;
+  }
+
+  // 4. hud.js and spinor-kaplan.js skip empty buffer_read sweeps on Dirac 3D and Weyl
+  const stateMod = await import('../js/state.js');
+  const hudMod = await import('../js/hud.js');
+  const skMod = await import('../js/phases/spinor-kaplan.js');
+  const prevDoc = globalThis.document;
+  const prevS = { ...stateMod.S };
+  const hudEl = { textContent: '' };
+  let normCalls = 0;
+  let comCalls = 0;
+  let dspinCalls = 0;
+  let iprCalls = 0;
+  try {
+    globalThis.document = {
+      getElementById(id) { return id === 'hud' ? hudEl : null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    const fakeU = {
+      time_step: () => 5,
+      mass: () => 0.25,
+      g: () => 0,
+      e_max: () => 1,
+      capacity: () => 0,
+      higgs_mode: () => 0,
+      total_norm: () => { normCalls++; return 0; },
+      max_density: () => 0,
+      capacity_activity: () => 0,
+      effective_mass: () => 0,
+      ipr: () => { iprCalls++; return 0; },
+      center_of_mass: () => { comCalls++; return 0; },
+      dirac_spin: () => { dspinCalls++; return 0; },
+      gauge_group: () => 1,
+      dirac_order_fixed: () => false,
+      spinor_norm: () => 1,
+      spinor_spin: () => 0,
+      part_centroid: () => 4,
+      em_mode: () => 0,
+      gravity_mode: () => 0,
+      has_ext_gravity: () => false,
+      dirac_mass_kind: () => 0,
+      weyl_variant: () => 0,
+      weyl_kz: () => 0,
+      autocorrelation_length: () => 0,
+      weyl_nodes_count: () => 2,
+      weyl_chirality: () => 0,
+      weyl_is_dirac: () => false,
+      weyl_norm: () => 1,
+      last_message: () => '',
+    };
+    stateMod.S.u = fakeU;
+    stateMod.S.scenario = 2;
+    stateMod.S.dim = 3;
+    stateMod.S.W = 8;
+    stateMod.S.H = 8;
+    stateMod.S.D = 8;
+    stateMod.S.hist = [];
+    stateMod.S.lastHudText = '';
+    hudMod.updateHUD();
+    assert.equal(normCalls, 0, 'Dirac 3D HUD must not call total_norm()');
+    assert.equal(comCalls, 0, 'Dirac 3D HUD must not call center_of_mass()');
+    assert.equal(dspinCalls, 0, 'Dirac 3D HUD must not call dirac_spin()');
+    assert.equal(iprCalls, 0, 'Dirac 3D HUD must not call ipr()');
+
+    stateMod.S.scenario = 3;
+    stateMod.S.hist = [];
+    stateMod.S.lastHudText = '';
+    hudMod.updateHUD();
+    assert.equal(normCalls, 0, 'Weyl HUD must not call total_norm()');
+    assert.equal(iprCalls, 0, 'Weyl HUD must not call ipr()');
+
+    stateMod.S.scenario = 8;
+    skMod.phase7Analysis(true);
+    assert.equal(iprCalls, 0, 'Autonomous scenarios (sc >= 4) must not call ipr() in phase7Analysis');
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+  }
+
+  // 5. ci.yml excludes src/tests/ and src/bin/qsu_cli/ from python/pages and unifies fast suite with phase26
+  const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('!/^src\\/(tests|bin\\/qsu_cli)\\//'), 'ci.yml must exclude src/tests/ and src/bin/qsu_cli/ from Python/Pages jobs');
+  assert.ok(ciYml.includes('tests::phase26 --nocapture'), 'ci.yml unified fast suite must include tests::phase26');
+  const fastMatches = ciYml.match(/cargo test --release --locked --lib --/g) || [];
+  assert.equal(fastMatches.length, 1, 'ci.yml should invoke unified fast Rust suite in a single cargo test command');
+});
+
+test('P3 audit regressions (round 4): JS state lifecycle helpers, open-quantum-mps readability, test_helpers & CI coverage', async () => {
+  const stateMod = await import('../js/state.js');
+  const { doc, makeEl } = createMockDocument({ autoCreate: true });
+  await withRestoredGlobals({ document: doc, window: { devicePixelRatio: 1 } }, async () => {
+    await withRestoredState(stateMod, () => {
+      // 1. resetRenderViewCache resets typed-array cache handles cleanly
+      stateMod.S.memBuf = new ArrayBuffer(16);
+      stateMod.S.imageData = { width: 4, height: 4 };
+      stateMod.S.imgPtr = 64;
+      stateMod.S.imgW = 4;
+      stateMod.S.imgH = 4;
+      stateMod.resetRenderViewCache();
+      assert.equal(stateMod.S.memBuf, null);
+      assert.equal(stateMod.S.imageData, null);
+      assert.equal(stateMod.S.imgPtr, 0);
+      assert.equal(stateMod.S.imgW, 0);
+      assert.equal(stateMod.S.imgH, 0);
+
+      // 2. resetScenarioSubstate clears transient fields, respects keepAnalog, and clears configs only when requested
+      const analogRef = { setup: 2, probeState: 'ready' };
+      const smCfgRef = { gens: 3 };
+      stateMod.S.an = analogRef;
+      stateMod.S.smCfg = smCfgRef;
+      stateMod.S.wallX = 12;
+      stateMod.S.vort = [{ x: 1, y: 2 }];
+      stateMod.S.diagSeries = { kind: 'cmb', t: [0], y: [1] };
+      stateMod.resetScenarioSubstate({ keepAnalog: true, clearConfigs: false });
+      assert.equal(stateMod.S.an, analogRef, 'keepAnalog=true must preserve S.an');
+      assert.equal(stateMod.S.smCfg, smCfgRef, 'clearConfigs=false must preserve S.smCfg');
+      assert.equal(stateMod.S.wallX, null);
+      assert.deepEqual(stateMod.S.vort, []);
+      assert.equal(stateMod.S.diagSeries, null);
+
+      stateMod.resetScenarioSubstate({ keepAnalog: false, clearConfigs: true });
+      assert.equal(stateMod.S.an, null, 'keepAnalog=false must clear S.an');
+      assert.equal(stateMod.S.smCfg, null, 'clearConfigs=true must clear S.smCfg');
+
+      // 3. test_helpers mock element classList / attributes / listeners behave deterministically
+      const el = makeEl('p3-btn', 'button');
+      el.classList.add('active');
+      assert.equal(el.classList.contains('active'), true);
+      el.classList.toggle('active');
+      assert.equal(el.classList.contains('active'), false);
+      el.setAttribute('aria-pressed', 'true');
+      assert.equal(el.getAttribute('aria-pressed'), 'true');
+    });
+  });
+
+  // 4. open-quantum-mps.js no longer contains hyper-compact >400-char lines
+  const oqLines = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'open-quantum-mps.js'), 'utf8').split(/\r?\n/);
+  const maxLen = Math.max(...oqLines.map((l) => l.length));
+  assert.ok(maxLen <= 200, `Expected readable lines (<= 200 chars) in open-quantum-mps.js, found ${maxLen}`);
+
+  // 5. CI workflow runs Python unit tests, syntax-checks test_helpers.mjs, and smoke-tests CLI artifact generation in TMPDIR
+  const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('python -O scripts/test_scripts.py'), 'ci.yml must run scripts/test_scripts.py under -O');
+  assert.ok(ciYml.includes('scripts/test_helpers.mjs'), 'ci.yml must syntax-check and watch scripts/test_helpers.mjs');
+  assert.ok(ciYml.includes('via-a-yee4') && ciYml.includes('via_a_coupled_yee4.json'), 'ci.yml must smoke-test CLI JSON artifact generation in TMPDIR');
 });

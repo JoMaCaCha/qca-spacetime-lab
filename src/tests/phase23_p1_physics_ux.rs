@@ -689,7 +689,10 @@ fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
         r_env[i] = rn;
     }
     let e0_tdvp = r_env[0][0].re;
-    tdvp_2site_step(&mut gs_c, &mpo, &mut l_env, &mut r_env, 0.5, 16);
+    assert!(
+        tdvp_2site_step(&mut gs_c, &mpo, &mut l_env, &mut r_env, 0.5, 16),
+        "H-09: TDVP en estado válido debe devolver true"
+    );
     let n_tdvp = gs_c.right_canonicalize();
     assert!((n_tdvp - 1.0).abs() < 1e-6, "H-09: TDVP debe conservar norma: {n_tdvp}");
     assert!(e0_tdvp.is_finite());
@@ -941,4 +944,197 @@ fn t247_p1_linalg_cap_and_abi_lengths() {
     let _ = ub.string_breaking_step(1);
     assert_eq!(ub.string_breaking_out_len(), 5);
     assert_eq!(ub.string_breaking_profiles_len(), 28, "N=15 se ajusta a par N=14 => 2*14=28");
+}
+
+#[test]
+fn t248_p1_audit_round4_numerics_render_and_budgets() {
+    use crate::linalg::hermitian_eig;
+    use crate::research_io::{gelman_rubin_rhat, integrated_autocorr_time, susceptibility_cv_binder};
+    use rustfft::num_complex::Complex;
+
+    // 1. Estadística robusta: invarianza de escala en gelman_rubin_rhat (1e-20 y 1e200)
+    //    y centrado antes de escalar en integrated_autocorr_time y susceptibility_cv_binder (offset 1e8 ± 1e-5)
+    let c1_base = [1.0, 2.0, 3.0, 4.0, 2.5, 1.5, 3.5, 2.0];
+    let c2_base = [1.2, 1.8, 3.1, 3.9, 2.4, 1.7, 3.4, 2.1];
+    let r_base = gelman_rubin_rhat(&[&c1_base, &c2_base]);
+    for &sc in &[1e-20_f64, 1e200_f64] {
+        let a: Vec<f64> = c1_base.iter().map(|&v| v * sc).collect();
+        let b: Vec<f64> = c2_base.iter().map(|&v| v * sc).collect();
+        let r_sc = gelman_rubin_rhat(&[&a, &b]);
+        assert!(
+            r_sc.is_finite() && (r_sc - r_base).abs() < 1e-12,
+            "gelman_rubin_rhat debe ser invariante a escala {sc:e}: base={r_base}, got={r_sc}"
+        );
+    }
+    let c_div_a = [1e-20; 8];
+    let c_div_b = [2e-20; 8];
+    assert!(
+        gelman_rubin_rhat(&[&c_div_a, &c_div_b]).is_infinite(),
+        "dos cadenas constantes separadas en 1e-20 deben dar R̂ = +Inf"
+    );
+
+    let offset = 1e8_f64;
+    let delta = 1e-5_f64;
+    let bimodal_off: Vec<f64> = (0..64).map(|i| offset + if i % 2 == 0 { delta } else { -delta }).collect();
+    let (_, _, binder_off) = susceptibility_cv_binder(&bimodal_off, 1.0, 16);
+    assert!(
+        (binder_off - 2.0 / 3.0).abs() < 1e-6,
+        "Binder B_4 con offset 1e8 ± 1e-5 debe ser 2/3, obtuvo {binder_off}"
+    );
+    let mut corr_off = Vec::with_capacity(300);
+    let mut state = 0.0f64;
+    for i in 0..300 {
+        let step = if (i / 10) % 2 == 0 { 1.0 } else { -1.0 };
+        state = 0.85 * state + 0.15 * step;
+        corr_off.push(offset + delta * state);
+    }
+    let tau_off = integrated_autocorr_time(&corr_off);
+    assert!(
+        tau_off > 2.0 && tau_off.is_finite(),
+        "integrated_autocorr_time con offset 1e8 ± 1e-5 debe detectar correlación (> 2), obtuvo {tau_off}"
+    );
+
+    // 2. hermitian_eig: hermitiza la entrada y marca autovectores NaN consistentemente en real y complejo
+    let non_herm = vec![
+        Complex::new(2.0, 0.3),
+        Complex::new(1.0, 2.0),
+        Complex::new(1.0, 0.0), // conj de (1,2) es (1,-2); ½(A+A†) pone (1, +1) y (1, -1)
+        Complex::new(4.0, -0.2),
+    ];
+    let (ev_nh, _) = hermitian_eig(non_herm, 2);
+    // ½(A + A†) = [[2, 1+i], [1-i, 4]] => tr=6, det=8-2=6 => 3 ± √3
+    assert!((ev_nh[0] - (3.0 - 3.0f64.sqrt())).abs() < 1e-12);
+    assert!((ev_nh[1] - (3.0 + 3.0f64.sqrt())).abs() < 1e-12);
+
+    let (_, vr_nan) = hermitian_eig(vec![Complex::new(f64::NAN, 0.0), Complex::new(0.0, 0.0), Complex::new(0.0, 0.0), Complex::new(1.0, 0.0)], 2);
+    let (_, vc_nan) = hermitian_eig(vec![Complex::new(f64::NAN, 0.0), Complex::new(0.0, 1.0), Complex::new(0.0, -1.0), Complex::new(1.0, 0.0)], 2);
+    assert!(vr_nan.iter().all(|z| z.re.is_nan() && z.im.is_nan()), "hermitian_eig real con NaN debe marcar vectores NaN");
+    assert!(vc_nan.iter().all(|z| z.re.is_nan() && z.im.is_nan()), "hermitian_eig complejo con NaN debe marcar vectores NaN");
+
+    // 3. Light RK4 FLRW estable para tiempos largos y consistente en modo incremental
+    let mut u_light = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_light.set_scenario(4);
+    u_light.set_light_metric_t(4, 10.0, 10.0);
+    let th_direct = u_light.scenario_state.light().map(|l| l.metric_thetas(5000.0).0).unwrap_or(f64::NAN);
+    assert!(th_direct.is_finite() && th_direct > 0.0, "RK4 FLRW a t=5000 debe ser finito: {th_direct}");
+    u_light.step_n(12);
+    let th_inc = u_light.scenario_state.light().map(|l| l.metric_thetas(12.0).0).unwrap_or(f64::NAN);
+    let mut u_light_ref = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_light_ref.set_scenario(4);
+    u_light_ref.set_light_metric_t(4, 10.0, 10.0);
+    let th_ref = u_light_ref.scenario_state.light().map(|l| l.metric_thetas(12.0).0).unwrap_or(f64::NAN);
+    assert!((th_inc - th_ref).abs() < 1e-6, "RK4 incremental debe coincidir con integración directa: {th_inc} vs {th_ref}");
+
+    // 4. Skyrme: caja simétrica exacta [-half, +half] incluso cuando 2*half/h no es entero
+    let mut u_sky = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_sky.skyrme_init(1, 0.3, 5.0);
+    if let Some(sk) = u_sky.scenario_state.skyrme() {
+        let x_last = -sk.half + (sk.n - 1) as f64 * sk.h;
+        assert!((x_last - sk.half).abs() < 1e-12, "Skyrme debe cubrir [-half, +half] simétricamente: x_last={x_last}");
+    }
+
+    // 5. sw_add_buffer mantiene invariante psi == Σ parts al alcanzar 16 partes
+    let mut u_sw = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, 0.0, 1.0);
+    u_sw.set_scenario(2);
+    u_sw.set_packet_parts(true);
+    for _ in 0..16 {
+        u_sw.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.0, 0.0, 0.0, 1, 0);
+    }
+    let norm_16: f64 = u_sw.sw.psi.iter().map(|v| v * v).sum();
+    u_sw.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.0, 0.0, 0.0, 1, 0);
+    let norm_17: f64 = u_sw.sw.psi.iter().map(|v| v * v).sum();
+    assert_eq!(u_sw.sw.parts.len(), 16);
+    assert!(
+        (norm_17 - norm_16).abs() < 1e-12,
+        "la parte #17 rechazada no debe mutar sw.psi: antes={norm_16}, después={norm_17}"
+    );
+
+    // 6. plasma.rs: dirac_band_curvature -> NaN en Weyl/m=0 y seed_dirac_condensate respeta muros
+    let mut u_weyl = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    u_weyl.set_scenario(3);
+    assert!(u_weyl.dirac_band_curvature(0).is_nan(), "Weyl no tiene curvatura parabólica en k=0");
+    let mut u_d2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.0, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.set_dirac_slice(true);
+    u_d2.set_mass(0.0);
+    assert!(u_d2.dirac_band_curvature(0).is_nan(), "Dirac sin masa con kz=0 debe devolver NaN");
+    u_d2.set_mass(0.25);
+    assert!(u_d2.dirac_band_curvature(0).is_finite() && u_d2.dirac_band_curvature(0) > 0.0);
+    u_d2.add_wall(0, 0, 0, 2, 16, 1);
+    u_d2.seed_dirac_condensate(1.0, 0.0, 0, 0.0, 1);
+    assert_eq!(u_d2.sw_density(0), 0.0, "seed_dirac_condensate debe respetar muros");
+
+    // 7. twd_anomaly_run rechaza flujo trivial (0 mod L²) con NaN
+    let mut u_twd = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    assert!(
+        u_twd.twd_anomaly_run(4, 16, 0.02, 0.0, 0.2, 4, 2.0).is_nan(),
+        "flux = L² ≡ 0 (mod L²) debe devolver NaN"
+    );
+
+    // 8. Renderizado: ym.rev invalida caché en t > 0, +Inf pinta brillante (no negro) y MIP todo-NaN pinta negro
+    let mut u_ym = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ym.set_gauge_group(2);
+    u_ym.set_em(1, 0.5, 0.25);
+    u_ym.set_render_mode(4);
+    u_ym.step_n(2);
+    u_ym.render_rgba();
+    let max_before = u_ym.ym_dens_max;
+    u_ym.set_colour_link(2, 2, 0, 0, 0, 1.2);
+    u_ym.render_rgba();
+    assert!(
+        u_ym.ym_dens_max > max_before,
+        "set_colour_link en t > 0 debe invalidar ym_dens_key vía ym.rev: before={max_before}, after={}",
+        u_ym.ym_dens_max
+    );
+
+    let mut u_inf = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_inf.buffer_read[0] = f32::INFINITY;
+    u_inf.render_rgba();
+    assert!(
+        u_inf.image[0] > 200 && u_inf.image[1] > 200 && u_inf.image[2] > 200,
+        "celda +Inf en render_matter no debe pintarse de negro: {:?}",
+        &u_inf.image[0..4]
+    );
+
+    let mut u_mip_nan = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_mip_nan.buffer_read[0] = 10.0; // esquina (0,0,0) brillante
+    let stride = u_mip_nan.stride();
+    for z in 0..4 {
+        let cell = u_mip_nan.idx(2, 2, z);
+        u_mip_nan.buffer_read[cell * stride] = f32::NAN;
+    }
+    u_mip_nan.render_rgba();
+    let px_nan = (2 * 4 + 2) * 4;
+    assert_eq!(
+        &u_mip_nan.image[px_nan..px_nan + 3],
+        &[0, 0, 0],
+        "columna 3D todo-NaN en MIP debe pintarse negra y no copiar la esquina (0,0,0)"
+    );
+
+    // 9. copy_field_from respeta muros y resincroniza Gauss dinámico
+    let mut src = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    src.seed_uniform_background(0.5, 0.0, 1);
+    let mut dst = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    dst.set_em(2, 0.2, 0.25);
+    dst.add_wall(0, 0, 0, 2, 2, 1);
+    dst.copy_field_from(&src);
+    assert_eq!(dst.density(0), 0.0, "copy_field_from debe enmascarar celdas con muro");
+    assert!(
+        dst.gauss_residual() < 1e-12,
+        "copy_field_from con EM dinámico debe resincronizar Gauss: {}",
+        dst.gauss_residual()
+    );
+
+    // 10. wasm_step_n_cap refleja coste dinámico de gravedad y subpasos EM
+    let mut u_cap = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.0, 1.0);
+    let cap_base = u_cap.wasm_step_n_cap(u32::MAX);
+    u_cap.set_gravity(1, 1e-3);
+    let cap_grav = u_cap.wasm_step_n_cap(u32::MAX);
+    u_cap.set_em(2, 0.1, 0.25);
+    u_cap.set_field_substeps(4);
+    let cap_grav_em = u_cap.wasm_step_n_cap(u32::MAX);
+    assert!(
+        cap_grav < cap_base && cap_grav_em < cap_grav,
+        "wasm_step_n_cap debe reducirse al activar gravedad y EM dinámico: base={cap_base}, grav={cap_grav}, grav+em={cap_grav_em}"
+    );
 }

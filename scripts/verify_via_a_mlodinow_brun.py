@@ -373,7 +373,7 @@ def main() -> int:
     y4_spr = require_finite(y4_row["a2_spread"], "Yee4.a2_spread")
     y4_gap = require_finite(y4_row["corner_gap"], "Yee4.corner_gap")
     y4_pass = parse_int(y4_row["pass_n4"], "Yee4.pass_n4")
-    check(y4_asym < 1e-12 and y4_spr < 5e-4 and y4_gap > 2.0 and y4_pass == 1,
+    check(0.0 <= y4_asym < 1e-12 and 0.0 <= y4_spr < 5e-4 and y4_gap > 2.0 and y4_pass == 1,
           f"Yee-4 CSV audit bounds failed: {y4_row}")
     print(f"  via_a_qca_n4.csv: MB cpt_asym Rust={mb_asym_rust:.6e} vs Py={mb_asym_py:.6e}; Yee-4 gap={y4_gap:.4f}, pass_n4={y4_pass}")
 
@@ -384,7 +384,8 @@ def main() -> int:
         require_finite(y4_json[k_num], f"via_a_coupled_yee4.{k_num}")
     mb_rot_rust = require_finite(y4_json["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
     check(abs(mb_rot_rust - rot_T10) < 1e-4, f"MB T=10 oblique rotation mismatch: Rust={mb_rot_rust} vs Py={rot_T10}")
-    check(require_finite(y4_json["gauss_residual"], "gauss_residual") < 1e-12
+    y4_gauss = require_finite(y4_json["gauss_residual"], "gauss_residual")
+    check(0.0 <= y4_gauss < 1e-12
           and require_finite(y4_json["biref_suppression_ratio"], "biref_suppression_ratio") > 200.0
           and require_finite(y4_json["aniso_improvement_yee2_over_yee4"], "aniso_improvement") > 40.0,
           f"Unexpected Yee-4 real-space bounds in {json_yee4}: {y4_json}")
@@ -396,13 +397,19 @@ def main() -> int:
                   "s2_a2_spread", "s2_a2_mean", "s4_a2_spread", "s4_a2_mean", "s4_corner_gap"):
         check(k_num in res_json, f"Missing {k_num} in {json_resumen}")
         require_finite(res_json[k_num], f"via_a_resumen.{k_num}")
-    check(float(res_json["norm_drift"]) < 1e-11 and float(res_json["gauss_residual"]) < 1e-12
-          and float(res_json["gauge_density_err"]) < 1e-12 and float(res_json["gauge_e_err"]) < 1e-12,
+    res_norm = require_finite(res_json["norm_drift"], "via_a_resumen.norm_drift")
+    res_gauss = require_finite(res_json["gauss_residual"], "via_a_resumen.gauss_residual")
+    res_gd = require_finite(res_json["gauge_density_err"], "via_a_resumen.gauge_density_err")
+    res_ge = require_finite(res_json["gauge_e_err"], "via_a_resumen.gauge_e_err")
+    res_s4_spr = require_finite(res_json["s4_a2_spread"], "via_a_resumen.s4_a2_spread")
+    res_s4_mean = require_finite(res_json["s4_a2_mean"], "via_a_resumen.s4_a2_mean")
+    res_s4_gap = require_finite(res_json["s4_corner_gap"], "via_a_resumen.s4_corner_gap")
+    check(0.0 <= res_norm < 1e-11 and 0.0 <= res_gauss < 1e-12
+          and 0.0 <= res_gd < 1e-12 and 0.0 <= res_ge < 1e-12,
           f"Unit/gauge conservation failed in {json_resumen}: {res_json}")
-    check(float(res_json["s4_a2_spread"]) < 1e-3 and abs(float(res_json["s4_a2_mean"])) < 1e-2
-          and float(res_json["s4_corner_gap"]) > 2.0,
+    check(0.0 <= res_s4_spr < 1e-3 and abs(res_s4_mean) < 1e-2 and res_s4_gap > 2.0,
           f"S4 isotropy/gap bounds failed in {json_resumen}: {res_json}")
-    print(f"  via_a_resumen.json: gauss={float(res_json['gauss_residual']):.2e}, s4_spread={float(res_json['s4_a2_spread']):.2e}, s4_gap={float(res_json['s4_corner_gap']):.4f}")
+    print(f"  via_a_resumen.json: gauss={res_gauss:.2e}, s4_spread={res_s4_spr:.2e}, s4_gap={res_s4_gap:.4f}")
 
     chiral_rows = {row["modelo"]: row for row in load_csv(csv_chiral)}
     for req_m in ("SC-Kaplan-Sen", "Iso-SC+FCC-Kaplan-Sen", "Symanzik4-Kaplan-Sen"):
@@ -412,14 +419,15 @@ def main() -> int:
         crg = require_finite(cr["chi_right"], f"{req_m}.chi_right")
         cnet = require_finite(cr["net_chiral"], f"{req_m}.net_chiral")
         cgap = require_finite(cr["corner_gap"], f"{req_m}.corner_gap")
-        require_finite(cr["a2_spread"], f"{req_m}.a2_spread")
+        cspr = require_finite(cr["a2_spread"], f"{req_m}.a2_spread")
         require_finite(cr["a2_mean"], f"{req_m}.a2_mean")
         parse_int(cr["tier"], f"{req_m}.tier")
-        check(cl > 0.99 and crg < -0.99 and abs(cl + crg) < 1e-10 and abs(cnet) < 1e-10 and cgap > 1.0,
+        check(cl > 0.99 and crg < -0.99 and abs(cl + crg) < 1e-10 and abs(cnet) < 1e-10 and cgap > 1.0 and cspr >= 0.0,
               f"Kaplan-Sen chirality/gap failed for {req_m}: {cr}")
     sym4 = chiral_rows["Symanzik4-Kaplan-Sen"]
+    sym4_spr = require_finite(sym4["a2_spread"], "Symanzik4.a2_spread")
     check(parse_int(sym4["tier"], "Symanzik4.tier") == 2
-          and require_finite(sym4["a2_spread"], "Symanzik4.a2_spread") < 1e-3
+          and 0.0 <= sym4_spr < 1e-3
           and abs(require_finite(sym4["a2_mean"], "Symanzik4.a2_mean")) < 1e-3,
           f"Symanzik4-Kaplan-Sen n=4 bounds failed: {sym4}")
     print(f"  via_a_chiral_kaplan_sen_n4.csv: 3 models verified, Symanzik4 tier=2, a2_spread={float(sym4['a2_spread']):.2e}")

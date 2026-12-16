@@ -779,3 +779,324 @@ fn t248_p2_audit_round3_fixes() {
     uc.clear();
     assert!(uc.colour_centroid(0, 0).is_nan());
 }
+
+#[test]
+fn t249_p2_round4_qr_lq_lindblad_and_workspaces() {
+    use crate::linalg::{
+        lanczos_real_ground, lanczos_real_ground_into, lq_complex_thin, lq_real_thin,
+        qr_complex_thin, qr_real_thin, svd_complex_tall, svd_real_tall, LanczosWorkspace, C,
+    };
+    use crate::open_quantum::{run_wigner_open_oscillator, WignerOscConfig};
+
+    // 1. QR y LQ delgadas (real y compleja): reconstrucción exacta y ortonormalidad para tall, square, wide y zero
+    for &(m, n) in &[(7usize, 4usize), (5, 5), (4, 7), (1, 5), (5, 1)] {
+        let k = m.min(n);
+        let a_r: Vec<f64> = (0..m * n).map(|idx| ((idx * 17 + 3) % 23) as f64 * 0.25 - 2.5).collect();
+        let (qr_q, qr_r) = qr_real_thin(&a_r, m, n);
+        assert_eq!(qr_q.len(), m * k);
+        assert_eq!(qr_r.len(), k * n);
+        for i in 0..k {
+            for j in 0..i {
+                assert_eq!(qr_r[i * n + j], 0.0, "R real debe ser trapezoidal superior");
+            }
+        }
+        // Q^T Q = I_k
+        for i in 0..k {
+            for j in 0..k {
+                let dot: f64 = (0..m).map(|r| qr_q[r * k + i] * qr_q[r * k + j]).sum();
+                let exp = if i == j { 1.0 } else { 0.0 };
+                assert!((dot - exp).abs() < 1e-12, "QR real Q^TQ err ({m}x{n}): {dot}");
+            }
+        }
+        // Q R = A
+        for i in 0..m {
+            for j in 0..n {
+                let val: f64 = (0..k).map(|c| qr_q[i * k + c] * qr_r[c * n + j]).sum();
+                assert!((val - a_r[i * n + j]).abs() < 1e-12, "QR real recon err ({m}x{n})");
+            }
+        }
+
+        let (lq_l, lq_q) = lq_real_thin(&a_r, m, n);
+        assert_eq!(lq_l.len(), m * k);
+        assert_eq!(lq_q.len(), k * n);
+        for i in 0..m {
+            for c in (i + 1)..k {
+                assert_eq!(lq_l[i * k + c], 0.0, "L real debe ser trapezoidal inferior");
+            }
+        }
+        for i in 0..k {
+            for j in 0..k {
+                let dot: f64 = (0..n).map(|c| lq_q[i * n + c] * lq_q[j * n + c]).sum();
+                let exp = if i == j { 1.0 } else { 0.0 };
+                assert!((dot - exp).abs() < 1e-12, "LQ real QQ^T err ({m}x{n}): {dot}");
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let val: f64 = (0..k).map(|c| lq_l[i * k + c] * lq_q[c * n + j]).sum();
+                assert!((val - a_r[i * n + j]).abs() < 1e-12, "LQ real recon err ({m}x{n})");
+            }
+        }
+
+        let a_c: Vec<C> = (0..m * n)
+            .map(|idx| {
+                C::new(
+                    ((idx * 13 + 5) % 19) as f64 * 0.3 - 2.1,
+                    ((idx * 11 + 7) % 17) as f64 * 0.25 - 1.8,
+                )
+            })
+            .collect();
+        let (qc, rc) = qr_complex_thin(&a_c, m, n);
+        for i in 0..k {
+            for j in 0..k {
+                let dot: C = (0..m).map(|r| qc[r * k + i].conj() * qc[r * k + j]).sum();
+                let exp = if i == j { C::new(1.0, 0.0) } else { C::new(0.0, 0.0) };
+                assert!((dot - exp).norm() < 1e-12, "QR complex Q†Q err ({m}x{n})");
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let val: C = (0..k).map(|c| qc[i * k + c] * rc[c * n + j]).sum();
+                assert!((val - a_c[i * n + j]).norm() < 1e-12, "QR complex recon err ({m}x{n})");
+            }
+        }
+
+        let (lc, qcl) = lq_complex_thin(&a_c, m, n);
+        for i in 0..k {
+            for j in 0..k {
+                let dot: C = (0..n).map(|c| qcl[i * n + c] * qcl[j * n + c].conj()).sum();
+                let exp = if i == j { C::new(1.0, 0.0) } else { C::new(0.0, 0.0) };
+                assert!((dot - exp).norm() < 1e-12, "LQ complex QQ† err ({m}x{n})");
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let val: C = (0..k).map(|c| lc[i * k + c] * qcl[c * n + j]).sum();
+                assert!((val - a_c[i * n + j]).norm() < 1e-12, "LQ complex recon err ({m}x{n})");
+            }
+        }
+    }
+
+    // 2. Matriz nula en QR/LQ y SVD fast-path O(n)
+    let z_r = vec![0.0; 12];
+    let (uz, sz, vz) = svd_real_tall(&z_r, 4, 3);
+    assert_eq!(sz, vec![0.0; 3]);
+    assert!((uz[0] - 1.0).abs() < 1e-15 && (uz[4] - 1.0).abs() < 1e-15 && (uz[8] - 1.0).abs() < 1e-15);
+    assert!((vz[0] - 1.0).abs() < 1e-15 && (vz[4] - 1.0).abs() < 1e-15 && (vz[8] - 1.0).abs() < 1e-15);
+    let z_c = vec![C::new(0.0, 0.0); 12];
+    let (uzc, szc, _) = svd_complex_tall(&z_c, 4, 3);
+    assert_eq!(szc, vec![0.0; 3]);
+    assert!((uzc[0] - C::new(1.0, 0.0)).norm() < 1e-15 && (uzc[8] - C::new(1.0, 0.0)).norm() < 1e-15);
+
+    // 3. LanczosWorkspace coincide con lanczos_real_ground y reutiliza capacidad entre llamadas
+    let dim = 16usize;
+    let init: Vec<f64> = (0..dim).map(|i| (i as f64 * 0.4).sin() + 0.2).collect();
+    let mv = |x: &[f64], y: &mut [f64]| {
+        for i in 0..dim {
+            let mut s = (2.0 + 0.1 * i as f64) * x[i];
+            if i > 0 {
+                s -= 0.7 * x[i - 1];
+            }
+            if i + 1 < dim {
+                s -= 0.7 * x[i + 1];
+            }
+            y[i] = s;
+        }
+    };
+    let (e_ref, v_ref) = lanczos_real_ground(dim, &init, 14, mv);
+    let mut ws = LanczosWorkspace::new();
+    let mut v_ws = Vec::new();
+    let e_ws1 = lanczos_real_ground_into(dim, &init, 14, &mut ws, &mut v_ws, mv);
+    let cap_out = v_ws.capacity();
+    let e_ws2 = lanczos_real_ground_into(dim, &init, 14, &mut ws, &mut v_ws, mv);
+    assert!((e_ref - e_ws1).abs() < 1e-14 && (e_ws1 - e_ws2).abs() < 1e-14);
+    assert_eq!(v_ws.capacity(), cap_out, "out debe reutilizar capacidad sin realojar");
+    let overlap: f64 = v_ref.iter().zip(&v_ws).map(|(a, b)| a * b).sum::<f64>().abs();
+    assert!((overlap - 1.0).abs() < 1e-12, "LanczosWorkspace autovector difiere: overlap={overlap}");
+
+    // 4. run_wigner_open_oscillator sin thrashing del caché CPTP (bucle continuo) + caché LRU de 2 slots
+    let (obs, grid) = run_wigner_open_oscillator(WignerOscConfig {
+        omega: 1.0,
+        xi: 0.1,
+        g3: 0.05,
+        g4: 0.08,
+        gamma_phi: 0.25,
+        gamma_th: 0.15,
+        n_th: 0.2,
+        init_kind: 2,
+        alpha0: 1.3,
+        t_max: 0.8,
+        steps: 24,
+        grid_n: 16,
+        lim: 4.0,
+    });
+    assert!(obs.len() == 11 && obs.iter().all(|v| v.is_finite()), "Wigner CPTP no finito: {obs:?}");
+    assert!(grid.len() == 256 && grid.iter().all(|v| v.is_finite()));
+    assert!(obs[6] < 1e-12, "CPTP debe preservar traza exacta (|tr-1|): {}", obs[6]);
+    assert!(obs[2] > 0.0 && obs[2] <= 1.0 + 1e-9, "Pureza física fuera de rango: {}", obs[2]);
+    let recomputes = crate::open_quantum::test_cptp_two_slot_cache_recomputes();
+    assert_eq!(recomputes, 2, "Caché LRU de 2 slots debe recomputar solo 2 veces al alternar h1/h2, no 40: {recomputes}");
+}
+
+#[test]
+fn t250_p2_round4_hotloops_linalg_and_render() {
+    use crate::linalg::{eig, eigvals, expm8, expm_c64, hermitian_eig, C};
+
+    // 1. expm8 en stack coincide con expm_c64 (< 1e-14), preserva I para matriz nula y propaga NaN
+    let mut g8 = [[C::new(0.0, 0.0); 8]; 8];
+    let mut flat = vec![C::new(0.0, 0.0); 64];
+    for i in 0..8 {
+        for j in 0..8 {
+            let re = ((i * 7 + j * 13 + 5) % 17) as f64 * 0.12 - 0.9;
+            let im = ((i * 11 + j * 3 + 2) % 13) as f64 * 0.11 - 0.6;
+            let z = C::new(re, im);
+            g8[i][j] = z;
+            flat[i * 8 + j] = z;
+        }
+    }
+    let e8 = expm8(&g8);
+    let e_ref = expm_c64(&flat, 8);
+    let mut max_err = 0.0f64;
+    for i in 0..8 {
+        for j in 0..8 {
+            max_err = max_err.max((e8[i][j] - e_ref[i * 8 + j]).norm());
+        }
+    }
+    assert!(max_err < 1e-14, "expm8 en stack divergió de expm_c64: {max_err:e}");
+    let id8 = expm8(&[[C::new(0.0, 0.0); 8]; 8]);
+    assert!((id8[0][0] - C::new(1.0, 0.0)).norm() < 1e-15 && id8[0][1].norm() < 1e-15);
+    let mut nan8 = [[C::new(0.0, 0.0); 8]; 8];
+    nan8[3][4] = C::new(f64::NAN, 0.0);
+    assert!(expm8(&nan8)[0][0].re.is_nan());
+
+    // 2. eigvals (Givens restringido al bloque activo) coincide con eig y hermitian_eig (triángulo superior) es exacto
+    let n_e = 10usize;
+    let a_gen: Vec<C> = (0..n_e * n_e)
+        .map(|k| C::new(((k * 19 + 3) % 29) as f64 * 0.1 - 1.3, ((k * 7 + 11) % 23) as f64 * 0.09 - 0.9))
+        .collect();
+    let mut ev_only = eigvals(a_gen.clone(), n_e);
+    let mut ev_full = eig(a_gen, n_e).values;
+    ev_only.sort_by(|a, b| a.re.total_cmp(&b.re).then_with(|| a.im.total_cmp(&b.im)));
+    ev_full.sort_by(|a, b| a.re.total_cmp(&b.re).then_with(|| a.im.total_cmp(&b.im)));
+    for (a, b) in ev_only.iter().zip(&ev_full) {
+        assert!((*a - *b).norm() < 1e-11, "eigvals difiere de eig: {a:?} vs {b:?}");
+    }
+    let mut h_mat = vec![C::new(0.0, 0.0); n_e * n_e];
+    for i in 0..n_e {
+        h_mat[i * n_e + i] = C::new((i as f64) * 0.4 - 1.5, 0.0);
+        for j in (i + 1)..n_e {
+            let z = C::new(((i * 5 + j * 9) % 13) as f64 * 0.15 - 0.8, ((i * 3 + j * 7) % 11) as f64 * 0.12 - 0.5);
+            h_mat[i * n_e + j] = z;
+            h_mat[j * n_e + i] = z.conj();
+        }
+    }
+    let (hvals, hvecs) = hermitian_eig(h_mat.clone(), n_e);
+    assert!(hvals.iter().all(|v| v.is_finite()));
+    for (col, &lam) in hvals.iter().enumerate() {
+        for i in 0..n_e {
+            let av: C = (0..n_e).map(|j| h_mat[i * n_e + j] * hvecs[j * n_e + col]).sum();
+            assert!((av - hvecs[i * n_e + col] * lam).norm() < 1e-11, "hermitian_eig residuo alto");
+        }
+    }
+
+    // 3. analog.rs: strip_info cacheado idéntico entre llamadas y walk_row (hawking_begin/advance) finito sin rotate
+    let mut ua = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    ua.acoustic_strip_init(32, 2, -1.2, -0.05, 8.0, 0.4);
+    let info1 = ua.strip_info();
+    let info2 = ua.strip_info();
+    assert_eq!(info1.len(), 18);
+    assert!(
+        info1.iter().zip(&info2).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "strip_info() cacheado debe devolver resultados idénticos bit a bit"
+    );
+    assert!(ua.hawking_begin(0, 4, 8, 4));
+    while ua.hawking_advance(4) < 1.0 {}
+    let hinfo = ua.hawking_vacuum_info();
+    assert!(hinfo.len() >= 3 && hinfo.iter().all(|v| v.is_finite()));
+
+    // 4. spinor.rs: sw_shift sin gauge (bucles anidados sin coords/div) conserva norma en 3D y 2D
+    let mut ud3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.25, 0.0, 1.0);
+    ud3.set_scenario(2);
+    ud3.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.4, 0.3, -0.2, 0.1, 1, 0);
+    let n0 = ud3.spinor_norm();
+    ud3.step_n(6);
+    let n1 = ud3.spinor_norm();
+    assert!((n1 - n0).abs() < 1e-10 && n0 > 0.5, "Dirac 3D sw_shift sin gauge debe conservar norma: {n0} -> {n1}");
+    assert!(ud3.ipr() > 0.0 && ud3.ipr().is_finite(), "Dirac 3D espejado a buffer_read debe conservar IPR finito");
+
+    // 5. analysis.rs (centroid_axis tabla 1D) y seed.rs (boost_field tabla 1D)
+    let mut ub = QuantumSpacetimeUniverse::new(12, 10, 6, 0.4, 0.0, 1.0);
+    ub.inject_energy_blob(5, 3, 2, 1.5, 2.0);
+    let cx_before = ub.center_of_mass(0);
+    let cy_before = ub.center_of_mass(1);
+    let cz_before = ub.center_of_mass(2);
+    assert!((cx_before - 5.0).abs() < 0.25 && (cy_before - 3.0).abs() < 0.25 && (cz_before - 2.0).abs() < 0.25);
+    let ref_buf = ub.buffer_read.clone();
+    let (kx, ky, kz) = (0.37f32, -0.51f32, 0.29f32);
+    ub.boost_field(kx, ky, kz);
+    let stride = ub.stride();
+    let namp = ub.namp();
+    let mut max_boost_err = 0.0f32;
+    for z in 0..6usize {
+        for y in 0..10usize {
+            for x in 0..12usize {
+                let i = (z * 10 + y) * 12 + x;
+                let th = kx as f64 * x as f64 + ky as f64 * y as f64 + kz as f64 * z as f64;
+                let (c, s) = (th.cos() as f32, th.sin() as f32);
+                let b = i * stride;
+                for k in 0..namp {
+                    let (re, im) = (ref_buf[b + 2 * k], ref_buf[b + 2 * k + 1]);
+                    let er = (ub.buffer_read[b + 2 * k] - (re * c - im * s)).abs();
+                    let ei = (ub.buffer_read[b + 2 * k + 1] - (re * s + im * c)).abs();
+                    max_boost_err = max_boost_err.max(er).max(ei);
+                }
+            }
+        }
+    }
+    assert!(max_boost_err < 1e-5, "boost_field tabla 1D difiere de fase directa: {max_boost_err:e}");
+
+    // 6. render.rs: render_skyrme, render_floquet, render_kaplan y render_higgs MIP 3D producen píxeles válidos
+    let mut u_sky = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_sky.set_scenario(8);
+    u_sky.skyrme_init(1, 0.5, 2.5);
+    u_sky.render_rgba();
+    assert!(u_sky.image.iter().step_by(4).any(|&r| r > 40), "render_skyrme debe dibujar densidad positiva");
+
+    let mut u_flq = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_flq.set_scenario(9);
+    u_flq.floquet_anomalous_init(0, 12, 0.0);
+    u_flq.floquet_inject(0, 6);
+    u_flq.render_rgba();
+    assert!(u_flq.image.iter().step_by(4).any(|&r| r > 40), "render_floquet debe dibujar el paquete");
+
+    let mut u_kap = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_kap.set_scenario(5);
+    u_kap.inject_kaplan_packet(0, 1.5);
+    u_kap.render_rgba();
+    assert!(u_kap.image.iter().step_by(4).any(|&r| r > 150), "render_kaplan debe dibujar paredes y barras");
+
+    let mut u_h3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_h3.set_higgs(1, 1.0, 0.2);
+    // En escenarios autónomos sin buffer_read (p. ej. Higgs 3D), ipr/max_density/centroid_axis retornan 0.0 en O(1).
+    assert!(!u_h3.has_matter_read());
+    assert_eq!(u_h3.ipr(), 0.0);
+    assert_eq!(u_h3.max_density(), 0.0);
+    assert_eq!(u_h3.center_of_mass(0), 0.0);
+    u_h3.set_view(0, 0);
+    // Anular φ en un vóxel concreto (x=3, y=4, z=5) para verificar el núcleo brillante MIP 3D sin sqrt en z
+    let core_idx = (5 * 8 + 4) * 8 + 3;
+    let nf = u_h3.higgs.nf;
+    for c in 0..nf {
+        u_h3.higgs.phi[core_idx * nf + c] = 0.0;
+    }
+    u_h3.render_rgba();
+    let px_core = (4 * 8 + 3) * 4;
+    assert!(u_h3.image[px_core] > 200 && u_h3.image[px_core + 3] == 255, "render_higgs 3D MIP debe resaltar núcleo |φ|=0");
+
+    // 7. via_b_causal_pt sin sn_hist/m_hist y qgravity cooled reutilizable
+    let pt = crate::via_b_causal_pt::run_parallel_tempering_2d(12, &[-0.1, 0.0, 0.25], 25, 0, 0xCAFE_BEEF);
+    assert_eq!(pt.replicas.len(), 3);
+    assert!(pt.replicas.iter().all(|r| r.s_mean.is_finite() && r.dmm_mean.is_finite()));
+    let topo = crate::qgravity::run_su2_4d_topological_mc(3, 2.2, 6, 2, 0x1234);
+    assert!(topo.len() >= 6 && topo.iter().all(|v| v.is_finite()));
+}

@@ -23,16 +23,23 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// ∂²ω/∂k_a² de la banda +1 en k = 0: 1/m\* del fondo de la banda (Dirac 3D).
+    /// Devuelve `NaN` en modos sin brecha (Weyl o Dirac sin masa con `ω(0) == 0`, donde hay cúspide lineal).
     pub fn dirac_band_curvature(&self, axis: u32) -> f64 {
-        if !self.sw.active {
+        if !self.sw.active || self.sw.weyl {
+            return f64::NAN;
+        }
+        let kz0 = if self.dim == 3 { 0.0 } else { self.sw.kz };
+        let w0 = self.sw_omega([0.0, 0.0, kz0]);
+        if !w0.is_finite() || w0 < 1e-9 {
             return f64::NAN;
         }
         let h = 1e-3;
-        let mut kp = [0.0; 3];
-        kp[(axis as usize).min(2)] = h;
-        let mut km = [0.0; 3];
-        km[(axis as usize).min(2)] = -h;
-        (self.sw_omega(kp) - 2.0 * self.sw_omega([0.0; 3]) + self.sw_omega(km)) / (h * h)
+        let mut kp = [0.0, 0.0, kz0];
+        let ax = (axis as usize).min(2);
+        kp[ax] += h;
+        let mut km = [0.0, 0.0, kz0];
+        km[ax] -= h;
+        (self.sw_omega(kp) - 2.0 * w0 + self.sw_omega(km)) / (h * h)
     }
 
     /// Condensado de Dirac (§3.13): estado uniforme de la banda +1 en k = 0 con el espín de
@@ -56,8 +63,8 @@ impl QuantumSpacetimeUniverse {
         let modulation = clamp_finite(modulation as f64, -10.0, 10.0, 0.0);
         let noise = clamp_finite(noise as f64, 0.0, 10.0, 0.0);
         let amp0 = rho.sqrt();
-        let u0 = self.sw_band_spinor([0.0; 3], 1);
         let kz0 = if self.dim == 3 { 0.0 } else { self.sw.kz };
+        let u0 = self.sw_band_spinor([0.0, 0.0, kz0], 1);
         // Proyección analítica exacta de los 3 únicos modos de Fourier no nulos (0, +k, −k)
         // sin asignar ninguna malla FFT 3D.
         let mut row_psi = vec![[cx(0.0, 0.0); 4]; w];
@@ -111,7 +118,12 @@ impl QuantumSpacetimeUniverse {
         }
         let mut rng = SplitMix64::new(seed as u64 ^ 0xC0DE);
         let sn = noise * amp0;
+        let has_walls = self.wall.len() == n;
         for i in 0..n {
+            if has_walls && self.wall[i] != 0 {
+                self.sw.psi[i * 2 * namp..(i + 1) * 2 * namp].fill(0.0);
+                continue;
+            }
             let x = i % w;
             for kk in 0..namp {
                 let v = if kk.is_multiple_of(nco) { row_psi[x][kk / nco] } else { cx(0.0, 0.0) };
@@ -259,7 +271,7 @@ impl QuantumSpacetimeUniverse {
                 bw = (mag2, crate::fftn::wavenumber(s, n_fft));
             }
         }
-        vec![kx.abs(), bw.1.abs(), self.lattice_photon_omega(kx as f32, 0.0, 0.0)]
+        vec![kx.abs(), bw.1.abs(), self.lattice_photon_omega_f64(kx, 0.0, 0.0)]
     }
 }
 
@@ -275,7 +287,7 @@ impl QuantumSpacetimeUniverse {
         if !m.is_finite() {
             return f64::NAN;
         }
-        let f = |k: f64| m + self.sw_omega([k, 0.0, 0.0]) - self.lattice_photon_omega(k as f32, 0.0, 0.0);
+        let f = |k: f64| m + self.sw_omega([k, 0.0, 0.0]) - self.lattice_photon_omega_f64(k, 0.0, 0.0);
         let mut prev = (1e-3, f(1e-3));
         if prev.1.is_finite() && prev.1 == 0.0 {
             return prev.0;

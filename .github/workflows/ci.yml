@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Classify modified paths
         id: filter
         shell: bash
@@ -95,20 +96,29 @@ jobs:
           if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|\.github/workflows/ci\.yml$)'; then
             RUST=true
             # Run full Rust test suite on push to main, toolchain/engine changes, or PRs touching
-            # src/tests/common.rs, src/tests/mod.rs, or phase1..17 / phase26+ tests; only PRs limited to
-            # phase18..25 test files or workflow config run the fast research & audit suites.
+            # src/tests/common.rs, src/tests/mod.rs, or phase1..17 tests; only PRs limited to
+            # phase18..26 test files or workflow config run the fast research & audit suites.
             if [ "$EVENT_NAME" != "pull_request" ] || printf '%s\n' "$CHANGED" | awk '
               /^(build\.rs|Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config\.toml)$/ { found=1 }
-              /^src\// && !/^src\/tests\/phase(1[89]|2[0-5])[^\/]*\.rs$/ { found=1 }
+              /^src\// && !/^src\/tests\/phase(1[89]|2[0-6])[^\/]*\.rs$/ { found=1 }
               END { exit(found ? 0 : 1) }
             '; then
               FULL_RUST=true
             fi
           fi
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(scripts/.*\.py$|requirements-ci\.txt$|pyproject\.toml$|datos_investigacion/|src/|\.github/workflows/ci\.yml$)'; then
+          # Exclude src/tests/ and src/bin/qsu_cli/ from triggering Python verification or WASM/Pages builds.
+          if printf '%s\n' "$CHANGED" | awk '
+            /^(scripts\/.*\.py$|videos_divulgacion\/.*\.py$|requirements-ci\.txt$|pyproject\.toml$|datos_investigacion\/|\.github\/workflows\/ci\.yml$)/ { found=1 }
+            /^src\// && !/^src\/(tests|bin\/qsu_cli)\// { found=1 }
+            END { exit(found ? 0 : 1) }
+          '; then
             PYTHON=true
           fi
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|index\.html$|favicon\.svg$|styles/|js/|scripts/(build_wasm|test_frontend)\.mjs$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | awk '
+            /^(build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo\/config\.toml$|index\.html$|favicon\.svg$|styles\/|js\/|scripts\/(build_wasm|test_frontend|test_helpers)\.mjs$|\.github\/workflows\/ci\.yml$)/ { found=1 }
+            /^src\// && !/^src\/(tests|bin\/qsu_cli)\// { found=1 }
+            END { exit(found ? 0 : 1) }
+          '; then
             PAGES=true
           fi
 
@@ -126,6 +136,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned via rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # cargo-audit
@@ -138,7 +150,9 @@ jobs:
       - name: Lint wasm32 SIMD target with clippy (-D warnings)
         run: cargo clippy --target wasm32-unknown-unknown --locked --lib -- -D warnings -W clippy::undocumented_unsafe_blocks
       - name: Check, unit-test & smoke-test native CLI binary (qsu_cli) and doc-tests
+        shell: bash
         run: |
+          set -euo pipefail
           cargo test --release --locked --bin qsu_cli
           cargo test --release --locked --doc
           cargo build --release --locked --bin qsu_cli
@@ -148,17 +162,27 @@ jobs:
             exit 1
           fi
           ./target/release/qsu_cli reverse-physics
+          BIN="$(pwd)/target/release/qsu_cli"
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          (cd "$TMPDIR" && "$BIN" via-a-yee4)
+          python3 - "$TMPDIR/datos_investigacion/via_a_coupled_yee4.json" <<'PY'
+          import json, math, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          for k in ("schema_version", "crate_version", "git_sha", "rustc_version"):
+              assert isinstance(data.get(k), str) and data[k], f"missing provenance field {k}"
+          assert data.get("via") == "A-Yee4", f"unexpected via: {data.get('via')!r}"
+          assert math.isfinite(float(data["gauss_residual"])) and float(data["gauss_residual"]) < 1e-12
+          print("CLI temp-dir artifact smoke test OK:", data["schema_version"], data["git_sha"])
+          PY
       - name: Run fast Rust research & audit suites
         if: needs.detect-changes.outputs.full_rust != 'true'
-        run: |
-          cargo test --release --locked --lib tests::phase18 -- --nocapture
-          cargo test --release --locked --lib tests::phase19 -- --nocapture
-          cargo test --release --locked --lib tests::phase20 -- --nocapture
-          cargo test --release --locked --lib tests::phase21 -- --nocapture
-          cargo test --release --locked --lib tests::phase22 -- --nocapture
-          cargo test --release --locked --lib tests::phase23 -- --nocapture
-          cargo test --release --locked --lib tests::phase24 -- --nocapture
-          cargo test --release --locked --lib tests::phase25 -- --nocapture
+        run: >
+          cargo test --release --locked --lib --
+          tests::phase18 tests::phase19 tests::phase20 tests::phase21
+          tests::phase22 tests::phase23 tests::phase24 tests::phase25
+          tests::phase26 --nocapture
       - name: Run full Rust library test suite
         if: needs.detect-changes.outputs.full_rust == 'true'
         run: cargo test --release --locked --lib
@@ -171,6 +195,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
@@ -186,8 +212,14 @@ jobs:
         run: |
           python -m pip install --require-hashes --no-deps -r requirements-ci.txt
           python -m pip check
-      - name: Syntax check all Python verification & figure scripts
-        run: python -O -m py_compile scripts/*.py
+      - name: Syntax check all Python verification, unit-test & pipeline scripts
+        run: |
+          python -O -m py_compile scripts/*.py
+          if [ -f videos_divulgacion/video_pipeline_common.py ]; then
+            python -O -m py_compile videos_divulgacion/video_pipeline_common.py
+          fi
+      - name: Run Python unit tests & dependency sync checks under -O
+        run: python -O scripts/test_scripts.py
       - name: Verify Pathway A (Mlodinow-Brun 6x6, SO(3) chi^2, Yee-4 S4) under -O
         run: python -O scripts/verify_via_a_mlodinow_brun.py
       - name: Verify Pathway B (2D causal sets exact N=4..7, FSS fits, WL coexistence) under -O
@@ -209,6 +241,8 @@ jobs:
     if: needs.detect-changes.outputs.pages == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned via rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Extract exact wasm-bindgen version from Cargo.lock
@@ -217,8 +251,8 @@ jobs:
         run: |
           set -euo pipefail
           VER=$(awk '/^name = "wasm-bindgen"$/{getline; if ($0 ~ /^version = "/) { gsub(/^version = "|"$/, ""); print; exit }}' Cargo.lock)
-          if [ -z "$VER" ]; then
-            echo "Failed to extract wasm-bindgen version from Cargo.lock" >&2
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid or missing wasm-bindgen version in Cargo.lock: $VER" >&2
             exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
@@ -226,8 +260,21 @@ jobs:
       - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # wasm-pack + Cargo.lock-synced wasm-bindgen-cli
         with:
           tool: wasm-pack@0.15.0,wasm-bindgen-cli@${{ steps.wb_ver.outputs.version }}
-      - name: Install signed binaryen (wasm-opt) from Ubuntu apt
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen
+      - name: Install hash-verified Binaryen wasm-opt (version_117, matching wasm-pack)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="version_117"
+          TARBALL="binaryen-${VER}-x86_64-linux.tar.gz"
+          EXPECTED_SHA256="3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212"
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${VER}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
+          echo "${EXPECTED_SHA256}  ${TMPDIR}/${TARBALL}" | sha256sum -c -
+          mkdir -p "$HOME/.local/binaryen"
+          tar -xzf "${TMPDIR}/${TARBALL}" -C "$HOME/.local/binaryen" --strip-components=1
+          echo "$HOME/.local/binaryen/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/binaryen/bin/wasm-opt" --version
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
@@ -235,7 +282,7 @@ jobs:
         run: node scripts/build_wasm.mjs --mode no-install --require-wasm-opt
       - name: Syntax check all frontend & generated JS modules
         run: |
-          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_frontend.mjs; do
+          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_helpers.mjs scripts/test_frontend.mjs; do
             node --check "$f"
           done
       - name: Node frontend unit & WASM SIMD128 runtime regression tests

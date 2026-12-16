@@ -274,20 +274,39 @@ impl QuantumSpacetimeUniverse {
         }
         let mut idx: Vec<usize> = (0..n).filter(|&i| (-e.values[i].arg() / per).abs() < emax).collect();
         idx.sort_by(|&a, &b| (-e.values[a].arg()).total_cmp(&(-e.values[b].arg())));
-        let mut out = Vec::new();
-        let mut i = 0;
+        let ang_dist = |a: f64, b: f64| ((a - b + PI).rem_euclid(2.0 * PI) - PI).abs();
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        let mut i = 0usize;
         while i < idx.len() {
             let mut j = i + 1;
             let e0 = -e.values[idx[i]].arg();
-            while j < idx.len() && (-e.values[idx[j]].arg() - e0).abs() < 1e-7 {
+            while j < idx.len() && ang_dist(-e.values[idx[j]].arg(), e0) < 1e-7 {
                 j += 1;
             }
-            // subespacio degenerado idx[i..j]: ortonormaliza con DGKS y diagonaliza P_A
-            let raw: Vec<Vec<C>> = idx[i..j].iter().map(|&q| e.vectors[q].clone()).collect();
+            clusters.push(idx[i..j].to_vec());
+            i = j;
+        }
+        // Envoltura módulo 2π en el corte ±π: fusionar último y primer clúster si están degenerados mod 2π.
+        if clusters.len() >= 2 {
+            let e_first = -e.values[clusters[0][0]].arg();
+            let e_last = clusters
+                .last()
+                .and_then(|cl| cl.last())
+                .map_or(f64::NAN, |&q| -e.values[q].arg());
+            if ang_dist(e_first, e_last) < 1e-7 {
+                if let Some(last_cl) = clusters.pop() {
+                    clusters[0].extend(last_cl);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for cluster in clusters {
+            let e0 = -e.values[cluster[0]].arg();
+            // subespacio degenerado `cluster`: ortonormaliza con DGKS y diagonaliza P_A
+            let raw: Vec<Vec<C>> = cluster.iter().map(|&q| e.vectors[q].clone()).collect();
             let basis = orthonormalize_columns(&raw, 1e-8);
             let d = basis.len();
             if d == 0 {
-                i = j;
                 continue;
             }
             let mut pa = vec![cx(0.0, 0.0); d * d];
@@ -320,7 +339,6 @@ impl QuantumSpacetimeUniverse {
                 let wall = if fa > 0.5 { 0.0 } else if fb > 0.5 { 1.0 } else { -1.0 };
                 out.push([e0 / per, wall, g, h, fa.max(fb)]);
             }
-            i = j;
         }
         out
     }
