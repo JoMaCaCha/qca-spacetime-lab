@@ -178,8 +178,15 @@ impl QuantumSpacetimeUniverse {
             if !self.check_mode_budget(est, "la masa variable de Dirac") {
                 return false;
             }
-            self.dmass.m = vec![self.mass; self.n];
-            self.dmass.cs = vec![0.0; 2 * self.n];
+            let (Some(m_buf), Some(cs_buf)) = (
+                crate::util::try_alloc_vec(self.n, self.mass),
+                crate::util::try_alloc_vec(2 * self.n, 0.0f32),
+            ) else {
+                self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+                return false;
+            };
+            self.dmass.m = m_buf;
+            self.dmass.cs = cs_buf;
             self.dmass.active = true;
         }
         true
@@ -223,7 +230,11 @@ impl QuantumSpacetimeUniverse {
         // ψ†σ_yψ = 2·Im(conj(ψ↑)·ψ↓), sumado sobre colores si ncol > 1
         let mut src = std::mem::take(&mut self.dmass.src_buf);
         if src.len() != n {
-            src.resize(n, 0.0);
+            if !crate::util::try_resize_vec(&mut src, n, 0.0) {
+                self.dmass.src_buf = src;
+                return;
+            }
+            src.truncate(n);
         }
         for (i, dst) in src.iter_mut().enumerate().take(n) {
             let mut s = 0.0f64;
@@ -437,8 +448,15 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if self.dmass.phi.len() != self.n || self.dmass.yukawa == 0 {
-            self.dmass.phi = vec![self.dmass.v; self.n];
-            self.dmass.pi = vec![0.0; self.n];
+            let (Some(phi), Some(pi)) = (
+                crate::util::try_alloc_vec(self.n, self.dmass.v),
+                crate::util::try_alloc_vec(self.n, 0.0),
+            ) else {
+                self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+                return;
+            };
+            self.dmass.phi = phi;
+            self.dmass.pi = pi;
         }
         self.dmass.yukawa = mode.min(2);
         self.yukawa_to_mass();
@@ -645,12 +663,16 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let mut dist = vec![u32::MAX; n];
         let mut queue = std::collections::VecDeque::new();
-        if !self.dmass.active {
+        if !self.dmass.active || self.dmass.m.len() != n {
             return dist;
         }
         for (i, d) in dist.iter_mut().enumerate() {
             let m = self.dmass.m[i];
-            let wall = (0..2).any(|a| m * self.dmass.m[self.nb(i, a, 1)] < 0.0 || m * self.dmass.m[self.nb(i, a, -1)] < 0.0);
+            let wall = (0..2).any(|a| {
+                let mp = self.dmass.m[self.nb(i, a, 1)];
+                let mm = self.dmass.m[self.nb(i, a, -1)];
+                m * mp < 0.0 || m * mm < 0.0 || (m == 0.0 && mm * mp < 0.0)
+            });
             if wall {
                 *d = 0;
                 queue.push_back(i);
@@ -673,7 +695,7 @@ impl QuantumSpacetimeUniverse {
     /// Pone a cero la materia a más de `half_width` saltos de cualquier pared (estados de prueba en
     /// la pared, por ejemplo para su espectro por autocorrelación).
     pub fn mask_near_dirac_wall(&mut self, half_width: u32) {
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let dist = self.wall_distance();

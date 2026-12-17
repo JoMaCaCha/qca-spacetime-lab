@@ -614,7 +614,11 @@ pub fn run_su2_4d_mc(l_size: usize, therm: usize, meas: usize, seed: u64) -> Vec
 ///    ángulo φ alrededor del eje de colisión da fase e^{2i h φ} = e^{4i φ}, ortogonal al rango 2
 ///    de un tensor covariante T^{μν} (que solo contiene momentos angulares |m| ≤ 2 ⇒ |h| ≤ 1!).
 ///
-/// Devuelve [err_traza_transv, err_rot_45_spin2, ratio_luz_einstein, ratio_luz_nordstrom, ratio_luz_refractivo, max_helicidad_ww_permitida, ww_proyeccion_spin2].
+/// Devuelve `[err_traza_transv, err_rot_45_spin2, ratio_luz_einstein_analitico,
+/// ratio_luz_nordstrom_analitico, ratio_luz_refractivo_analitico, max_helicidad_ww_permitida,
+/// ww_proyeccion_spin2]`: los índices 0, 1 y 6 son verificaciones numéricas directas sobre los
+/// tensores TT/armónicos, mientras que los índices 2–5 registran las constantes analíticas de
+/// referencia `(Φ_0 + Φ_s)/Φ_0` y la cota de Weinberg–Witten (`|h| ≤ 1`).
 pub fn run_spin2_emergent_gravity_check() -> Vec<f64> {
     // 1. Tensores de polarización h₊ y h_× de onda gravitacional viajando en +z (k = (ω, 0, 0, ω))
     let hp: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]; // (x, y, z) -> (z=0, x=1, y=2)

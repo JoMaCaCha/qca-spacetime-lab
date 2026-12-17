@@ -10,7 +10,7 @@
 //!   dada: no resuelve las ecuaciones de Einstein y no sirve para una partícula con masa (§3.17).
 
 use crate::dirac2d::su2_band;
-use crate::fftn::{wavenumber, FftN};
+use crate::fftn::wavenumber;
 use crate::spinor::cx;
 use crate::sun::C;
 use crate::util::{clamp_finite, min_image};
@@ -181,22 +181,65 @@ impl Light {
 
 use crate::linalg::{m2x2_mul as m2_mul, M2x2 as M2};
 
+fn light_rot(th: f64, sz: bool) -> M2 {
+    let z = cx(0.0, 0.0);
+    let (s, c) = (0.5 * th).sin_cos();
+    if sz {
+        [[cx(c, -s), z], [z, cx(c, s)]]
+    } else {
+        [[cx(c, 0.0), cx(0.0, -s)], [cx(0.0, -s), cx(c, 0.0)]]
+    }
+}
+
+#[inline(always)]
+fn light_dag(m: &M2) -> M2 {
+    [[m[0][0].conj(), m[1][0].conj()], [m[0][1].conj(), m[1][1].conj()]]
+}
+
+/// Precalcula las matrices 1D `W_x(k_x)` (longitud `w`) y `W_y(k_y)` (longitud `h`) para evitar
+/// recalcular funciones trigonométricas y 12 productos 2×2 por píxel en mallas 2D.
+fn light_round_tables(thx: f64, thy: f64, w: usize, h: usize) -> (Vec<M2>, Vec<M2>) {
+    let z = cx(0.0, 0.0);
+    let (sx_th, cx_th) = thx.sin_cos();
+    let cxm: M2 = [[cx(cx_th, 0.0), cx(0.0, -sx_th)], [cx(0.0, -sx_th), cx(cx_th, 0.0)]];
+    let rx = light_rot(thx, false);
+    let rxd = light_dag(&rx);
+    let wx_tab: Vec<M2> = (0..w)
+        .map(|x| {
+            let kx = wavenumber(x, w);
+            let (sk, ck) = kx.sin_cos();
+            let sx: M2 = [[cx(ck, -sk), z], [z, cx(ck, sk)]];
+            let ux = m2_mul(&sx, &cxm);
+            m2_mul(&rx, &m2_mul(&ux, &m2_mul(&ux, &rxd)))
+        })
+        .collect();
+
+    let s = FRAC_1_SQRT_2;
+    let hm: M2 = [[cx(s, 0.0), cx(s, 0.0)], [cx(s, 0.0), cx(-s, 0.0)]];
+    let (sy_th, cy_th) = thy.sin_cos();
+    let czm: M2 = [[cx(cy_th, -sy_th), z], [z, cx(cy_th, sy_th)]];
+    let ry = light_rot(thy, true);
+    let ryd = light_dag(&ry);
+    let wy_tab: Vec<M2> = (0..h)
+        .map(|y| {
+            let ky = wavenumber(y, h);
+            let (sk, ck) = ky.sin_cos();
+            let dy: M2 = [[cx(ck, -sk), z], [z, cx(ck, sk)]];
+            let sy = m2_mul(&hm, &m2_mul(&dy, &hm));
+            let uy = m2_mul(&sy, &czm);
+            m2_mul(&ry, &m2_mul(&uy, &m2_mul(&uy, &ryd)))
+        })
+        .collect();
+    (wx_tab, wy_tab)
+}
+
 /// Operador de una ronda en Fourier con θ_x y θ_y uniformes.
 pub fn light_round_matrix(thx: f64, thy: f64, k: [f64; 2]) -> M2 {
     let z = cx(0.0, 0.0);
-    let rot = |th: f64, sz: bool| -> M2 {
-        // cos(θ/2) − i·sin(θ/2)·σ (σ_x o σ_z)
-        let (c, s) = ((0.5 * th).cos(), (0.5 * th).sin());
-        if sz {
-            [[cx(c, -s), z], [z, cx(c, s)]]
-        } else {
-            [[cx(c, 0.0), cx(0.0, -s)], [cx(0.0, -s), cx(c, 0.0)]]
-        }
-    };
-    let dag = |m: &M2| -> M2 { [[m[0][0].conj(), m[1][0].conj()], [m[0][1].conj(), m[1][1].conj()]] };
     // U_x = S_x·exp(−iθσ_x)
     let sx: M2 = [[C::from_polar(1.0, -k[0]), z], [z, C::from_polar(1.0, k[0])]];
-    let cxm: M2 = [[cx(thx.cos(), 0.0), cx(0.0, -thx.sin())], [cx(0.0, -thx.sin()), cx(thx.cos(), 0.0)]];
+    let (sx_th, cx_th) = thx.sin_cos();
+    let cxm: M2 = [[cx(cx_th, 0.0), cx(0.0, -sx_th)], [cx(0.0, -sx_th), cx(cx_th, 0.0)]];
     let ux = m2_mul(&sx, &cxm);
     // U_y = H·diag(e^{−ik_y}, e^{ik_y})·H·exp(−iθσ_z)
     let s = FRAC_1_SQRT_2;
@@ -205,10 +248,10 @@ pub fn light_round_matrix(thx: f64, thy: f64, k: [f64; 2]) -> M2 {
     let sy = m2_mul(&hm, &m2_mul(&dy, &hm));
     let czm: M2 = [[C::from_polar(1.0, -thy), z], [z, C::from_polar(1.0, thy)]];
     let uy = m2_mul(&sy, &czm);
-    let rx = rot(thx, false);
-    let ry = rot(thy, true);
-    let wx = m2_mul(&rx, &m2_mul(&ux, &m2_mul(&ux, &dag(&rx))));
-    let wy = m2_mul(&ry, &m2_mul(&uy, &m2_mul(&uy, &dag(&ry))));
+    let rx = light_rot(thx, false);
+    let ry = light_rot(thy, true);
+    let wx = m2_mul(&rx, &m2_mul(&ux, &m2_mul(&ux, &light_dag(&rx))));
+    let wy = m2_mul(&ry, &m2_mul(&uy, &m2_mul(&uy, &light_dag(&ry))));
     m2_mul(&wy, &wx)
 }
 
@@ -404,7 +447,11 @@ impl QuantumSpacetimeUniverse {
             if c[0].is_finite() && c[1].is_finite() {
                 if let Some(l) = self.scenario_state.light_mut() {
                     for (a, &len) in [w as f64, h as f64].iter().enumerate() {
-                        l.unwrapped[a] += min_image(c[a] - l.last[a], len);
+                        if l.last[a].is_finite() && l.unwrapped[a].is_finite() {
+                            l.unwrapped[a] += min_image(c[a] - l.last[a], len);
+                        } else {
+                            l.unwrapped[a] = c[a];
+                        }
                     }
                     l.last = c;
                 }
@@ -464,8 +511,17 @@ impl QuantumSpacetimeUniverse {
         let (w, h) = (self.w, self.h);
         let n = w * h;
         let (_, u0) = light_upper(th0, th0, k0);
-        let mut a: Vec<C> = vec![cx(0.0, 0.0); n];
-        let mut b: Vec<C> = vec![cx(0.0, 0.0); n];
+        let est_inj = n.checked_mul(2 * std::mem::size_of::<C>());
+        if !self.check_mode_budget(est_inj, "el escenario de luz y horizonte") {
+            return;
+        }
+        let (Some(mut a), Some(mut b)) = (
+            crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
+            crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el escenario de luz.");
+            return;
+        };
         for i in 0..n {
             let dx = min_image((i % w) as f64 - x0, w as f64);
             let dy = min_image((i / w) as f64 - y0, h as f64);
@@ -477,19 +533,25 @@ impl QuantumSpacetimeUniverse {
             a[i] = e * u0[0];
             b[i] = e * u0[1];
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return;
+        };
         fft.forward(&mut a);
         fft.forward(&mut b);
-        for i in 0..n {
-            let k = [wavenumber(i % w, w), wavenumber(i / w, h)];
-            let (_, v) = light_upper(th0, th0, k);
-            let ov = v[0].conj() * a[i] + v[1].conj() * b[i];
-            a[i] = v[0] * ov;
-            b[i] = v[1] * ov;
+        let (wx_tab, wy_tab) = light_round_tables(th0, th0, w, h);
+        for (y, wy) in wy_tab.iter().enumerate() {
+            let row = y * w;
+            for (x, wx) in wx_tab.iter().enumerate() {
+                let i = row + x;
+                let (_, v) = su2_band(&m2_mul(wy, wx), 1);
+                let ov = v[0].conj() * a[i] + v[1].conj() * b[i];
+                a[i] = v[0] * ov;
+                b[i] = v[1] * ov;
+            }
         }
         fft.inverse(&mut a);
         fft.inverse(&mut b);
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         let nrm: f64 = a.iter().chain(b.iter()).map(|c| c.norm_sqr()).sum();
         if !nrm.is_finite() || nrm <= 0.0 {
             return;
@@ -696,35 +758,45 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Fracción de la norma en la banda superior (θ uniformes del instante actual).
-    pub fn light_upper_weight(&self) -> f64 {
-        let Some(l) = self.scenario_state.light() else {
+    pub fn light_upper_weight(&mut self) -> f64 {
+        let Some((tx, ty, psi_len)) = self.scenario_state.light().map(|l| {
+            let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { l.metric_thetas(l.rounds as f64) };
+            (tx, ty, l.psi.len())
+        }) else {
             return 0.0;
         };
         let (w, h) = (self.w, self.h);
         let n = w * h;
-        if self.scenario != 4 || l.psi.len() != 2 * n {
+        if self.scenario != 4 || psi_len != 2 * n {
             return 0.0;
         }
-        let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { l.metric_thetas(l.rounds as f64) };
-        let Some(mut fft) = FftN::try_new(w, h, 1) else {
+        let Some(mut fft) = self.take_fft() else {
             return f64::NAN;
         };
         let (Some(mut a), Some(mut b)) = (
             crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
             crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
         ) else {
+            self.fft = Some(fft);
             return f64::NAN;
         };
-        a.copy_from_slice(&l.psi[..n]);
-        b.copy_from_slice(&l.psi[n..]);
+        if let Some(l) = self.scenario_state.light() {
+            a.copy_from_slice(&l.psi[..n]);
+            b.copy_from_slice(&l.psi[n..]);
+        }
         fft.forward(&mut a);
         fft.forward(&mut b);
+        self.fft = Some(fft);
+        let (wx_tab, wy_tab) = light_round_tables(tx, ty, w, h);
         let (mut up, mut tot) = (0.0, 0.0);
-        for i in 0..n {
-            let k = [wavenumber(i % w, w), wavenumber(i / w, h)];
-            let (_, v) = light_upper(tx, ty, k);
-            up += (v[0].conj() * a[i] + v[1].conj() * b[i]).norm_sqr();
-            tot += a[i].norm_sqr() + b[i].norm_sqr();
+        for (y, wy) in wy_tab.iter().enumerate() {
+            let row = y * w;
+            for (x, wx) in wx_tab.iter().enumerate() {
+                let i = row + x;
+                let (_, v) = su2_band(&m2_mul(wy, wx), 1);
+                up += (v[0].conj() * a[i] + v[1].conj() * b[i]).norm_sqr();
+                tot += a[i].norm_sqr() + b[i].norm_sqr();
+            }
         }
         if tot > 0.0 {
             up / tot

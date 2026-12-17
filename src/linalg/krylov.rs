@@ -108,22 +108,7 @@ fn lanczos_restart_flat(
     false
 }
 
-fn scaled_norm_real(v: &[f64]) -> f64 {
-    let mut max_a = 0.0f64;
-    for &x in v {
-        if !x.is_finite() {
-            return f64::NAN;
-        }
-        let a = x.abs();
-        if a > max_a {
-            max_a = a;
-        }
-    }
-    if max_a == 0.0 {
-        return 0.0;
-    }
-    max_a * v.iter().map(|&x| (x / max_a).powi(2)).sum::<f64>().sqrt()
-}
+use crate::util::{scaled_norm_c64, scaled_norm_f64};
 
 /// Eigensolucionador Lanczos real para el estado fundamental reutilizando un `LanczosWorkspace` plano
 /// (una única reserva contigua `kmax × dim` reutilizada entre enlaces) y escribiendo el autovector en `out`.
@@ -167,12 +152,12 @@ where
     } else {
         v0.fill(0.0);
     }
-    let mut n0 = scaled_norm_real(v0);
+    let mut n0 = scaled_norm_f64(v0);
     if !n0.is_finite() || n0 == 0.0 {
         for (i, x) in v0.iter_mut().enumerate() {
             *x = ((i * 7 + 3) % 13) as f64 - 6.0;
         }
-        n0 = scaled_norm_real(v0);
+        n0 = scaled_norm_f64(v0);
     }
     if !n0.is_finite() || n0 == 0.0 {
         out.clear();
@@ -289,31 +274,6 @@ where
     (e0, out)
 }
 
-/// Norma euclidiana compleja escalada por `max(|re|, |im|)` para evitar overflow/underflow.
-#[inline]
-fn scaled_norm_complex(v: &[C]) -> f64 {
-    let mut m = 0.0f64;
-    for z in v {
-        if !(z.re.is_finite() && z.im.is_finite()) {
-            return f64::NAN;
-        }
-        m = m.max(z.re.abs().max(z.im.abs()));
-    }
-    if m == 0.0 {
-        return 0.0;
-    }
-    let inv = 1.0 / m;
-    let s: f64 = v
-        .iter()
-        .map(|z| {
-            let re = z.re * inv;
-            let im = z.im * inv;
-            re * re + im * im
-        })
-        .sum();
-    m * s.sqrt()
-}
-
 /// Construye la tridiagonal de Krylov real (sin reinicio, DGKS 2-pasadas) a partir de `v0` (normalizado internamente).
 pub fn lanczos_real_tridiag<F>(v0: &[f64], max_iter: usize, mut matvec: F) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>)
 where
@@ -323,7 +283,7 @@ where
     if dim == 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let nrm0 = scaled_norm_real(v0);
+    let nrm0 = scaled_norm_f64(v0);
     if !nrm0.is_finite() || nrm0 <= 0.0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -385,7 +345,7 @@ where
     if dim == 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let nrm0 = scaled_norm_complex(v0);
+    let nrm0 = scaled_norm_c64(v0);
     if !nrm0.is_finite() || nrm0 <= 0.0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }

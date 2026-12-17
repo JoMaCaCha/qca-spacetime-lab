@@ -17,64 +17,12 @@
 //!    Δ modifica la velocidad efectiva del frente de correlación respecto al límite libre Δ = 0.
 
 use crate::linalg::{lq_complex_thin, qr_complex_thin, svd_complex_tall};
-use crate::util::{clamp_finite, cx};
+use crate::util::{clamp_finite, cx, scaled_norm_c64 as vec_complex_norm, scaled_norm_f64 as slice_real_norm};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use wasm_bindgen::prelude::*;
 
 type C = Complex<f64>;
-
-/// Norma euclídea de un slice complejo escalada por `max_abs` para evitar
-/// subdesbordamiento (< 1e-154) y desbordamiento (> 1e154) en `norm_sqr()`.
-fn vec_complex_norm(v: &[C]) -> f64 {
-    let mut scale = 0.0f64;
-    for &z in v {
-        if !z.re.is_finite() || !z.im.is_finite() {
-            return f64::NAN;
-        }
-        let a = z.re.abs().max(z.im.abs());
-        if a > scale {
-            scale = a;
-        }
-    }
-    if scale == 0.0 {
-        return 0.0;
-    }
-    let sum: f64 = v
-        .iter()
-        .map(|&z| {
-            let r = z.re / scale;
-            let im = z.im / scale;
-            r * r + im * im
-        })
-        .sum();
-    scale * sum.sqrt()
-}
-
-/// Norma euclídea de un slice real escalada por `max_abs` (sin subdesbordamiento/desbordamiento).
-fn slice_real_norm(v: &[f64]) -> f64 {
-    let mut scale = 0.0f64;
-    for &x in v {
-        let a = x.abs();
-        if !a.is_finite() {
-            return f64::NAN;
-        }
-        if a > scale {
-            scale = a;
-        }
-    }
-    if scale == 0.0 {
-        return 0.0;
-    }
-    let sum: f64 = v
-        .iter()
-        .map(|&x| {
-            let d = x / scale;
-            d * d
-        })
-        .sum();
-    scale * sum.sqrt()
-}
 
 /// SVD complejo exacto de una matriz A de m × n (fila mayor): A = U · diag(s) · V†,
 /// con k = min(m, n), U (m × k), s (k, ordenados decrecientemente), V† (k × n).
@@ -502,8 +450,9 @@ impl Mps {
 
     /// Normaliza en el sitio derecho `L - 1` (asumiendo sitios `0..L-1` ya isométricos izquierdos
     /// tras un barrido LR) y barre una sola vez de derecha a izquierda hasta `0`, ahorrando la mitad
-    /// de las SVD frente a `canonicalize_and_normalize()`.
-    pub fn normalize_right_and_sweep_left(&mut self, store_bond_s: bool) -> f64 {
+    /// de las SVD frente a `canonicalize_and_normalize()`. Restringido a `pub(crate)` para impedir
+    /// invocaciones externas sobre estados no canónicos izquierdos.
+    pub(crate) fn normalize_right_and_sweep_left(&mut self, store_bond_s: bool) -> f64 {
         if self.l == 0 {
             return 0.0;
         }
@@ -605,6 +554,10 @@ impl Mps {
         if self.l == 0 || q_ext.len() < self.l || chi_max == 0 {
             return 0;
         }
+        #[cfg(target_arch = "wasm32")]
+        let chi_max = chi_max.min(256);
+        #[cfg(not(target_arch = "wasm32"))]
+        let chi_max = chi_max.min(512);
         let poison_mps = |mps: &mut Mps| {
             for t in &mut mps.a {
                 t.fill(cx(f64::NAN, f64::NAN));
@@ -626,7 +579,7 @@ impl Mps {
             q_cum = q_cum.saturating_add(qe);
             q_peak = q_peak.max(q_cum.saturating_abs());
         }
-        let e_lim = e_max.max(q_peak + 2).clamp(2, 8);
+        let e_lim = e_max.max(q_peak.saturating_add(2)).clamp(2, 8);
         let e_min = -e_lim;
         let d_flux = (2 * e_lim + 1) as usize;
         let mut clipped_flux = 0usize;
@@ -654,10 +607,11 @@ impl Mps {
                 next_flux.clear();
                 for s in 0..2usize {
                     let sz = if s == 0 { 1i32 } else { -1i32 };
-                    let qi = (sz + stag) / 2 + qe;
+                    let qi = i64::from((sz + stag) / 2) + i64::from(qe);
                     for &e_in in &self.scratch.flux_buf {
-                        let e_out = e_in + qi;
-                        if (e_min..=e_lim).contains(&e_out) {
+                        let e_out_i64 = i64::from(e_in) + qi;
+                        if (i64::from(e_min)..=i64::from(e_lim)).contains(&e_out_i64) {
+                            let e_out = e_out_i64 as i32;
                             let slot = (e_out - e_min) as usize;
                             if flux_map[slot] == usize::MAX {
                                 flux_map[slot] = 0;
@@ -677,10 +631,24 @@ impl Mps {
                     next_flux.len()
                 }
             };
-            let rows = chi_new * 2;
-            let cols = d_right * chi_next;
+            let Some(rows) = chi_new.checked_mul(2) else {
+                poison_mps(self);
+                return clipped_flux;
+            };
+            let Some(cols) = d_right.checked_mul(chi_next) else {
+                poison_mps(self);
+                return clipped_flux;
+            };
+            let Some(tmat_len) = rows.checked_mul(cols) else {
+                poison_mps(self);
+                return clipped_flux;
+            };
             self.scratch.tmat.clear();
-            self.scratch.tmat.resize(rows * cols, cx(0.0, 0.0));
+            if !crate::util::try_resize_vec(&mut self.scratch.tmat, tmat_len, cx(0.0, 0.0)) {
+                poison_mps(self);
+                return clipped_flux;
+            }
+            self.scratch.tmat.truncate(tmat_len);
 
             let ai = &self.a[i];
             let c_rem = &self.scratch.c_rem;
@@ -690,16 +658,16 @@ impl Mps {
 
             for s in 0..2usize {
                 let sz = if s == 0 { 1i32 } else { -1i32 };
-                // Carga escalonada exacta Q_i = ½(σ^z + (−1)^i) + q_ext,i
-                let qi = (sz + stag) / 2 + qe;
+                // Carga escalonada exacta Q_i = ½(σ^z + (−1)^i) + q_ext,i (en i64 para evitar overflow ante q_ext extremo)
+                let qi = i64::from((sz + stag) / 2) + i64::from(qe);
                 for (el_idx, &e_in) in self.scratch.flux_buf.iter().enumerate() {
-                    let e_out = e_in + qi;
+                    let e_out_i64 = i64::from(e_in) + qi;
                     if is_last {
                         // Exigimos carga total nula al final de la cadena abierta (E_{L-1} = 0)
-                        if e_out != 0 {
+                        if e_out_i64 != 0 {
                             continue;
                         }
-                    } else if !(e_min..=e_lim).contains(&e_out) {
+                    } else if !(i64::from(e_min)..=i64::from(e_lim)).contains(&e_out_i64) {
                         // Solo contar recorte real si existe amplitud no nula entrando en este canal de flujo
                         let mut has_amp = false;
                         'check_clip: for a_idx in 0..chi_new {
@@ -722,6 +690,7 @@ impl Mps {
                         }
                         continue;
                     }
+                    let e_out = e_out_i64 as i32;
                     let er_idx = if is_last { 0 } else { flux_map[(e_out - e_min) as usize] };
                     let weight = if is_last {
                         cx(1.0, 0.0)
@@ -765,8 +734,12 @@ impl Mps {
                         }
                     }
                 }
-                self.a[i].clear();
-                self.a[i].extend_from_slice(&self.scratch.tmat);
+                if !crate::util::try_resize_vec(&mut self.a[i], self.scratch.tmat.len(), cx(0.0, 0.0)) {
+                    poison_mps(self);
+                    return clipped_flux;
+                }
+                self.a[i].truncate(self.scratch.tmat.len());
+                self.a[i].copy_from_slice(&self.scratch.tmat);
                 self.dl[i] = chi_new;
                 self.dr[i] = 1;
             } else {
@@ -782,9 +755,15 @@ impl Mps {
                 let chi = if k_full == 0 {
                     // Mantener la consistencia dimensional de enlaces (dl/dr) incluso ante tensor nulo
                     self.a[i].clear();
-                    self.a[i].resize(rows, cx(0.0, 0.0));
                     self.scratch.next_rem.clear();
-                    self.scratch.next_rem.resize(cols, cx(0.0, 0.0));
+                    if !crate::util::try_resize_vec(&mut self.a[i], rows, cx(0.0, 0.0))
+                        || !crate::util::try_resize_vec(&mut self.scratch.next_rem, cols, cx(0.0, 0.0))
+                    {
+                        poison_mps(self);
+                        return clipped_flux;
+                    }
+                    self.a[i].truncate(rows);
+                    self.scratch.next_rem.truncate(cols);
                     1usize
                 } else {
                     let s_max = svals.first().copied().unwrap_or(0.0);
@@ -800,7 +779,15 @@ impl Mps {
                         }
                     }
                     chi = chi.max(1).min(k_full);
-                    self.a[i].resize(rows * chi, cx(0.0, 0.0));
+                    let (Some(a_len), Some(rem_len)) = (rows.checked_mul(chi), chi.checked_mul(cols)) else {
+                        poison_mps(self);
+                        return clipped_flux;
+                    };
+                    if !crate::util::try_resize_vec(&mut self.a[i], a_len, cx(0.0, 0.0)) {
+                        poison_mps(self);
+                        return clipped_flux;
+                    }
+                    self.a[i].truncate(a_len);
                     let na = &mut self.a[i];
                     for r in 0..rows {
                         for c in 0..chi {
@@ -815,7 +802,11 @@ impl Mps {
                     } else {
                         None
                     };
-                    self.scratch.next_rem.resize(chi * cols, cx(0.0, 0.0));
+                    if !crate::util::try_resize_vec(&mut self.scratch.next_rem, rem_len, cx(0.0, 0.0)) {
+                        poison_mps(self);
+                        return clipped_flux;
+                    }
+                    self.scratch.next_rem.truncate(rem_len);
                     let next_rem = &mut self.scratch.next_rem;
                     for c in 0..chi {
                         let sv = match s_div {
@@ -927,18 +918,25 @@ impl Mps {
                         }
                     }
                 }
-                // next_l_s[r', r] = Σ_{l'} A*[l', s, r'] M[l', r]
+                // next_l_s[r', r] = Σ_{l'} A*[l', s, r'] M[l', r] (orden lp -> rp -> r, stride 1 en r)
                 nl_s.clear();
                 nl_s.resize(dr * dr, cx(0.0, 0.0));
-                for rp in 0..dr {
-                    for r in 0..dr {
-                        let mut sum = cx(0.0, 0.0);
-                        for lp in 0..dl {
-                            sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
+                for lp in 0..dl {
+                    let a_off = (lp * 2 + s) * dr;
+                    let m_row = &m1[lp * dr..(lp + 1) * dr];
+                    for rp in 0..dr {
+                        let ac = ai[a_off + rp].conj();
+                        if ac.re == 0.0 && ac.im == 0.0 {
+                            continue;
                         }
-                        nl_s[rp * dr + r] = sum;
-                        next_l[rp * dr + r] += sum;
+                        let dst_row = &mut nl_s[rp * dr..(rp + 1) * dr];
+                        for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                            *dst += ac * mv;
+                        }
                     }
+                }
+                for (dst, &src) in next_l[..dr * dr].iter_mut().zip(&nl_s[..dr * dr]) {
+                    *dst += src;
                 }
                 // Tr(nl_s * rn^T) = Σ_{r',r} nl_s[r', r] * R[r', r]
                 let mut tr = 0.0;
@@ -1008,13 +1006,18 @@ impl Mps {
                 }
                 exp_val += sign * tr;
                 if need_next {
-                    for rp in 0..dr {
-                        for r in 0..dr {
-                            let mut sum = cx(0.0, 0.0);
-                            for lp in 0..dl {
-                                sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
+                    for lp in 0..dl {
+                        let a_off = (lp * 2 + s) * dr;
+                        let m_row = &m1[lp * dr..(lp + 1) * dr];
+                        for rp in 0..dr {
+                            let ac = ai[a_off + rp].conj();
+                            if ac.re == 0.0 && ac.im == 0.0 {
+                                continue;
                             }
-                            next_l[rp * dr + r] += sum;
+                            let dst_row = &mut next_l[rp * dr..(rp + 1) * dr];
+                            for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                                *dst += ac * mv;
+                            }
                         }
                     }
                 }
@@ -1108,13 +1111,18 @@ impl Mps {
                             }
                         }
                     }
-                    for rp in 0..dm {
-                        for r in 0..dm {
-                            let mut sum = cx(0.0, 0.0);
-                            for lp in 0..dl {
-                                sum += a0[(lp * 2 + s) * dm + rp].conj() * m1[lp * dm + r];
+                    for lp in 0..dl {
+                        let a_off = (lp * 2 + s) * dm;
+                        let m_row = &m1[lp * dm..(lp + 1) * dm];
+                        for rp in 0..dm {
+                            let ac = a0[a_off + rp].conj();
+                            if ac.re == 0.0 && ac.im == 0.0 {
+                                continue;
                             }
-                            next_l[rp * dm + r] += sum;
+                            let dst_row = &mut next_l[rp * dm..(rp + 1) * dm];
+                            for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                                *dst += ac * mv;
+                            }
                         }
                     }
                 }
@@ -1267,13 +1275,18 @@ impl Mps {
                         }
                     }
                 }
-                for rp in 0..dm {
-                    for r in 0..dm {
-                        let mut sum = cx(0.0, 0.0);
-                        for lp in 0..dl {
-                            sum += a0[(lp * 2 + s) * dm + rp].conj() * m1[lp * dm + r];
+                for lp in 0..dl {
+                    let a_off = (lp * 2 + s) * dm;
+                    let m_row = &m1[lp * dm..(lp + 1) * dm];
+                    for rp in 0..dm {
+                        let ac = a0[a_off + rp].conj();
+                        if ac.re == 0.0 && ac.im == 0.0 {
+                            continue;
                         }
-                        next_l[rp * dm + r] += sum;
+                        let dst_row = &mut next_l[rp * dm..(rp + 1) * dm];
+                        for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                            *dst += ac * mv;
+                        }
                     }
                 }
             }
@@ -1336,13 +1349,18 @@ impl Mps {
                     }
                 }
             }
-            for rp in 0..dr {
-                for r in 0..dr {
-                    let mut sum = cx(0.0, 0.0);
-                    for lp in 0..dl {
-                        sum += ai[(lp * 2 + s) * dr + rp].conj() * m1[lp * dr + r];
+            for lp in 0..dl {
+                let a_off = (lp * 2 + s) * dr;
+                let m_row = &m1[lp * dr..(lp + 1) * dr];
+                for rp in 0..dr {
+                    let ac = ai[a_off + rp].conj();
+                    if ac.re == 0.0 && ac.im == 0.0 {
+                        continue;
                     }
-                    out[rp * dr + r] = sum;
+                    let dst_row = &mut out[rp * dr..(rp + 1) * dr];
+                    for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                        *dst += ac * mv;
+                    }
                 }
             }
         };

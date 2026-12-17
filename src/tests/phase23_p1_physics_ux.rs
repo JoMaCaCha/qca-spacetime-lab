@@ -643,13 +643,27 @@ fn t234_p1_audit_mps_cptp_tdvp_viab_sm_and_invariants() {
     let (e_dmrg, gs_r) = run_u1_dmrg(&mpo, 16, 4);
     assert!(e_dmrg.is_finite());
     let mut gs_c = U1Cmps::from_real(&gs_r);
-    // Modificar tensor y verificar que right_canonicalize actualiza bond_s/center_s sin fabricar norma
+    let s_dmrg = gs_c.entanglement_at(gs_c.l / 2);
+    // Verificar que right_canonicalize reconstruye los valores singulares exactos (no un espectro plano ln χ)
     gs_c.bond_s.iter_mut().for_each(|v| v.fill(0.0));
     gs_c.center_s.fill(0.0);
     let norm_rc = gs_c.right_canonicalize();
     assert!((norm_rc - 1.0).abs() < 1e-9, "H-10: right_canonicalize debe preservar norma unitaria: {norm_rc}");
     let s_after_rc = gs_c.entanglement_at(gs_c.l / 2);
-    assert!(s_after_rc.is_finite() && s_after_rc > 0.0, "H-10: right_canonicalize debe refrescar bond_s/center_s: {s_after_rc}");
+    assert!(
+        s_after_rc.is_finite() && (s_after_rc - s_dmrg).abs() < 1e-3,
+        "H-01/H-10: right_canonicalize debe aproximar la entropía de DMRG sin colapsar a ln χ (dmrg={s_dmrg}, después={s_after_rc})"
+    );
+    // Idempotencia exacta en estado ya canónico derecho: una segunda llamada conserva S a precisión de máquina
+    gs_c.bond_s.iter_mut().for_each(|v| v.fill(0.0));
+    gs_c.center_s.fill(0.0);
+    let norm_rc2 = gs_c.right_canonicalize();
+    let s_after_rc2 = gs_c.entanglement_at(gs_c.l / 2);
+    assert!((norm_rc2 - 1.0).abs() < 1e-12);
+    assert!(
+        (s_after_rc2 - s_after_rc).abs() < 1e-12,
+        "H-01: right_canonicalize en estado ya canónico derecho debe ser idempotente (rc1={s_after_rc}, rc2={s_after_rc2})"
+    );
 
     // Paso TDVP con dt = 0.5 en espectro eléctrico rígido (J = 2.5) conserva energía
     let l_sites = gs_c.l;
@@ -1783,4 +1797,179 @@ fn t283_wave2_p1_budgets_nan_tdvp_eigen_fftn_and_twd() {
         warn_msg.contains("dt > 0,5"),
         "HIGH-13: dt=0.65 debe emitir aviso informativo: {warn_msg:?}"
     );
+}
+
+#[test]
+fn t285_ola2_audit_p1_regressions() {
+    // 1. H-07: run_false_vacuum_lockdown devuelve NaN explícito si la resolución Strang/Zeno excede el tope
+    let over = run_false_vacuum_lockdown(DoubleWellConfig {
+        lambda: 1.0,
+        v: 3.0,
+        eps: 0.2,
+        hbar: 0.5,
+        gamma_dec: 120.0,
+        monitor_kind: 1,
+        t_max: 100.0,
+        steps: 200,
+    });
+    assert_eq!(over.len(), 10, "H-07: cabecera NaN debe tener exactamente 10 elementos");
+    assert!(
+        over[0].is_nan() && over[8].is_nan() && over[9] == 0.0,
+        "H-07: régimen Zeno/ancho de banda excesivo debe devolver NaN en lugar de saturar: {over:?}"
+    );
+    let ok_zeno = run_false_vacuum_lockdown(DoubleWellConfig {
+        lambda: 0.5,
+        v: 1.0,
+        eps: 0.15,
+        hbar: 0.5,
+        gamma_dec: 8.0,
+        monitor_kind: 1,
+        t_max: 6.0,
+        steps: 80,
+    });
+    assert!(
+        ok_zeno.len() > 10 && ok_zeno[0].is_finite() && ok_zeno[0] > 0.0 && ok_zeno[0] <= 1.01,
+        "H-07: régimen Zeno moderado debe converger con valores finitos"
+    );
+
+    // 2. H-09: BoundedPlannerF64 libera realmente los Arc<dyn Fft<f64>> expulsados de la caché LRU
+    let probe = crate::fftn::plan_fft_forward_f64(7919);
+    let weak = std::sync::Arc::downgrade(&probe);
+    drop(probe);
+    for len in 9001..9070 {
+        let _ = crate::fftn::plan_fft_forward_f64(len);
+    }
+    assert!(
+        weak.upgrade().is_none(),
+        "H-09: BoundedPlannerF64 retuvo referencias fuertes al plan expulsado de la caché"
+    );
+
+    // 3. M-11: FftN excluye el eje X (w) del tamaño de tile_buf y unifica self.fft en todo el universo
+    let fft_wide = crate::fftn::FftN::try_new(4096, 4, 1).expect("FftN::try_new(4096, 4, 1)");
+    assert_eq!(
+        fft_wide.tile_buf_len(),
+        4 * 16,
+        "M-11: tile_buf no debe dimensionarse con w=4096 sino con h=4"
+    );
+    let fft_1d = crate::fftn::FftN::try_new(4096, 1, 1).expect("FftN::try_new(4096, 1, 1)");
+    assert_eq!(fft_1d.tile_buf_len(), 0, "M-11: FFT 1D no debe asignar tile_buf");
+
+    let mut u_em = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_em.set_em(2, 0.5, 0.25);
+    u_em.add_static_charge(4, 4, 0, 1.0, 1.0);
+    assert!(u_em.fft.is_some(), "M-11: em_add_gradient_field debe reutilizar self.fft");
+    let mut u_l = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_l.set_scenario(4);
+    u_l.inject_light_packet(4.0, 4.0, 1.5, 1.5, 0.2);
+    let w_up = u_l.light_upper_weight();
+    assert!(w_up.is_finite() && u_l.fft.is_some(), "M-11: light_upper_weight debe reutilizar self.fft");
+
+    // 4. H-10.1 & M-06: SU(N) puro y Higgs adjunto no asignan U(1) a/e; desactivar fotón oscuro y reset liberan capacidad
+    let mut u_sun = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_sun.set_gauge_group(2);
+    u_sun.set_em(2, 0.5, 0.25);
+    assert!(
+        u_sun.em.a.is_empty() && u_sun.em.e.is_empty() && !u_sun.em.nbp.is_empty(),
+        "H-10.1: SU(2) puro no debe asignar búferes U(1) a/e"
+    );
+
+    let mut u_adj = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_adj.set_adjoint_higgs(0.5, 0.1, 0.8);
+    assert_eq!(u_adj.higgs.mode, 3);
+    assert!(
+        u_adj.em.a.is_empty() && u_adj.em.e.is_empty() && !u_adj.em.nbp.is_empty(),
+        "H-10.1: Higgs adjunto (modo 3) no debe asignar búferes U(1) a/e"
+    );
+
+    let mut u_dp = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_dp.set_dark_photon(true, 0.1, 0.05);
+    assert!(!u_dp.em.dp_a.is_empty());
+    u_dp.set_dark_photon(false, 0.0, 0.0);
+    assert!(
+        u_dp.em.dp_a.is_empty()
+            && u_dp.em.dp_a.capacity() == 0
+            && u_dp.em.a.is_empty()
+            && u_dp.em.nbp.is_empty(),
+        "H-10.1/M-06: set_dark_photon(false) con EM apagado debe liberar dp_* y EM/nbp"
+    );
+
+    // 5. M-07 & M-10: transición segura sin búferes de materia en Grover (set_scenario_bare(6)) y render_analog sin allocs
+    let mut u_bare = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_bare.set_scenario_bare(6);
+    u_bare.set_view(2, 0);
+    u_bare.render_rgba();
+    assert!(
+        u_bare.buffer_read.is_empty()
+            && u_bare.e_eff.is_empty()
+            && u_bare.image.len() == 4 * u_bare.w * u_bare.h,
+        "M-07: render_rgba en set_scenario_bare(6) sin buffer_read no debe panic ni asignar e_eff"
+    );
+
+    let mut u_an = QuantumSpacetimeUniverse::new(32, 16, 1, 0.5, 0.0, 1.0);
+    u_an.set_scenario(10);
+    u_an.acoustic_strip_init(32, 1, -0.02, -0.0025, 8.0, 1.4);
+    u_an.strip_history(8, 1);
+    u_an.step_n(4);
+    u_an.render_rgba();
+    let cap_cell = u_an.render_scratch.best_cell.capacity();
+    let cap_bright = u_an.render_scratch.bright.capacity();
+    u_an.render_rgba();
+    assert!(
+        cap_cell >= u_an.w
+            && cap_bright >= u_an.w
+            && u_an.render_scratch.best_cell.capacity() == cap_cell
+            && u_an.render_scratch.bright.capacity() == cap_bright,
+        "M-10: render_analog debe reutilizar render_scratch sin realocar entre fotogramas"
+    );
+
+    // 6. H-10.2 & H-10.3: scratch reutilizado en analog y cotas DoS en twd/pairs
+    let st = crate::analog::Strip::new(32, 1, -0.02, -0.0025, 8.0, 1.4, 1.0);
+    let bdg = st.bdg_power_rate(200, 42);
+    assert!(bdg.is_finite(), "H-10.2: bdg_power_rate con scratch reutilizado debe ser finito: {bdg}");
+    for eng in [0u32, 1u32] {
+        let mut job = crate::analog::HawkingJob::try_new(&st, eng, 0, 2, 8).expect("HawkingJob::try_new");
+        let frac = job.advance(job.rows.len());
+        assert!((frac - 1.0).abs() < 1e-12 && job.done());
+        let mp = job.try_map().expect("HawkingJob::try_map");
+        assert!(!mp.is_empty() && mp.iter().all(|v| v.is_finite()), "H-10.2: mapa Hawking eng={eng} inválido");
+    }
+
+    let mut u_dos = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    assert!(
+        u_dos.twd_pair_rate_higgs(0.1, 0.4, 1e-3, 0.001, 100.0).is_nan(),
+        "H-10.3: twd_pair_rate_higgs debe devolver NaN si t_phys/dt excede max_steps"
+    );
+    assert!(
+        u_dos.pair_rate_schwinger(0.1, 1e-4, 4096, 0.0).is_nan(),
+        "H-10.3: pair_rate_schwinger debe acotar el producto modes*t2"
+    );
+    assert!(
+        u_dos
+            .pair_rate_colour_schwinger(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2e-4, 0.1, 0.0, 4096)
+            .is_nan(),
+        "H-10.3: pair_rate_colour_schwinger debe acotar el producto 3*modes*t2"
+    );
+
+    // 7. M-05: chiral_counts secuencial y Lbfgs::try_new
+    let cc = crate::floquet::chiral_counts(0, 6, 1, 0.0, 0.05);
+    assert!(cc.iter().all(|v| v.is_finite()), "M-05: chiral_counts secuencial debe devolver valores finitos: {cc:?}");
+    assert!(crate::skyrme::Lbfgs::try_new(1.0, vec![0.1, -0.2], 4).is_some());
+
+    // 8. M-03: research_io rechaza barras/puntos finales y soporta flags O_NOFOLLOW|O_NONBLOCK en Android
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::research_io::{unix_open_nofollow_nonblock_flags_for, write_research_file_in_dir};
+        let base_tmp = std::env::temp_dir().join(format!("qca_ola2_m03_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&base_tmp).expect("mkdir temp M-03");
+        for bad in ["sub/file.csv/", "sub/file.csv/.", "sub//file.csv", "./file.csv"] {
+            assert!(
+                write_research_file_in_dir(&base_tmp, bad, "x\n").is_err(),
+                "M-03: debía rechazar ruta ambigua {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("android", "x86_64"), 0x20000 | 0x0800);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("android", "aarch64"), 0x8000 | 0x0800);
+    }
 }

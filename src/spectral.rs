@@ -103,7 +103,11 @@ impl QuantumSpacetimeUniverse {
             self.em.cbuf = dn;
             return 0.0;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            self.cbuf = up;
+            self.em.cbuf = dn;
+            return 0.0;
+        };
         let m = self.mass as f64;
         let (mut tot, mut plus) = (0.0, 0.0);
         for col in 0..nco {
@@ -125,7 +129,7 @@ impl QuantumSpacetimeUniverse {
                 tot += up[i].norm_sqr() + dn[i].norm_sqr();
             }
         }
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         self.cbuf = up;
         self.em.cbuf = dn;
         if tot > 0.0 {

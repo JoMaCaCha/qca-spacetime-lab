@@ -177,6 +177,9 @@ impl QuantumSpacetimeUniverse {
     pub(super) fn render_analog(&mut self) {
         let (w, h) = (self.w, self.h);
         let diverging = |v: f32| -> (f32, f32, f32) {
+            if !v.is_finite() {
+                return (0.08, 0.08, 0.10);
+            }
             let v = v.clamp(-1.0, 1.0);
             if v >= 0.0 {
                 (0.08 + 0.92 * v, 0.08 + 0.35 * v, 0.10 + 0.1 * v)
@@ -246,11 +249,24 @@ impl QuantumSpacetimeUniverse {
             }
             return;
         }
-        let sx_map: Vec<usize> = (0..w).map(|x| x * sw / w).collect();
-        let tint_row: Vec<f32> = sx_map
-            .iter()
-            .map(|&sx| 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32)
-            .collect();
+        let mut sx_map = std::mem::take(&mut self.render_scratch.best_cell);
+        let mut tint_row = std::mem::take(&mut self.render_scratch.bright);
+        if !crate::util::try_resize_vec(&mut sx_map, w, 0) || !crate::util::try_resize_vec(&mut tint_row, w, 0.0) {
+            self.render_scratch.best_cell = sx_map;
+            self.render_scratch.bright = tint_row;
+            return;
+        }
+        let Some(st) = self.an.strip.as_ref() else {
+            self.render_scratch.best_cell = sx_map;
+            self.render_scratch.bright = tint_row;
+            return;
+        };
+        for x in 0..w {
+            let sx = x * sw / w;
+            sx_map[x] = sx;
+            tint_row[x] = 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32;
+        }
+        let img = &mut self.image;
         for y in 0..h {
             let hist_row = (y * rows / h) * sw;
             let row_off = y * w;
@@ -266,6 +282,8 @@ impl QuantumSpacetimeUniverse {
                 img[o + 3] = 255;
             }
         }
+        self.render_scratch.best_cell = sx_map;
+        self.render_scratch.bright = tint_row;
     }
 
     /// Escenario 9 (§2.27): |ψ|² en la red (los huecos de la alfombra en gris oscuro), escalada a la imagen.

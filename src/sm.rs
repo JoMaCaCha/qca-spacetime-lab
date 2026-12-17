@@ -201,7 +201,7 @@ fn rot_integrals(mu: f64) -> (f64, f64, f64, f64, f64) {
         let m2 = mu * mu;
         let f1 = 1.0 - m2 * (1.0 / 6.0 - m2 * (1.0 / 120.0 - m2 / 5040.0));
         let f2 = mu * (0.5 - m2 * (1.0 / 24.0 - m2 * (1.0 / 720.0 - m2 / 40320.0)));
-        let is2 = m2 * (1.0 / 3.0 - m2 * (2.0 / 45.0 - m2 * (2.0 / 315.0 - m2 * (4.0 / 14175.0))));
+        let is2 = m2 * (1.0 / 3.0 - m2 * (2.0 / 45.0 - m2 * (2.0 / 315.0 - m2 * (1.0 / 2835.0))));
         let ic2 = 1.0 - is2;
         let ics = mu * (0.5 - m2 * (1.0 / 6.0 - m2 * (1.0 / 45.0 - m2 / 630.0)));
         return (f1, f2, ic2, is2, ics);
@@ -1105,6 +1105,8 @@ impl QuantumSpacetimeUniverse {
         self.ym = ym2;
         self.em = crate::em::EmField::new(self.w, self.h, self.d);
         if !self.ensure_em_buffers() {
+            self.scenario = 0;
+            self.nc = self.nc_max;
             self.sm = Sm::new();
             self.ym = YmField::new(1, self.dim, 0);
             self.em = crate::em::EmField::new(self.w, self.h, self.d);
@@ -1128,6 +1130,8 @@ impl QuantumSpacetimeUniverse {
         self.em.substeps = req_s2.sqrt().ceil().clamp(2.0, 16.0) as u32;
         self.higgs_enforce_cfl();
         if !self.higgs_alloc(4) {
+            self.scenario = 0;
+            self.nc = self.nc_max;
             self.sm = Sm::new();
             self.ym = YmField::new(1, self.dim, 0);
             self.em = crate::em::EmField::new(self.w, self.h, self.d);
@@ -1564,10 +1568,11 @@ impl QuantumSpacetimeUniverse {
         }
         let gp = self.sm.gp;
         let nt = self.sm_nt();
-        // fermiones
+        let n_fields = if self.sm.quarks { FIELDS.len() } else { 2 };
+        // fermiones (omite sectores de quarks vacíos cuando `quarks == false`)
         for i in 0..n {
             for g in 0..self.sm.ng {
-                for f in FIELDS.iter() {
+                for f in &FIELDS[..n_fields] {
                     let blk = f.ni * f.nc;
                     let ph = C::from_polar(1.0, gp * f.y * chi[i]);
                     for s in 0..2 {

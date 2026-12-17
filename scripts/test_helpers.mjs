@@ -12,6 +12,28 @@ export const WASM_PATH = path.join(ROOT, 'pkg', 'qca_spacetime_lab_bg.wasm');
 export const REQUIRE_WASM = process.env.CI === 'true' || process.env.REQUIRE_WASM === '1';
 export const SKIP_WASM = !fs.existsSync(WASM_PATH) && !REQUIRE_WASM;
 
+/**
+ * Verifies whether the compiled WASM artifact is present.
+ * When `REQUIRE_WASM` is active (`CI=true` or `REQUIRE_WASM=1`), missing WASM
+ * always throws instead of silently returning — even under `--test-name-pattern`.
+ * Locally without `REQUIRE_WASM`, optionally skips `t` if provided and returns `false`.
+ * @param {import('node:test').TestContext} [t]
+ * @param {{ requireWasm?: boolean, wasmPath?: string }} [opts]
+ * @returns {boolean}
+ */
+export function hasWasmOrFail(t, opts = {}) {
+  const requireWasm = opts.requireWasm ?? REQUIRE_WASM;
+  const wasmPath = opts.wasmPath ?? WASM_PATH;
+  if (fs.existsSync(wasmPath)) return true;
+  if (requireWasm) {
+    throw new Error(`Missing required WASM artifact at ${wasmPath} (run: node scripts/build_wasm.mjs)`);
+  }
+  if (t && typeof t.skip === 'function') {
+    t.skip(`WASM artifact unavailable at ${wasmPath}`);
+  }
+  return false;
+}
+
 let _wasmInitCache = null;
 
 /**
@@ -165,11 +187,16 @@ export function createMockElement(id = '', tag = 'div', opts = {}) {
 /**
  * Creates a mock `document` with an element registry, optional auto-creation on `getElementById`,
  * and fragment/text-node factories.
- * @param {{ autoCreate?: boolean, lang?: string, querySelector?: Function, querySelectorAll?: Function, elementOpts?: any }} [opts]
+ * @param {{ autoCreate?: boolean, lang?: string, elements?: Map<string, any> | Record<string, any>, querySelector?: Function, querySelectorAll?: Function, elementOpts?: any }} [opts]
  */
 export function createMockDocument(opts = {}) {
   const autoCreate = opts.autoCreate ?? true;
   const elements = new Map();
+  if (opts.elements instanceof Map) {
+    for (const [k, v] of opts.elements.entries()) elements.set(k, v);
+  } else if (opts.elements && typeof opts.elements === 'object') {
+    for (const [k, v] of Object.entries(opts.elements)) elements.set(k, v);
+  }
   let anonSeq = 0;
 
   const makeEl = (id = '', tag = 'div', perElOpts = {}) => {

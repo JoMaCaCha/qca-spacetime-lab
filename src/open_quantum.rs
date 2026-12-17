@@ -902,9 +902,57 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
     }
 
     // Paso de Strang exacto: e^{(dt/2) L_H} · e^{dt L_D} · e^{(dt/2) L_H}, dimensionando los pasos
-    // con la norma real del disipador para resolver la física de Zenón (y estable incluso en regímenes rígidos).
-    let min_steps = if rate_eff > 0.0 {
-        ((t_max * (2.0 * diss_norm + 2.0)).ceil() as usize).max(steps).clamp(100, 12000)
+    // con la norma real del disipador y la escala del conmutador (‖L_H‖²‖L_D‖)^(1/3) para resolver
+    // la física de Zenón sin saturación artificial; si excede el presupuesto, falla explícitamente con NaN.
+    let h_bw = if m > 0 {
+        let mut e_lo = f64::INFINITY;
+        let mut e_hi = f64::NEG_INFINITY;
+        for &ev in evals.iter().take(m) {
+            if monitor_kind == 1 && ev >= v_barrier {
+                continue;
+            }
+            if ev < e_lo {
+                e_lo = ev;
+            }
+            if ev > e_hi {
+                e_hi = ev;
+            }
+        }
+        if e_lo.is_finite() && e_hi.is_finite() && e_hi > e_lo {
+            (e_hi - e_lo) / hbar
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let eff_norm = if rate_eff > 0.0 && diss_norm > 0.0 {
+        let comm_norm = (h_bw * h_bw * diss_norm).cbrt();
+        diss_norm.max(comm_norm)
+    } else {
+        0.0
+    };
+    #[cfg(target_arch = "wasm32")]
+    const MAX_STRANG_STEPS: usize = 12_000;
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_STRANG_STEPS: usize = 24_000;
+    let min_steps = if eff_norm > 0.0 {
+        let req = (t_max * (2.0 * eff_norm + 2.0)).ceil();
+        if !req.is_finite() || req > MAX_STRANG_STEPS as f64 {
+            return vec![
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                e_init,
+                v_barrier,
+                cl_cross,
+                f64::NAN,
+                0.0,
+            ];
+        }
+        (req as usize).max(steps).max(100)
     } else {
         steps.max(100)
     };
@@ -1088,6 +1136,9 @@ pub(crate) fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64
     if n_fock == 0 || rho.len() < n_fock.saturating_mul(n_fock) {
         return (vec![0.0f64; grid_n.saturating_mul(grid_n)], 0.0, 0.0, 0.0, 0.0);
     }
+    if !lim.is_finite() || lim <= 0.0 {
+        return (vec![f64::NAN; grid_n.saturating_mul(grid_n)], f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let dq = 2.0 * lim / (grid_n - 1) as f64;
     let mut log_fact = vec![0.0f64; n_fock + 1];
     let mut sqrt_tab = vec![0.0f64; n_fock + 1];
@@ -1254,7 +1305,7 @@ pub(crate) fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64
         let row = iy * grid_n;
         for ix in 0..grid_n {
             let w_val = grid[row + ix];
-            if w_val < w_min {
+            if w_val.is_nan() || w_val < w_min {
                 w_min = w_val;
             }
             let wx = if ix == 0 || ix + 1 == grid_n { 0.5 } else { 1.0 };
@@ -2183,8 +2234,13 @@ impl QuantumSpacetimeUniverse {
 pub(crate) fn lorentz_cutoff_survival(tau: f64, gamma: f64, lambda: f64) -> f64 {
     let t = tau.abs();
     let hg = 0.5 * gamma;
-    let den = (lambda - hg).max(1e-30);
-    (lambda * (-hg * t).exp() - hg * (-lambda * t).exp()) / den
+    let diff = lambda - hg;
+    if diff.abs() <= 1e-12 * (lambda + hg).max(1.0) {
+        let avg = 0.5 * (lambda + hg);
+        (1.0 + avg * t) * (-avg * t).exp()
+    } else {
+        (lambda * (-hg * t).exp() - hg * (-lambda * t).exp()) / diff
+    }
 }
 
 /// Déficit exacto `1 − A(τ)` sin cancelación catastrófica para `Λ|τ| ≪ 1` (incluso δ ~ 10⁻²⁵):
@@ -2194,7 +2250,7 @@ pub(crate) fn lorentz_cutoff_one_minus_a(tau: f64, gamma: f64, lambda: f64) -> f
     let t = tau.abs();
     let hg = 0.5 * gamma;
     let lt = lambda * t;
-    if lt < 1.0e-3 {
+    if lt < 1.0e-3 && hg * t < 1.0e-3 {
         // Serie exacta: (Λ(1 − e^{−gt}) − hg(1 − e^{−lt})) / (Λ − hg)
         //   = hg·Λ·t²/2 · [1 − (Λ + hg) t / 3 + (Λ² + Λ·hg + hg²) t² / 12 − …]
         let s1 = (lambda + hg) * t / 3.0;
@@ -2202,8 +2258,13 @@ pub(crate) fn lorentz_cutoff_one_minus_a(tau: f64, gamma: f64, lambda: f64) -> f
         let s3 = (lambda * lambda * lambda + lambda * lambda * hg + lambda * hg * hg + hg * hg * hg) * t * t * t / 60.0;
         0.5 * hg * lambda * t * t * (1.0 - s1 + s2 - s3)
     } else {
-        let den = (lambda - hg).max(1e-30);
-        (-lambda * (-hg * t).exp_m1() + hg * (-lt).exp_m1()) / den
+        let diff = lambda - hg;
+        if diff.abs() <= 1e-12 * (lambda + hg).max(1.0) {
+            let avg = 0.5 * (lambda + hg);
+            1.0 - (1.0 + avg * t) * (-avg * t).exp()
+        } else {
+            (-lambda * (-hg * t).exp_m1() + hg * (-lt).exp_m1()) / diff
+        }
     }
 }
 
@@ -2234,11 +2295,14 @@ pub(crate) fn two_branch_lorentz_p_exc(
     lambda: f64,
     n_atoms: f64,
 ) -> (f64, f64, f64) {
+    if !delta.is_finite() || delta <= 0.0 || !lambda.is_finite() || !gamma.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     let k_amp = (alpha_bar - alpha_w) / delta.max(1e-30);
     let t_mid = tau_0 + alpha_bar * t_run;
     let h = (delta * t_run).abs();
     let hg = 0.5 * gamma;
-    let num_amp = if t_mid > h && lambda > hg {
+    let num_amp = if t_mid > h && lambda > hg + 1e-12 * (lambda + hg).max(1.0) {
         // Identidad analítica exacta sin cancelación para T > h > 0:
         //   ½(A(T−h) + A(T+h)) + ½K(A(T−h) − A(T+h))
         let den_lg = lambda - hg;

@@ -105,7 +105,7 @@ pub(crate) fn thomas_fermi_profiles(g: f64, gamma: f64, mass_eff: f64, rho0: f64
     let (tf_r, tf_rho, edge) = lane_emden(ga, gamma, rho0, emax, 0.0);
     let n_tf = shell_mass(&tf_r, &tf_rho);
     let half_radius = |rs: &[f64], rho: &[f64]| -> f64 {
-        if rho.is_empty() {
+        if rho.is_empty() || !rho[0].is_finite() || rho[0] <= 0.0 {
             return f64::NAN;
         }
         let target = 0.5 * rho[0];
@@ -424,6 +424,9 @@ impl QuantumSpacetimeUniverse {
         let Some((mut prev_b, rho0)) = first_nonempty else {
             return vec![f64::NAN, 0.0];
         };
+        if !rho0.is_finite() || rho0 <= 0.0 {
+            return vec![f64::NAN, rho0];
+        }
         let mut prev_val = rho0;
         let mut rh = f64::NAN;
         for b in (prev_b + 1)..nb {

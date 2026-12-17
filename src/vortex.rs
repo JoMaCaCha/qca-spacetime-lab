@@ -115,7 +115,7 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// Fondo uniforme de la banda simétrica: ψ_k = √ρ̄/√(n_c·N)·(1 + ruido relativo complejo).
     pub fn seed_uniform_background(&mut self, rho: f32, noise: f32, seed: u32) {
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let rho = if rho.is_finite() { (rho as f64).clamp(0.0, 1e6) } else { 0.5 };
@@ -135,11 +135,8 @@ impl QuantumSpacetimeUniverse {
                 self.buffer_read[i * stride + 2 * k + 1] = im;
             }
         }
-        self.vort.imprinted = 0;
         self.vort.rho_bg = rho as f32;
-        self.t = 0;
-        self.theta_ref = 0.0;
-        self.sol.reset();
+        self.reset_after_field_replace();
     }
 
     /// Imprime un vórtice de carga `charge` en (x, y): φ ← φ·r/√(r² + ξ²)·e^{i·q·θ}, con θ la suma
@@ -147,7 +144,7 @@ impl QuantumSpacetimeUniverse {
     /// Solo 2D (en 3D actúa en todos los planos z). La carga total en el toro es siempre 0:
     /// imprime configuraciones neutras.
     pub fn imprint_vortex(&mut self, x: f32, y: f32, charge: i32) {
-        if !(x.is_finite() && y.is_finite()) || charge == 0 || !self.has_matter_read() {
+        if !(x.is_finite() && y.is_finite()) || charge == 0 || !self.is_matter_buffer_engine() {
             return;
         }
         let max_q = if self.scenario == 10 { 4 } else { 1 };

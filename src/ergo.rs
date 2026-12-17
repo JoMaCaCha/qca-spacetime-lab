@@ -307,23 +307,25 @@ pub(crate) fn radial_bdg(charge: u32, rd_over_xi: f64, ell: u32, emax: f64) -> (
     (re, rate)
 }
 
-/// Perfil radial libre (pared lejana a 40ξ) del vórtice de carga κ, en una tabla r/ξ → F.
+/// Perfil radial libre (pared lejana a 40ξ) del vórtice de carga κ con fondo `rho`, en una tabla r/ξ → F.
 /// Normaliza a 1 en r = 20ξ (zona asintótica interior, antes de la capa de la pared en 40ξ) y
 /// trunca la tabla allí para que `table_at` sature en 1.0 para todo r ≥ 20ξ.
-pub(crate) fn free_vortex_profile(charge: u32, emax: f64) -> (f64, Vec<f64>) {
+pub(crate) fn free_vortex_profile(charge: u32, rho: f64, emax: f64) -> (f64, Vec<f64>) {
     let h = 0.05;
-    let rad = Radial { n: 800, h, rho: 0.5, emax };
+    let rho = if rho.is_finite() && rho > 1e-12 { rho } else { 0.5 };
+    let rad = Radial { n: 800, h, rho, emax };
     let f = rad.profile(charge as f64);
     let i_ref = ((20.0 / h) as usize).min(f.len().saturating_sub(1));
     let fref = f[i_ref].max(1e-12);
     (h, f[..=i_ref].iter().map(|v| v / fref).collect())
 }
 
-/// Perfil de la capa de la pared (κ = 0) en un disco de R/ξ.
-fn wall_profile(rd_over_xi: f64, emax: f64) -> (f64, Vec<f64>) {
+/// Perfil de la capa de la pared (κ = 0) en un disco de R/ξ con fondo `rho`.
+fn wall_profile(rd_over_xi: f64, rho: f64, emax: f64) -> (f64, Vec<f64>) {
     let h = 0.025;
     let n = ((rd_over_xi / h).round() as usize).max(40);
-    let rad = Radial { n, h: rd_over_xi / n as f64, rho: 0.5, emax };
+    let rho = if rho.is_finite() && rho > 1e-12 { rho } else { 0.5 };
+    let rad = Radial { n, h: rd_over_xi / n as f64, rho, emax };
     (rad.h, rad.profile(0.0))
 }
 
@@ -357,11 +359,12 @@ impl QuantumSpacetimeUniverse {
     /// Multiplica la fase del campo por el perfil F_|q|(r/ξ) del vórtice libre y e^{iqθ} (θ con las
     /// imágenes periódicas): la versión del escenario 10 de `imprint_vortex`, para |q| ≤ 4.
     pub(crate) fn imprint_vortex_radial(&mut self, x: f64, y: f64, q: i32) {
-        if q == 0 || !self.has_matter_read() {
+        if q == 0 || !self.is_matter_buffer_engine() {
             return;
         }
         let xi = self.analog_xi();
-        let (h, tab) = free_vortex_profile(q.unsigned_abs(), self.e_max as f64);
+        let rho = self.vort.rho_bg.max(1e-6) as f64;
+        let (h, tab) = free_vortex_profile(q.unsigned_abs(), rho, self.e_max as f64);
         let (w, hh) = (self.w as f64, self.h as f64);
         let xw = x.rem_euclid(w);
         let yw = y.rem_euclid(hh);
@@ -463,7 +466,15 @@ impl QuantumSpacetimeUniverse {
         let (cx, cy, rad) = (cx as f64, cy as f64, (radius as f64).min(max_rad));
         let xi = self.analog_xi().max(1e-3);
         let wall_rad = (rad / xi).clamp(1.0, 200.0);
-        let (h, tab) = wall_profile(wall_rad, self.e_max as f64);
+        let has_matter_buf = self.is_matter_buffer_engine();
+        let sw_active = self.sw.active;
+        let sw_st = if sw_active { 2 * self.sw_namp() } else { 0 };
+        let (h, tab) = if has_matter_buf {
+            let rho = self.vort.rho_bg.max(1e-6) as f64;
+            wall_profile(wall_rad, rho, self.e_max as f64)
+        } else {
+            (0.025, Vec::new())
+        };
         let stride = self.stride();
         let mut wrote_wall = false;
         for i in 0..self.n {
@@ -473,12 +484,26 @@ impl QuantumSpacetimeUniverse {
             if r >= rad {
                 self.wall[i] = 1;
                 wrote_wall = true;
-                if self.has_matter_read() {
+                if has_matter_buf {
                     for k in 0..stride {
                         self.buffer_read[i * stride + k] = 0.0;
                     }
                 }
-            } else if self.has_matter_read() {
+                if sw_active {
+                    if (i + 1) * sw_st <= self.sw.psi.len() {
+                        for k in 0..sw_st {
+                            self.sw.psi[i * sw_st + k] = 0.0;
+                        }
+                    }
+                    for p in self.sw.parts.iter_mut() {
+                        if (i + 1) * sw_st <= p.len() {
+                            for k in 0..sw_st {
+                                p[i * sw_st + k] = 0.0;
+                            }
+                        }
+                    }
+                }
+            } else if has_matter_buf {
                 // Medido desde el muro hacia dentro para preservar la capa de curación junto a r = rad
                 // incluso cuando rad / ξ > 200 (evita vaciar la corona exterior o perforar r = 0).
                 let r_eff = (wall_rad - (rad - r) / xi).max(0.5 * h);
@@ -550,7 +575,7 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// Semilla multipolar: ψ ← ψ·(1 + amplitude·cos(lθ)·e^{−r²/(2ξ)²}) alrededor del centro del disco.
     pub fn seed_disk_multipole(&mut self, l: u32, amplitude: f32) {
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let amp = clamp_finite(amplitude as f64, -10.0, 10.0, 0.0);
@@ -582,7 +607,7 @@ impl QuantumSpacetimeUniverse {
             }
             return;
         }
-        if !self.has_matter_read() {
+        if !self.is_matter_buffer_engine() {
             return;
         }
         let xi = self.analog_xi();

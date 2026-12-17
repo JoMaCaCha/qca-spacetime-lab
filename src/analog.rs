@@ -372,18 +372,16 @@ impl Strip {
         let w = w.max(8);
         let rho: f64 = 0.5;
         let k0 = 2.0 * PI * n_flow as f64 / w as f64;
-        // banda en la rejilla: j = 0..W/2 hacia k > 0 y j = W − 1..W/2 hacia k < 0
+        // banda en la rejilla: simetría exacta ω(−k) = ω(k) por paridad E ↔ W en 1D (evita la mitad de los eig 4×4)
         let half = w / 2;
         let pos: Vec<f64> = (0..=half).map(|j| 2.0 * PI * j as f64 / w as f64).collect();
-        let neg: Vec<f64> = (1..(w - half)).map(|j| -2.0 * PI * j as f64 / w as f64).collect();
         let tp = track_band(mass, 1, &pos);
-        let tn = track_band(mass, 1, &neg);
         let mut band = vec![0.0; w];
         for (j, (_, l)) in tp.iter().enumerate() {
             band[j] = -l.arg();
         }
-        for (j, (_, l)) in tn.iter().enumerate() {
-            band[w - 1 - j] = -l.arg();
+        for j in 1..(w - half) {
+            band[w - j] = band[j];
         }
         let (u1, lam) = focusing_band(mass, 1, k0);
         let u = [u1[0] * rho.sqrt(), u1[1] * rho.sqrt(), u1[2] * rho.sqrt(), u1[3] * rho.sqrt()];
@@ -550,17 +548,19 @@ impl Strip {
         let w = self.w;
         let v = self.vg.abs();
         let c = |x: usize| self.sound(self.g_sub + (self.g[x] - self.g_sub) * s);
-        let (mut xb, mut xw) = (f64::NAN, f64::NAN);
+        let (mut x_down, mut x_up) = (f64::NAN, f64::NAN);
         for x in 0..w - 1 {
             let (c0, c1) = (c(x), c(x + 1));
-            if c0 > v && c1 <= v && xb.is_nan() {
-                xb = x as f64 + (c0 - v) / (c0 - c1);
+            if c0 > v && c1 <= v && x_down.is_nan() {
+                x_down = x as f64 + (c0 - v) / (c0 - c1);
             }
-            if c0 <= v && c1 > v && xw.is_nan() {
-                xw = x as f64 + (v - c0) / (c1 - c0);
+            if c0 <= v && c1 > v && x_up.is_nan() {
+                x_up = x as f64 + (v - c0) / (c1 - c0);
             }
         }
-        (xb, xw)
+        // Con v_g > 0 el flujo va hacia +x (entra a la zona supersónica en x_down y sale en x_up).
+        // Con v_g < 0 (n_flow > W/2) el flujo va hacia −x, de modo que negro y blanco se intercambian.
+        if self.vg < 0.0 { (x_up, x_down) } else { (x_down, x_up) }
     }
 
     /// Paso en que se forma el horizonte con una rampa smoothstep de `ramp` pasos: el primero en que
@@ -612,6 +612,10 @@ impl Strip {
         let n = self.n_flow as usize % w;
         let fwd = plan_fft_forward_f64(w);
         let inv = plan_fft_inverse_f64(w);
+        let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+        let Some(mut fft_scratch) = crate::util::try_alloc_vec(scratch_len, cz()) else {
+            return f64::NAN;
+        };
         let fp = self.fprime();
         let beta: Vec<f64> = self.g.iter().map(|g| self.rho * g.abs() * fp).collect();
         let ka: Vec<C> = (0..w).map(|j| cis(-(self.band[(n + j) % w] - self.band[n]))).collect();
@@ -630,14 +634,14 @@ impl Strip {
                 a[x] -= ib;
                 b[x] += ib;
             }
-            fwd.process(&mut a);
-            fwd.process(&mut b);
+            fwd.process_with_scratch(&mut a, &mut fft_scratch);
+            fwd.process_with_scratch(&mut b, &mut fft_scratch);
             for j in 0..w {
                 a[j] *= ka[j] * inv_w;
                 b[j] *= kb[j] * inv_w;
             }
-            inv.process(&mut a);
-            inv.process(&mut b);
+            inv.process_with_scratch(&mut a, &mut fft_scratch);
+            inv.process_with_scratch(&mut b, &mut fft_scratch);
             since += 1;
             if s.is_multiple_of(100) || s == steps {
                 let nn = (a.iter().chain(b.iter()).map(|c| c.norm_sqr()).sum::<f64>()).sqrt();
@@ -697,6 +701,12 @@ pub struct HawkingJob {
     rho: f64,
     fwd: Arc<dyn Fft<f64>>,
     inv: Arc<dyn Fft<f64>>,
+    fft_scratch: Vec<C>,
+    row_an: Vec<C>,
+    row_ae: Vec<C>,
+    row_aw: Vec<C>,
+    row_ae_next: Vec<C>,
+    row_aw_next: Vec<C>,
     pub xi: f64,
     pub tr_sigma: f64,
     pub n_modes: usize,
@@ -811,6 +821,14 @@ impl HawkingJob {
         let total = rows.len().checked_mul(nm)?;
         let cre = crate::util::try_alloc_vec(total, 0.0)?;
         let cim = crate::util::try_alloc_vec(total, 0.0)?;
+        let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+        let fft_scratch = crate::util::try_alloc_vec(scratch_len, cz())?;
+        let row_an = crate::util::try_alloc_vec(w, cz())?;
+        let walk_buf_len = if engine == 0 { w } else { 0 };
+        let row_ae = crate::util::try_alloc_vec(walk_buf_len, cz())?;
+        let row_aw = crate::util::try_alloc_vec(walk_buf_len, cz())?;
+        let row_ae_next = crate::util::try_alloc_vec(walk_buf_len, cz())?;
+        let row_aw_next = crate::util::try_alloc_vec(walk_buf_len, cz())?;
         Some(HawkingJob {
             engine,
             ramp,
@@ -836,31 +854,43 @@ impl HawkingJob {
             rho: st.rho,
             fwd,
             inv,
+            fft_scratch,
+            row_an,
+            row_ae,
+            row_aw,
+            row_ae_next,
+            row_aw_next,
             xi: st.xi(st.g_sub),
             tr_sigma: tr_sigma / (2.0 * (nch * w) as f64),
             n_modes: nm,
         })
     }
 
-    /// Propaga hacia atrás la fila x (caminata) y devuelve Â′(q, canal) = Σ_x α̂(x)·e^{iqx}
-    /// para los canales N (= S), E y W, usando índices desplazados directos sin `rotate_*`/`memmove`.
-    fn walk_row(&self, x0: usize) -> [Vec<C>; 3] {
+    /// Propaga hacia atrás la fila x (caminata) y deja en `row_an`, `row_ae`, `row_aw` el espectro
+    /// Â′(q, canal) = Σ_x α̂(x)·e^{iqx} para los canales N (= S), E y W, sin reservas por fila.
+    fn walk_row(&mut self, x0: usize) {
         let w = self.w;
         let u = self.u;
         let ub = [u[0].conj(), u[2].conj(), u[3].conj()];
         // α̂ inicial = δ_{x,x0}·ū (N = S)
-        let mut an = vec![cz(); w];
-        let mut ae = vec![cz(); w];
-        let mut aw = vec![cz(); w];
-        let mut ae_next = vec![cz(); w];
-        let mut aw_next = vec![cz(); w];
-        an[x0] = ub[0];
-        ae[x0] = ub[1];
-        aw[x0] = ub[2];
+        self.row_an.fill(cz());
+        self.row_ae.fill(cz());
+        self.row_aw.fill(cz());
+        self.row_an[x0] = ub[0];
+        self.row_ae[x0] = ub[1];
+        self.row_aw[x0] = ub[2];
         let (dn, de, dw, kc) = (self.d_ns, self.d_e, self.d_w, self.kappa_c);
         let (un, ue, uw) = (u[0], u[2], u[3]);
+        let an = &mut self.row_an;
+        let ae = &mut self.row_ae;
+        let aw = &mut self.row_aw;
+        let ae_next = &mut self.row_ae_next;
+        let aw_next = &mut self.row_aw_next;
+        let ramp_s = &self.ramp_s;
+        let th_base = &self.th_base;
+        let th_delta = &self.th_delta;
         for n in (0..self.t as usize).rev() {
-            let sr = self.ramp_s[n];
+            let sr = ramp_s[n];
             // dispersión (traspuesta del gather): E ← x − 1, W ← x + 1 sin memmove
             for x in 0..w {
                 let xm = if x == 0 { w - 1 } else { x - 1 };
@@ -873,41 +903,38 @@ impl HawkingJob {
                 let ge = be + kap;
                 let gw = bw + kap;
                 let p = (gn * un * 2.0 + ge * ue + gw * uw).im;
-                let s = 2.0 * (self.th_base[x] + self.th_delta[x] * sr) * p;
+                let s = 2.0 * (th_base[x] + th_delta[x] * sr) * p;
                 an[x] = C::new(gn.re - s * un.re, gn.im + s * un.im);
                 ae_next[x] = C::new(ge.re - s * ue.re, ge.im + s * ue.im);
                 aw_next[x] = C::new(gw.re - s * uw.re, gw.im + s * uw.im);
             }
-            std::mem::swap(&mut ae, &mut ae_next);
-            std::mem::swap(&mut aw, &mut aw_next);
+            std::mem::swap(ae, ae_next);
+            std::mem::swap(aw, aw_next);
         }
-        let mut out: [Vec<C>; 3] = [an, ae, aw];
-        for v in out.iter_mut() {
-            self.inv.process(v);
-        }
-        out
+        self.inv.process_with_scratch(&mut self.row_an, &mut self.fft_scratch);
+        self.inv.process_with_scratch(&mut self.row_ae, &mut self.fft_scratch);
+        self.inv.process_with_scratch(&mut self.row_aw, &mut self.fft_scratch);
     }
 
-    /// Lo mismo con el continuo de una componente: α ← Kᵀα y α ← α + 2β·Im α.
-    fn continuum_row(&self, x0: usize) -> Vec<C> {
+    /// Lo mismo con el continuo de una componente: α ← Kᵀα y α ← α + 2β·Im α (en `row_an`).
+    fn continuum_row(&mut self, x0: usize) {
         let w = self.w;
-        let mut a = vec![cz(); w];
-        a[x0] = C::new(self.rho.sqrt(), 0.0);
+        self.row_an.fill(cz());
+        self.row_an[x0] = C::new(self.rho.sqrt(), 0.0);
         let inv_w = 1.0 / w as f64;
         for n in (0..self.t as usize).rev() {
             let sr = self.ramp_s[n];
-            self.inv.process(&mut a);
-            for (aj, &kaj) in a.iter_mut().zip(self.ka.iter()) {
+            self.inv.process_with_scratch(&mut self.row_an, &mut self.fft_scratch);
+            for (aj, &kaj) in self.row_an.iter_mut().zip(self.ka.iter()) {
                 *aj *= kaj * inv_w;
             }
-            self.fwd.process(&mut a);
-            for (x, ax) in a.iter_mut().enumerate().take(w) {
+            self.fwd.process_with_scratch(&mut self.row_an, &mut self.fft_scratch);
+            for (x, ax) in self.row_an.iter_mut().enumerate().take(w) {
                 let beta = -self.rho * (self.th_base[x] + self.th_delta[x] * sr);
                 ax.re += 2.0 * beta * ax.im;
             }
         }
-        self.inv.process(&mut a);
-        a
+        self.inv.process_with_scratch(&mut self.row_an, &mut self.fft_scratch);
     }
 
     /// Calcula hasta `count` filas más; devuelve la fracción hecha.
@@ -919,24 +946,24 @@ impl HawkingJob {
         for r in self.next..end {
             let x0 = self.rows[r];
             if self.engine == 0 {
-                let ah = self.walk_row(x0);
+                self.walk_row(x0);
                 for j in 0..nm {
                     let q = self.mode_q[j];
                     let qm = (w - q) % w;
                     let a = &self.mode_a[4 * j..4 * j + 4];
                     let b = &self.mode_b[4 * j..4 * j + 4];
-                    let mut c = ah[0][q] * (a[0] + a[1]) + ah[1][q] * a[2] + ah[2][q] * a[3];
-                    c += ah[0][qm].conj() * (b[0] + b[1]) + ah[1][qm].conj() * b[2] + ah[2][qm].conj() * b[3];
+                    let mut c = self.row_an[q] * (a[0] + a[1]) + self.row_ae[q] * a[2] + self.row_aw[q] * a[3];
+                    c += self.row_an[qm].conj() * (b[0] + b[1]) + self.row_ae[qm].conj() * b[2] + self.row_aw[qm].conj() * b[3];
                     c *= inv_sqrt_w;
                     self.cre[r * nm + j] = c.re;
                     self.cim[r * nm + j] = c.im;
                 }
             } else {
-                let ah = self.continuum_row(x0);
+                self.continuum_row(x0);
                 for j in 0..nm {
                     let q = self.mode_q[j];
                     let qm = (w - q) % w;
-                    let c = (ah[q] * self.mode_a[j] + ah[qm].conj() * self.mode_b[j]) * inv_sqrt_w;
+                    let c = (self.row_an[q] * self.mode_a[j] + self.row_an[qm].conj() * self.mode_b[j]) * inv_sqrt_w;
                     self.cre[r * nm + j] = c.re;
                     self.cim[r * nm + j] = c.im;
                 }
@@ -1211,6 +1238,8 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Memoria insuficiente para asignar el cálculo de Hawking.");
             return false;
         };
+        self.an.map = Vec::new();
+        self.an.map_n = 0;
         self.an.job = Some(job);
         true
     }
@@ -1235,7 +1264,12 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Libera el trabajo parcial de Hawking en curso al cancelar el cálculo desde la interfaz.
+    /// Si el trabajo no había concluido, limpia también cualquier mapa previo para no mostrar datos obsoletos.
     pub fn hawking_cancel(&mut self) {
+        if self.an.job.as_ref().is_some_and(|j| !j.done()) {
+            self.an.map = Vec::new();
+            self.an.map_n = 0;
+        }
         self.an.job = None;
     }
 
@@ -1300,13 +1334,14 @@ impl QuantumSpacetimeUniverse {
         let max_nv = 10_000usize;
         let nv = (((vd_max - vd_min) / dvd.max(1e-9)).round() as usize).min(max_nv);
         let wmax = (st.w - 1) as f64;
+        let flow_dir = if st.vg < 0.0 { -1.0 } else { 1.0 };
         for k in 0..=nv {
             let vd = vd_min + k as f64 * dvd;
             let (mut sum, mut cnt) = (0.0, 0usize);
             let mut s = 0.0;
             while s < smax {
-                let (x, xp) = (xh - v_up * s, xh + vd * s);
-                if xp - x >= dmin && x >= 0.0 && x <= wmax && xp >= 0.0 && xp <= wmax {
+                let (x, xp) = (xh - flow_dir * v_up * s, xh + flow_dir * vd * s);
+                if flow_dir * (xp - x) >= dmin && x >= 0.0 && x <= wmax && xp >= 0.0 && xp <= wmax {
                     sum += at(x, xp);
                     cnt += 1;
                 }

@@ -17,6 +17,7 @@ trait DgksScalar: Copy {
     fn sub_assign(&mut self, rhs: Self);
     fn scale_f64(self, s: f64) -> Self;
     fn div_f64(self, s: f64) -> Self;
+    fn slice_norm(w: &[Self]) -> f64;
 }
 
 impl DgksScalar for f64 {
@@ -75,6 +76,10 @@ impl DgksScalar for f64 {
     #[inline(always)]
     fn div_f64(self, s: f64) -> Self {
         self / s
+    }
+    #[inline]
+    fn slice_norm(w: &[Self]) -> f64 {
+        crate::util::scaled_norm_f64(w)
     }
 }
 
@@ -135,32 +140,16 @@ impl DgksScalar for C {
     fn div_f64(self, s: f64) -> Self {
         Complex::new(self.re / s, self.im / s)
     }
+    #[inline]
+    fn slice_norm(w: &[Self]) -> f64 {
+        crate::util::scaled_norm_c64(w)
+    }
 }
 
-/// Norma euclídea escalada por `max_abs` cuando el rango excede `[1e-100, 1e100]`
-/// para evitar desbordamiento (> 1e154) y subdesbordamiento (< 1e-154) sin sobrecoste en rango normal.
+/// Norma euclídea escalada (delegada a `crate::util::scaled_norm_{f64,c64}`).
 #[inline]
 fn scaled_norm_dgks<T: DgksScalar>(w: &[T]) -> f64 {
-    let mut scale = 0.0f64;
-    for &x in w {
-        let a = x.abs_max();
-        if !a.is_finite() {
-            return f64::NAN;
-        }
-        if a > scale {
-            scale = a;
-        }
-    }
-    if scale == 0.0 {
-        return 0.0;
-    }
-    if (1e-100..=1e100).contains(&scale) {
-        w.iter().map(|&x| x.norm_sqr()).sum::<f64>().sqrt()
-    } else {
-        // Dividir directamente por `scale` evita desbordar `1.0 / scale -> +Inf` en subnormales (`0.0 * Inf = NaN`).
-        let sum: f64 = w.iter().map(|&x| x.div_f64(scale).norm_sqr()).sum();
-        scale * sum.sqrt()
-    }
+    T::slice_norm(w)
 }
 
 trait DgksBasis<T: DgksScalar> {
@@ -939,7 +928,6 @@ fn lq_thin_core<T: DgksScalar>(a: &[T], m: usize, n: usize) -> (Vec<T>, Vec<T>) 
 }
 
 /// Factorización QR delgada real de Householder (`A = Q · R`, `Q^T Q = I_k`).
-#[cfg(test)]
 pub fn qr_real_thin(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
     qr_thin_core(a, m, n)
 }

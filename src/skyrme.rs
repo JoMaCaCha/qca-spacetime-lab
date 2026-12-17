@@ -340,20 +340,23 @@ fn vdot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 impl Lbfgs {
-    pub fn new(f: f64, g: Vec<f64>, m: usize) -> Self {
+    pub fn try_new(f: f64, g: Vec<f64>, m: usize) -> Option<Self> {
         let len = g.len();
-        Lbfgs {
+        let q = crate::util::try_alloc_vec(len, 0.0)?;
+        let xn = crate::util::try_alloc_vec(len, 0.0)?;
+        let gn = crate::util::try_alloc_vec(len, 0.0)?;
+        Some(Lbfgs {
             m,
             s: VecDeque::with_capacity(m),
             y: VecDeque::with_capacity(m),
             g,
             f,
-            q: vec![0.0; len],
-            xn: vec![0.0; len],
-            gn: vec![0.0; len],
+            q,
+            xn,
+            gn,
             alpha: Vec::with_capacity(m),
             rho: Vec::with_capacity(m),
-        }
+        })
     }
 
     /// Una iteración: dirección por la doble recursión y retroceso desde el paso 1.
@@ -364,7 +367,10 @@ impl Lbfgs {
             return false;
         }
         let k = self.s.len();
-        self.q.resize(len, 0.0);
+        if !crate::util::try_resize_vec(&mut self.q, len, 0.0) {
+            return false;
+        }
+        self.q.truncate(len);
         self.q.copy_from_slice(&self.g);
         self.alpha.resize(k, 0.0);
         self.rho.resize(k, 0.0);
@@ -417,8 +423,11 @@ impl Lbfgs {
             return false;
         }
         let mut t = 1.0;
-        self.xn.resize(len, 0.0);
-        self.gn.resize(len, 0.0);
+        if !crate::util::try_resize_vec(&mut self.xn, len, 0.0) || !crate::util::try_resize_vec(&mut self.gn, len, 0.0) {
+            return false;
+        }
+        self.xn.truncate(len);
+        self.gn.truncate(len);
         for _ in 0..30 {
             for ((dst, &xi), &qi) in self.xn.iter_mut().zip(x.iter()).zip(&self.q) {
                 *dst = xi - t * qi;
@@ -453,14 +462,16 @@ impl Lbfgs {
                 if sy.is_finite() && yy.is_finite() && sy > 1e-300 && yy > 1e-300 && self.m > 0 {
                     let mut sv = if self.s.len() >= self.m { self.s.pop_front().unwrap_or_default() } else { Vec::new() };
                     let mut yv = if self.y.len() >= self.m { self.y.pop_front().unwrap_or_default() } else { Vec::new() };
-                    sv.resize(len, 0.0);
-                    yv.resize(len, 0.0);
-                    for i in 0..len {
-                        sv[i] = self.xn[i] - x[i];
-                        yv[i] = self.gn[i] - self.g[i];
+                    if crate::util::try_resize_vec(&mut sv, len, 0.0) && crate::util::try_resize_vec(&mut yv, len, 0.0) {
+                        sv.truncate(len);
+                        yv.truncate(len);
+                        for i in 0..len {
+                            sv[i] = self.xn[i] - x[i];
+                            yv[i] = self.gn[i] - self.g[i];
+                        }
+                        self.s.push_back(sv);
+                        self.y.push_back(yv);
                     }
-                    self.s.push_back(sv);
-                    self.y.push_back(yv);
                 }
                 std::mem::swap(x, &mut self.xn);
                 std::mem::swap(&mut self.g, &mut self.gn);
@@ -512,7 +523,9 @@ pub fn hedgehog_profile(r_max: f64, npts: usize) -> (Vec<f64>, f64) {
     };
     let mut g = vec![0.0; npts];
     let e0 = fun(&f, &mut g);
-    let mut opt = Lbfgs::new(e0, g, 20);
+    let Some(mut opt) = Lbfgs::try_new(e0, g, 20) else {
+        return (Vec::new(), 0.0);
+    };
     for _ in 0..20000 {
         let fx = opt.f;
         if !opt.iterate(&mut f, &mut fun, false) && !opt.iterate(&mut f, &mut fun, false) {
@@ -718,7 +731,11 @@ impl QuantumSpacetimeUniverse {
         sky.gphi_buf = gphi_buf;
         sky.energy = f;
         let m_hist = if n > 45 { 5 } else { 10 };
-        sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
+        let Some(opt) = Lbfgs::try_new(f, g, m_hist) else {
+            self.set_message("Memoria insuficiente para asignar el modelo de Skyrme.");
+            return;
+        };
+        sky.lbfgs = Some(opt);
         sky.refresh_density();
         self.scenario = 8;
         self.t = 0;
@@ -727,13 +744,13 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// L-BFGS con la energía de diferencias hacia delante y hacia atrás (o centrada, para ver el
-    /// desenrollado); devuelve E/(12π²·B).
-    pub fn skyrme_relax(&mut self, iterations: u32) -> f64 {
+    /// desenrollado); devuelve `(E/(12π²·B), iteraciones_ejecutadas)`.
+    pub(crate) fn skyrme_relax_counted(&mut self, iterations: u32) -> (f64, u32) {
         let Some(sky) = self.scenario_state.skyrme_mut() else {
-            return f64::NAN;
+            return (f64::NAN, 0);
         };
         if !sky.active || sky.n < 5 {
-            return f64::NAN;
+            return (f64::NAN, 0);
         }
         #[cfg(target_arch = "wasm32")]
         let iterations = iterations.min(200);
@@ -746,11 +763,23 @@ impl QuantumSpacetimeUniverse {
         let mut opt = match sky.lbfgs.take() {
             Some(o) => o,
             None => {
-                let mut g = vec![0.0; psi.len()];
+                let Some(mut g) = crate::util::try_alloc_vec(psi.len(), 0.0) else {
+                    sky.psi = psi;
+                    sky.phi_buf = phi_buf;
+                    sky.gphi_buf = gphi_buf;
+                    return (f64::NAN, 0);
+                };
                 let f = sky.energy_grad_scratch(&psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
-                Lbfgs::new(f, g, m_hist)
+                let Some(o) = Lbfgs::try_new(f, g, m_hist) else {
+                    sky.psi = psi;
+                    sky.phi_buf = phi_buf;
+                    sky.gphi_buf = gphi_buf;
+                    return (f64::NAN, 0);
+                };
+                o
             }
         };
+        let mut ran = 0u32;
         {
             let sky_ref = &*sky;
             let mut fun = |x: &[f64], g: &mut [f64]| sky_ref.energy_grad_scratch(x, Some(g), &mut phi_buf, &mut gphi_buf);
@@ -758,6 +787,7 @@ impl QuantumSpacetimeUniverse {
                 if !opt.iterate(&mut psi, &mut fun, true) && !opt.iterate(&mut psi, &mut fun, true) {
                     break;
                 }
+                ran += 1;
             }
         }
         sky.psi = psi;
@@ -766,7 +796,13 @@ impl QuantumSpacetimeUniverse {
         sky.energy = opt.f;
         sky.lbfgs = Some(opt);
         sky.refresh_density();
-        sky.energy / (12.0 * PI * PI * sky.baryons as f64)
+        (sky.energy / (12.0 * PI * PI * sky.baryons as f64), ran)
+    }
+
+    /// L-BFGS con la energía de diferencias hacia delante y hacia atrás (o centrada, para ver el
+    /// desenrollado); devuelve E/(12π²·B).
+    pub fn skyrme_relax(&mut self, iterations: u32) -> f64 {
+        self.skyrme_relax_counted(iterations).0
     }
 
     /// Usa la derivada centrada (segundo orden) en lugar de la media de las dos laterales: con ella los
@@ -781,13 +817,18 @@ impl QuantumSpacetimeUniverse {
         }
         let mut phi_buf = std::mem::take(&mut sky.phi_buf);
         let mut gphi_buf = std::mem::take(&mut sky.gphi_buf);
-        let mut g = vec![0.0; sky.psi.len()];
+        let Some(mut g) = crate::util::try_alloc_vec(sky.psi.len(), 0.0) else {
+            sky.phi_buf = phi_buf;
+            sky.gphi_buf = gphi_buf;
+            sky.lbfgs = None;
+            return;
+        };
         let f = sky.energy_grad_scratch(&sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
         sky.phi_buf = phi_buf;
         sky.gphi_buf = gphi_buf;
         sky.energy = f;
         let m_hist = if sky.n > 45 { 5 } else { 10 };
-        sky.lbfgs = Some(Lbfgs::new(f, g, m_hist));
+        sky.lbfgs = Lbfgs::try_new(f, g, m_hist);
         sky.refresh_density();
     }
 

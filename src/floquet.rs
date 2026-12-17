@@ -171,8 +171,9 @@ pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, e
     let Some(n2) = n.checked_mul(n).filter(|_| n <= MAX_CHIRAL_SITES) else {
         return [f64::NAN; 4];
     };
-    let mut dd = vec![Complex::new(0.0, 0.0); n2];
-    let mut ddt = vec![Complex::new(0.0, 0.0); n2];
+    let Some(mut dd) = crate::util::try_alloc_vec(n2, Complex::new(0.0, 0.0)) else {
+        return [f64::NAN; 4];
+    };
     for row in &rows {
         for &(i, vi) in row {
             for &(j, vj) in row {
@@ -180,6 +181,11 @@ pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, e
             }
         }
     }
+    // Consumir y liberar `dd` antes de reservar `ddt` reduce a la mitad el pico de RAM en WASM.
+    let e1 = hermitian_eigvals(dd, n);
+    let Some(mut ddt) = crate::util::try_alloc_vec(n2, Complex::new(0.0, 0.0)) else {
+        return [f64::NAN; 4];
+    };
     for col in &cols {
         for &(i, vi) in col {
             for &(j, vj) in col {
@@ -187,7 +193,6 @@ pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, e
             }
         }
     }
-    let e1 = hermitian_eigvals(dd, n);
     let e2 = hermitian_eigvals(ddt, n);
     if e1.iter().any(|v| !v.is_finite()) || e2.iter().any(|v| !v.is_finite()) {
         return [f64::NAN; 4];

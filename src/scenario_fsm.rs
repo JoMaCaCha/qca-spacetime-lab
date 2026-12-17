@@ -141,7 +141,7 @@ impl QuantumSpacetimeUniverse {
             return false;
         }
         // SM, Higgs independiente, Flavour y Spinor no pueden colisionar con escenarios autónomos 4/5/7/8/9/10.
-        if matches!(self.scenario, 4 | 5 | 7 | 8 | 9)
+        if matches!(self.scenario, 4 | 5 | 7 | 8 | 9 | 10)
             && (self.sm.active || self.higgs.mode != 0 || self.fl.active || self.sw.active)
         {
             return false;
@@ -255,9 +255,7 @@ impl QuantumSpacetimeUniverse {
         self.higgs = higgs::HiggsField::new();
         self.fl = flavour::Flavour::new();
         self.sw = spinor::SpinorWalk::new();
-        if !matches!(scenario, 4 | 5) {
-            self.scenario_state = ScenarioState::Base;
-        }
+        self.scenario_state = ScenarioState::Base;
         self.an = analog::Analog::new();
         self.bos = bosons::Bosons::new();
         self.batch.release();
@@ -300,21 +298,21 @@ impl QuantumSpacetimeUniverse {
             self.em.uniform_e = [0.0; 3];
             self.em.has_absorb = false;
             if self.em.a.is_empty() {
-                self.em.rho_ext.clear();
-                self.em.j_ext.clear();
-                self.em.absorb.clear();
+                self.em.rho_ext = Vec::new();
+                self.em.j_ext = Vec::new();
+                self.em.absorb = Vec::new();
             } else {
                 self.em.rho_ext.fill(0.0);
                 self.em.j_ext.fill(0.0);
                 self.em.absorb.fill(0.0);
             }
-            self.em.markers.clear();
+            self.em.markers = Vec::new();
             self.em.dp_active = false;
             self.em.dp_eps = 0.0;
             self.em.dp_mass = 0.0;
-            self.em.dp_a.clear();
-            self.em.dp_e.clear();
-            self.em.dp_force.clear();
+            self.em.dp_a = Vec::new();
+            self.em.dp_e = Vec::new();
+            self.em.dp_force = Vec::new();
         }
     }
 
@@ -353,6 +351,9 @@ impl QuantumSpacetimeUniverse {
                 self.render_mode = 3;
             }
             4 => {
+                // Liberar gravedad y EM ANTES de reservar Light (~144 MiB en wasm32) para reducir el pico RAM.
+                self.set_gravity(0, self.grav.gamma);
+                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
                 if !self.light_alloc() {
                     self.scenario_state = ScenarioState::Base;
@@ -361,8 +362,6 @@ impl QuantumSpacetimeUniverse {
                     self.message = msg;
                     return;
                 }
-                self.set_gravity(0, self.grav.gamma);
-                self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario = 4;
                 self.nc = 2;
                 self.set_mass(0.0);
@@ -461,6 +460,13 @@ impl QuantumSpacetimeUniverse {
             self.t = 0;
             self.theta_ref = 0.0;
             self.sol.reset();
+        } else if init_defaults && matches!(self.scenario, 8..=10) {
+            // Escenarios 8..=10 con semilla por defecto: evitar `sync_engine()` intermedio destructivo
+            // (p. ej. liberar ~100 MiB de materia en 3D para escenario 10 y reasignarlos en `set_analog_setup(3)`).
+            self.reset_capacity_stats();
+            self.t = 0;
+            self.theta_ref = 0.0;
+            self.sol.reset();
         } else {
             self.sync_engine();
             self.clear();
@@ -489,7 +495,6 @@ impl QuantumSpacetimeUniverse {
         self.sol.release_buffers();
         self.spectrum_scratch.release();
         self.cbuf = Vec::new();
-        self.em.fft = None;
         self.em.cbuf = Vec::new();
         if !keep_fft {
             self.fft = None;

@@ -763,6 +763,106 @@ class TestOla4AuditWave4(unittest.TestCase):
         self.assertEqual(" ".join(lines), tricky)
         self.assertTrue(all(len(ln) <= 40 for ln in lines), f"Line exceeded max_len=40: {lines}")
 
+    @unittest.skipIf(vpc is None, "videos_divulgacion/ is not present in this checkout")
+    def test_ola2_m04_video_pipeline_hardening(self) -> None:
+        """Ola 2 (M-04): contact sheet guards, atomic_write_text dir guard, MAX_MUSIC_DURATION_S, and pipe cleanup."""
+        from unittest import mock
+
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            tmp_dir = td_p / "tmp"
+            tmp_dir.mkdir()
+            dummy_mp4 = td_p / "in.mp4"
+            dummy_mp4.write_bytes(b"")
+
+            # 1. render_contact_sheet rejects traversal seg id, non-finite inputs, and directory destination
+            out_jpg = td_p / "sheet.jpg"
+            with self.assertRaises(ValueError):
+                mod.render_contact_sheet(td_p, tmp_dir, [{"id": "../evil"}], [0.0], [2.0], 2.0, dummy_mp4, out_jpg)
+            with self.assertRaises(ValueError):
+                mod.render_contact_sheet(td_p, tmp_dir, [{"id": "s1"}], [float("nan")], [2.0], 2.0, dummy_mp4, out_jpg)
+            with self.assertRaises(ValueError):
+                mod.render_contact_sheet(
+                    td_p, tmp_dir, [{"id": "s1"}], [0.0], [2.0], 2.0, dummy_mp4, out_jpg, sample_frac=1.5,
+                )
+            existing_dir = td_p / "dir_target"
+            existing_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "directory"):
+                mod.render_contact_sheet(td_p, tmp_dir, [{"id": "s1"}], [0.0], [2.0], 2.0, dummy_mp4, existing_dir)
+
+            # 2. atomic_write_text refuses directory destinations and writes UTF-8 LF cleanly
+            with self.assertRaisesRegex(ValueError, "directory"):
+                mod.atomic_write_text(existing_dir, "nope")
+            ok_txt = td_p / "ok.srt"
+            mod.atomic_write_text(ok_txt, "1\n00:00:00,000 --> 00:00:01,000\nHola\n")
+            self.assertEqual(ok_txt.read_text(encoding="utf-8"), "1\n00:00:00,000 --> 00:00:01,000\nHola\n")
+
+            # 3. render_master_audio enforces MAX_MUSIC_DURATION_S before invoking musica.py
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                mod.render_master_audio(
+                    td_p, tmp_dir, [{"id": "s1"}], {"s1": {"entrada": 0.0}}, [0.0],
+                    mod.MAX_MUSIC_DURATION_S + 10.0, con_musica=True,
+                )
+
+            # 4. ffmpeg_mjpeg_pipe cleans up .tmp.mp4 if subprocess.Popen fails to launch
+            pipe_out = td_p / "pipe.mp4"
+            with mock.patch.object(mod.subprocess, "Popen", side_effect=FileNotFoundError("no ffmpeg")):
+                with self.assertRaises(FileNotFoundError):
+                    with mod.ffmpeg_mjpeg_pipe(pipe_out, fps=30):
+                        pass
+            leftover = list(td_p.glob("*.tmp.mp4"))
+            self.assertEqual(leftover, [], f"ffmpeg_mjpeg_pipe leaked temp file on Popen failure: {leftover}")
+
+        # 5. Video scripts use attach_fatal_pageerror, atomic_write_text for .srt, and duration cap in musica.py
+        v2_ren = ROOT / "videos_divulgacion" / "video2_tres_vias_investigacion" / "renderizar.py"
+        if v2_ren.exists():
+            self.assertIn("attach_fatal_pageerror", v2_ren.read_text(encoding="utf-8"))
+        for montar_rel in (
+            "videos_divulgacion/video1_qca_spacetime_lab/montar.py",
+            "videos_divulgacion/video2_tres_vias_investigacion/montar.py",
+            "videos_estudio/defensa_oral_via_a/montar.py",
+        ):
+            mp = ROOT / montar_rel
+            if mp.exists():
+                self.assertIn("vpc.atomic_write_text(srt_out", mp.read_text(encoding="utf-8"))
+        def_mus = ROOT / "videos_estudio" / "defensa_oral_via_a" / "musica.py"
+        if def_mus.exists():
+            self.assertIn("MAX_DURACION_S", def_mus.read_text(encoding="utf-8"))
+        def_ren = ROOT / "videos_estudio" / "defensa_oral_via_a" / "renderizar.py"
+        if def_ren.exists():
+            self.assertIn("attach_fatal_pageerror", def_ren.read_text(encoding="utf-8"))
+        def_nar = ROOT / "videos_estudio" / "defensa_oral_via_a" / "narrar.py"
+        if def_nar.exists():
+            src_nar = def_nar.read_text(encoding="utf-8")
+            self.assertIn("atomic_write_json", src_nar)
+            self.assertIn("TemporaryDirectory", src_nar)
+
+    def test_ola4_p3_common_junction_and_video_bool_bilingual_guards(self) -> None:
+        """Ola 4 (4.1.8d): _common uses _is_symlink_or_junction; video pipeline checks EN/ES HUD and rejects JSON bools."""
+        common_src = (ROOT / "scripts" / "_common.py").read_text(encoding="utf-8")
+        self.assertNotIn("path.parent.is_symlink()", common_src)
+        self.assertNotIn("target.parent.is_symlink()", common_src)
+        self.assertIn("_is_symlink_or_junction(path.parent)", common_src)
+        self.assertIn("_is_symlink_or_junction(target.parent)", common_src)
+
+        if vpc is not None:
+            vpc_src = (ROOT / "videos_divulgacion" / "video_pipeline_common.py").read_text(encoding="utf-8")
+            self.assertIn("Cargando", vpc_src)
+            self.assertIn("Loading", vpc_src)
+            with self.assertRaises(ValueError):
+                vpc.compute_timeline([{"id": "s1"}], {"s1": {"duracion": True}}, transicion=0.0)
+            with self.assertRaises(ValueError):
+                vpc.collect_subtitles(
+                    [{"id": "s1"}],
+                    {"s1": {"subtitulos": [{"inicio": False, "fin": 1.0, "texto": "hi"}]}},
+                    [0.0],
+                    2.0,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

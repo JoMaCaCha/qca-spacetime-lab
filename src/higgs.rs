@@ -944,6 +944,9 @@ impl QuantumSpacetimeUniverse {
             self.set_message("No se puede desactivar el Higgs mientras el modelo estándar esté activo.");
             return;
         }
+        if mode == 0 && self.higgs.mode == 0 {
+            return;
+        }
         if mode != 0 && self.scenario != 0 {
             self.set_message("El campo de Higgs se usa en el escenario materia (la materia queda en pausa).");
             return;
@@ -998,7 +1001,14 @@ impl QuantumSpacetimeUniverse {
                         return;
                     }
                 } else {
-                    self.ym = crate::yangmills::YmField::new(2, self.dim, self.n);
+                    self.ym = crate::yangmills::YmField::new(1, self.dim, 0);
+                    let Some(ym) = crate::yangmills::YmField::try_new(2, self.dim, self.n) else {
+                        self.ncol = 1;
+                        self.sync_engine();
+                        self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                        return;
+                    };
+                    self.ym = ym;
                 }
                 if !self.higgs_alloc(4) {
                     self.higgs = HiggsField::new();
@@ -1590,7 +1600,14 @@ impl QuantumSpacetimeUniverse {
                 return;
             }
         } else {
-            self.ym = crate::yangmills::YmField::new(2, self.dim, self.n);
+            self.ym = crate::yangmills::YmField::new(1, self.dim, 0);
+            let Some(ym) = crate::yangmills::YmField::try_new(2, self.dim, self.n) else {
+                self.ncol = 1;
+                self.sync_engine();
+                self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                return;
+            };
+            self.ym = ym;
         }
         if !self.higgs_alloc(3) {
             self.higgs = HiggsField::new();
@@ -1613,7 +1630,9 @@ impl QuantumSpacetimeUniverse {
         self.bos.record = false;
         self.sync_engine();
         self.clear();
-        if !self.ensure_em_buffers() {
+        // El Higgs adjunto SU(2) (modo 3) no acopla a U(1): solo requiere tablas de vecinos `nbp`/`nbm`.
+        self.release_em_buffers();
+        if !self.ensure_nb_tables() {
             self.higgs = HiggsField::new();
             self.em.mode = 0;
             if self.ncol > 1 {

@@ -712,14 +712,19 @@ export function gravityDefaults() {
 }
 
 export function setGravUI(mode, gamma) {
-  $('grav-mode').value = String(mode);
+  if ($('grav-mode')) $('grav-mode').value = String(mode);
   const gNum = Number(gamma);
   const sl = $('s-gamma-g');
   if (sl && Number.isFinite(gNum)) {
+    if (sl.dataset && sl.dataset.defaultMax === undefined) {
+      sl.dataset.defaultMax = sl.max || '5e-6';
+    }
     if (gNum > Number(sl.max || 5e-6)) sl.max = String(gNum);
     sl.value = String(gNum);
   }
-  $('o-gamma-g').textContent = gNum.toExponential(1);
+  if ($('o-gamma-g') && Number.isFinite(gNum)) {
+    $('o-gamma-g').textContent = gNum.toExponential(1);
+  }
 }
 
 
@@ -785,6 +790,9 @@ export function syncControlsFromUniverse() {
   }
   if (typeof S.u.gravity_mode === 'function' && $('grav-mode')) {
     $('grav-mode').value = String(S.u.gravity_mode());
+  }
+  if (typeof S.u.expansion_active === 'function' && $('chk-exp')) {
+    $('chk-exp').checked = Boolean(S.u.expansion_active());
   }
   if (typeof S.u.gravity_gamma === 'function') {
     const gm = S.u.gravity_gamma();

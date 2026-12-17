@@ -206,7 +206,7 @@ impl QuantumSpacetimeUniverse {
         self.bos.rec_amp.push(a);
     }
 
-    fn bos_radial_amplitude(&self, k_index: usize) -> f64 {
+    pub(crate) fn bos_radial_amplitude(&self, k_index: usize) -> f64 {
         let n = self.n;
         let w = self.w;
         if n == 0 || w == 0 {
@@ -246,7 +246,9 @@ impl QuantumSpacetimeUniverse {
         let mean = sum_r / n as f64;
         let c = c_raw - mean * sum_cos;
         let s = s_raw - mean * sum_sin;
-        2.0 * c.hypot(s) / n as f64
+        let k_mod = k_index % w;
+        let scale = if k_mod == 0 || (w.is_multiple_of(2) && 2 * k_mod == w) { 1.0 } else { 2.0 };
+        scale * c.hypot(s) / n as f64
     }
 
     /// Campo eléctrico físico de una especie en el enlace l (0 = W¹, 1 = Z, 2 = fotón, 3 = W³).
@@ -307,16 +309,24 @@ impl QuantumSpacetimeUniverse {
             return crate::util::slice_ptr_or_null(&self.bos.shell);
         }
         let (w, h, d, n, dim) = (self.w, self.h, self.d, self.n, self.dim);
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            self.bos.shell = vec![0.0];
+            return crate::util::slice_ptr_or_null(&self.bos.shell);
+        };
         let mut acc: BTreeMap<i64, [f64; 4]> = BTreeMap::new();
-        let khat2: Vec<f64> = (0..n)
-            .map(|i| {
-                let (x, y, z) = self.coords(i);
-                let s = |m: usize, l: usize| 4.0 * (PI * m as f64 / l as f64).sin().powi(2);
-                s(x, w) + s(y, h) + if dim == 3 { s(z, d) } else { 0.0 }
-            })
-            .collect();
-        let mut buf = vec![Complex::new(0.0, 0.0); n];
+        let (Some(mut khat2), Some(mut buf)) = (
+            crate::util::try_alloc_vec(n, 0.0f64),
+            crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)),
+        ) else {
+            self.fft = Some(fft);
+            self.bos.shell = vec![0.0];
+            return crate::util::slice_ptr_or_null(&self.bos.shell);
+        };
+        for (i, slot) in khat2.iter_mut().enumerate() {
+            let (x, y, z) = self.coords(i);
+            let s = |m: usize, l: usize| 4.0 * (PI * m as f64 / l as f64).sin().powi(2);
+            *slot = s(x, w) + s(y, h) + if dim == 3 { s(z, d) } else { 0.0 };
+        }
         for (col, species) in [(1usize, 0u32), (1, 4), (2, 1), (3, 2)] {
             for a in 0..dim {
                 for (i, slot) in buf.iter_mut().enumerate() {
@@ -332,7 +342,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         let mut out = vec![acc.len() as f64];
         for (_, v) in acc {
             out.extend_from_slice(&v);
@@ -385,12 +395,15 @@ impl QuantumSpacetimeUniverse {
     /// la red (Φ = (0, v + δ₀) en reposo), integrado con el mismo salto de rana de s subpasos sobre un
     /// número entero de períodos (el que mejor cae en pasos enteros entre 15 y 60).
     pub fn floquet_exponent(&self, khat2: f32, species: u32) -> f64 {
+        let khat2_f = khat2 as f64;
+        if !khat2_f.is_finite() || khat2_f < 0.0 || khat2_f > 4.0 * self.dim as f64 + 1e-5 {
+            return f64::NAN;
+        }
         let s = self.em.substeps.max(1) as usize;
         let dt = 1.0 / s as f64;
         let (kap, g, gp, v, lam) = (self.em.kappa, self.higgs.g, self.higgs.gp, self.higgs.v, self.higgs.lambda);
         if !self.bos.delta0.is_finite()
             || self.bos.delta0.abs() < 1e-12
-            || !khat2.is_finite()
             || !lam.is_finite()
             || lam <= 0.0
         {

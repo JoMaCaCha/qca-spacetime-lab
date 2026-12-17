@@ -569,14 +569,11 @@ pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 
     let kmax = (k_over_m * m).min(40.0);
     #[cfg(not(target_arch = "wasm32"))]
     let kmax = (k_over_m * m).min(200.0);
-    // Adapta el número de pasos para garantizar dk ≤ 0,02 << 2π (sin saltos de zona de Brillouin)
-    let steps = ((kmax * 1.01 / 0.02).ceil() as usize).clamp(2000, 10_000);
-    let dk = kmax * 1.01 / steps as f64;
-    let mut v: Vec<C> = vec![C::new(1.0 / (nc as f64).sqrt(), 0.0); nc];
-    let mut om_prev = m;
-    let mut omegas = Vec::with_capacity(steps + 1);
-    for s in 0..=steps {
-        let kk = s as f64 * dk;
+
+    // Sigue adiabáticamente la rama simétrica a paso adaptativo: resuelve el cruce evitado
+    // en k ~ m (y en los bordes de zona de Brillouin k ≈ j·π) con Δk ≤ 0,1·max(m, dist(k, πℤ))
+    // y acota Δk ≤ 0,02 lejos de cruces, evitando saltos hacia la banda plana ω = 0.
+    let step_track = |kk: f64, v_cur: &[C], om_cur: f64| -> Option<(Vec<C>, f64)> {
         let ph = shift_phases([kk * nh[0], kk * nh[1], kk * nh[2]], dim);
         let mut u = coin.clone();
         for (i, &phi) in ph.iter().enumerate().take(nc) {
@@ -586,28 +583,78 @@ pub(crate) fn grover_speed(dim: u32, m: f64, k_over_m: f64, n: [f64; 3]) -> f64 
         }
         let e = linalg::eig(u, nc);
         if e.vectors.is_empty() || e.values.is_empty() {
-            omegas.push(om_prev);
-            continue;
+            return None;
         }
         let mut best = 0;
         let mut bo = -1.0;
         for (j, vec) in e.vectors.iter().enumerate() {
-            let o: C = vec.iter().zip(&v).map(|(a, b)| a.conj() * b).sum();
+            let o: C = vec.iter().zip(v_cur).map(|(a, b)| a.conj() * b).sum();
             let on = o.norm();
             if on > bo {
                 bo = on;
                 best = j;
             }
         }
-        v = e.vectors[best].clone();
-        // ω continuo (sin saltos de 2π)
         let raw_om = -e.values[best].arg();
-        let om = om_prev + wrap_angle(raw_om - om_prev);
-        om_prev = om;
-        omegas.push(om);
+        let om = om_cur + wrap_angle(raw_om - om_cur);
+        Some((e.vectors[best].clone(), om))
+    };
+
+    let mut v: Vec<C> = vec![C::new(1.0 / (nc as f64).sqrt(), 0.0); nc];
+    let mut om_prev = m;
+    let mut k_cur = 0.0f64;
+    if let Some((v0, om0)) = step_track(0.0, &v, om_prev) {
+        v = v0;
+        om_prev = om0;
     }
-    let i = ((kmax / dk).round() as usize).clamp(1, steps - 1);
-    (omegas[i + 1] - omegas[i - 1]) / (2.0 * dk)
+    let dist_to_zone_crossing = |kk: f64| -> f64 {
+        let mut d_min = (kk - (kk / PI).round() * PI).abs();
+        for &c in nh.iter().take(dim as usize) {
+            if c.abs() > 1e-9 {
+                let ka = kk * c;
+                let da = ((ka - (ka / PI).round() * PI) / c).abs();
+                if da < d_min {
+                    d_min = da;
+                }
+            }
+        }
+        d_min
+    };
+    const MAX_TRACK_STEPS: usize = 40_000;
+    for _ in 0..MAX_TRACK_STEPS {
+        if k_cur >= kmax {
+            break;
+        }
+        let d_zone = dist_to_zone_crossing(k_cur);
+        let dk_step = (0.1 * m.max(d_zone)).clamp(1e-9, 0.02);
+        let k_next = (k_cur + dk_step).min(kmax);
+        if let Some((vn, omn)) = step_track(k_next, &v, om_prev) {
+            v = vn;
+            om_prev = omn;
+        }
+        k_cur = k_next;
+    }
+    if (k_cur - kmax).abs() > 1e-15 {
+        if let Some((vn, omn)) = step_track(kmax, &v, om_prev) {
+            v = vn;
+            om_prev = omn;
+        }
+    }
+    let d_zone_end = dist_to_zone_crossing(kmax);
+    let h = (0.01 * kmax)
+        .min(0.05 * m.max(d_zone_end))
+        .clamp(1e-11, 1e-4)
+        .min(0.5 * kmax);
+    if !(h.is_finite() && h > 0.0) {
+        return f64::NAN;
+    }
+    let Some((_, om_plus)) = step_track(kmax + h, &v, om_prev) else {
+        return f64::NAN;
+    };
+    let Some((_, om_minus)) = step_track(kmax - h, &v, om_prev) else {
+        return f64::NAN;
+    };
+    (om_plus - om_minus) / (2.0 * h)
 }
 
 #[wasm_bindgen]

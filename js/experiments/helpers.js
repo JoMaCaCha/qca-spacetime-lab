@@ -1,6 +1,17 @@
 // Shared helpers used across multiple experiment submodules.
 
-import { $, minImage, unpackVortices } from '../utils.js';
+import { $, minImage, unpackVortices, unpackUnruhModes } from '../utils.js';
+
+export { unpackUnruhModes };
+
+/** Lee los puntos 3D de líneas de vórtice como `Float32Array` desacoplado de la memoria WASM. */
+export function readVortexLinePoints(u, f32view) {
+  if (typeof u.vortex_line_points_ptr === 'function' && typeof u.vortex_line_points_len === 'function') {
+    const len = u.vortex_line_points_len();
+    return len > 0 ? f32view(u.vortex_line_points_ptr(), len).slice() : new Float32Array(0);
+  }
+  return u.vortex_line_points();
+}
 
 export const MS2 = 2 * Math.tan(0.5);
 export const MS3 = 3 * Math.tan(0.5);
@@ -141,6 +152,25 @@ export function createExperimentHelpers(api) {
     return n > 0 ? unpackVortices(api.f32view(u.vortex_data_ptr(), 3 * n), n) : [];
   }
 
+  /** Calcula y lee el perfil radial `[bin, densidad]` centrado en `(x, y, z)`. */
+  function readRadialProfile(u, x, y, z) {
+    let nb = u.compute_radial_profile(x, y, z);
+    if (typeof u.radial_profile_len === 'function') {
+      nb = Math.min(nb, Math.floor(u.radial_profile_len() / 2));
+    }
+    const pr = nb > 0 ? api.f64view(u.radial_profile_ptr(), 2 * nb) : new Float64Array(0);
+    const prof = new Array(nb);
+    for (let b = 0; b < nb; b++) prof[b] = [b, pr[2 * b]];
+    return prof;
+  }
+
+  /** Lee las fracciones de ramificación del bosón Z para un valor dado de `sin² θ_W`. */
+  function readZBranching(u, s2w) {
+    const ptr = u.z_branching_ptr(s2w);
+    const len = typeof u.z_branching_len === 'function' ? Math.min(4, u.z_branching_len()) : 4;
+    return len > 0 ? Array.from(api.f64view(ptr, len)) : [];
+  }
+
   return {
     tracker,
     auxUniverse,
@@ -154,5 +184,9 @@ export function createExperimentHelpers(api) {
     unwrapPeriodic,
     stepChunked,
     readVortices,
+    readRadialProfile,
+    readVortexLinePoints: (u) => readVortexLinePoints(u, api.f32view),
+    readZBranching,
+    unpackUnruhModes,
   };
 }

@@ -76,7 +76,7 @@ addExperiment({
       const ls = []; await ctx.run(steps, 20, d => { ls.push(Math.log(Math.max(1e-300, u.em_e_rms()))); if (snap && d > snap[0] && d <= snap[1]) u.capture_field_snapshot(); ctx.progress(f0 + (f1 - f0) * d / steps); });
       return { u, ls };
     };
-    const window = (ls) => { const lo = Math.min(...ls.slice(0, 20)) + 2, hi = Math.max(...ls) - 2; const st = ls.findIndex(v => v > lo), en = ls.findIndex(v => v > hi); return { st, en, g: en > st + 5 ? linFit(ls.slice(st, en).map((_, i) => st + i), ls.slice(st, en)).b : 0 }; };
+    const window = (ls) => { const lo = Math.min(...ls.slice(0, 20)) + 2, hi = Math.max(...ls) - 2; const st = ls.findIndex(v => v > lo), en = ls.findIndex(v => v > hi); return { st, en, g: st >= 0 && en > st + 5 ? linFit(ls.slice(st, en).map((_, i) => st + i), ls.slice(st, en)).b : 0 }; };
     const g1 = await grow(0.05, 0.25, 2000, 0.4, 0.6);
     const w = window(g1.ls);
     rows.push({ label: 'tasa de crecimiento del rms de E, q = 0,05', pred: `0,4–0,6 × ω_p (ref. 0,51; γ ≈ ½·q·√ρ̄)`, meas: `${fmt(w.g, 5)} = ${fmt(w.g / wp, 3)} × ω_p`, ok: w.g / wp > 0.4 && w.g / wp < 0.6 });

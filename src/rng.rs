@@ -12,8 +12,8 @@ impl SplitMix64 {
         SplitMix64 { state: seed ^ 0x6A09_E667_F3BC_C908, spare: None }
     }
 
-    /// Devuelve el estado interno del generador SplitMix64 (sin reserva Box–Muller; usar `snapshot()`
-    /// si se intercala `gauss()` antes de serializar).
+    /// Devuelve el estado interno del generador SplitMix64 (sin reserva Box–Muller; solo válido
+    /// cuando el punto de captura no intercala `gauss()`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub fn state(&self) -> u64 {
@@ -27,14 +27,14 @@ impl SplitMix64 {
     }
 
     /// Captura el estado completo del generador, incluyendo el valor de reserva de Box–Muller.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn snapshot(&self) -> (u64, Option<f64>) {
         (self.state, self.spare)
     }
 
     /// Restaura exactamente el generador (estado y reserva Box–Muller) desde `snapshot()`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub fn from_snapshot(state: u64, spare: Option<f64>) -> Self {
         SplitMix64 { state, spare: spare.filter(|v| v.is_finite()) }

@@ -96,7 +96,7 @@ fn t225_cached_fft_reuse_and_zero_alloc_em_energy() {
         u.em.compact = compact;
         u.set_field_substeps(2);
         u.seed_gluon_bath(0.35, 123);
-        assert!(u.em.fft.is_some(), "seed_gluon_bath debe dejar em.fft cacheado");
+        assert!(u.fft.is_some(), "seed_gluon_bath debe dejar fft cacheado");
         u.step_n(3);
         let got = u.em_energy();
 
@@ -138,7 +138,7 @@ fn t225_cached_fft_reuse_and_zero_alloc_em_energy() {
     ud.set_scenario(2);
     ud.inject_dirac_packet(8.0, 8.0, 3.0, 0.4, 0.0, 1);
     let pop2 = ud.dirac_band_population();
-    assert!(pop2 > 0.85 && pop2 <= 1.0001 && ud.em.fft.is_some(), "Dirac 2D pop2={pop2}, fft={}", ud.em.fft.is_some());
+    assert!(pop2 > 0.85 && pop2 <= 1.0001 && ud.fft.is_some(), "Dirac 2D pop2={pop2}, fft={}", ud.fft.is_some());
 
     let mut us = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
     us.set_scenario(2);
@@ -146,7 +146,7 @@ fn t225_cached_fft_reuse_and_zero_alloc_em_energy() {
     let pop3 = us.spinor_band_population();
     let curv = us.spinor_mean_curvature(0);
     let fm = us.static_charge_field_mean(3.0, 3.0, 3.0, 1.0, 1.0, 0);
-    assert!(pop3 > 0.8 && curv.is_finite() && fm.is_finite() && us.em.fft.is_some());
+    assert!(pop3 > 0.8 && curv.is_finite() && fm.is_finite() && us.fft.is_some());
 
     let mut ua = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
     ua.inject_energy_blob(4, 4, 0, 1.5, 5.0);
@@ -266,7 +266,7 @@ fn t264_p2_render_scratch_phase_cache_and_sm_parity() {
     u.reset_lab_buffers();
     assert!(u.fft.is_none());
     assert!(u.cbuf.is_empty() && u.cbuf.capacity() == 0);
-    assert!(u.em.fft.is_none());
+    assert!(u.fft.is_none());
     assert!(u.sol.labels.is_empty() && u.sol.labels.capacity() == 0);
     assert!(u.render_scratch.gauge_b.is_empty() && u.render_scratch.gauge_b.capacity() == 0);
 
@@ -1769,4 +1769,227 @@ fn t284_wave3_p2_security_linalg_numerics_and_perf() {
     assert!((px / norm - 0.35).abs() < 0.05, "MED-21: px/N inesperado: {}", px / norm);
     assert!((py / norm + 0.25).abs() < 0.05, "MED-21: py/N inesperado: {}", py / norm);
     assert!((pz / norm - 0.15).abs() < 0.05, "MED-21: pz/N inesperado: {}", pz / norm);
+}
+
+#[test]
+fn t286_ola3_audit_p2_regressions() {
+    use crate::dmrg::run_two_species_lorentz_rg;
+    use crate::fftn::{wavenumber, FftN};
+    use crate::linalg::C;
+    use crate::mps::Mps;
+    use crate::studies::extract_lanczos_ir_pole;
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step_ws, TdvpWorkspace, U1Cmps,
+    };
+
+    // 1. M-09: step_n guarda precondiciones exactas (Grover/Dirac2d) y detiene Skyrme al converger L-BFGS
+    let mut u_gr = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_gr.buffer_read.clear();
+    assert_eq!(u_gr.step_n(5), 0, "M-09: Grover sin buffer_read no debe avanzar step_n");
+    assert_eq!(u_gr.t, 0, "M-09: Grover sin buffer_read no debe incrementar t");
+
+    let mut u_d2 = QuantumSpacetimeUniverse::new(8, 8, 1, 0.2, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.buffer_write.clear();
+    assert_eq!(u_d2.step_n(4), 0, "M-09: Dirac2d sin buffer_write no debe avanzar step_n");
+    assert_eq!(u_d2.t, 0, "M-09: Dirac2d sin buffer_write no debe incrementar t");
+
+    let mut u_sky = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_sky.set_scenario(8);
+    u_sky.skyrme_init(1, 1.0, 2.0);
+    let sky_done = u_sky.step_n(10_000);
+    assert!(
+        sky_done > 0 && sky_done < 10_000,
+        "M-09: step_n en Skyrme debe detenerse al converger L-BFGS en lugar de consumir los 10000 pasos (ran={sky_done})"
+    );
+    assert_eq!(u_sky.t, sky_done, "M-09: t debe registrar solo las iteraciones ejecutadas por Skyrme");
+
+    // 2. M-13: extract_lanczos_ir_pole propaga NaN en e0/evals/vecs y coincide en caso finito
+    assert!(extract_lanczos_ir_pole(f64::NAN, &[1.0], &[vec![1.0]], 1e-4, 1e-3, 1e-6).is_nan());
+    assert!(extract_lanczos_ir_pole(0.0, &[f64::NAN], &[vec![1.0]], 1e-4, 1e-3, 1e-6).is_nan());
+    assert!(extract_lanczos_ir_pole(0.0, &[1.0], &[vec![f64::NAN]], 1e-4, 1e-3, 1e-6).is_nan());
+    let pole_ok = extract_lanczos_ir_pole(1.0, &[1.5, 2.5], &[vec![0.8], vec![0.6]], 1e-4, 1e-3, 1e-6);
+    assert!((pole_ok - 0.5).abs() < 1e-12, "M-13: polo IR esperado 0.5, obtenido {pole_ok}");
+
+    // 3. M-14: apply_schwinger_electric_mpo_theta acota chi_max y propaga NaN sin pánico
+    let mut mps = Mps::neel_vacuum(4);
+    let q_ext = [0i32; 4];
+    let clipped = mps.apply_schwinger_electric_mpo_theta(C::new(0.0, 0.1), &q_ext, 0.25, 2, usize::MAX, 1e-12);
+    assert_eq!(clipped, 0, "M-14: apply_schwinger_electric_mpo_theta sin recorte de flujo esperado (clipped={clipped})");
+    let max_chi = mps.dr.iter().copied().max().unwrap_or(0);
+    assert!(max_chi > 0 && max_chi <= 512, "M-14: chi_max debe acotarse sin overflow (max_chi={max_chi})");
+    let sz_ok = mps.expect_sz();
+    assert!(sz_ok.iter().all(|v| v.is_finite()), "M-14: expect_sz finito esperado: {sz_ok:?}");
+    mps.apply_schwinger_electric_mpo_theta(C::new(f64::NAN, 0.0), &q_ext, 0.0, 2, 16, 1e-12);
+    assert!(mps.expect_sz().iter().all(|v| v.is_nan()), "M-14: alpha=NaN debe envenenar MPS con NaN");
+
+    // 4. M-16 (U(1)-MPS, TDVP, DMRG): rung_neel_correlator_right_canonical coincide con rung_neel_correlator y TDVP conserva norma/energía
+    let mpo4 = schwinger_2f_exact_mpo(4, 1.0, 0.35, 0.4);
+    let (_, mut gs4) = run_u1_dmrg(&mpo4, 16, 4);
+    let corr_ref = gs4.rung_neel_correlator(0, 2);
+    gs4.right_canonicalize();
+    let corr_fast = gs4.rung_neel_correlator_right_canonical(0, 2);
+    assert!(
+        (corr_fast - corr_ref).abs() < 1e-12,
+        "M-16: rung_neel_correlator_right_canonical difiere: {corr_fast} vs {corr_ref}"
+    );
+    let mut tdvp_psi = U1Cmps::from_real(&gs4);
+    let mut tdvp_ws = TdvpWorkspace::new();
+    let l_tdvp = tdvp_psi.l;
+    let mut l_env = vec![Vec::new(); l_tdvp + 1];
+    let mut r_env = vec![Vec::new(); l_tdvp + 1];
+    l_env[0] = vec![C::new(1.0, 0.0)];
+    r_env[l_tdvp] = vec![C::new(1.0, 0.0)];
+    for i in (0..l_tdvp).rev() {
+        let dr = tdvp_psi.q_bonds[i + 1].len();
+        let dl = tdvp_psi.q_bonds[i].len();
+        let dw_r = mpo4.sites[i].dr;
+        let dw_l = mpo4.sites[i].dl;
+        let mut nxt = vec![C::new(0.0, 0.0); dl * dw_l * dl];
+        let a = &tdvp_psi.tensors[i];
+        for term in &mpo4.sites[i].terms {
+            for s2 in 0..2 {
+                for s1 in 0..2 {
+                    let op = term.c * term.op[s2][s1];
+                    if op == 0.0 {
+                        continue;
+                    }
+                    for al in 0..dl {
+                        for bl in 0..dl {
+                            let mut acc = C::new(0.0, 0.0);
+                            for ar in 0..dr {
+                                let aa = a[(al * 2 + s1) * dr + ar];
+                                if aa == C::new(0.0, 0.0) {
+                                    continue;
+                                }
+                                for br in 0..dr {
+                                    let bb = a[(bl * 2 + s2) * dr + br].conj();
+                                    let rv = r_env[i + 1][(ar * dw_r + term.r) * dr + br];
+                                    acc += aa * bb * rv;
+                                }
+                            }
+                            nxt[(al * dw_l + term.l) * dl + bl] += acc * op;
+                        }
+                    }
+                }
+            }
+        }
+        r_env[i] = nxt;
+    }
+    let ok1 = tdvp_2site_step_ws(&mut tdvp_psi, &mpo4, &mut l_env, &mut r_env, 0.05, 16, &mut tdvp_ws);
+    let ok2 = tdvp_2site_step_ws(&mut tdvp_psi, &mpo4, &mut l_env, &mut r_env, 0.05, 16, &mut tdvp_ws);
+    assert!(ok1 && ok2, "M-16: tdvp_2site_step_ws debe completar 2 pasos sin error");
+    assert!(
+        tdvp_psi.tensors.iter().all(|t| t.iter().all(|z| z.re.is_finite() && z.im.is_finite())),
+        "M-16: tensores TDVP deben permanecer finitos"
+    );
+    let rg_out = run_two_species_lorentz_rg(4, 1.0, 1.0, 0.2, 8);
+    assert!(!rg_out.is_empty() && rg_out.iter().all(|v| v.is_finite()), "M-16: DMRG ladder debe mantenerse finito");
+
+    // 5. M-16 (analysis.rs): total_momentum 3D con tiling (w=20 > 16) coincide con FFT 3D completa a <1e-12
+    let mut u_t3 = QuantumSpacetimeUniverse::new(20, 10, 8, 0.4, 0.0, 1.0);
+    u_t3.seed_random_soup(1.2, 314);
+    u_t3.boost_field(0.31, -0.43, 0.27);
+    let p_tiled = [u_t3.total_momentum(0), u_t3.total_momentum(1), u_t3.total_momentum(2)];
+    let mut fft3 = FftN::new(u_t3.w, u_t3.h, u_t3.d);
+    let mut buf3 = vec![C::new(0.0, 0.0); u_t3.n];
+    let stride3 = u_t3.stride();
+    let namp3 = u_t3.nc * u_t3.ncol;
+    let kx_t: Vec<f64> = (0..u_t3.w).map(|i| wavenumber(i, u_t3.w)).collect();
+    let ky_t: Vec<f64> = (0..u_t3.h).map(|i| wavenumber(i, u_t3.h)).collect();
+    let kz_t: Vec<f64> = (0..u_t3.d).map(|i| wavenumber(i, u_t3.d)).collect();
+    let mut p_ref = [0.0f64; 3];
+    for ch in 0..namp3 {
+        for (i, slot) in buf3.iter_mut().enumerate() {
+            *slot = C::new(u_t3.buffer_read[i * stride3 + 2 * ch] as f64, u_t3.buffer_read[i * stride3 + 2 * ch + 1] as f64);
+        }
+        fft3.forward(&mut buf3);
+        for (z, &kz) in kz_t.iter().enumerate() {
+            for (y, &ky) in ky_t.iter().enumerate() {
+                let row = (z * u_t3.h + y) * u_t3.w;
+                for (x, &kx) in kx_t.iter().enumerate() {
+                    let ns = buf3[row + x].norm_sqr();
+                    p_ref[0] += kx * ns;
+                    p_ref[1] += ky * ns;
+                    p_ref[2] += kz * ns;
+                }
+            }
+        }
+    }
+    for ax in 0..3 {
+        let pr = p_ref[ax] / u_t3.n as f64;
+        assert!(
+            (p_tiled[ax] - pr).abs() <= 1e-12 * pr.abs().max(1.0),
+            "M-16: total_momentum 3D tiled eje {ax} difiere: {} vs {pr}",
+            p_tiled[ax]
+        );
+    }
+
+    // 6. M-16 (light.rs, unruh.rs, analog.rs, yangmills.rs, weyl.rs, sm.rs)
+    let mut u_l = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    u_l.set_scenario(4);
+    u_l.inject_light_packet(16.0, 16.0, 3.0, 3.0, 0.35);
+    let uw = u_l.light_upper_weight();
+    assert!(uw > 0.99 && uw <= 1.0 + 1e-9, "M-16: light_upper_weight con tabla 1D debe superar 0.99 (got {uw})");
+
+    let mut u_un = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let occ_ptr = u_un.unruh_occupations(10, 0.3);
+    let occ_len = u_un.unruh_occupations_len() as usize;
+    assert!(occ_len >= 20 && !occ_ptr.is_null(), "M-16: unruh_occupations con Jacobi 4x4 vacío");
+    // SAFETY: occ_ptr apunta al vector interno del propio universo con al menos occ_len elementos f64.
+    let occ_slice = unsafe { std::slice::from_raw_parts(occ_ptr, occ_len) };
+    assert!(occ_slice.iter().all(|v| v.is_finite()), "M-16: unruh_occupations debe ser completamente finito");
+
+    let mut u_an = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    u_an.acoustic_strip_init(32, 2, -1.2, -0.05, 8.0, 0.4);
+    let sinfo = u_an.strip_info();
+    assert!(sinfo.len() == 18 && sinfo.iter().all(|v| v.is_finite()) && sinfo[0] > 0.0, "M-16: Strip simétrica debe dar strip_info finito");
+
+    let mut u_ym = QuantumSpacetimeUniverse::new(6, 6, 6, 0.4, 0.0, 1.0);
+    u_ym.set_gauge_group(2);
+    u_ym.set_em(1, 0.25, 0.35);
+    u_ym.seed_gluon_bath(0.3, 42);
+    u_ym.ym.e.fill(0.0);
+    let e_fast = u_ym.ym_energy();
+    let mut w_ref = 0.0;
+    for i in 0..u_ym.n {
+        for a in 0..u_ym.dim {
+            for b in (a + 1)..u_ym.dim {
+                w_ref += 2.0 - u_ym.ym_plaq_p(i, a, b).trace().re;
+            }
+        }
+    }
+    let e_ref = 2.0 * u_ym.em.kappa * w_ref;
+    assert!((e_fast - e_ref).abs() < 1e-11, "M-16: ym_energy cuaterniónico SU(2) difiere: {e_fast} vs {e_ref}");
+
+    let u_w = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    let w_branch = u_w.weyl_adiabatic_branch_2d(8, 8, 0, 1, -0.4, 0.4, 0.1, 0.1);
+    assert!(!w_branch.is_empty() && w_branch.iter().all(|v| v.is_finite()), "M-16: weyl_adiabatic_branch debe ser finito");
+
+    let mut u_sm = QuantumSpacetimeUniverse::new(6, 6, 6, 0.2, 0.0, 1.0);
+    u_sm.set_scenario_sm(1, false, false, 0.6, 0.35, 0.0);
+    u_sm.inject_sm_packet(0, 3.0, 3.0, 3.0, 1.2, 0.2, 0.0, 0.0, 0);
+    let n_sm0 = u_sm.species_norm(0) + u_sm.species_norm(1);
+    let g_before = u_sm.sm_gauss_residuals();
+    u_sm.sm_random_gauge(0.2, 99);
+    let g_after = u_sm.sm_gauss_residuals();
+    let n_sm1 = u_sm.species_norm(0) + u_sm.species_norm(1);
+    assert!(
+        g_after[0].is_nan()
+            && g_after[1].is_finite()
+            && g_after[2].is_finite()
+            && (g_after[1] - g_before[1]).abs() < 1e-12
+            && (g_after[2] - g_before[2]).abs() < 1e-12
+            && (n_sm1 - n_sm0).abs() < 1e-12,
+        "M-16: sm_random_gauge sin quarks debe conservar invariancia gauge SU(2)xU(1) y norma del doblete: {g_before:?} -> {g_after:?}, norm {n_sm0} -> {n_sm1}"
+    );
+
+    // 7. M-20: expansion_active() refleja exactamente set_expansion(true/false)
+    let mut u_ex = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_ex.set_gravity(1, 1e-4);
+    assert!(!u_ex.expansion_active(), "M-20: expansion_active debe iniciar en false");
+    u_ex.set_expansion(true, 4.0);
+    assert!(u_ex.expansion_active(), "M-20: expansion_active debe ser true tras set_expansion(true)");
+    u_ex.set_expansion(false, 4.0);
+    assert!(!u_ex.expansion_active(), "M-20: expansion_active debe volver a false tras set_expansion(false)");
 }

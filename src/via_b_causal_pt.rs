@@ -868,8 +868,8 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let m_rep = inp.betas.len();
     let inv_n = 1.0 / inp.n.max(1) as f64;
     let mut replicas = Vec::with_capacity(m_rep);
-    let (mut best_chi, mut best_beta_c) = (-1.0f64, 0.0);
-    let (mut best_chi_main, mut best_beta_c_main) = (-1.0f64, 0.0);
+    let (mut best_chi, mut best_beta_c) = (f64::NEG_INFINITY, f64::NAN);
+    let (mut best_chi_main, mut best_beta_c_main) = (f64::NEG_INFINITY, f64::NAN);
     let mut binder_min_main = f64::INFINITY;
     let mut beta_zero_idx = inp.fixed_zero_idx.unwrap_or(0);
     let mut best_zero_dist = f64::INFINITY;
@@ -913,12 +913,15 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     }
     let tot_acc: usize = inp.pair_accs.iter().sum();
     let tot_try: usize = inp.pair_tries.iter().sum();
-    let min_pair_swap = inp
-        .pair_accs
-        .iter()
-        .zip(inp.pair_tries)
-        .map(|(&a, &t)| a as f64 / t.max(1) as f64)
-        .fold(1.0f64, f64::min);
+    let min_pair_swap = if inp.pair_accs.is_empty() || inp.pair_tries.is_empty() {
+        0.0
+    } else {
+        inp.pair_accs
+            .iter()
+            .zip(inp.pair_tries)
+            .map(|(&a, &t)| a as f64 / t.max(1) as f64)
+            .fold(1.0f64, f64::min)
+    };
 
     PtRunResult {
         n_elem: inp.n,
@@ -926,9 +929,9 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
         swap_acceptance: tot_acc as f64 / tot_try.max(1) as f64,
         min_pair_swap,
         beta_c_est: best_beta_c,
-        chi_peak: best_chi,
+        chi_peak: if best_chi.is_finite() { best_chi } else { f64::NAN },
         beta_c_main: best_beta_c_main,
-        chi_peak_main: best_chi_main,
+        chi_peak_main: if best_chi_main.is_finite() { best_chi_main } else { f64::NAN },
         binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
         beta_zero_idx,
         replicas,

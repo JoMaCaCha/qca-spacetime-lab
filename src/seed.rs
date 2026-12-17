@@ -110,7 +110,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     #[inline]
-    fn is_matter_buffer_engine(&self) -> bool {
+    pub(crate) fn is_matter_buffer_engine(&self) -> bool {
         matches!(self.engine, crate::ActiveEngine::Grover | crate::ActiveEngine::Dirac2d) && self.has_matter_read()
     }
 
@@ -208,7 +208,11 @@ impl QuantumSpacetimeUniverse {
         let mut field = if had_write {
             std::mem::take(&mut self.buffer_write)
         } else {
-            vec![0.0f32; 2 * n]
+            let Some(v) = crate::util::try_alloc_vec(2 * n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+                return;
+            };
+            v
         };
         for i in 0..n {
             field[2 * i] = rng.gauss() as f32;

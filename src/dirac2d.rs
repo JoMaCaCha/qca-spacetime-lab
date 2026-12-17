@@ -294,6 +294,10 @@ impl QuantumSpacetimeUniverse {
 
     /// Construye un paquete gaussiano de Dirac 2D (norma 1) con el espinor de la banda pedida en k₀.
     pub(crate) fn add_dirac_packet(&mut self, x0: f64, y0: f64, sigma: f64, kx: f64, ky: f64, band: i32) {
+        if !(x0.is_finite() && y0.is_finite() && sigma.is_finite() && kx.is_finite() && ky.is_finite()) {
+            return;
+        }
+        let sigma = sigma.max(1e-3);
         let spinor = if band == 0 {
             [c(1.0, 0.0), c(0.0, 0.0)]
         } else {
@@ -350,7 +354,7 @@ impl QuantumSpacetimeUniverse {
     /// q·A(r₀) promediado en los enlaces de la celda central (paquetes con momento cinético, §2.10):
     /// la envolvente se multiplica por e^{iq·A(r₀)·(r − r₀)}.
     pub(crate) fn packet_gauge_phase(&self, x0: f64, y0: f64) -> (f64, f64) {
-        if self.em.mode == 0 || self.em.a.len() < 2 * self.n {
+        if self.em.mode == 0 || self.ncol > 1 || self.em.a.len() < 2 * self.n {
             return (0.0, 0.0);
         }
         let c = self.wrap_cell(x0.round() as i32, y0.round() as i32, 0);

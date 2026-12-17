@@ -224,25 +224,46 @@ fn exact_ir_structure_velocity(sec0: &LadderSector, e0: f64, gs0: &[f64], leg: u
     });
 
     let (evals, vecs) = crate::linalg::diag_sym_tridiag(&alphas, &betas);
+    let omega_ir = extract_lanczos_ir_pole(e0, &evals, &vecs, 1e-4, 0.08, 0.06);
+    if !omega_ir.is_finite() {
+        return f64::NAN;
+    }
+    omega_ir / (2.0 * (0.5 * q).sin())
+}
+
+/// Extrae el primer polo infrarrojo agrupado a partir de autovalores/autovectores tridiagonales de Lanczos.
+/// Propaga `NaN` explícitamente si `e0`, `evals` o los pesos espectrales no son finitos.
+pub(crate) fn extract_lanczos_ir_pole(
+    e0: f64,
+    evals: &[f64],
+    vecs: &[Vec<f64>],
+    min_omega: f64,
+    cluster_tol: f64,
+    min_cluster_weight: f64,
+) -> f64 {
     let m = evals.len().min(vecs.len());
     if !e0.is_finite() || m == 0 || !evals[..m].iter().all(|v| v.is_finite()) {
         return f64::NAN;
     }
-    // Recopilamos polos físicos (ω_n = E_n − E_0 > 10⁻⁴, peso p_n = |y_{0,n}|²)
-    let mut poles: Vec<(f64, f64)> = (0..m)
-        .filter_map(|k| {
-            let y0 = *vecs[k].first()?;
-            Some((evals[k] - e0, y0 * y0))
-        })
-        .filter(|&(w_ex, p)| w_ex > 1e-4 && p > 1e-4)
-        .collect();
+    let mut poles: Vec<(f64, f64)> = Vec::with_capacity(m);
+    for k in 0..m {
+        let Some(&y0) = vecs[k].first() else {
+            continue;
+        };
+        if !y0.is_finite() {
+            return f64::NAN;
+        }
+        let w_ex = evals[k] - e0;
+        let p = y0 * y0;
+        if w_ex > min_omega && p > 1e-4 {
+            poles.push((w_ex, p));
+        }
+    }
     poles.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Agrupamos polos casi degenerados (Δω ≤ 0,08) y seleccionamos el primer modo infrarrojo
-    // acústico con peso espectral apreciable (p_cluster ≥ 0,06), evitando modos ópticos UV de alta energía.
     let mut clusters: Vec<(f64, f64)> = Vec::new();
     for &(w_ex, p) in &poles {
         if let Some(last) = clusters.last_mut() {
-            if (w_ex - last.0).abs() <= 0.08 {
+            if (w_ex - last.0).abs() <= cluster_tol {
                 let pnew = last.1 + p;
                 last.0 = (last.0 * last.1 + w_ex * p) / pnew;
                 last.1 = pnew;
@@ -251,13 +272,12 @@ fn exact_ir_structure_velocity(sec0: &LadderSector, e0: f64, gs0: &[f64], leg: u
         }
         clusters.push((w_ex, p));
     }
-    let omega_ir = clusters
+    clusters
         .iter()
-        .find(|&&(_, p)| p >= 0.06)
+        .find(|&&(_, p)| p >= min_cluster_weight)
         .or_else(|| clusters.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
         .map(|&(w_ex, _)| w_ex)
-        .unwrap_or(0.0);
-    omega_ir / (2.0 * (0.5 * q).sin())
+        .unwrap_or(0.0)
 }
 
 /// Transferencia EXACTA de carga de sabor ΔN_B(t) = ⟨N_B(t)⟩ − N_r/2 tras inyectar σ⁺ en la

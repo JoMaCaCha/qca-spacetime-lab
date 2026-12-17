@@ -4,7 +4,7 @@
 use super::exact_ed::Schwinger2fCouplings;
 use super::u1_mps::{
     reset_buckets, run_u1_dmrg, schwinger_2f_exact_mpo, u1_apply_two_site_heff,
-    u1_contract_two_site, u1_svd_split_two_site, u1_update_left_into, u1_update_right_into,
+    u1_contract_two_site_into, u1_svd_split_two_site, u1_update_left_into, u1_update_right_into,
     validate_u1_mpo, U1Cmps, U1HeffScratch, U1Mpo, U1MpoSite, U1MpoTerm, U1Mps, U1MpsGen,
     U1TwoSiteCtx, PHYS_Q,
 };
@@ -41,11 +41,17 @@ struct KrylovComplexWorkspace {
 struct OneSiteScratch {
     valid1: Vec<(usize, usize, usize, usize)>,
     v0: Vec<C>,
+    res: Vec<C>,
     le_by_wl_bl: Vec<Vec<(usize, C)>>,
     re_by_ar_wr: Vec<Vec<(usize, C)>>,
     w_ops: Vec<(usize, usize, usize, usize, f64)>,
     lt: Vec<C>,
     wt: Vec<C>,
+    lt_active: Vec<Vec<usize>>,
+    wt_active: Vec<Vec<usize>>,
+    lt_mark: Vec<u32>,
+    wt_mark: Vec<u32>,
+    mark_gen: u32,
 }
 
 /// Workspace persistente con doble búfer para `tdvp_2site_step_ws` (A-9).
@@ -60,6 +66,8 @@ pub(crate) struct TdvpWorkspace {
     scratch: U1HeffScratch<C>,
     ctx: U1TwoSiteCtx<C>,
     sweep_order: Vec<(usize, bool)>,
+    v0_two: Vec<C>,
+    psi_next: Vec<C>,
 }
 
 impl Default for TdvpWorkspace {
@@ -85,6 +93,8 @@ impl TdvpWorkspace {
             scratch: U1HeffScratch::new(),
             ctx: U1TwoSiteCtx::new(),
             sweep_order: Vec::new(),
+            v0_two: Vec::new(),
+            psi_next: Vec::new(),
         }
     }
 }
@@ -116,13 +126,14 @@ fn copy_u1cmps_into(src: &U1Cmps, dst: &mut U1Cmps) {
 /// Comienza en `k_min` (p. ej. 10), amplía la base hasta `k_max` (hasta 28) si el residuo supera
 /// `tol = 1e-10` y subdivide `τ` en medios pasos (hasta 6 niveles) si el espectro sigue siendo rígido.
 /// Propaga `NaN` explícitamente ante entradas o autovalores no finitos.
-fn krylov_expm_complex_ws<F>(
+fn krylov_expm_complex_into<F>(
     v0: &[C],
     tau: f64,
     k_min: usize,
     ws: &mut KrylovComplexWorkspace,
+    out: &mut Vec<C>,
     mut matvec: F,
-) -> Vec<C>
+)
 where
     F: FnMut(&[C], &mut [C]),
 {
@@ -166,42 +177,36 @@ where
         tol: f64,
         depth: usize,
         ws: &mut KrylovComplexWorkspace,
+        out: &mut Vec<C>,
         matvec: &mut F,
-    ) -> Vec<C> {
+    ) {
         let n = v0.len();
+        out.clear();
         if n == 0 {
-            return Vec::new();
+            return;
         }
         if !tau.is_finite() {
-            return vec![cx(f64::NAN, f64::NAN); n];
+            out.resize(n, cx(f64::NAN, f64::NAN));
+            return;
         }
         if tau == 0.0 {
-            return v0.to_vec();
+            out.extend_from_slice(v0);
+            return;
         }
-        let max_a = v0.iter().fold(0.0f64, |acc, &z| {
-            if !acc.is_finite() || !z.re.is_finite() || !z.im.is_finite() {
-                f64::NAN
-            } else {
-                acc.max(z.re.abs().max(z.im.abs()))
-            }
-        });
-        if !max_a.is_finite() {
-            return vec![cx(f64::NAN, f64::NAN); n];
-        }
-        if max_a == 0.0 {
-            return vec![cx(0.0, 0.0); n];
-        }
-        let norm0 = max_a * v0.iter().map(|&z| (z / max_a).norm_sqr()).sum::<f64>().sqrt();
+        let norm0 = crate::util::scaled_norm_c64(v0);
         if !norm0.is_finite() {
-            return vec![cx(f64::NAN, f64::NAN); n];
+            out.resize(n, cx(f64::NAN, f64::NAN));
+            return;
         }
         if norm0 == 0.0 {
-            return vec![cx(0.0, 0.0); n];
+            out.resize(n, cx(0.0, 0.0));
+            return;
         }
         let k_limit = k_max.min(n).max(1);
         let k_check0 = k_min.min(k_limit).max(1);
         let Some(vs_cap) = k_limit.checked_mul(n) else {
-            return vec![cx(f64::NAN, f64::NAN); n];
+            out.resize(n, cx(f64::NAN, f64::NAN));
+            return;
         };
         if ws.vs.len() < vs_cap {
             ws.vs.resize(vs_cap, cx(0.0, 0.0));
@@ -223,7 +228,8 @@ where
             let vj_off = j * n;
             matvec(&ws.vs[vj_off..vj_off + n], &mut ws.w);
             if !ws.w.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
-                return vec![cx(f64::NAN, f64::NAN); n];
+                out.resize(n, cx(f64::NAN, f64::NAN));
+                return;
             }
             let a: f64 = ws.vs[vj_off..vj_off + n]
                 .iter()
@@ -231,7 +237,8 @@ where
                 .map(|(x, y)| x.re * y.re + x.im * y.im)
                 .sum();
             if !a.is_finite() {
-                return vec![cx(f64::NAN, f64::NAN); n];
+                out.resize(n, cx(f64::NAN, f64::NAN));
+                return;
             }
             ws.alphas.push(a);
             for (wi, &vi) in ws.w.iter_mut().zip(&ws.vs[vj_off..vj_off + n]) {
@@ -246,7 +253,8 @@ where
             }
             let b = reorth_complex_dgks_flat(&mut ws.w, &ws.vs, n, n_basis);
             if !b.is_finite() {
-                return vec![cx(f64::NAN, f64::NAN); n];
+                out.resize(n, cx(f64::NAN, f64::NAN));
+                return;
             }
             op_scale = op_scale.max(a.abs()).max(b);
             let m = ws.alphas.len();
@@ -254,7 +262,8 @@ where
             let at_check = invariant || m == k_limit || (m >= k_check0 && (m - k_check0).is_multiple_of(4));
             if at_check {
                 let Some(coeffs) = eval_tridiag_expm(&ws.alphas, &ws.betas, tau) else {
-                    return vec![cx(f64::NAN, f64::NAN); n];
+                    out.resize(n, cx(f64::NAN, f64::NAN));
+                    return;
                 };
                 if invariant {
                     last_err = 0.0;
@@ -282,17 +291,21 @@ where
 
         // Si el error a posteriori en `k_limit` sigue superando `tol`, subdividimos τ → τ/2
         if last_err > tol && depth < 6 {
-            let mid = run_step(v0, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, matvec);
-            return run_step(&mid, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, matvec);
+            let mut mid = Vec::with_capacity(n);
+            run_step(v0, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, &mut mid, matvec);
+            run_step(&mid, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, out, matvec);
+            return;
         }
         if !last_err.is_finite() || last_err > tol {
-            return vec![cx(f64::NAN, f64::NAN); n];
+            out.resize(n, cx(f64::NAN, f64::NAN));
+            return;
         }
 
         let Some(coeffs) = converged_coeffs else {
-            return vec![cx(f64::NAN, f64::NAN); n];
+            out.resize(n, cx(f64::NAN, f64::NAN));
+            return;
         };
-        let mut out = vec![cx(0.0, 0.0); n];
+        out.resize(n, cx(0.0, 0.0));
         for (k, &ck) in coeffs.iter().enumerate().take(n_basis) {
             let scale = ck * norm0;
             let vk = &ws.vs[k * n..(k + 1) * n];
@@ -300,10 +313,9 @@ where
                 *oi += vi * scale;
             }
         }
-        out
     }
 
-    run_step(v0, tau, k_min.max(2), k_min.max(28), 1e-10, 0, ws, &mut matvec)
+    run_step(v0, tau, k_min.max(2), k_min.max(28), 1e-10, 0, ws, out, &mut matvec);
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -312,13 +324,15 @@ where
     F: FnMut(&[C], &mut [C]),
 {
     let mut ws = KrylovComplexWorkspace::default();
-    krylov_expm_complex_ws(v0, tau, k_min, &mut ws, matvec)
+    let mut out = Vec::with_capacity(v0.len());
+    krylov_expm_complex_into(v0, tau, k_min, &mut ws, &mut out, matvec);
+    out
 }
 
 /// Un paso completo simétrico de 2.º orden del integrador **2-site U(1)-TDVP** (Haegeman et al., PRB 2016)
 /// sobre el MPO exacto `mpo` (ida derecha con Δt/2 + vuelta izquierda con Δt/2).
 /// Si `|dt| > 0.5`, subdivide automáticamente en subpasos de `|dt_sub| <= 0.5` para mantener la
-/// convergencia de Krylov (`kmax = 10`). Conserva carga U(1), norma y energía ⟨ψ|H|ψ⟩.
+/// convergencia de Krylov adaptativo (`k ∈ [k_min, 28]`). Conserva carga U(1), norma y energía ⟨ψ|H|ψ⟩.
 /// Devuelve `true` si el paso completó todos los subpasos con estados finitos y `false` si se abortó
 /// por entrada malformada, sector U(1) vacío o divergencia no finita en Krylov.
 pub fn tdvp_2site_step(
@@ -402,10 +416,14 @@ pub(crate) fn tdvp_2site_step_ws(
     let n_sub = if dt.abs() > 0.5 { (dt.abs() / 0.5).ceil() as usize } else { 1 };
     let half_dt = 0.5 * (dt / n_sub as f64);
 
-    // Doble búfer persistente para garantizar atomicidad: si algún subpaso falla a mitad del barrido,
-    // `(mps, l_env, r_env)` permanecen intactos sin nuevas reservas de heap en régimen estacionario.
+    // Doble búfer persistente para garantizar atomicidad: el barrido LR solo lee `l_env[0]`
+    // y sobrescribe `l_w[1..l]`, evitando copiar `l_env[1..=l]` en cada paso temporal.
     copy_u1cmps_into(mps, &mut ws.mps_w);
-    copy_vec_slice_into(&l_env[..=l], &mut ws.l_w);
+    if ws.l_w.len() <= l {
+        ws.l_w.resize_with(l + 1, Vec::new);
+    }
+    ws.l_w[0].clear();
+    ws.l_w[0].extend_from_slice(&l_env[0]);
     copy_vec_slice_into(&r_env[..=l], &mut ws.r_w);
 
     let TdvpWorkspace {
@@ -417,6 +435,8 @@ pub(crate) fn tdvp_2site_step_ws(
         scratch,
         ctx,
         sweep_order,
+        v0_two,
+        psi_next,
     } = ws;
 
     #[allow(clippy::too_many_arguments)]
@@ -434,7 +454,9 @@ pub(crate) fn tdvp_2site_step_ws(
         sc1.valid1.clear();
         for (s, &pq) in PHYS_Q.iter().enumerate() {
             for (a, &qla) in ql.iter().enumerate() {
-                let qa = qla + pq;
+                let Some(qa) = qla.checked_add(pq) else {
+                    continue;
+                };
                 for (b, &qrb) in qr.iter().enumerate() {
                     if qa == qrb {
                         let idx = (s * dl + a) * dr + b;
@@ -493,14 +515,65 @@ pub(crate) fn tdvp_2site_step_ws(
         if sc1.wt.len() < wt_len {
             sc1.wt.resize(wt_len, cx(0.0, 0.0));
         }
+        sc1.lt[..lt_len].fill(cx(0.0, 0.0));
+        sc1.wt[..wt_len].fill(cx(0.0, 0.0));
+        if sc1.lt_mark.len() < lt_len {
+            sc1.lt_mark.resize(lt_len, 0);
+        }
+        if sc1.wt_mark.len() < wt_len {
+            sc1.wt_mark.resize(wt_len, 0);
+        }
+        if sc1.mark_gen == u32::MAX {
+            sc1.lt_mark.fill(0);
+            sc1.wt_mark.fill(0);
+            sc1.mark_gen = 0;
+        }
+        sc1.mark_gen += 1;
+        let gen = sc1.mark_gen;
+        reset_buckets(&mut sc1.lt_active, w.dl * 2);
+        for &(s1, bl, br, _) in &sc1.valid1 {
+            for w_l in 0..w.dl {
+                let l_list = &sc1.le_by_wl_bl[w_l * dl + bl];
+                if l_list.is_empty() {
+                    continue;
+                }
+                let chan = w_l * 2 + s1;
+                let base = chan * stride;
+                let dst = &mut sc1.lt_active[chan];
+                for &(al, _) in l_list {
+                    let idx = al * dr + br;
+                    if sc1.lt_mark[base + idx] != gen {
+                        sc1.lt_mark[base + idx] = gen;
+                        dst.push(idx);
+                    }
+                }
+            }
+        }
+        reset_buckets(&mut sc1.wt_active, w.dr * 2);
+        for &(tl, tr, s2, s1, _) in &sc1.w_ops {
+            let src_idxs = &sc1.lt_active[tl * 2 + s1];
+            if src_idxs.is_empty() {
+                continue;
+            }
+            let chan_r = tr * 2 + s2;
+            let base_r = chan_r * stride;
+            let dst = &mut sc1.wt_active[chan_r];
+            for &idx in src_idxs {
+                if sc1.wt_mark[base_r + idx] != gen {
+                    sc1.wt_mark[base_r + idx] = gen;
+                    dst.push(idx);
+                }
+            }
+        }
         let valid1 = &sc1.valid1;
         let le_by_wl_bl = &sc1.le_by_wl_bl;
         let re_by_ar_wr = &sc1.re_by_ar_wr;
         let w_ops = &sc1.w_ops;
+        let lt_active = &sc1.lt_active;
+        let wt_active = &sc1.wt_active;
         let lt = &mut sc1.lt[..lt_len];
         let wt = &mut sc1.wt[..wt_len];
-        let res = krylov_expm_complex_ws(&sc1.v0, -half_dt, 10, kws, |x, y| {
-            lt.fill(cx(0.0, 0.0));
+        krylov_expm_complex_into(&sc1.v0, -half_dt, 10, kws, &mut sc1.res, |x, y| {
             for (k, &(s1, bl, br, _)) in valid1.iter().enumerate() {
                 let xk = x[k];
                 if xk.re == 0.0 && xk.im == 0.0 {
@@ -517,11 +590,14 @@ pub(crate) fn tdvp_2site_step_ws(
                     }
                 }
             }
-            wt.fill(cx(0.0, 0.0));
             for &(tl, tr, s2, s1, c) in w_ops {
+                let idxs = &lt_active[tl * 2 + s1];
+                if idxs.is_empty() {
+                    continue;
+                }
                 let src = (tl * 2 + s1) * stride;
                 let dst = (tr * 2 + s2) * stride;
-                for idx in 0..stride {
+                for &idx in idxs {
                     wt[dst + idx] += lt[src + idx] * c;
                 }
             }
@@ -539,13 +615,25 @@ pub(crate) fn tdvp_2site_step_ws(
                 }
                 y[k] = s;
             }
+            for (chan, idxs) in lt_active.iter().enumerate() {
+                let base = chan * stride;
+                for &idx in idxs {
+                    lt[base + idx] = cx(0.0, 0.0);
+                }
+            }
+            for (chan, idxs) in wt_active.iter().enumerate() {
+                let base = chan * stride;
+                for &idx in idxs {
+                    wt[base + idx] = cx(0.0, 0.0);
+                }
+            }
         });
-        if !res.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        if !sc1.res.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             return false;
         }
         site_t.fill(cx(0.0, 0.0));
         for (k, &(_, _, _, idx)) in sc1.valid1.iter().enumerate() {
-            site_t[idx] = res[k];
+            site_t[idx] = sc1.res[k];
         }
         true
     };
@@ -570,8 +658,8 @@ pub(crate) fn tdvp_2site_step_ws(
             if n_val == 0 {
                 return false;
             }
-            let v0 = u1_contract_two_site(&mps_w.tensors[i], &mps_w.tensors[i + 1], dl, dm, dr, &ctx.valid);
-            let psi_next = krylov_expm_complex_ws(&v0, half_dt, 10, krylov_ws, |x, y| {
+            u1_contract_two_site_into(&mps_w.tensors[i], &mps_w.tensors[i + 1], dl, dm, dr, &ctx.valid, v0_two);
+            krylov_expm_complex_into(v0_two, half_dt, 10, krylov_ws, psi_next, |x, y| {
                 u1_apply_two_site_heff(ctx, x, y, scratch);
             });
             if !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
@@ -581,7 +669,7 @@ pub(crate) fn tdvp_2site_step_ws(
                 &mps_w.q_bonds[i],
                 &mps_w.q_bonds[i + 2],
                 &ctx.valid,
-                &psi_next,
+                psi_next,
                 chi_max,
                 going_right,
                 &mut scratch.theta_full,
@@ -653,7 +741,7 @@ pub(crate) fn tdvp_2site_step_ws(
         mps_w.center_s.clear();
     }
     std::mem::swap(mps, mps_w);
-    l_env[..=l].swap_with_slice(&mut l_w[..=l]);
+    l_env[..l].swap_with_slice(&mut l_w[..l]);
     r_env[..=l].swap_with_slice(&mut r_w[..=l]);
     true
 }
@@ -823,7 +911,7 @@ pub fn run_via_c_tdvp_and_bkt_diagram(nr_tdvp: usize, chi_tdvp: usize) -> Vec<f6
         let (_, p24) = run_u1_dmrg(&m24, chi.max(32), 6);
         let s24 = p24.entanglement_at(24);
         let c_eff = 6.0 * (s24 - s16) / (24.0f64 / 16.0).ln();
-        let neel_d4 = p24.rung_neel_correlator(10, 4);
+        let neel_d4 = p24.rung_neel_correlator_right_canonical(10, 4);
         [vb, jg, delta_eff, s16, c_eff, neel_d4]
     };
 
@@ -864,7 +952,7 @@ pub fn run_via_c_chi_convergence() -> Vec<[f64; 7]> {
         let (e24, p24) = run_u1_dmrg(&m24, chi, 6);
         let s24 = p24.entanglement_at(24);
         let c_eff = 6.0 * (s24 - s16) / (24.0f64 / 16.0).ln();
-        let neel = p24.rung_neel_correlator(10, 4);
+        let neel = p24.rung_neel_correlator_right_canonical(10, 4);
         [vb, jg, chi as f64, e24, s16, c_eff, neel]
     };
     par_map(&tasks, |&t| eval_one(t))

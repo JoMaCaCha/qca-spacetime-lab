@@ -535,6 +535,15 @@ impl QuantumSpacetimeUniverse {
         self.fft = Some(plan);
         true
     }
+
+    /// Toma prestado el planificador FFT compartido de la malla (de forma falible).
+    /// El llamador debe devolverlo con `self.fft = Some(fft)` tras usarlo.
+    pub(crate) fn take_fft(&mut self) -> Option<fftn::FftN> {
+        if !self.ensure_fft() {
+            return None;
+        }
+        self.fft.take()
+    }
 }
 
 #[wasm_bindgen]
@@ -596,6 +605,7 @@ impl QuantumSpacetimeUniverse {
             }
         };
         let radial = util::try_alloc_vec(256, 0.0f64).unwrap_or_default();
+        let (cos_m, sin_m) = Self::mass_cos_sin(mass);
         let mut u = QuantumSpacetimeUniverse {
             engine: ActiveEngine::Grover,
             w,
@@ -606,8 +616,8 @@ impl QuantumSpacetimeUniverse {
             nc_max,
             n,
             mass,
-            cos_m: mass.cos(),
-            sin_m: mass.sin(),
+            cos_m,
+            sin_m,
             g,
             e_max,
             alpha: 0.5,
@@ -678,7 +688,8 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Un paso de la regla del escenario activo.
-    pub fn step(&mut self) {
+    /// Ejecuta un paso atómico devolviendo `false` si faltan búferes requeridos por el motor activo.
+    pub(crate) fn step_once(&mut self) -> bool {
         self.cap_last_iters = 0;
         debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before step()");
         match self.engine {
@@ -728,7 +739,7 @@ impl QuantumSpacetimeUniverse {
             }
             ActiveEngine::Dirac2d => {
                 if !self.has_matter_read() || self.buffer_write.len() < self.n.saturating_mul(self.stride()) {
-                    return;
+                    return false;
                 }
                 if self.ncol > 1 {
                     self.dirac2d_colour_step();
@@ -749,7 +760,7 @@ impl QuantumSpacetimeUniverse {
                     || self.buffer_write.len() < self.n.saturating_mul(self.stride())
                     || self.e_eff.len() < self.n
                 {
-                    return;
+                    return false;
                 }
                 if self.ncol > 1 {
                     if self.nc == 6 {
@@ -768,6 +779,11 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.steps_total = self.steps_total.saturating_add(1);
+        true
+    }
+
+    pub fn step(&mut self) {
+        let _ = self.step_once();
     }
 
     /// Presupuesto síncrono de pasos por llamada a `step_n` en `wasm32`, acotado por
@@ -879,10 +895,18 @@ impl QuantumSpacetimeUniverse {
         if n == 0 {
             return 0;
         }
-        if matches!(self.engine, ActiveEngine::Grover | ActiveEngine::Dirac2d)
-            && (!self.has_matter_read() || self.buffer_write.len() < self.buffer_read.len())
-        {
-            return 0;
+        let matter_len = self.n.saturating_mul(self.stride());
+        match self.engine {
+            ActiveEngine::Dirac2d if !self.has_matter_read() || self.buffer_write.len() < matter_len => return 0,
+            ActiveEngine::Grover
+                if self.nc != self.nc_max
+                    || !self.has_matter_read()
+                    || self.buffer_write.len() < matter_len
+                    || self.e_eff.len() < self.n =>
+            {
+                return 0;
+            }
+            _ => {}
         }
         #[cfg(target_arch = "wasm32")]
         let n = self.wasm_step_n_cap(n);
@@ -892,21 +916,26 @@ impl QuantumSpacetimeUniverse {
         } else {
             n.min(100_000)
         };
-        // En Skyrme, agrupar las iteraciones en `skyrme_relax` evita recalcular `refresh_density()`
-        // en cada subpaso intermedio de `step_n`.
+        // En Skyrme, agrupar las iteraciones en `skyrme_relax_counted` evita recalcular `refresh_density()`
+        // en cada subpaso intermedio y detiene el bucle en cuanto L-BFGS converge.
         if self.engine == ActiveEngine::Skyrme {
             debug_assert_eq!(self.engine, self.compute_engine(), "ActiveEngine desynchronized before step_n(Skyrme)");
+            let mut done = 0u32;
             if self.scenario_state.skyrme().is_some_and(|s| s.active) {
                 let mut rem = n;
                 while rem > 0 {
                     let batch = rem.min(2000);
-                    self.skyrme_relax(batch);
+                    let (_, ran) = self.skyrme_relax_counted(batch);
+                    done = done.saturating_add(ran);
+                    if ran < batch {
+                        break;
+                    }
                     rem -= batch;
                 }
             }
-            self.t = self.t.wrapping_add(n);
-            self.steps_total = self.steps_total.saturating_add(n as u64);
-            return n;
+            self.t = self.t.wrapping_add(done);
+            self.steps_total = self.steps_total.saturating_add(done as u64);
+            return done;
         }
         // con el motor de espinores, la copia en f32 para el render se hace una vez al final
         // (salvo si la autocorrelación o la gravedad dinámica necesitan la densidad paso a paso).
@@ -916,7 +945,9 @@ impl QuantumSpacetimeUniverse {
         #[cfg(target_arch = "wasm32")]
         let mut cap_iters_acc = 0u32;
         for _ in 0..n {
-            self.step();
+            if !self.step_once() {
+                break;
+            }
             done += 1;
             #[cfg(target_arch = "wasm32")]
             if self.engine == ActiveEngine::Grover
@@ -965,23 +996,32 @@ impl QuantumSpacetimeUniverse {
         if self.grav.mode == 0 && !self.grav.has_ext {
             self.grav.poisson_kernel = Vec::new();
         }
+        if self.em.mode == 0 && !self.em.dp_active && self.higgs.mode == 0 && !self.sm.active && self.ncol <= 1 {
+            self.release_em_buffers();
+        }
         self.sync_engine();
     }
 
     // ------------------------------------------------------------------ parámetros
+
+    #[inline]
+    fn mass_cos_sin(mass: f32) -> (f32, f32) {
+        let m = mass.clamp(0.0, std::f32::consts::FRAC_PI_2);
+        if m >= std::f32::consts::FRAC_PI_2 {
+            (0.0, 1.0)
+        } else {
+            (m.cos().max(0.0), m.sin())
+        }
+    }
 
     pub fn set_mass(&mut self, m: f32) {
         if !m.is_finite() {
             return;
         }
         self.mass = m.clamp(0.0, std::f32::consts::FRAC_PI_2);
-        if self.mass >= std::f32::consts::FRAC_PI_2 {
-            self.cos_m = 0.0;
-            self.sin_m = 1.0;
-        } else {
-            self.cos_m = self.mass.cos();
-            self.sin_m = self.mass.sin();
-        }
+        let (c, s) = Self::mass_cos_sin(self.mass);
+        self.cos_m = c;
+        self.sin_m = s;
         // con el potencial conforme, m₀ es la masa del slider: m(r) = m₀·Ω(r) se recalcula
         if self.conf.kind != 0 && self.scenario == 2 && self.dim == 2 && !self.sw.active && !self.fl.active {
             let (k, a, p, w) = (self.conf.kind, self.conf.amp, self.conf.pos, self.conf.width);

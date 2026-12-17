@@ -100,20 +100,39 @@ addExperiment({
       { n: 2, ca: 0, cb: 1, label: 'SU(2), T¹ y T² (no conmutan)' },
       { n: 3, ca: 0, cb: 3, label: 'SU(3), T¹ y T⁴ (no conmutan)' },
     ];
-    const snapshots = (c, a, pa, pb) => withAux(auxColour(128, 4, 1, c.n), (u) => {
+    const snapshots = (c, a, pa, pb, progBase) => withAuxAsync(auxColour(128, 4, 1, c.n), async (u) => {
       u.set_em(2, 1, 0.25);
       if (pa) u.inject_gluon_pulse(40, c.ca, a, 6); if (pb) u.inject_gluon_pulse(88, c.cb, a, 6);
-      const out = []; for (let t = 0; t <= 160; t++) { if (t % 4 === 0) out.push(gaugeE(u).slice()); u.step(); }
+      const out = [];
+      for (let t = 0; t <= 160; t++) {
+        if (t % 4 === 0) out.push(gaugeE(u).slice());
+        u.step();
+        if (t > 0 && t % 32 === 0) {
+          ctx.progress(progBase, c.label);
+          await nextFrame();
+        }
+      }
       return out;
     });
-    const deviation = (c, a) => {
-      const ea = snapshots(c, a, true, false), eb = snapshots(c, a, false, true), eab = snapshots(c, a, true, true);
+    const deviation = async (c, a, progBase, progSpan) => {
+      const ea = await snapshots(c, a, true, false, progBase);
+      const eb = await snapshots(c, a, false, true, progBase + progSpan / 3);
+      const eab = await snapshots(c, a, true, true, progBase + (2 * progSpan) / 3);
       let worst = 0;
       for (let k = 0; k < ea.length; k++) { let num = 0, den = 0; for (let l = 0; l < ea[k].length; l++) { num += (eab[k][l] - ea[k][l] - eb[k][l]) ** 2; den += (ea[k][l] + eb[k][l]) ** 2; } if (den > 0) worst = Math.max(worst, Math.sqrt(num / den)); }
       return worst;
     };
+    const totalRuns = cases.length * amps.length;
     let done = 0;
-    for (const c of cases) { c.dev = []; for (const a of amps) { c.dev.push(deviation(c, a)); done++; ctx.progress(done / (cases.length * amps.length), c.label); await nextFrame(); } }
+    for (const c of cases) {
+      c.dev = [];
+      for (const a of amps) {
+        c.dev.push(await deviation(c, a, done / totalRuns, 1 / totalRuns));
+        done++;
+        ctx.progress(done / totalRuns, c.label);
+        await nextFrame();
+      }
+    }
     const slope = (v) => linFit(amps.map(Math.log), v.map(v => Math.log(Math.max(v, 1e-300)))).b;
     const rows = [];
     rows.push({ label: cases[0].label, pred: '≈ 0: Maxwell es lineal (ref. 7·10⁻¹⁵)', meas: cases[0].dev.map(e3).join(', '), ok: Math.max(...cases[0].dev) < 1e-12 });

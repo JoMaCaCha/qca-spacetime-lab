@@ -6,7 +6,7 @@
 //! exige Nielsen–Ninomiya está en la otra pared. Es una partícula clásica, no una simulación 4D, y
 //! la anomalía (Callan y Harvey) es cuántica.
 
-use crate::linalg::{eig, orthonormalize_columns};
+use crate::linalg::{eig, hermitian_eig, orthonormalize_columns};
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, dirac_matrix, m4_apply, m4_identity, m4_mul, M4};
 use crate::sun::C;
@@ -325,12 +325,12 @@ impl QuantumSpacetimeUniverse {
                     pa[a * d + b] = s;
                 }
             }
-            let sub = eig(pa, d);
-            // Ortonormalizar autovectores del subespacio (incluidos modos degenerados en la misma pared)
-            let sub_vecs = orthonormalize_columns(&sub.vectors, 1e-8);
-            for vec in &sub_vecs {
+            // `pa` es un proyector hermítico `d × d`: `hermitian_eig` devuelve columnas estrictamente ortonormales.
+            let (_, sub_vecs) = hermitian_eig(pa, d);
+            for col in 0..d {
                 let mut v = vec![cx(0.0, 0.0); n];
-                for (a, &va) in vec.iter().enumerate().take(d) {
+                for a in 0..d {
+                    let va = sub_vecs[a * d + col];
                     for (vv, bb) in v.iter_mut().zip(basis[a].iter()) {
                         *vv += va * bb;
                     }

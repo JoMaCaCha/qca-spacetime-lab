@@ -852,27 +852,38 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let stride = self.stride();
-        let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
-        let fft = crate::fftn::plan_fft_forward_f64(k_len);
-        let Some(total_slots) = namp.checked_mul(k_len) else {
+        let Some(mut k_tab) = crate::util::try_alloc_vec(k_len, 0.0f64) else {
             return f64::NAN;
         };
-        let mut lines = Vec::new();
-        if lines.try_reserve_exact(total_slots).is_err() {
-            return f64::NAN;
+        for (i, slot) in k_tab.iter_mut().enumerate() {
+            *slot = wavenumber(i, k_len);
         }
-        lines.resize(total_slots, Complex::new(0.0f64, 0.0));
-        let mut non_zero = vec![false; namp];
-        let mut scratch = vec![Complex::new(0.0f64, 0.0); fft.get_inplace_scratch_len()];
+        let fft = crate::fftn::plan_fft_forward_f64(k_len);
+        let tile_w = if a == 0 { 1usize } else { w.clamp(1, 16) };
+        let Some(tile_fibers) = tile_w.checked_mul(namp) else {
+            return f64::NAN;
+        };
+        let Some(total_slots) = tile_fibers.checked_mul(k_len) else {
+            return f64::NAN;
+        };
+        let Some(mut lines) = crate::util::try_alloc_vec(total_slots, Complex::new(0.0f64, 0.0)) else {
+            return f64::NAN;
+        };
+        let Some(mut non_zero) = crate::util::try_alloc_vec(tile_fibers, false) else {
+            return f64::NAN;
+        };
+        let Some(mut scratch) = crate::util::try_alloc_vec(fft.get_inplace_scratch_len(), Complex::new(0.0f64, 0.0)) else {
+            return f64::NAN;
+        };
         let buf = &self.buffer_read;
         let ch_len = 2 * namp;
         let mut total = 0.0f64;
-        let mut process_fiber = |lines: &mut [Complex<f64>], non_zero: &[bool]| {
-            for (k, &nz) in non_zero.iter().enumerate() {
+        let mut process_fibers = |lines: &mut [Complex<f64>], non_zero: &[bool], count: usize| {
+            for (f_idx, &nz) in non_zero.iter().enumerate().take(count) {
                 if !nz {
                     continue;
                 }
-                let slot = &mut lines[k * k_len..(k + 1) * k_len];
+                let slot = &mut lines[f_idx * k_len..(f_idx + 1) * k_len];
                 fft.process_with_scratch(slot, &mut scratch);
                 for (&kk, v) in k_tab.iter().zip(slot.iter()) {
                     total += kk * v.norm_sqr();
@@ -884,7 +895,7 @@ impl QuantumSpacetimeUniverse {
                 for z in 0..d {
                     for y in 0..h {
                         let row = (z * h + y) * w;
-                        non_zero.fill(false);
+                        non_zero[..namp].fill(false);
                         for x in 0..w {
                             let cell_base = (row + x) * stride;
                             let cell = &buf[cell_base..cell_base + ch_len];
@@ -897,51 +908,70 @@ impl QuantumSpacetimeUniverse {
                                 }
                             }
                         }
-                        process_fiber(&mut lines, &non_zero);
+                        process_fibers(&mut lines, &non_zero, namp);
                     }
                 }
             }
             1 => {
+                // Bloques de hasta 16 columnas en X contiguas en memoria para evitar fallos de caché en Y.
                 for z in 0..d {
                     let plane = z * h * w;
-                    for x in 0..w {
-                        non_zero.fill(false);
+                    let mut x0 = 0usize;
+                    while x0 < w {
+                        let tw = (w - x0).min(tile_w);
+                        let n_fib = tw * namp;
+                        non_zero[..n_fib].fill(false);
                         for y in 0..h {
-                            let cell_base = (plane + y * w + x) * stride;
-                            let cell = &buf[cell_base..cell_base + ch_len];
-                            for k in 0..namp {
-                                let re = cell[2 * k] as f64;
-                                let im = cell[2 * k + 1] as f64;
-                                lines[k * k_len + y] = Complex::new(re, im);
-                                if re != 0.0 || im != 0.0 {
-                                    non_zero[k] = true;
+                            let row_base = plane + y * w + x0;
+                            for tx in 0..tw {
+                                let cell_base = (row_base + tx) * stride;
+                                let cell = &buf[cell_base..cell_base + ch_len];
+                                let f_base = tx * namp;
+                                for k in 0..namp {
+                                    let re = cell[2 * k] as f64;
+                                    let im = cell[2 * k + 1] as f64;
+                                    let f_idx = f_base + k;
+                                    lines[f_idx * k_len + y] = Complex::new(re, im);
+                                    if re != 0.0 || im != 0.0 {
+                                        non_zero[f_idx] = true;
+                                    }
                                 }
                             }
                         }
-                        process_fiber(&mut lines, &non_zero);
+                        process_fibers(&mut lines, &non_zero, n_fib);
+                        x0 += tw;
                     }
                 }
             }
             _ => {
+                // Bloques de hasta 16 columnas en X contiguas por plano Z para eliminar saltos de 768 KB/celda.
                 let plane_stride = h * w;
                 for y in 0..h {
                     let row = y * w;
-                    for x in 0..w {
-                        let col = row + x;
-                        non_zero.fill(false);
+                    let mut x0 = 0usize;
+                    while x0 < w {
+                        let tw = (w - x0).min(tile_w);
+                        let n_fib = tw * namp;
+                        non_zero[..n_fib].fill(false);
                         for z in 0..d {
-                            let cell_base = (z * plane_stride + col) * stride;
-                            let cell = &buf[cell_base..cell_base + ch_len];
-                            for k in 0..namp {
-                                let re = cell[2 * k] as f64;
-                                let im = cell[2 * k + 1] as f64;
-                                lines[k * k_len + z] = Complex::new(re, im);
-                                if re != 0.0 || im != 0.0 {
-                                    non_zero[k] = true;
+                            let base = z * plane_stride + row + x0;
+                            for tx in 0..tw {
+                                let cell_base = (base + tx) * stride;
+                                let cell = &buf[cell_base..cell_base + ch_len];
+                                let f_base = tx * namp;
+                                for k in 0..namp {
+                                    let re = cell[2 * k] as f64;
+                                    let im = cell[2 * k + 1] as f64;
+                                    let f_idx = f_base + k;
+                                    lines[f_idx * k_len + z] = Complex::new(re, im);
+                                    if re != 0.0 || im != 0.0 {
+                                        non_zero[f_idx] = true;
+                                    }
                                 }
                             }
                         }
-                        process_fiber(&mut lines, &non_zero);
+                        process_fibers(&mut lines, &non_zero, n_fib);
+                        x0 += tw;
                     }
                 }
             }

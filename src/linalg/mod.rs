@@ -21,11 +21,12 @@ pub use krylov::{
 pub use krylov::lanczos_restart_vec;
 pub use svd::{
     complete_complex_isometry, lq_complex_thin, lq_real_thin, orthonormalize_columns,
-    qr_complex_thin, reorth_complex_dgks, reorth_real_dgks, svd_complex_tall, svd_real_tall,
+    qr_complex_thin, qr_real_thin, reorth_complex_dgks, reorth_real_dgks, svd_complex_tall,
+    svd_real_tall,
 };
 pub(crate) use svd::{reorth_complex_dgks_flat, reorth_real_dgks_flat};
 #[cfg(test)]
-pub use svd::{complete_real_isometry, qr_real_thin};
+pub use svd::complete_real_isometry;
 
 use rustfft::num_complex::Complex;
 

@@ -34,6 +34,17 @@ export function createWorkerClient({
 
   const busyNow = () => (typeof isBusy === 'function' ? Boolean(isBusy()) : false);
   const taskKeepsBuffers = (method) => Boolean(hasOwn(ALLOWED_TASKS, method) && ALLOWED_TASKS[method].keepBuffers);
+  const taskIsStatelessFree = (method, opts) => Boolean(
+    hasOwn(ALLOWED_TASKS, method)
+    && ALLOWED_TASKS[method].freeFn
+    && (!opts || opts.setup === undefined),
+  );
+  const anyPendingKeepsBuffers = () => {
+    for (const p of workerPending.values()) {
+      if (taskKeepsBuffers(p.method)) return true;
+    }
+    return false;
+  };
 
   function enqueueMainThread(fn) {
     const p = mainQueue.then(fn, fn);
@@ -180,7 +191,16 @@ export function createWorkerClient({
             return;
           }
           workerPending.delete(id);
-          hasLiveBuffers = taskKeepsBuffers(entry.method);
+          const preserved = ev.data && typeof ev.data.preservedBuffers === 'boolean'
+            ? ev.data.preservedBuffers
+            : taskIsStatelessFree(entry.method, entry.opts);
+          if (taskKeepsBuffers(entry.method)) {
+            hasLiveBuffers = true;
+          } else if (!preserved) {
+            hasLiveBuffers = anyPendingKeepsBuffers();
+          } else if (anyPendingKeepsBuffers()) {
+            hasLiveBuffers = true;
+          }
           entry.resolve(result);
           scheduleIdleTermination();
           return;
@@ -200,7 +220,14 @@ export function createWorkerClient({
           return;
         }
         workerPending.delete(id);
-        hasLiveBuffers = false;
+        const preservedOnErr = ev.data && typeof ev.data.preservedBuffers === 'boolean'
+          ? ev.data.preservedBuffers
+          : taskIsStatelessFree(entry.method, entry.opts);
+        if (!preservedOnErr) {
+          hasLiveBuffers = anyPendingKeepsBuffers();
+        } else if (anyPendingKeepsBuffers()) {
+          hasLiveBuffers = true;
+        }
         entry.reject(new Error(error || 'Worker error'));
         scheduleIdleTermination();
       };
@@ -322,11 +349,13 @@ export function createWorkerClient({
       }
       throw err;
     } finally {
-      if (!fatal && !keepBuffers) {
+      if (fatal) {
         hasLiveBuffers = false;
-        if (!isStatelessFree) resetPlLabBuffers();
-      } else {
-        hasLiveBuffers = !fatal && keepBuffers;
+      } else if (keepBuffers) {
+        hasLiveBuffers = true;
+      } else if (!isStatelessFree) {
+        hasLiveBuffers = false;
+        resetPlLabBuffers();
       }
     }
   }
@@ -365,7 +394,7 @@ export function createWorkerClient({
         w.postMessage({ id, method, args, opts: workerOpts });
       } catch (err) {
         workerPending.delete(id);
-        hasLiveBuffers = prevLiveBuffers || Array.from(workerPending.values()).some((e) => taskKeepsBuffers(e.method));
+        hasLiveBuffers = prevLiveBuffers || anyPendingKeepsBuffers();
         scheduleIdleTermination();
         reject(err);
       }

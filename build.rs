@@ -75,10 +75,12 @@ fn resolve_git_dir() -> Option<PathBuf> {
     None
 }
 
-/// Emite `cargo:rerun-if-changed` solo si la ruta no contiene saltos de línea (`\r`/`\n`),
-/// evitando cualquier inyección de directivas Cargo sobre rutas Unix arbitrarias (M-3).
+/// Emite `cargo:rerun-if-changed` solo si la ruta es UTF-8 válida y no contiene saltos de línea
+/// (`\r`/`\n`), evitando rutas corruptas (U+FFFD) o inyección de directivas Cargo (M-3, P3).
 fn emit_rerun_if_changed(p: &Path) {
-    let s = p.display().to_string();
+    let Some(s) = p.to_str() else {
+        return;
+    };
     if !s.is_empty() && !s.contains('\n') && !s.contains('\r') {
         println!("cargo:rerun-if-changed={s}");
     }
@@ -186,10 +188,18 @@ fn watch_git_head(git_dir: &Path) {
     if packed.exists() {
         emit_rerun_if_changed(&packed);
     }
+    let reftable_list = git_dir.join("reftable").join("tables.list");
+    if reftable_list.exists() {
+        emit_rerun_if_changed(&reftable_list);
+    }
     if let Some(ref cd) = common_dir {
         let common_packed = cd.join("packed-refs");
         if common_packed.exists() && common_packed != packed {
             emit_rerun_if_changed(&common_packed);
+        }
+        let common_reftable = cd.join("reftable").join("tables.list");
+        if common_reftable.exists() && common_reftable != reftable_list {
+            emit_rerun_if_changed(&common_reftable);
         }
     }
 }
@@ -211,7 +221,7 @@ fn main() {
         match run_trimmed("git", &["rev-parse", "--short=12", "HEAD"]) {
             Some(sha) => {
                 let is_dirty = Command::new("git")
-                    .args(["status", "--porcelain", "--untracked-files=no"])
+                    .args(["status", "--porcelain", "--untracked-files=no", "--", "src", "Cargo.toml", "Cargo.lock", "build.rs"])
                     .output()
                     .ok()
                     .is_some_and(|o| o.status.success() && !o.stdout.is_empty());

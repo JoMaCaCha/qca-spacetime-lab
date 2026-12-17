@@ -894,13 +894,18 @@ fn measure_rung_zz_mean(mps: &RealMps) -> f64 {
                         }
                     }
                 }
-                for rp in 0..dr {
-                    for r in 0..dr {
-                        let mut sum = 0.0;
-                        for lp in 0..dl {
-                            sum += ai[(lp * 2 + s) * dr + rp] * m1[lp * dr + r];
+                for lp in 0..dl {
+                    let a_off = (lp * 2 + s) * dr;
+                    let m_row = &m1[lp * dr..(lp + 1) * dr];
+                    for rp in 0..dr {
+                        let av = ai[a_off + rp];
+                        if av == 0.0 {
+                            continue;
                         }
-                        nl[rp * dr + r] += sum;
+                        let dst_row = &mut nl[rp * dr..(rp + 1) * dr];
+                        for (dst, &mv) in dst_row.iter_mut().zip(m_row) {
+                            *dst += av * mv;
+                        }
                     }
                 }
             }

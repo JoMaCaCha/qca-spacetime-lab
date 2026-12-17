@@ -25,7 +25,7 @@ pub fn run_via_c(ctx: &mut CliCtx) {
     if !ctx.check_len("run_via_c_schwinger2f_lorentz", &out, 14) {
         return;
     }
-    let Some(nj) = ctx.check_count_and_len("run_via_c_schwinger2f_lorentz(rows)", &out, 14, out[13], 6) else {
+    let Some(nj) = ctx.check_nonempty_count_and_len("run_via_c_schwinger2f_lorentz(rows)", &out, 14, out[13], 6) else {
         return;
     };
     println!(
@@ -82,7 +82,7 @@ pub fn run_via_c_scaling(ctx: &mut CliCtx) {
     if !ctx.check_len("run_via_c_continuum_and_scaling", &out, SCALING_CFT_OFFSET) {
         return;
     }
-    let Some(n_sz) = ctx.check_count_and_len(
+    let Some(n_sz) = ctx.check_nonempty_count_and_len(
         "run_via_c_continuum_and_scaling(cft)",
         &out,
         SCALING_CFT_OFFSET,
@@ -182,7 +182,7 @@ pub fn run_via_c_tdvp(ctx: &mut CliCtx) {
     if !ctx.check_len("run_via_c_tdvp_and_bkt_diagram", &out, 9) {
         return;
     }
-    let Some(n_bkt) = ctx.check_count_and_len("run_via_c_tdvp_and_bkt_diagram(bkt)", &out, 9, out[8], 6) else {
+    let Some(n_bkt) = ctx.check_nonempty_count_and_len("run_via_c_tdvp_and_bkt_diagram(bkt)", &out, 9, out[8], 6) else {
         return;
     };
     println!(

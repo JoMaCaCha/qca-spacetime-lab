@@ -62,6 +62,9 @@ pub fn schwarzschild_omega(xs: f64, m: f64) -> f64 {
         return 0.0;
     }
     let u = tortoise_u(xs, m);
+    if u.is_infinite() && u.is_sign_positive() {
+        return 1.0;
+    }
     if !u.is_finite() || u <= 0.0 {
         return 0.0;
     }
@@ -104,12 +107,12 @@ impl QuantumSpacetimeUniverse {
         self.conf.pos = [x as f64, y as f64];
         self.conf.width = (width as f64).max(0.5);
         if self.conf.kind == 0 {
-            self.dmass.active = false;
+            self.clear_dirac_mass();
             return;
         }
         self.conf.m0 = self.mass as f64;
         let n = self.w * self.h;
-        if self.dmass.m.len() != n {
+        if self.dmass.m.len() != n || self.dmass.cs.len() != 2 * n {
             let (Some(m_buf), Some(cs_buf)) = (
                 crate::util::try_alloc_vec(n, 0.0f32),
                 crate::util::try_alloc_vec(2 * n, 0.0f32),
@@ -128,6 +131,9 @@ impl QuantumSpacetimeUniverse {
         }
         self.dmass.active = true;
         self.dmass.yukawa = 0;
+        self.dmass.phi = Vec::new();
+        self.dmass.pi = Vec::new();
+        self.dmass.src_buf = Vec::new();
         self.dmass_refresh();
     }
 

@@ -214,7 +214,7 @@ impl QuantumSpacetimeUniverse {
     #[inline]
     pub(super) fn blend_barrier(&self, rgb: (f32, f32, f32), v: f32, wall: bool) -> (f32, f32, f32) {
         let (mut r, mut g, mut b) = rgb;
-        if v != 0.0 {
+        if v.is_finite() && v != 0.0 {
             let a = (v.abs() / std::f32::consts::PI).min(1.0) * 0.55;
             let (tr, tg, tb) = if v > 0.0 { (1.0, 0.15, 0.1) } else { (0.15, 0.35, 1.0) };
             r = r * (1.0 - a) + tr * a;
@@ -290,6 +290,10 @@ impl QuantumSpacetimeUniverse {
             crate::ActiveEngine::Spinor => self.render_spinor(),
             crate::ActiveEngine::Dirac2d | crate::ActiveEngine::Flavour => self.render_dirac2d(),
             crate::ActiveEngine::Grover => {
+                if !self.has_matter_read() {
+                    self.fill_black_rgba();
+                    return;
+                }
                 // e_eff al día solo para la vista volumétrica 3D (`dim == 3 && view == 2`): no recalcular MIP 2D redundante
                 if self.dim == 3 && self.view == 2 {
                     if self.e_eff.len() != self.n {

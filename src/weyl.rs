@@ -179,13 +179,27 @@ impl QuantumSpacetimeUniverse {
             amount: 1.0,
         });
         let namp = 2;
+        let Some(raw_need) = self.n.checked_mul(2 * namp) else {
+            return (Vec::new(), 0.0);
+        };
+        if raw.len() < raw_need {
+            return (Vec::new(), 0.0);
+        }
         // FFT en z de cada (x, y, componente) sobre un único búfer plano contiguo (sin `plane*namp` reservas)
         let fwd = crate::fftn::plan_fft_forward_f64(d);
         let inv = crate::fftn::plan_fft_inverse_f64(d);
         let Some(spec_len) = plane.checked_mul(namp).and_then(|pn| pn.checked_mul(d)) else {
             return (Vec::new(), 0.0);
         };
-        let est_weyl = spec_len.checked_mul(2 * std::mem::size_of::<C>());
+        let Some(buf_len) = plane.checked_mul(2 * namp) else {
+            return (Vec::new(), 0.0);
+        };
+        // Estimación completa: `raw` (2*namp*n f64) + `spec` (namp*n C) + `out` (2*namp*n f64) +
+        // 4 búferes 2D de trabajo + universo auxiliar 2D (~12 * buf_len f64).
+        let est_weyl = spec_len
+            .checked_mul(std::mem::size_of::<C>())
+            .and_then(|b| b.checked_add(raw_need.checked_mul(2 * std::mem::size_of::<f64>())?))
+            .and_then(|b| b.checked_add(buf_len.checked_mul(16 * std::mem::size_of::<f64>())?));
         if !self.check_mode_budget(est_weyl, "el filtro de rama quiral de Weyl") {
             return (Vec::new(), 0.0);
         }
@@ -214,6 +228,10 @@ impl QuantumSpacetimeUniverse {
         // universo auxiliar 2D (corte con k_z fijo) con el mismo campo
         let mut aux = QuantumSpacetimeUniverse::new(w, h, 1, self.mass, 0.0, 1.0);
         aux.set_scenario(3);
+        if !aux.sw.active || aux.sw.psi.len() < buf_len {
+            self.set_message("Memoria insuficiente para el filtro de rama quiral de Weyl.");
+            return (Vec::new(), 0.0);
+        }
         aux.sw.variant = self.sw.variant;
         aux.sw.rebuild();
         if self.em.mode != 0 && self.em.a.len() >= self.dim * self.n {
@@ -238,9 +256,6 @@ impl QuantumSpacetimeUniverse {
                 s * 0.5 * (1.0 + (PI * t as f64 / (t_max as f64 + 1.0)).cos())
             })
             .collect();
-        let Some(buf_len) = plane.checked_mul(2 * namp) else {
-            return (Vec::new(), 0.0);
-        };
         let (Some(mut tmp), Some(mut psi), Some(mut acc), Some(mut f)) = (
             crate::util::try_alloc_vec(buf_len, 0.0f64),
             crate::util::try_alloc_vec(buf_len, 0.0f64),
@@ -458,11 +473,15 @@ impl QuantumSpacetimeUniverse {
         if self.em.mode != 0 && !self.sw_refresh_phases() {
             return Vec::new();
         }
-        let mut tmp = vec![0.0f64; 2 * n2];
-        let mut v = vec![0.0f64; 2 * n2];
-        let mut spectrum = |u: &mut QuantumSpacetimeUniverse, kz: f64| -> crate::linalg::Eigen {
+        let (Some(mut tmp), Some(mut v)) = (
+            crate::util::try_alloc_vec(2 * n2, 0.0f64),
+            crate::util::try_alloc_vec(2 * n2, 0.0f64),
+        ) else {
+            return Vec::new();
+        };
+        let mut spectrum = |u: &mut QuantumSpacetimeUniverse, kz: f64| -> Option<crate::linalg::Eigen> {
             u.sw.kz = kz;
-            let mut a = vec![cx(0.0, 0.0); n2 * n2];
+            let mut a = crate::util::try_alloc_vec(n2 * n2, cx(0.0, 0.0))?;
             for col in 0..n2 {
                 v.fill(0.0);
                 v[2 * col] = 1.0;
@@ -471,11 +490,22 @@ impl QuantumSpacetimeUniverse {
                     a[row * n2 + col] = cx(v[2 * row], v[2 * row + 1]);
                 }
             }
-            crate::linalg::eig(a, n2)
+            Some(crate::linalg::eig(a, n2))
         };
         // proyección de p sobre el grupo degenerado del autovalor i: (vector normalizado, |proyección|)
         let project = |e: &crate::linalg::Eigen, i: usize, p: &[C]| -> (Vec<C>, f64) {
             let li = e.values[i];
+            let deg_count = e.values.iter().filter(|&&lj| (lj - li).norm() <= 1e-6).count();
+            if deg_count <= 1 {
+                let vi = &e.vectors[i];
+                let ov: C = vi.iter().zip(p.iter()).map(|(x, y)| x.conj() * y).sum();
+                let nn = ov.norm();
+                if nn <= 1e-300 || !nn.is_finite() {
+                    return (p.to_vec(), 0.0);
+                }
+                let ph = ov / nn;
+                return (vi.iter().map(|&c| c * ph).collect(), nn);
+            }
             let raw: Vec<Vec<C>> = (0..e.values.len())
                 .filter(|&j| (e.values[j] - li).norm() <= 1e-6)
                 .map(|j| e.vectors[j].clone())
@@ -495,12 +525,18 @@ impl QuantumSpacetimeUniverse {
             if nn <= 1e-300 || !nn.is_finite() {
                 return (p.to_vec(), 0.0);
             }
-            (proj.iter().map(|c| c / nn).collect(), nn)
+            for c in &mut proj {
+                *c /= nn;
+            }
+            (proj, nn)
         };
         let mut out = Vec::new();
         let k_lim = 4.0 * std::f64::consts::PI;
         let (k0, k1) = ((kz0 as f64).clamp(-k_lim, k_lim), (kz1 as f64).clamp(-k_lim, k_lim));
-        let e = spectrum(self, k0);
+        let Some(e) = spectrum(self, k0) else {
+            self.sw.kz = saved;
+            return out;
+        };
         if e.values.len() != n2 || e.vectors.len() != n2 || e.vectors.iter().any(|v| v.len() != n2) {
             self.sw.kz = saved;
             return out;
@@ -526,7 +562,9 @@ impl QuantumSpacetimeUniverse {
         while (k1 - kz) * dir > 1e-9 && iters < max_iters {
             iters += 1;
             let step = h.min((k1 - kz).abs());
-            let e = spectrum(self, kz + dir * step);
+            let Some(e) = spectrum(self, kz + dir * step) else {
+                break;
+            };
             if e.values.len() != n2 || e.vectors.len() != n2 || e.vectors.iter().any(|v| v.len() != n2) {
                 break;
             }

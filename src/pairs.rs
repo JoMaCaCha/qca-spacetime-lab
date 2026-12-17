@@ -805,12 +805,11 @@ impl QuantumSpacetimeUniverse {
         let lw = Lazy::new(mf, th);
         let qe = (q_e as f64).abs();
         let l = (modes as usize).clamp(8, 4096);
-        let mut sea = sea_1d(&lw, l);
-        let eik_tab = phase_table_1d(l);
         #[cfg(target_arch = "wasm32")]
-        let max_t2 = 40_000u32;
+        let (max_work, max_t2_cap) = (8_000_000usize, 40_000u32);
         #[cfg(not(target_arch = "wasm32"))]
-        let max_t2 = 200_000u32;
+        let (max_work, max_t2_cap) = (40_000_000usize, 200_000u32);
+        let max_t2 = ((max_work / l).clamp(1, max_t2_cap as usize)) as u32;
         if 3.0 / qe > max_t2 as f64 {
             return f64::NAN;
         }
@@ -819,6 +818,8 @@ impl QuantumSpacetimeUniverse {
         if t2 <= t1 {
             return f64::NAN;
         }
+        let mut sea = sea_1d(&lw, l);
+        let eik_tab = phase_table_1d(l);
         let mut qa = 0.0f64;
         let mut n1 = 0.0;
         let mut maxo = 0.0f64;
@@ -1060,6 +1061,19 @@ impl QuantumSpacetimeUniverse {
         let ge = (g_e as f64).abs();
         let lw = Lazy::new(clamp_finite(m as f64, -10.0, 10.0, 0.1), clamp_finite(theta as f64, -PI, PI, 0.0));
         let l = (modes as usize).clamp(8, 4096);
+        #[cfg(target_arch = "wasm32")]
+        let (max_work, max_t2_cap) = (4_000_000usize, 20_000u32);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (max_work, max_t2_cap) = (20_000_000usize, 200_000u32);
+        let max_t2 = ((max_work / (3 * l)).clamp(1, max_t2_cap as usize)) as u32;
+        if 3.0 / (ge * lmax) > max_t2 as f64 {
+            return f64::NAN;
+        }
+        let t2 = (3.0 / (ge * lmax)).round() as u32;
+        let t1 = (1.5 / (ge * lmax)).round() as u32;
+        if t2 <= t1 {
+            return f64::NAN;
+        }
         let eik_tab = phase_table_1d(l);
         // mar: banda negativa ⊗ cada color de la base estándar
         let base = sea_1d(&lw, l);
@@ -1071,18 +1085,6 @@ impl QuantumSpacetimeUniverse {
                 v[1][c] = b[1];
                 sea.push(v);
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        let max_t2 = 20_000u32;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_t2 = 200_000u32;
-        if 3.0 / (ge * lmax) > max_t2 as f64 {
-            return f64::NAN;
-        }
-        let t2 = (3.0 / (ge * lmax)).round() as u32;
-        let t1 = (1.5 / (ge * lmax)).round() as u32;
-        if t2 <= t1 {
-            return f64::NAN;
         }
         let count = |sea: &[[[C64; 3]; 2]], th: f64| -> f64 {
             // en el canal i (autovector e_i, autovalor λ_i) el salto a la derecha lleva e^{−iλ_iθ}, que

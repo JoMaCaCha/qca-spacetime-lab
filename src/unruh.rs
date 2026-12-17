@@ -150,37 +150,121 @@ fn sea_correlation(ell: usize, m: f64, r: f64, dt: f64, nk: usize) -> Vec<C> {
         let u2 = mul4(&u1, &ul);
         let u3 = mul4(&u2, &uo);
         let u = mul4(&u3, &ue);
-        let e = linalg::eig(u.to_vec(), 4);
-        // las dos bandas de cuasi-energía negativa (λ = e^{−iε·dt}, ε < 0 ⇔ arg λ > 0)
-        let mut sel = [[cz(); 4]; 4];
-        let mut sel_len = 0usize;
-        for (l, v) in e.values.iter().zip(e.vectors.iter()) {
-            if l.arg() > 0.0 && v.len() == 4 && sel_len < 4 {
-                sel[sel_len].copy_from_slice(v);
-                sel_len += 1;
+        // `u` es unitaria 4×4: su parte antihermítica H_sin = (u − u†)/(2i) es hermítica con los mismos
+        // autovectores y autovalores reales Im(λ) = −sin(ε·dt) > 0 ⇔ arg(λ) > 0. Jacobi 4×4 en pila evita
+        // ~80 000 reservas de heap de `linalg::eig` (cayendo al solver general solo si |Im(λ)| ≤ 1e-11).
+        let mut h_sin = [cz(); 16];
+        let neg_half_i = C::new(0.0, -0.5);
+        for r in 0..4 {
+            for c in 0..4 {
+                h_sin[r * 4 + c] = (u[r * 4 + c] - u[c * 4 + r].conj()) * neg_half_i;
             }
         }
-        // ortonormaliza (Gram–Schmidt) por si hay casi degeneración
-        for i in 0..sel_len {
-            for jj in 0..i {
-                let pr: C = sel[jj].iter().zip(&sel[i]).map(|(x, y)| x.conj() * y).sum();
-                let (h, t) = sel.split_at_mut(i);
-                for (dst, &src) in t[0].iter_mut().zip(&h[jj]) {
-                    *dst -= src * pr;
+        let mut v_jac = [[cz(); 4]; 4];
+        for (idx, col) in v_jac.iter_mut().enumerate() {
+            col[idx] = C::new(1.0, 0.0);
+        }
+        let mut converged = false;
+        for _ in 0..16 {
+            let mut max_off = 0.0f64;
+            for p in 0..4 {
+                for q in (p + 1)..4 {
+                    let apq = h_sin[p * 4 + q];
+                    let r = apq.norm();
+                    if r > max_off {
+                        max_off = r;
+                    }
+                    let diag_scale = (h_sin[p * 4 + p].re.abs() + h_sin[q * 4 + q].re.abs()).max(1e-300);
+                    if r <= 1e-15 * diag_scale {
+                        continue;
+                    }
+                    let u_ph = apq / r;
+                    let u_ph_c = u_ph.conj();
+                    let app = h_sin[p * 4 + p].re;
+                    let aqq = h_sin[q * 4 + q].re;
+                    let tau = (aqq - app) / (2.0 * r);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let c_rot = 1.0 / (1.0 + t * t).sqrt();
+                    let s_rot = t * c_rot;
+                    h_sin[p * 4 + p] = C::new(app - t * r, 0.0);
+                    h_sin[q * 4 + q] = C::new(aqq + t * r, 0.0);
+                    h_sin[p * 4 + q] = cz();
+                    h_sin[q * 4 + p] = cz();
+                    for k in 0..4 {
+                        if k == p || k == q {
+                            continue;
+                        }
+                        let akp = h_sin[k * 4 + p];
+                        let akq = h_sin[k * 4 + q];
+                        let nkp = akp * c_rot - akq * (u_ph_c * s_rot);
+                        let nkq = akp * (u_ph * s_rot) + akq * c_rot;
+                        h_sin[k * 4 + p] = nkp;
+                        h_sin[p * 4 + k] = nkp.conj();
+                        h_sin[k * 4 + q] = nkq;
+                        h_sin[q * 4 + k] = nkq.conj();
+                    }
+                    let (vp_slice, vq_slice) = v_jac.split_at_mut(q);
+                    for (vp_k, vq_k) in vp_slice[p].iter_mut().zip(vq_slice[0].iter_mut()) {
+                        let vpk = *vp_k;
+                        let vqk = *vq_k;
+                        *vp_k = vpk * c_rot - vqk * (u_ph_c * s_rot);
+                        *vq_k = vpk * (u_ph * s_rot) + vqk * c_rot;
+                    }
                 }
             }
-            let nn: f64 = sel[i].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-            if nn > 1e-300 {
-                for z in sel[i].iter_mut() {
-                    *z /= nn;
-                }
+            if max_off <= 1e-14 {
+                converged = true;
+                break;
             }
         }
         let mut pk = [cz(); 16];
-        for v in &sel[..sel_len] {
-            for x in 0..4 {
-                for y in 0..4 {
-                    pk[x * 4 + y] += v[x] * v[y].conj();
+        let clear_gap = converged && (0..4).all(|i| h_sin[i * 4 + i].re.is_finite() && h_sin[i * 4 + i].re.abs() > 1e-11);
+        if clear_gap {
+            for (col, vec_col) in v_jac.iter().enumerate() {
+                if h_sin[col * 4 + col].re > 0.0 {
+                    for x in 0..4 {
+                        for y in 0..4 {
+                            pk[x * 4 + y] += vec_col[x] * vec_col[y].conj();
+                        }
+                    }
+                }
+            }
+        } else {
+            let e = linalg::eig(u.to_vec(), 4);
+            // las dos bandas de cuasi-energía negativa (λ = e^{−iε·dt}, ε < 0 ⇔ arg λ > 0)
+            let mut sel = [[cz(); 4]; 4];
+            let mut sel_len = 0usize;
+            for (l, v) in e.values.iter().zip(e.vectors.iter()) {
+                if l.arg() > 0.0 && v.len() == 4 && sel_len < 4 {
+                    sel[sel_len].copy_from_slice(v);
+                    sel_len += 1;
+                }
+            }
+            // ortonormaliza (Gram–Schmidt) por si hay casi degeneración
+            for i in 0..sel_len {
+                for jj in 0..i {
+                    let pr: C = sel[jj].iter().zip(&sel[i]).map(|(x, y)| x.conj() * y).sum();
+                    let (h, t) = sel.split_at_mut(i);
+                    for (dst, &src) in t[0].iter_mut().zip(&h[jj]) {
+                        *dst -= src * pr;
+                    }
+                }
+                let nn: f64 = sel[i].iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                if nn > 1e-300 {
+                    for z in sel[i].iter_mut() {
+                        *z /= nn;
+                    }
+                }
+            }
+            for v in &sel[..sel_len] {
+                for x in 0..4 {
+                    for y in 0..4 {
+                        pk[x * 4 + y] += v[x] * v[y].conj();
+                    }
                 }
             }
         }

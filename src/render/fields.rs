@@ -354,9 +354,11 @@ impl QuantumSpacetimeUniverse {
                     let c = self.idx(x, y, 0);
                     if 3 * c + 2 < self.sw.mass_cell.len() {
                         let smu = (self.sw.mass_cell[3 * c + 1].powi(2) + self.sw.mass_cell[3 * c + 2].powi(2)).sqrt() as f32;
-                        let core = (1.0 - smu / (self.sw.string_m0 as f32).sin().max(1e-6)).clamp(0.0, 1.0);
-                        let a = 0.35 * core;
-                        rgb = (rgb.0 * (1.0 - a) + a, rgb.1 * (1.0 - a) + 0.65 * a, rgb.2 * (1.0 - a) + 0.15 * a);
+                        if smu.is_finite() {
+                            let core = (1.0 - smu / (self.sw.string_m0 as f32).sin().max(1e-6)).clamp(0.0, 1.0);
+                            let a = 0.35 * core;
+                            rgb = (rgb.0 * (1.0 - a) + a, rgb.1 * (1.0 - a) + 0.65 * a, rgb.2 * (1.0 - a) + 0.15 * a);
+                        }
                     }
                 }
                 let rgb = if has_pot || has_walls {
@@ -468,9 +470,11 @@ impl QuantumSpacetimeUniverse {
                 if higgs {
                     let p = &self.higgs.phi[4 * cell..4 * cell + 4];
                     let a = ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt() / self.higgs.v.max(1e-12) - 1.0) as f32;
-                    let t = (a.abs() * 3.0).min(1.0) * 0.6;
-                    let tint = if a > 0.0 { (1.0, 0.7, 0.2) } else { (0.6, 0.3, 1.0) };
-                    rgb = (rgb.0 + t * tint.0 * (1.0 - v), rgb.1 + t * tint.1 * (1.0 - v), rgb.2 + t * tint.2 * (1.0 - v));
+                    if a.is_finite() {
+                        let t = (a.abs() * 3.0).min(1.0) * 0.6;
+                        let tint = if a > 0.0 { (1.0, 0.7, 0.2) } else { (0.6, 0.3, 1.0) };
+                        rgb = (rgb.0 + t * tint.0 * (1.0 - v), rgb.1 + t * tint.1 * (1.0 - v), rgb.2 + t * tint.2 * (1.0 - v));
+                    }
                 }
                 self.put_pixel(px, rgb);
             }
@@ -481,6 +485,9 @@ impl QuantumSpacetimeUniverse {
     /// cambios de signo con la vecina de la derecha o de abajo) como líneas finas.
     fn tint_dirac_mass(&self, rgb: (f32, f32, f32), i: usize) -> (f32, f32, f32) {
         let m = self.dmass.m[i];
+        if !m.is_finite() {
+            return rgb;
+        }
         let a = 0.22 * (m.abs() / 0.5).min(1.0);
         let (tr, tg, tb) = if m >= 0.0 { (0.25, 0.45, 1.0) } else { (1.0, 0.68, 0.18) };
         let mut c = (rgb.0 * (1.0 - a) + tr * a, rgb.1 * (1.0 - a) + tg * a, rgb.2 * (1.0 - a) + tb * a);

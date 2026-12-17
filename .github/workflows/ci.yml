@@ -33,6 +33,7 @@ jobs:
       python: ${{ steps.filter.outputs.python }}
       pages: ${{ steps.filter.outputs.pages }}
       full_rust: ${{ steps.filter.outputs.full_rust }}
+      msrv: ${{ steps.filter.outputs.msrv }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -54,6 +55,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
             echo "pages=true" >> "$GITHUB_OUTPUT"
+            echo "msrv=true" >> "$GITHUB_OUTPUT"
             if [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_FULL_SUITE" = "true" ]; then
               echo "full_rust=true" >> "$GITHUB_OUTPUT"
             else
@@ -77,6 +79,7 @@ jobs:
             echo "python=true" >> "$GITHUB_OUTPUT"
             echo "pages=true" >> "$GITHUB_OUTPUT"
             echo "full_rust=true" >> "$GITHUB_OUTPUT"
+            echo "msrv=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -92,8 +95,9 @@ jobs:
           PYTHON=false
           PAGES=false
           FULL_RUST=false
+          MSRV=false
 
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|datos_investigacion/checkpoints/|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|datos_investigacion/checkpoints/|datos_investigacion/via_a_coupled_yee4\.json$|\.github/workflows/ci\.yml$)'; then
             RUST=true
             # Run full Rust test suite on push to main, toolchain/engine changes, or PRs touching
             # src/tests/common.rs, src/tests/mod.rs, or phase1..17 tests; only PRs limited to
@@ -122,11 +126,20 @@ jobs:
             PAGES=true
           fi
 
+          if [ "$EVENT_NAME" = "push" ] && { [ "$RUST" = "true" ] || [ "$PYTHON" = "true" ]; }; then
+            PAGES=true
+          fi
+
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'; then
+            MSRV=true
+          fi
+
           echo "rust=$RUST" >> "$GITHUB_OUTPUT"
           echo "python=$PYTHON" >> "$GITHUB_OUTPUT"
           echo "pages=$PAGES" >> "$GITHUB_OUTPUT"
           echo "full_rust=$FULL_RUST" >> "$GITHUB_OUTPUT"
-          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=$FULL_RUST"
+          echo "msrv=$MSRV" >> "$GITHUB_OUTPUT"
+          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=$FULL_RUST msrv=$MSRV"
 
   rust-tests:
     name: Rust Clippy, Security Audit & Test Suite
@@ -193,20 +206,55 @@ jobs:
         run: cargo test --release --locked --lib
 
   msrv-check:
-    name: Rust MSRV (1.88) Check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Rust MSRV Check (Native & WASM)
+    needs: detect-changes
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.msrv == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Extract declared MSRV from Cargo.toml
+        id: msrv
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(awk -F'"' '/^rust-version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid or missing rust-version in Cargo.toml: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Declared Cargo.toml MSRV: $VER"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          toolchain: "1.88"
+          toolchain: ${{ steps.msrv.outputs.version }}
+          targets: wasm32-unknown-unknown
+      - name: Override rust-toolchain.toml via RUSTUP_TOOLCHAIN
+        shell: bash
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "RUSTUP_TOOLCHAIN=${MSRV}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check native lib & CLI against declared MSRV 1.88
-        run: cargo check --locked --lib --bin qsu_cli
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+      - name: Verify active MSRV toolchain and check native + wasm32 targets
+        shell: bash
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          set -euo pipefail
+          ACTUAL=$(rustc --version)
+          echo "Active MSRV toolchain: $ACTUAL"
+          if [[ "$ACTUAL" != "rustc ${MSRV}."* && "$ACTUAL" != "rustc ${MSRV} "* ]]; then
+            echo "Expected rustc ${MSRV}.x (overriding rust-toolchain.toml), got: $ACTUAL" >&2
+            exit 1
+          fi
+          cargo check --locked --lib --bin qsu_cli
+          cargo check --target wasm32-unknown-unknown --locked --lib
 
   python-independent-verification:
     name: Independent Python/SciPy Cross-Verification
@@ -304,7 +352,7 @@ jobs:
         run: node scripts/build_wasm.mjs --mode no-install --require-wasm-opt
       - name: Syntax check all frontend & generated JS modules
         run: |
-          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_helpers.mjs scripts/test_frontend.mjs; do
+          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_helpers.mjs scripts/test_frontend.mjs scripts/tests/*.test.mjs; do
             node --check "$f"
           done
       - name: Node frontend unit & WASM SIMD128 runtime regression tests

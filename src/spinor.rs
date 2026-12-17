@@ -1309,7 +1309,9 @@ impl QuantumSpacetimeUniverse {
             }
         }
         if project {
-            let mut fft = self.em_fft();
+            let Some(mut fft) = self.take_fft() else {
+                return Vec::new();
+            };
             for c in comps.iter_mut() {
                 fft.forward(c);
             }
@@ -1358,7 +1360,7 @@ impl QuantumSpacetimeUniverse {
             for c in comps.iter_mut() {
                 fft.inverse(c);
             }
-            self.em.fft = Some(fft);
+            self.fft = Some(fft);
         }
         let norm: f64 = comps.iter().map(|c| c.iter().map(|v| v.norm_sqr()).sum::<f64>()).sum();
         let s = if norm > 0.0 { (amount / norm).sqrt() } else { 0.0 };
@@ -1410,9 +1412,20 @@ impl QuantumSpacetimeUniverse {
 
     /// Potencial φ de −∇²_red φ = src (media nula) en el toro, por FFT (reutilizando `fft`).
     pub(crate) fn poisson_potential(&self, src: &[f64], fft: &mut FftN) -> Vec<f64> {
-        let mut buf: Vec<C> = src.iter().take(self.n).map(|&v| cx(v, 0.0)).collect();
+        let Some(mut buf) = crate::util::try_alloc_vec(self.n, cx(0.0, 0.0)) else {
+            return Vec::new();
+        };
+        for (dst, &v) in buf.iter_mut().zip(src.iter()) {
+            *dst = cx(v, 0.0);
+        }
         self.poisson_solve_torus_inplace(&mut buf, fft);
-        buf.iter().map(|c| c.re).collect()
+        let Some(mut out) = crate::util::try_alloc_vec(self.n, 0.0f64) else {
+            return Vec::new();
+        };
+        for (dst, c) in out.iter_mut().zip(buf.iter()) {
+            *dst = c.re;
+        }
+        out
     }
 
     /// ⟨E_a⟩ del potencial φ (E en los enlaces, −(φ(r + â) − φ(r)), promediado en las dos caras de
@@ -1434,7 +1447,16 @@ impl QuantumSpacetimeUniverse {
 
     pub(crate) fn buffer_density(&self, b: &[f64]) -> Vec<f64> {
         let st = 2 * self.sw_namp();
-        (0..self.n).map(|i| b[i * st..(i + 1) * st].iter().map(|v| v * v).sum()).collect()
+        if st == 0 || b.len() < self.n.saturating_mul(st) {
+            return Vec::new();
+        }
+        let Some(mut out) = crate::util::try_alloc_vec(self.n, 0.0f64) else {
+            return Vec::new();
+        };
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = b[i * st..(i + 1) * st].iter().map(|v| v * v).sum();
+        }
+        out
     }
 
     /// Suma un búfer al estado (y, en el modo por partes, lo guarda como parte propia, hasta 16 partes).
@@ -1514,9 +1536,16 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let namp = ns * nco;
         let n = self.n;
-        let mut comps: Vec<Vec<C>> = (0..namp).map(|k| (0..n).map(|i| cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1])).collect()).collect();
-        for c in comps.iter_mut() {
-            fft.forward(c);
+        let mut comps: Vec<Vec<C>> = Vec::with_capacity(namp);
+        for k in 0..namp {
+            let Some(mut c) = crate::util::try_alloc_vec(n, cx(0.0, 0.0)) else {
+                return f64::NAN;
+            };
+            for (i, slot) in c.iter_mut().enumerate() {
+                *slot = cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1]);
+            }
+            fft.forward(&mut c);
+            comps.push(c);
         }
         let start = (self.t & 1) as usize;
         let (mut plus, mut tot) = (0.0, 0.0);
@@ -1615,9 +1644,16 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let namp = ns * nco;
         let n = self.n;
-        let mut weight = vec![0.0f64; n];
+        let Some(mut weight) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            return f64::NAN;
+        };
+        let Some(mut c) = crate::util::try_alloc_vec(n, cx(0.0, 0.0)) else {
+            return f64::NAN;
+        };
         for k in 0..namp {
-            let mut c: Vec<C> = (0..n).map(|i| cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1])).collect();
+            for (i, slot) in c.iter_mut().enumerate() {
+                *slot = cx(b[i * 2 * namp + 2 * k], b[i * 2 * namp + 2 * k + 1]);
+            }
             fft.forward(&mut c);
             for (wi, ci) in weight.iter_mut().zip(&c) {
                 *wi += ci.norm_sqr();
@@ -1736,11 +1772,18 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         if self.sw.active && self.em.mode == 2 && self.ncol == 1 {
-            let old_rho: Vec<f64> = (0..self.n).map(|i| self.sw_density(i)).collect();
+            let Some(mut old_rho) = crate::util::try_alloc_vec(self.n, 0.0f64) else {
+                return;
+            };
+            for (i, slot) in old_rho.iter_mut().enumerate() {
+                *slot = self.sw_density(i);
+            }
             self.sw.distinct = on;
             let q = self.em.q;
-            let src: Vec<f64> = (0..self.n).map(|i| q * (self.sw_density(i) - old_rho[i])).collect();
-            self.em_add_gradient_field(&src);
+            for (i, slot) in old_rho.iter_mut().enumerate() {
+                *slot = q * (self.sw_density(i) - *slot);
+            }
+            self.em_add_gradient_field(&old_rho);
             self.em.invalidate_phases();
             return;
         }
@@ -1856,9 +1899,11 @@ impl QuantumSpacetimeUniverse {
         if !self.sw.active {
             return -1.0;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return f64::NAN;
+        };
         let r = self.sw_band_fraction(&self.sw.psi, &mut fft);
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         r
     }
 
@@ -1884,9 +1929,11 @@ impl QuantumSpacetimeUniverse {
         if !self.sw.active {
             return f64::NAN;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return f64::NAN;
+        };
         let r = self.sw_mean_curvature(&self.sw.psi, (axis as usize).min(2), &mut fft);
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         r
     }
 
@@ -1901,7 +1948,9 @@ impl QuantumSpacetimeUniverse {
         let (cxp, cyp, czp) = self.coords(c);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let s = (sigma as f64).max(0.3);
-        let mut src = vec![0.0f64; n];
+        let Some(mut src) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            return f64::NAN;
+        };
         let mut tot = 0.0;
         for (i, dst) in src.iter_mut().enumerate() {
             let (px, py, pz) = self.coords(i);
@@ -1918,10 +1967,20 @@ impl QuantumSpacetimeUniverse {
         for v in src.iter_mut() {
             *v *= charge as f64 / tot;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return f64::NAN;
+        };
         let phi = self.poisson_potential(&src, &mut fft);
-        self.em.fft = Some(fft);
-        let rho: Vec<f64> = (0..n).map(|i| self.sw_density(i)).collect();
+        self.fft = Some(fft);
+        if phi.len() < n {
+            return f64::NAN;
+        }
+        let Some(mut rho) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            return f64::NAN;
+        };
+        for (i, slot) in rho.iter_mut().enumerate() {
+            *slot = self.sw_density(i);
+        }
         self.field_mean_over(&phi, &rho, (axis as usize).min(self.dim - 1))
     }
 
@@ -1932,14 +1991,22 @@ impl QuantumSpacetimeUniverse {
             return f64::NAN;
         }
         let mut rs = self.buffer_density(&self.sw.parts[s]);
+        if rs.len() < self.n {
+            return f64::NAN;
+        }
         let t: f64 = rs.iter().sum();
         for v in rs.iter_mut() {
             *v /= t.max(1e-300);
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return f64::NAN;
+        };
         let phi = self.poisson_potential(&rs, &mut fft);
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         let rd = self.buffer_density(&self.sw.parts[d]);
+        if phi.len() < self.n || rd.len() < self.n {
+            return f64::NAN;
+        }
         self.field_mean_over(&phi, &rd, (axis as usize).min(self.dim - 1))
     }
 
@@ -1949,9 +2016,11 @@ impl QuantumSpacetimeUniverse {
         if p >= self.sw.parts.len() {
             return f64::NAN;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return f64::NAN;
+        };
         let r = self.sw_mean_curvature(&self.sw.parts[p], (axis as usize).min(2), &mut fft);
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         r
     }
 

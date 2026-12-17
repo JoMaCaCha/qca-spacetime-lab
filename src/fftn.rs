@@ -18,16 +18,15 @@ struct CachedPlans {
 
 struct BoundedPlannerF64 {
     /// Orden LRU: el menos reciente está en `0` y el más reciente al final.
+    /// No se conserva un `FftPlanner<f64>` persistente porque su `FftCache` interno en `rustfft`
+    /// no expulsa entradas y retendría los `Arc` indefinidamente; solo se instancia en *cache misses*.
     entries: Vec<CachedPlans>,
-    /// Planificador persistente reutilizado en los *cache misses* para aprovechar factores twiddle.
-    planner: FftPlanner<f64>,
 }
 
 impl BoundedPlannerF64 {
     fn new() -> Self {
         Self {
             entries: Vec::with_capacity(16),
-            planner: FftPlanner::<f64>::new(),
         }
     }
 
@@ -41,10 +40,11 @@ impl BoundedPlannerF64 {
             if let Some(existing) = slot.as_ref() {
                 return Arc::clone(existing);
             }
+            let mut planner = FftPlanner::<f64>::new();
             let built = if inverse {
-                self.planner.plan_fft_inverse(len)
+                planner.plan_fft_inverse(len)
             } else {
-                self.planner.plan_fft_forward(len)
+                planner.plan_fft_forward(len)
             };
             *slot = Some(Arc::clone(&built));
             return built;
@@ -52,10 +52,11 @@ impl BoundedPlannerF64 {
         if self.entries.len() >= MAX_CACHED_PLANS {
             self.entries.remove(0);
         }
+        let mut planner = FftPlanner::<f64>::new();
         let built = if inverse {
-            self.planner.plan_fft_inverse(len)
+            planner.plan_fft_inverse(len)
         } else {
-            self.planner.plan_fft_forward(len)
+            planner.plan_fft_forward(len)
         };
         let (fwd, inv) = if inverse {
             (None, Some(Arc::clone(&built)))
@@ -129,6 +130,7 @@ pub struct FftN {
 }
 
 impl FftN {
+    #[cfg(test)]
     fn empty_dummy() -> Self {
         let zero = Complex::new(0.0f64, 0.0f64);
         let f1 = plan_fft_forward_f64(1);
@@ -158,11 +160,10 @@ impl FftN {
         if total == 0 || total > MAX_FFT_TOTAL {
             return None;
         }
-        let need_tile = h > 1 || d > 1;
-        let max_stride = padded_tile_stride(w)
-            .max(padded_tile_stride(h))
-            .max(padded_tile_stride(d));
-        let tile_len = if need_tile {
+        // `axis_pass` solo usa `tile_buf` en los ejes Y (`h > 1`) y Z (`d > 1`), nunca en X (`w`).
+        let max_stride = (if h > 1 { padded_tile_stride(h) } else { 0 })
+            .max(if d > 1 { padded_tile_stride(d) } else { 0 });
+        let tile_len = if max_stride > 0 {
             max_stride.checked_mul(TILE)?
         } else {
             0usize
@@ -199,8 +200,14 @@ impl FftN {
         })
     }
 
+    #[cfg(test)]
     pub fn new(w: usize, h: usize, d: usize) -> Self {
         Self::try_new(w, h, d).unwrap_or_else(Self::empty_dummy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tile_buf_len(&self) -> usize {
+        self.tile_buf.len()
     }
 
     pub fn len(&self) -> usize {

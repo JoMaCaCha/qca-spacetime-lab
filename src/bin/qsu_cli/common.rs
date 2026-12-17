@@ -189,6 +189,26 @@ impl CliCtx {
             Some(count)
         }
     }
+
+    /// Igual que `check_count_and_len`, pero rechaza `count == 0` para evitar sobrescribir
+    /// CSV publicados con archivos vacíos (solo cabecera).
+    pub fn check_nonempty_count_and_len(
+        &mut self,
+        label: &str,
+        out: &[f64],
+        header_len: usize,
+        count_val: f64,
+        stride: usize,
+    ) -> Option<usize> {
+        let count = self.check_count_and_len(label, out, header_len, count_val, stride)?;
+        if count == 0 {
+            eprintln!("ERROR: {label} devolvió 0 filas; omitiendo escritura para preservar artefactos previos.");
+            self.had_err = true;
+            None
+        } else {
+            Some(count)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +266,12 @@ mod tests {
         let mut ctx4 = CliCtx::new();
         assert_eq!(ctx4.check_count_and_len("frac", &[0.0; 24], 4, 2.5, 5), None);
         assert!(ctx4.had_err);
+        let mut ctx5 = CliCtx::new();
+        assert_eq!(ctx5.check_nonempty_count_and_len("empty", &[0.0; 14], 4, 0.0, 5), None);
+        assert!(ctx5.had_err);
+        let mut ctx6 = CliCtx::new();
+        assert_eq!(ctx6.check_nonempty_count_and_len("nonempty", &[0.0; 14], 4, 2.0, 5), Some(2));
+        assert!(!ctx6.had_err);
     }
 
     #[test]

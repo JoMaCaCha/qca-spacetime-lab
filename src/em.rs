@@ -40,7 +40,6 @@ pub struct EmField {
     pub has_absorb: bool,
     pub energy_density: Vec<f32>,
     pub markers: Vec<f32>,
-    pub fft: Option<FftN>,
     pub cbuf: Vec<Complex<f64>>,
     pub compact: bool,
     /// Fotón oscuro U(1)_D con mezcla cinética ε y masa m_A' (Fase 14; vacío mientras dp_active = false).
@@ -82,7 +81,6 @@ impl EmField {
             has_absorb: false,
             energy_density: Vec::new(),
             markers: Vec::new(),
-            fft: None,
             cbuf: Vec::new(),
             compact: false,
             dp_active: false,
@@ -305,6 +303,15 @@ impl QuantumSpacetimeUniverse {
         self.em.energy_density = Vec::new();
         self.em.markers = Vec::new();
         self.em.cbuf = Vec::new();
+        if !self.em.dp_active {
+            self.em.dp_a = Vec::new();
+            self.em.dp_e = Vec::new();
+            self.em.dp_force = Vec::new();
+        }
+        if self.em.mode == 0 && self.ncol <= 1 && self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active {
+            self.em.nbp = Vec::new();
+            self.em.nbm = Vec::new();
+        }
     }
 
     /// Vecino r ± â (usa la tabla precalculada si existe; si no, envuelve directamente en el toro).
@@ -756,13 +763,6 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
-    pub(crate) fn em_fft(&mut self) -> FftN {
-        match self.em.fft.take() {
-            Some(f) => f,
-            None => FftN::new(self.w, self.h, self.d),
-        }
-    }
-
     /// Resuelve in-place −∇²_red φ = Re(buf) − ⟨Re(buf)⟩ en el toro (salida en `buf[i].re`).
     pub(crate) fn poisson_solve_torus_inplace(&self, buf: &mut [Complex<f64>], fft: &mut FftN) {
         let n = self.n;
@@ -792,10 +792,12 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let n = self.n;
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return;
+        };
         if self.em.cbuf.len() != n {
             let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
-                self.em.fft = Some(fft);
+                self.fft = Some(fft);
                 self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
                 return;
             };
@@ -813,7 +815,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.em.cbuf = buf;
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
     }
 
     /// Densidad de la materia para la ley de Gauss (f64).
@@ -903,9 +905,13 @@ impl QuantumSpacetimeUniverse {
         }
         let amp = amplitude as f64;
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x4166_6A06);
-        let omegas: Vec<crate::sun::Mat> = (0..n)
-            .map(|_| self.ym.alg.exp_minus_i(&[-amp * rng.gauss(), -amp * rng.gauss(), -amp * rng.gauss()]))
-            .collect();
+        let Some(mut omegas) = crate::util::try_alloc_vec(n, crate::sun::Mat::identity(2)) else {
+            self.set_message("Memoria insuficiente para la transformación gauge.");
+            return;
+        };
+        for slot in &mut omegas {
+            *slot = self.ym.alg.exp_minus_i(&[-amp * rng.gauss(), -amp * rng.gauss(), -amp * rng.gauss()]);
+        }
         let mut tmp = [0.0f64; 8];
         if self.higgs.mode == 2 {
             if !self.ensure_em_buffers() || self.em.a.len() < dim * n {
@@ -914,7 +920,13 @@ impl QuantumSpacetimeUniverse {
             if self.higgs.phi.len() < 4 * n || self.higgs.pi.len() < 4 * n {
                 return;
             }
-            let chi: Vec<f64> = (0..n).map(|_| amp * rng.gauss()).collect();
+            let Some(mut chi) = crate::util::try_alloc_vec(n, 0.0f64) else {
+                self.set_message("Memoria insuficiente para la transformación gauge.");
+                return;
+            };
+            for slot in &mut chi {
+                *slot = amp * rng.gauss();
+            }
             let q = self.em.q;
             let rot_doublet = |buf: &mut [f64]| {
                 for (i, (&om, &ch)) in omegas.iter().zip(&chi).enumerate() {
@@ -1003,23 +1015,36 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Con el campo de Higgs activo el campo gauge debe permanecer dinámico (modo 2).");
             return;
         }
+        let pure_sun = self.ncol > 1 && self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active;
         if mode == 2 {
-            if !self.ensure_em_full_buffers() {
+            if pure_sun {
+                if !self.ensure_nb_tables() {
+                    return;
+                }
+                self.release_em_buffers();
+            } else if !self.ensure_em_full_buffers() {
                 return;
             }
         } else if mode == 1 {
-            if !self.ensure_em_static_buffers() {
-                return;
-            }
-            if self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active {
-                self.em.e = Vec::new();
-                self.em.j = Vec::new();
-                self.em.j_ext = Vec::new();
-                self.em.has_j_ext = false;
-                self.em.rho_ext = Vec::new();
-                self.em.has_ext = false;
-                self.em.absorb = Vec::new();
-                self.em.has_absorb = false;
+            if pure_sun {
+                if !self.ensure_nb_tables() {
+                    return;
+                }
+                self.release_em_buffers();
+            } else {
+                if !self.ensure_em_static_buffers() {
+                    return;
+                }
+                if self.higgs.mode == 0 && !self.sm.active && !self.em.dp_active {
+                    self.em.e = Vec::new();
+                    self.em.j = Vec::new();
+                    self.em.j_ext = Vec::new();
+                    self.em.has_j_ext = false;
+                    self.em.rho_ext = Vec::new();
+                    self.em.has_ext = false;
+                    self.em.absorb = Vec::new();
+                    self.em.has_absorb = false;
+                }
             }
         }
         let q_old = self.em.q;
@@ -1623,7 +1648,11 @@ impl QuantumSpacetimeUniverse {
     /// Copia el estado del campo U(1) de otro universo con la misma malla (modo, q, κ, s, A, E,
     /// cargas/corrientes externas, capa absorbente y fotón oscuro). Sirve para comparar dos evoluciones.
     pub fn copy_em_from(&mut self, other: &QuantumSpacetimeUniverse) {
-        if (other.w, other.h, other.d) != (self.w, self.h, self.d) {
+        if (other.w, other.h, other.d) != (self.w, self.h, self.d)
+            || self.sm.active
+            || other.sm.active
+            || (self.higgs.mode >= 1 && other.em.mode != 2)
+        {
             return;
         }
         let links = self.dim * self.n;
@@ -1634,15 +1663,12 @@ impl QuantumSpacetimeUniverse {
             || other.em.has_j_ext
             || other.em.has_absorb
             || other.em.dp_active;
-        if other.em.a.len() == links {
-            let ok = if need_full {
-                self.ensure_em_full_buffers()
-            } else {
-                self.ensure_em_static_buffers()
-            };
-            if !ok {
+        if need_full {
+            if !self.ensure_em_full_buffers() {
                 return;
             }
+        } else if other.em.a.len() == links && !self.ensure_em_static_buffers() {
+            return;
         }
         let (dp_a, dp_e, dp_force) = if other.em.dp_active {
             match (
@@ -1660,7 +1686,7 @@ impl QuantumSpacetimeUniverse {
             (Vec::new(), Vec::new(), Vec::new())
         };
         self.em.mode = other.em.mode;
-        self.em.q = other.em.q;
+        self.em.q = if self.higgs.mode == 2 { 0.5 * self.higgs.gp } else { other.em.q };
         self.em.kappa = other.em.kappa;
         self.em.substeps = other.em.substeps;
         self.em.eta = other.em.eta;
@@ -1679,44 +1705,49 @@ impl QuantumSpacetimeUniverse {
         self.em.dp_a = dp_a;
         self.em.dp_e = dp_e;
         self.em.dp_force = dp_force;
-        if other.em.a.len() == links {
-            self.em.a.copy_from_slice(&other.em.a);
-            if self.em.e.len() == links {
-                if other.em.e.len() == links {
-                    self.em.e.copy_from_slice(&other.em.e);
-                } else {
-                    self.em.e.fill(0.0);
-                }
+        if self.em.a.len() == links {
+            if other.em.a.len() == links {
+                self.em.a.copy_from_slice(&other.em.a);
+            } else {
+                self.em.a.fill(0.0);
             }
-            if self.em.rho_ext.len() == n {
-                if other.em.rho_ext.len() == n {
-                    self.em.rho_ext.copy_from_slice(&other.em.rho_ext);
-                } else {
-                    self.em.rho_ext.fill(0.0);
-                }
+        }
+        if self.em.e.len() == links {
+            if other.em.e.len() == links {
+                self.em.e.copy_from_slice(&other.em.e);
+            } else {
+                self.em.e.fill(0.0);
             }
-            if self.em.j_ext.len() == links {
-                if other.em.j_ext.len() == links {
-                    self.em.j_ext.copy_from_slice(&other.em.j_ext);
-                } else {
-                    self.em.j_ext.fill(0.0);
-                }
+        }
+        if self.em.rho_ext.len() == n {
+            if other.em.rho_ext.len() == n {
+                self.em.rho_ext.copy_from_slice(&other.em.rho_ext);
+            } else {
+                self.em.rho_ext.fill(0.0);
             }
-            if self.em.absorb.len() == n {
-                if other.em.absorb.len() == n {
-                    self.em.absorb.copy_from_slice(&other.em.absorb);
-                } else {
-                    self.em.absorb.fill(0.0);
-                }
+        }
+        if self.em.j_ext.len() == links {
+            if other.em.j_ext.len() == links {
+                self.em.j_ext.copy_from_slice(&other.em.j_ext);
+            } else {
+                self.em.j_ext.fill(0.0);
             }
-        } else {
-            self.em.a.iter_mut().for_each(|v| *v = 0.0);
-            self.em.e.iter_mut().for_each(|v| *v = 0.0);
-            self.em.rho_ext.iter_mut().for_each(|v| *v = 0.0);
-            self.em.j_ext.iter_mut().for_each(|v| *v = 0.0);
-            self.em.absorb.iter_mut().for_each(|v| *v = 0.0);
+        }
+        if self.em.absorb.len() == n {
+            if other.em.absorb.len() == n {
+                self.em.absorb.copy_from_slice(&other.em.absorb);
+            } else {
+                self.em.absorb.fill(0.0);
+            }
         }
         self.em.invalidate_phases();
+        if self.em.dp_active {
+            self.enforce_dark_photon_cfl();
+        }
+        if self.higgs.mode >= 1 {
+            self.higgs_enforce_cfl();
+            self.higgs_store_gauss_ref();
+        }
     }
 
     /// Marcadores de tubos de flujo y cargas externas: n × 3 floats [x, y, tipo].
@@ -1769,6 +1800,9 @@ impl QuantumSpacetimeUniverse {
             self.em.dp_a = Vec::new();
             self.em.dp_e = Vec::new();
             self.em.dp_force = Vec::new();
+            if self.em.mode == 0 && self.higgs.mode == 0 && !self.sm.active {
+                self.release_em_buffers();
+            }
         }
     }
 

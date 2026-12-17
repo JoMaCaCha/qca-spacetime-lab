@@ -256,6 +256,10 @@ impl QuantumSpacetimeUniverse {
             self.clear_dirac_mass();
         }
         self.conf.clear();
+        if self.em.mode != 0 {
+            self.em.mode = 0;
+            self.em.invalidate_phases();
+        }
         let ang: Vec<f64> = angles.iter().map(|a| *a as f64).collect();
         self.fl.nf = nf;
         self.fl.masses = masses.iter().map(|m| *m as f64).collect();
@@ -276,8 +280,22 @@ impl QuantumSpacetimeUniverse {
                 self.fl.s_mass[f * nf + fp] = sm;
             }
         }
-        self.fl.psi = vec![c(0.0, 0.0); self.w * self.h * 2 * nf];
-        self.fl.tmp = self.fl.psi.clone();
+        let Some(total) = self.w.checked_mul(self.h).and_then(|wh| wh.checked_mul(2 * nf)) else {
+            return;
+        };
+        self.fl.psi = Vec::new();
+        self.fl.tmp = Vec::new();
+        let (Some(psi), Some(tmp)) = (
+            crate::util::try_alloc_vec(total, c(0.0, 0.0)),
+            crate::util::try_alloc_vec(total, c(0.0, 0.0)),
+        ) else {
+            self.fl = Flavour::new();
+            self.set_message("Memoria insuficiente para asignar los búferes de materia.");
+            self.sync_engine();
+            return;
+        };
+        self.fl.psi = psi;
+        self.fl.tmp = tmp;
         self.fl.active = true;
         self.sync_engine();
         self.clear();
@@ -317,8 +335,21 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        let tot: f64 = fl.iter().map(|v| v.iter().map(|z| z.norm_sqr()).sum::<f64>()).sum::<f64>() * h as f64;
-        let sc = 1.0 / tot.max(1e-300).sqrt();
+        let mut tot = 0.0f64;
+        for y in 0..h {
+            for x in 0..w {
+                if self.has_walls && self.wall[y * w + x] != 0 {
+                    continue;
+                }
+                for fl_k in &fl {
+                    tot += fl_k[x].norm_sqr();
+                }
+            }
+        }
+        if !tot.is_finite() || tot <= 1e-300 {
+            return;
+        }
+        let sc = 1.0 / tot.sqrt();
         for (y, row) in self.fl.psi.chunks_exact_mut(w * 2 * nf).take(h).enumerate() {
             for (x, cell) in row.chunks_exact_mut(2 * nf).enumerate() {
                 if self.has_walls && self.wall[y * w + x] != 0 {

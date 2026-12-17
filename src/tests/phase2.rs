@@ -448,33 +448,45 @@ fn t122_two_solitons_3d() {
     assert!(sd < 0.3 * mean.abs(), "dispersión entre fases {sd:e} frente al promedio {mean:e}");
 }
 
-/// Ajuste del perfil de Schive ρ₀/[1 + 0,091(r/r_c)²]⁸ + fondo, para r < 3r_c. Devuelve (ρ₀, r_c).
+/// Ajuste del perfil de Schive ρ₀/[1 + 0,091(r/r_c)²]⁸ + fondo sobre un conjunto fijo de puntos
+/// del perfil radial (evitando el sesgo de ventana móvil y el sobreajuste a 3 puntos en r_c pequeño).
+/// Devuelve (ρ₀, r_c).
 pub fn fit_schive(profile: &[(f64, f64)]) -> (f64, f64) {
+    let pts: Vec<(f64, f64)> = profile
+        .iter()
+        .copied()
+        .filter(|&(r, v)| r.is_finite() && v.is_finite() && r >= 0.0)
+        .collect();
+    if pts.len() < 4 {
+        return (0.0, 0.0);
+    }
     let mut best = (f64::INFINITY, 0.0, 0.0);
     let mut rc = 0.8;
     while rc < 20.0 {
-        let pts: Vec<&(f64, f64)> = profile.iter().filter(|p| p.0 < 3.0 * rc).collect();
-        if pts.len() >= 3 {
-            // mínimos cuadrados lineales en (ρ₀, fondo)
-            let (mut s11, mut s12, mut s22, mut b1, mut b2) = (0.0, 0.0, 0.0, 0.0, 0.0);
-            for p in &pts {
-                let f = 1.0 / (1.0 + 0.091 * (p.0 / rc).powi(2)).powi(8);
-                s11 += f * f;
-                s12 += f;
-                s22 += 1.0;
-                b1 += f * p.1;
-                b2 += p.1;
+        // mínimos cuadrados lineales en (ρ₀, fondo) con fondo ≥ 0 y ρ₀ > 0
+        let (mut s11, mut s12, mut s22, mut b1, mut b2) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(r, v) in &pts {
+            let f = 1.0 / (1.0 + 0.091 * (r / rc).powi(2)).powi(8);
+            s11 += f * f;
+            s12 += f;
+            s22 += 1.0;
+            b1 += f * v;
+            b2 += v;
+        }
+        let det = s11 * s22 - s12 * s12;
+        if det.abs() > 1e-30 {
+            let mut r0 = (b1 * s22 - b2 * s12) / det;
+            let mut bg = (s11 * b2 - s12 * b1) / det;
+            if bg < 0.0 && s11 > 1e-30 {
+                bg = 0.0;
+                r0 = b1 / s11;
             }
-            let det = s11 * s22 - s12 * s12;
-            if det.abs() > 1e-30 {
-                let r0 = (b1 * s22 - b2 * s12) / det;
-                let bg = (s11 * b2 - s12 * b1) / det;
+            if r0 > 0.0 && r0.is_finite() && bg.is_finite() {
                 let mut err = 0.0;
-                for p in &pts {
-                    let f = 1.0 / (1.0 + 0.091 * (p.0 / rc).powi(2)).powi(8);
-                    err += (p.1 - r0 * f - bg).powi(2);
+                for &(r, v) in &pts {
+                    let f = 1.0 / (1.0 + 0.091 * (r / rc).powi(2)).powi(8);
+                    err += (v - r0 * f - bg).powi(2);
                 }
-                let err = err / pts.len() as f64;
                 if err < best.0 {
                     best = (err, r0, rc);
                 }

@@ -445,7 +445,9 @@ impl QuantumSpacetimeUniverse {
         if norm0 <= 0.0 || !norm0.is_finite() {
             return;
         }
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return;
+        };
         for (i, k) in kin.iter_mut().enumerate() {
             let (x, y, z) = self.coords(i);
             let kx = crate::fftn::wavenumber(x, self.w);
@@ -511,7 +513,7 @@ impl QuantumSpacetimeUniverse {
         if use_grav && self.grav.mode != 0 {
             self.grav.gbuf = rho;
         }
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         if !phi.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
             return;
         }
@@ -671,6 +673,10 @@ impl QuantumSpacetimeUniverse {
         } else {
             1.0
         }
+    }
+
+    pub fn expansion_active(&self) -> bool {
+        self.grav.exp_on
     }
 
     pub fn expansion_stopped(&self) -> bool {

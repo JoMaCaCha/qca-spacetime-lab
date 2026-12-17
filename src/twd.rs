@@ -790,8 +790,12 @@ impl QuantumSpacetimeUniverse {
         #[cfg(target_arch = "wasm32")]
         let max_steps = 5_000usize;
         #[cfg(not(target_arch = "wasm32"))]
-        let max_steps = 50_000usize;
-        let steps = ((t_phys as f64 / dt).round() as usize).clamp(1, max_steps);
+        let max_steps = 10_000usize;
+        let raw_steps = (t_phys as f64 / dt).round();
+        if !raw_steps.is_finite() || raw_steps > max_steps as f64 {
+            return f64::NAN;
+        }
+        let steps = (raw_steps as usize).max(1);
         let kres = ((0.5 * mh).powi(2) - mf * mf).sqrt();
         let dk = 0.06_f64.min((kres - 0.002).max(0.0));
         if dk <= 0.0 {
@@ -919,11 +923,11 @@ impl QuantumSpacetimeUniverse {
         #[cfg(target_arch = "wasm32")]
         let nc = (cells as usize).clamp(1, 6);
         #[cfg(not(target_arch = "wasm32"))]
-        let nc = (cells as usize).clamp(1, 32);
+        let nc = (cells as usize).clamp(1, 12);
         #[cfg(target_arch = "wasm32")]
         let max_steps = (250_000usize / (nc * nc * nc).max(1)).clamp(1, 5_000);
         #[cfg(not(target_arch = "wasm32"))]
-        let max_steps = 50_000usize;
+        let max_steps = (2_000_000usize / (nc * nc * nc).max(1)).clamp(1, 20_000);
         let steps = ((t_phys / dt).round() as usize).clamp(0, max_steps);
         let nsites = (8 * nc * nc * nc) as f64;
         // mar: los 16 estados negativos del operador libre en cada K
@@ -1016,7 +1020,7 @@ impl QuantumSpacetimeUniverse {
         #[cfg(target_arch = "wasm32")]
         let l = ((l as usize).clamp(2, 6) & !1).max(2);
         #[cfg(not(target_arch = "wasm32"))]
-        let l = ((l as usize).clamp(2, 16) & !1).max(2);
+        let l = ((l as usize).clamp(2, 10) & !1).max(2);
         let dt = clamp_finite(dt as f64, 1e-3, 1.0, 0.2);
         let qe = clamp_finite(q_e as f64, -10.0, 10.0, 0.02);
         if qe.abs() < 1e-12 {
@@ -1036,11 +1040,11 @@ impl QuantumSpacetimeUniverse {
         #[cfg(target_arch = "wasm32")]
         let nzz = (nz as usize).clamp(1, (576 / (l * l)).clamp(1, 24));
         #[cfg(not(target_arch = "wasm32"))]
-        let nzz = (nz as usize).clamp(1, 64);
+        let nzz = (nz as usize).clamp(1, (1024 / (l * l)).clamp(1, 32));
         #[cfg(target_arch = "wasm32")]
         let max_steps = (200_000usize / (l * l * nzz).max(1)).clamp(4, 600);
         #[cfg(not(target_arch = "wasm32"))]
-        let max_steps = 20_000usize;
+        let max_steps = (2_000_000usize / (l * l * nzz).max(1)).clamp(4, 5_000);
         let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, max_steps);
         let mut sectors: Vec<(TwdBox, Vec<Vec<C>>)> = Vec::new();
         let n_box = l * l * 2;

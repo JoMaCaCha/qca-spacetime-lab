@@ -94,6 +94,9 @@ impl QuantumSpacetimeUniverse {
         self.fl = crate::flavour::Flavour::new();
         let kz = self.sw.kz;
         if on {
+            if self.conf.kind != 0 || self.dmass.active {
+                self.clear_dirac_mass();
+            }
             self.nc = 4;
             self.sw_activate(4, false);
             if self.sw.active {
@@ -134,7 +137,10 @@ impl QuantumSpacetimeUniverse {
         let th = self.string_phase_plane(winding, cores);
         let (w, h) = (self.w, self.h);
         let plane = w * h;
-        let mut mc = vec![0.0f64; 3 * self.n];
+        let Some(mut mc) = crate::util::try_alloc_vec(3 * self.n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para asignar la cuerda de Higgs.");
+            return;
+        };
         for i in 0..self.n {
             let p = i % plane;
             let (x, y) = ((p % w) as f64, (p / w) as f64);

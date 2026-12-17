@@ -735,8 +735,15 @@ impl QuantumSpacetimeUniverse {
 
     pub(crate) fn ym_store_gauss_ref(&mut self) {
         let ng = self.ym.ng;
+        if self.ncol <= 1 || ng == 0 || self.ym.e.len() < self.dim * self.n * ng {
+            return;
+        }
         let mut g = std::mem::take(&mut self.ym.g_ref);
-        g.resize(self.n * ng, 0.0);
+        if !crate::util::try_resize_vec(&mut g, self.n * ng, 0.0) {
+            self.ym.g_ref = g;
+            return;
+        }
+        g.truncate(self.n * ng);
         let mut tmp = [0.0f64; 8];
         for i in 0..self.n {
             self.ym_gauss_at(i, &mut tmp);
@@ -765,9 +772,16 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn ym_add_gradient(&mut self, src: &[f64]) {
         let n = self.n;
         let ng = self.ym.ng;
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return;
+        };
         if self.em.cbuf.len() != n {
-            self.em.cbuf = vec![Complex::new(0.0, 0.0); n];
+            let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                self.fft = Some(fft);
+                self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+                return;
+            };
+            self.em.cbuf = v;
         }
         let mut buf = std::mem::take(&mut self.em.cbuf);
         for c in 0..ng {
@@ -783,7 +797,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.em.cbuf = buf;
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         self.ym.bump_rev();
     }
 
@@ -1013,10 +1027,31 @@ impl QuantumSpacetimeUniverse {
             self.ym.e.iter().map(|v| v * v).sum()
         };
         let mut w = 0.0;
-        for i in 0..n {
-            for a in 0..self.dim {
-                for b in (a + 1)..self.dim {
-                    w += self.ym.n as f64 - self.ym_plaq_p(i, a, b).trace().re;
+        if self.ym.n == 2 {
+            let u = &self.ym.u;
+            for i in 0..n {
+                for a in 0..self.dim {
+                    let ia = self.nb(i, a, 1);
+                    let qa = quat_load(&u[8 * (a * n + i)..8 * (a * n + i) + 8]);
+                    for b in (a + 1)..self.dim {
+                        let ib = self.nb(i, b, 1);
+                        let qb = quat_load(&u[8 * (b * n + i)..8 * (b * n + i) + 8]);
+                        let qa_b = quat_load(&u[8 * (a * n + ib)..8 * (a * n + ib) + 8]);
+                        let qb_a = quat_load(&u[8 * (b * n + ia)..8 * (b * n + ia) + 8]);
+                        // Re Tr((U_a(r+b)·U_b(r))† · (U_b(r+a)·U_a(r))) = 2 · (q1 · q2)
+                        let q1 = quat_mul(&qa_b, &qb);
+                        let q2 = quat_mul(&qb_a, &qa);
+                        let tr_re = 2.0 * (q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3]);
+                        w += 2.0 - tr_re;
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                for a in 0..self.dim {
+                    for b in (a + 1)..self.dim {
+                        w += self.ym.n as f64 - self.ym_plaq_p(i, a, b).trace().re;
+                    }
                 }
             }
         }
@@ -1256,6 +1291,9 @@ impl QuantumSpacetimeUniverse {
             self.add_photon_pulse(x0 as f32, width, amplitude, 1);
             return;
         }
+        if self.dim < 2 {
+            return;
+        }
         let n = self.n;
         let ng = self.ym.ng;
         let comp = (component as usize).min(ng - 1);
@@ -1275,6 +1313,9 @@ impl QuantumSpacetimeUniverse {
             self.ym.set_link(l, &u);
         }
         self.ym_store_gauss_ref();
+        if self.higgs.mode >= 2 {
+            self.higgs_store_gauss_ref();
+        }
     }
 
     /// Fija enlaces uniformes U_x = exp(−i·ax·T^gx) y U_y = exp(−i·by·T^gy) (precesión de Wong).
@@ -1292,7 +1333,13 @@ impl QuantumSpacetimeUniverse {
         let uy = self.ym.alg.exp_minus_i(&t[..ng]);
         for i in 0..n {
             self.ym.set_link(i, &ux);
-            self.ym.set_link(n + i, &uy);
+            if self.dim >= 2 {
+                self.ym.set_link(n + i, &uy);
+            }
+        }
+        self.ym_store_gauss_ref();
+        if self.higgs.mode >= 2 {
+            self.higgs_store_gauss_ref();
         }
     }
 
@@ -1309,6 +1356,10 @@ impl QuantumSpacetimeUniverse {
         let m = self.ym.alg.exp_minus_i(&t[..ng]);
         let i = self.wrap_cell(x, y, z);
         self.ym.set_link(axis as usize * self.n + i, &m);
+        self.ym_store_gauss_ref();
+        if self.higgs.mode >= 2 {
+            self.higgs_store_gauss_ref();
+        }
     }
 
     /// Tubo de flujo de color en la plaqueta (x, y) con holonomía h = exp(iθ·T^generator), con la
@@ -1338,6 +1389,10 @@ impl QuantumSpacetimeUniverse {
             self.em.markers.push(x0 as f32 + 0.5);
             self.em.markers.push(y0 as f32 + 0.5);
             self.em.markers.push(1.0);
+        }
+        self.ym_store_gauss_ref();
+        if self.higgs.mode >= 2 {
+            self.higgs_store_gauss_ref();
         }
     }
 
@@ -1384,7 +1439,9 @@ impl QuantumSpacetimeUniverse {
             self.em_init_gauss();
         }
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x6100_B47A);
-        let mut fft = self.em_fft();
+        let Some(mut fft) = self.take_fft() else {
+            return;
+        };
         for c in 0..ng {
             for comp_a in &mut comp {
                 for slot in comp_a.iter_mut() {
@@ -1422,7 +1479,7 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.em.fft = Some(fft);
+        self.fft = Some(fft);
         let ms: f64 = noise.iter().map(|v| v * v).sum::<f64>() / (dim * n) as f64;
         let s = if ms > 0.0 { amplitude as f64 / ms.sqrt() } else { 0.0 };
         if self.ncol > 1 {
@@ -1503,12 +1560,69 @@ impl QuantumSpacetimeUniverse {
     /// Copia el campo gauge (U(1) o SU(N)) y la materia de otro universo con la misma malla.
     pub fn copy_gauge_from(&mut self, other: &QuantumSpacetimeUniverse) {
         if (other.w, other.h, other.d, other.ncol) != (self.w, self.h, self.d, self.ncol)
+            || other.engine != self.engine
+            || other.higgs.mode != self.higgs.mode
+            || self.sm.active
+            || other.sm.active
+            || (other.sw.active, other.sw.ns, other.sw.weyl, other.sw.slice)
+                != (self.sw.active, self.sw.ns, self.sw.weyl, self.sw.slice)
             || other.buffer_read.len() != self.buffer_read.len()
         {
             return;
         }
+        let copy_ym = self.ncol > 1 && other.ym.u.len() == self.ym.u.len();
+        let ym_rho_ext_cloned = if copy_ym
+            && other.ym.rho_ext.len() != self.ym.rho_ext.len()
+            && !other.ym.rho_ext.is_empty()
+        {
+            let Some(v) = crate::util::try_clone_slice(&other.ym.rho_ext) else {
+                self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                return;
+            };
+            Some(v)
+        } else {
+            None
+        };
+        let ym_g_ref_cloned = if copy_ym
+            && other.ym.g_ref.len() != self.ym.g_ref.len()
+            && !other.ym.g_ref.is_empty()
+        {
+            let Some(v) = crate::util::try_clone_slice(&other.ym.g_ref) else {
+                self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                return;
+            };
+            Some(v)
+        } else {
+            None
+        };
+        let copy_sw = self.sw.active && other.sw.active && self.sw.psi.len() == other.sw.psi.len();
+        let sw_cloned = if copy_sw {
+            let mut parts: Vec<Vec<f64>> = Vec::new();
+            if parts.try_reserve_exact(other.sw.parts.len()).is_err() {
+                self.set_message("Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.");
+                return;
+            }
+            for p in &other.sw.parts {
+                let Some(pc) = crate::util::try_clone_slice(p) else {
+                    self.set_message("Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.");
+                    return;
+                };
+                parts.push(pc);
+            }
+            let (Some(part_centers), Some(mass_cell)) = (
+                crate::util::try_clone_slice(&other.sw.part_centers),
+                crate::util::try_clone_slice(&other.sw.mass_cell),
+            ) else {
+                self.set_message("Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.");
+                return;
+            };
+            Some((parts, part_centers, mass_cell))
+        } else {
+            None
+        };
+
         self.copy_em_from(other);
-        if self.ncol > 1 && other.ym.u.len() == self.ym.u.len() {
+        if copy_ym {
             self.ym.u.copy_from_slice(&other.ym.u);
             if other.ym.e.len() == self.ym.e.len() {
                 self.ym.e.copy_from_slice(&other.ym.e);
@@ -1517,30 +1631,42 @@ impl QuantumSpacetimeUniverse {
             }
             if other.ym.rho_ext.len() == self.ym.rho_ext.len() {
                 self.ym.rho_ext.copy_from_slice(&other.ym.rho_ext);
-            } else if other.ym.rho_ext.is_empty() {
-                self.ym.rho_ext.fill(0.0);
+            } else if let Some(v) = ym_rho_ext_cloned {
+                self.ym.rho_ext = v;
             } else {
-                self.ym.rho_ext = other.ym.rho_ext.clone();
+                self.ym.rho_ext.fill(0.0);
             }
             if other.ym.g_ref.len() == self.ym.g_ref.len() {
                 self.ym.g_ref.copy_from_slice(&other.ym.g_ref);
-            } else if other.ym.g_ref.is_empty() {
-                self.ym.g_ref.fill(0.0);
+            } else if let Some(v) = ym_g_ref_cloned {
+                self.ym.g_ref = v;
             } else {
-                self.ym.g_ref = other.ym.g_ref.clone();
+                self.ym.g_ref.fill(0.0);
             }
             self.ym.bump_rev();
         }
         self.buffer_read.copy_from_slice(&other.buffer_read);
-        if self.sw.active && other.sw.active && self.sw.psi.len() == other.sw.psi.len() {
+        if let Some((parts, part_centers, mass_cell)) = sw_cloned {
+            let need_rebuild =
+                self.sw.fixed_order != other.sw.fixed_order || self.sw.variant != other.sw.variant;
             self.sw.psi.copy_from_slice(&other.sw.psi);
-            self.sw.parts = other.sw.parts.clone();
-            self.sw.part_centers = other.sw.part_centers.clone();
+            self.sw.parts = parts;
+            self.sw.part_centers = part_centers;
             self.sw.mass_kind = other.sw.mass_kind;
-            self.sw.mass_cell = other.sw.mass_cell.clone();
+            self.sw.mass_cell = mass_cell;
+            self.sw.fixed_order = other.sw.fixed_order;
+            self.sw.variant = other.sw.variant;
             self.sw.kz = other.sw.kz;
             self.sw.distinct = other.sw.distinct;
             self.sw.parts_mode = other.sw.parts_mode;
+            self.sw.spin_dir = other.sw.spin_dir;
+            if need_rebuild {
+                self.sw.rebuild();
+            }
+        }
+        if self.higgs.mode >= 1 {
+            self.higgs_enforce_cfl();
+            self.higgs_store_gauss_ref();
         }
     }
 

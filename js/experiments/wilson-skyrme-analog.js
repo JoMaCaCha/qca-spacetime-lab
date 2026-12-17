@@ -5,15 +5,13 @@ import {
   linFit,
   fmt,
   e3,
-  unruhModeTemperature,
 } from '../utils.js';
 
-export function registerWilsonSkyrmeAnalog(api) {
+export function registerWilsonSkyrmeAnalog(api, helpers) {
   const {
     S,
     addExperiment,
     scenarioUniverse,
-    f32view,
     f64view,
     plLab,
     runInWorker,
@@ -21,6 +19,7 @@ export function registerWilsonSkyrmeAnalog(api) {
     higgsPred,
     yieldFrame: nextFrame,
   } = api;
+  const { readVortexLinePoints, unpackUnruhModes } = helpers;
 
 // ---------------------------------------------------------------- experimentos de la fase 10
 addExperiment({
@@ -102,7 +101,7 @@ addExperiment({
 addExperiment({
   id: 98, title: 'El barión de Skyrme', desc: 'Escenario 8: el erizo (B = 1) en una malla de ±5 con h = 0,2 desde un perfil tosco, 400 iteraciones de L-BFGS con la energía de diferencias hacia delante y hacia atrás; el mismo con la derivada centrada (se desenrolla); y el perfil radial con la cuantización de Adkins, Nappi y Witten.',
   async run(ctx) {
-    const rows = [], u = scenarioUniverse(S.dim === 3 ? S.grid : '3d-24', 8);
+    const rows = [], u = scenarioUniverse('3d-24', 8);
     u.skyrme_init(1, 0.2, 5); S.skyCentered = false; const es = [], its = [];
     for (let k = 0; k < 40; k++) { es.push(u.skyrme_relax(10)); its.push(10 * (k + 1)); ctx.progress(0.6 * (k + 1) / 40, 'L-BFGS'); await nextFrame(); }
     const b = u.skyrme_charge(), mo = u.skyrme_moments();
@@ -126,7 +125,7 @@ addExperiment({
 addExperiment({
   id: 99, title: 'Dos bariones se ligan', desc: 'Escenario 8: dos erizos a ±1,4 en x con una isorrotación relativa de π (el canal atractivo) en una malla de ±5,5 con h = 0,2, 800 iteraciones de L-BFGS, frente al barión solo en la misma malla (400 iteraciones). Tarda ~1 minuto.',
   async run(ctx) {
-    const rows = [], u = scenarioUniverse(S.dim === 3 ? S.grid : '3d-24', 8);
+    const rows = [], u = scenarioUniverse('3d-24', 8);
     u.skyrme_init(1, 0.2, 5.5); S.skyCentered = false;
     for (let k = 0; k < 40; k++) { u.skyrme_relax(10); ctx.progress(0.3 * (k + 1) / 40, 'el barión solo'); await nextFrame(); }
     const e1 = u.skyrme_energy();
@@ -146,7 +145,7 @@ addExperiment({
 addExperiment({
   id: 100, title: 'Quiralidad por resonancia', desc: 'Escenario 9: una partícula en el borde de la red cuadrada 20×20 (en (0, 11)) y de la alfombra de Sierpinski de nivel 3 (en (0, 13) y junto al agujero central), con y sin desorden, cada 3 períodos; una en el interior (10, 10). Después, el índice del fermión ingenuo con 3 cuantos de flujo en la red cuadrada 27×27 y en la alfombra, con y sin saltos aleatorios (±50 %).',
   async run(ctx) {
-    const rows = [], u = scenarioUniverse(S.grid, 9);
+    const rows = [], u = scenarioUniverse('2d-128', 9);
     const path = (lat, size, dis, x, y, n = 4) => { u.floquet_anomalous_init(lat, size, dis); u.floquet_inject(x, y); const p = [`(${x}, ${y})`]; let last; for (let k = 0; k < n; k++) { u.floquet_periods(3); last = u.floquet_max_site(); p.push(`(${last[0]}, ${last[1]})`); } return { p, last }; };
     for (const dis of [0, 1]) {
       const r = path(0, 20, dis, 0, 11);
@@ -185,7 +184,11 @@ async function hawkingMap(u, eng, ramp, t, stride, ctx, p0, p1) {
       ctx.progress(p0 + (p1 - p0) * f);
       await nextFrame();
     }
+    const hawkingMsg = typeof u.take_message === 'function' ? u.take_message() : '';
     const n = u.hawking_map_size();
+    if (hawkingMsg || !(n > 0)) {
+      throw new Error(hawkingMsg || 'hawking_advance failed to assemble correlation map');
+    }
     const mapLen = typeof u.hawking_map_len === 'function' ? Math.min(n * n, u.hawking_map_len()) : n * n;
     return { n, rows: Array.from(u.hawking_rows()), g: mapLen > 0 ? Float64Array.from(f64view(u.hawking_map_ptr(), mapLen)) : new Float64Array(0), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
   } finally {
@@ -326,9 +329,7 @@ addExperiment({
       const dd = u.vortex_line_distance(), li = u.vortex_line_info();
       if (dd === 0) zero.push(d); else if (!zero.length) extra = Math.max(extra, li[2]);
       rec.push([d, dd]); ctx.progress(d / 760, `paso ${d}: δ = ${fmt(dd, 2)}`);
-      S.an.pts = typeof u.vortex_line_points_ptr === 'function'
-        ? f32view(u.vortex_line_points_ptr(), u.vortex_line_points_len()).slice()
-        : u.vortex_line_points();
+      S.an.pts = readVortexLinePoints(u);
       S.an.linfo = Array.from(li);
     });
     const tr = zero.length ? (zero[0] + zero[zero.length - 1]) / 2 : NaN;
@@ -352,11 +353,7 @@ addExperiment({
   id: 106, title: 'Unruh de fermiones', desc: 'El mar lleno de Wilson–Dirac 1D (r = 1, m = 0) en la cadena infinita, restringido a ℓ = 100 sitios: la ocupación de los 10 modos más bajos del generador de Casini–Huerta frente a Fermi–Dirac con T = 1/2π, con el mar del hamiltoniano y con el de Floquet del Trotter simétrico (dt = 0,1, 0,25 y 0,5), y el espectro de entrelazamiento frente a 2π·ω.',
   async run(ctx) {
     const rows = [], sets = [];
-    const lev = async (dt) => {
-      const lv = Array.from(await runInWorker('unruh_occupations', [100, dt])), out = [];
-      for (let k = 0; k < 10; k++) out.push({ x: lv[2 * k], n: lv[2 * k + 1], T: unruhModeTemperature(lv[2 * k], lv[2 * k + 1]) });
-      return out;
-    };
+    const lev = async (dt) => unpackUnruhModes(await runInWorker('unruh_occupations', [100, dt]), 10);
     const h = await lev(0); sets.push({ pts: h, label: 'hamiltoniano' });
     rows.push({ label: 'mar del hamiltoniano: T de cada nivel (10 más bajos)', pred: '1,000 ± 0,005 veces 1/2π (Bisognano–Wichmann)', meas: h.map(p => fmt(p.T, 4)).join(', '), ok: h.every(p => Math.abs(p.T - 1) < 0.005) });
     for (const [dt, ref] of [[0.1, 0.999], [0.25, 0.996], [0.5, 0.984]]) {

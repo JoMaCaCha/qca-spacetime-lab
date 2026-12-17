@@ -51,6 +51,9 @@ pub(crate) fn try_clone_slice<T: Clone>(src: &[T]) -> Option<Vec<T>> {
 }
 
 /// Norma euclídea escalada `‖xs‖₂` segura frente a overflow/underflow y con propagación de `NaN`.
+/// En rango normal `[1e-100, 1e100]` evita divisiones por elemento; fuera de ese rango divide
+/// directamente por `scale` (sin `1.0 / scale`) para evitar `+Inf` y `0.0 * Inf = NaN` en subnormales.
+#[inline]
 pub(crate) fn scaled_norm_f64(xs: &[f64]) -> f64 {
     let mut scale = 0.0f64;
     for &x in xs {
@@ -65,8 +68,44 @@ pub(crate) fn scaled_norm_f64(xs: &[f64]) -> f64 {
     if scale == 0.0 {
         return 0.0;
     }
-    let s2: f64 = xs.iter().map(|&x| (x / scale).powi(2)).sum();
-    scale * s2.sqrt()
+    if (1e-100..=1e100).contains(&scale) {
+        xs.iter().map(|&x| x * x).sum::<f64>().sqrt()
+    } else {
+        let s2: f64 = xs.iter().map(|&x| (x / scale).powi(2)).sum();
+        scale * s2.sqrt()
+    }
+}
+
+/// Norma euclídea compleja escalada `‖xs‖₂` segura frente a overflow/underflow/subnormales
+/// y con propagación explícita de `NaN` (fuente única compartida por `linalg`, `mps`, `u1_mps` y `tdvp`).
+#[inline]
+pub(crate) fn scaled_norm_c64(xs: &[Complex<f64>]) -> f64 {
+    let mut scale = 0.0f64;
+    for &z in xs {
+        if !(z.re.is_finite() && z.im.is_finite()) {
+            return f64::NAN;
+        }
+        let a = z.re.abs().max(z.im.abs());
+        if a > scale {
+            scale = a;
+        }
+    }
+    if scale == 0.0 {
+        return 0.0;
+    }
+    if (1e-100..=1e100).contains(&scale) {
+        xs.iter().map(|z| z.re * z.re + z.im * z.im).sum::<f64>().sqrt()
+    } else {
+        let s2: f64 = xs
+            .iter()
+            .map(|z| {
+                let re = z.re / scale;
+                let im = z.im / scale;
+                re * re + im * im
+            })
+            .sum();
+        scale * s2.sqrt()
+    }
 }
 
 /// Entropía de entrelazamiento de von Neumann `S_vN = −Σ p_i ln p_i` a partir de valores singulares

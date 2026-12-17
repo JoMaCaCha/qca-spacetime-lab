@@ -420,6 +420,29 @@ fn exact_k3_from_rot(rot: &[[f64; 3]; 3]) -> [C; 4] {
     ]
 }
 
+/// Muestrea `n_or` orientaciones Haar en `SO(3)` para el sector `j = 3` de `KK_LIMITS`
+/// y devuelve `S(R) = Σ ((c_a(R)/E_P) / σ_a)²` en unidades de `(Δx / ℓ_P)⁻²`.
+fn sample_so3_j3_chi2(n_or: usize, base_seed: u64) -> Vec<f64> {
+    let j3_lims: Vec<(usize, bool, f64)> = crate::planck::KK_LIMITS
+        .iter()
+        .filter(|&&(j, _, _, _)| j == 3)
+        .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))
+        .collect();
+    let indices: Vec<usize> = (0..n_or).collect();
+    par_map(&indices, |&idx| {
+        let mut rng = SplitMix64::new(base_seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rot = random_rotation_so3([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
+        let k3 = exact_k3_from_rot(&rot);
+        let mut s_chi2 = 0.0;
+        for &(m, re, sig) in &j3_lims {
+            let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
+            let z_score = val / sig;
+            s_chi2 += z_score * z_score;
+        }
+        s_chi2
+    })
+}
+
 /// Motor de verosimilitud estadística sobre catálogos astrofísicos reales:
 /// 1) Catálogo de 3 GRB (GRB 090510 Fermi-LAT, GRB 190114C MAGIC, GRB 221009A LHAASO) con
 ///    integrales cosmológicas exactas K₁(z), K₂(z).
@@ -442,26 +465,7 @@ pub fn run_real_catalog_lv_likelihood(norients: usize) -> Vec<f64> {
     //    y acumulamos S(R) = Σ_{a ∈ j=3} (c_a(R) / σ_a)² (en unidades de (Δx/ℓ_P)⁻²),
     //    de modo que χ²_perfil(x) = x² · min_R S(R) exactamente!
     // Extraemos las 7 entradas j = 3 de `crate::planck::KK_LIMITS` (1σ = lim_95 / 1,96)
-    let j3_lims: Vec<(usize, bool, f64)> = crate::planck::KK_LIMITS
-        .iter()
-        .filter(|&&(j, _, _, _)| j == 3)
-        .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))
-        .collect();
-
-    let indices: Vec<usize> = (0..n_or).collect();
-    let mut all_s: Vec<f64> = par_map(&indices, |&idx| {
-        let mut rng = SplitMix64::new(0xC47A_1060u64 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let rot = random_rotation_so3([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
-        let k3 = exact_k3_from_rot(&rot);
-        // χ² por unidad de (Δx / ℓ_P)² = Σ ((|k_{3m}| / E_P) / σ_{3m})²
-        let mut s_chi2 = 0.0;
-        for &(m, re, sig) in &j3_lims {
-            let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
-            let z_score = val / sig;
-            s_chi2 += z_score * z_score;
-        }
-        s_chi2
-    });
+    let mut all_s = sample_so3_j3_chi2(n_or, 0xC47A_1060u64);
 
     all_s.sort_by(f64::total_cmp);
     let s_min = all_s.first().copied().unwrap_or(1e-30).max(1e-30);
@@ -602,10 +606,8 @@ pub(crate) fn kaplan_sen_edge_modes(evals: &[f64], vecs: &[C], l: usize) -> Kapl
         if mag > 1e-14 {
             let phase = p01 / mag;
             let diff = 0.5 * (p00 - p11);
-            let rad = diff.hypot(mag);
             let th = 0.5 * mag.atan2(diff);
             let (sn, cs) = th.sin_cos();
-            let _ = rad;
             // Autovectores exactos de [[p00, p01], [p01*, p11]]: λ+ maximiza P_L, λ- minimiza P_L
             let vl: Vec<C> = (0..dim).map(|r| u0[r] * cs + u1[r] * (phase.conj() * sn)).collect();
             let vr: Vec<C> = (0..dim).map(|r| u0[r] * (-phase * sn) + u1[r] * cs).collect();
@@ -795,24 +797,7 @@ pub fn run_cosmo_qcd_de_and_liv_systematics(norients: usize) -> Vec<f64> {
     let k2_221009a_shift = rel_diff(qcd.jacob_piran_k_n(0.151, 2), lcdm.jacob_piran_k_n(0.151, 2));
 
     // Evidencia bayesiana SO(3) (Haar) + ΔDIC frente a invariancia de Lorentz (χ²_LI = 0)
-    let j3_lims: Vec<(usize, bool, f64)> = crate::planck::KK_LIMITS
-        .iter()
-        .filter(|&&(j, _, _, _)| j == 3)
-        .map(|&(_, m, re, lim)| (m, re, lim / 1.959964))
-        .collect();
-    let indices: Vec<usize> = (0..n_or).collect();
-    let all_s: Vec<f64> = par_map(&indices, |&idx| {
-        let mut rng = SplitMix64::new(0xBA7E_5030u64 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let rot = random_rotation_so3([rng.next_f64(), rng.next_f64(), rng.next_f64()]);
-        let k3 = exact_k3_from_rot(&rot);
-        let mut s_chi2 = 0.0;
-        for &(m, re, sig) in &j3_lims {
-            let val = (if re { k3[m].re } else { k3[m].im }) / E_PLANCK;
-            let z_score = val / sig;
-            s_chi2 += z_score * z_score;
-        }
-        s_chi2
-    });
+    let all_s = sample_so3_j3_chi2(n_or, 0xBA7E_5030u64);
     let s_min = all_s.iter().copied().fold(f64::INFINITY, f64::min).max(1e-30);
     let dx_95_profile = (3.8414588 / s_min).sqrt();
 

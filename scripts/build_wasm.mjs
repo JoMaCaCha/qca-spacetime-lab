@@ -48,6 +48,7 @@ const PKG_OUTPUT_FILES = [
   'package.json',
   'README.md',
   'LICENSE',
+  '.gitignore',
 ];
 
 function parseArgs(argv) {
@@ -349,66 +350,90 @@ function runStep(cmd, args) {
 }
 
 function main() {
+  let stageDir = null;
   try {
     const { mode, requireWasmOpt } = parseArgs(process.argv.slice(2));
-    const wpArgs = ['build', '--target', 'web', '--profile', 'wasm-release', '--no-opt'];
-    if (mode) wpArgs.push('--mode', mode);
-    wpArgs.push('--', '--locked');
-
-    // Refuse symlink/junction destinations BEFORE invoking wasm-pack so no output file can escape pkg/
-    assertNotSymlink(path.dirname(PKG_WASM));
-    const pkgDir = path.dirname(PKG_WASM);
-    for (const fileName of PKG_OUTPUT_FILES) {
-      assertNotSymlink(path.join(pkgDir, fileName));
-    }
-
-    console.log(`[build_wasm] wasm-pack ${wpArgs.join(' ')}`);
-    runStep('wasm-pack', wpArgs);
-
-    const rawJs = fs.readFileSync(PKG_JS, 'utf8');
-    const patchedJs = patchWasmSelfAliasGuards(rawJs);
-    if (patchedJs !== rawJs) {
-      writeAtomicText(PKG_JS, patchedJs);
-    }
-
+    // Validate Cargo.toml flags and resolve wasm-opt BEFORE compiling so bad configs fail fast
+    // without touching pkg/ or wasting a full release build.
     const wasmOptFlags = readWasmOptFlags();
     const wasmOptInfo = findWasmOpt();
-    if (wasmOptInfo && wasmOptInfo.ver >= MIN_WASM_OPT_VERSION) {
-      assertNotSymlink(PKG_WASM);
-      const tmpDir = fs.mkdtempSync(path.join(path.dirname(PKG_WASM), '.wasm-opt-'));
-      const tmpOut = path.join(tmpDir, 'out.wasm');
-      console.log(`[build_wasm] ${wasmOptInfo.cand} (v${wasmOptInfo.ver}) ${wasmOptFlags.join(' ')} ${path.relative(ROOT, PKG_WASM)}`);
-      try {
-        runStep(wasmOptInfo.cand, [...wasmOptFlags, PKG_WASM, '-o', tmpOut]);
-        renameWithRetry(tmpOut, PKG_WASM);
-      } finally {
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
-      }
-    } else if (requireWasmOpt) {
+    const canOptimize = Boolean(wasmOptInfo && wasmOptInfo.ver >= MIN_WASM_OPT_VERSION);
+    if (requireWasmOpt && !canOptimize) {
       const foundDesc = wasmOptInfo ? `found version ${wasmOptInfo.ver} < ${MIN_WASM_OPT_VERSION}` : 'not found';
       const err = new Error(`[build_wasm] ERROR: wasm-opt >= ${MIN_WASM_OPT_VERSION} required (${foundDesc})`);
       err.exitCode = 1;
       throw err;
+    }
+
+    // Refuse symlink/junction destinations BEFORE invoking wasm-pack so no output file can escape pkg/
+    const pkgDir = path.dirname(PKG_WASM);
+    assertNotSymlink(path.dirname(PKG_WASM));
+    for (const fileName of PKG_OUTPUT_FILES) {
+      assertNotSymlink(path.join(pkgDir, fileName));
+    }
+
+    // Stage the entire build outside pkg/ on the same filesystem so any failure leaves pkg/ intact.
+    stageDir = fs.mkdtempSync(path.join(ROOT, '.pkg-stage-'));
+    const wpArgs = ['build', '--target', 'web', '--profile', 'wasm-release', '--no-opt', '--out-dir', stageDir];
+    if (mode) wpArgs.push('--mode', mode);
+    wpArgs.push('--', '--locked');
+
+    console.log(`[build_wasm] wasm-pack ${wpArgs.join(' ')}`);
+    runStep('wasm-pack', wpArgs);
+
+    const stagedWasm = path.join(stageDir, path.basename(PKG_WASM));
+    const stagedJs = path.join(stageDir, path.basename(PKG_JS));
+
+    const rawJs = fs.readFileSync(stagedJs, 'utf8');
+    const patchedJs = patchWasmSelfAliasGuards(rawJs);
+    if (patchedJs !== rawJs) {
+      writeAtomicText(stagedJs, patchedJs);
+    }
+
+    if (canOptimize) {
+      assertNotSymlink(stagedWasm);
+      const tmpDir = fs.mkdtempSync(path.join(stageDir, '.wasm-opt-'));
+      const tmpOut = path.join(tmpDir, 'out.wasm');
+      console.log(`[build_wasm] ${wasmOptInfo.cand} (v${wasmOptInfo.ver}) ${wasmOptFlags.join(' ')} ${path.relative(ROOT, stagedWasm)}`);
+      try {
+        runStep(wasmOptInfo.cand, [...wasmOptFlags, stagedWasm, '-o', tmpOut]);
+        renameWithRetry(tmpOut, stagedWasm);
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+      }
     } else if (wasmOptInfo) {
       console.warn(`[build_wasm] WARN: wasm-opt version ${wasmOptInfo.ver} < ${MIN_WASM_OPT_VERSION}; skipping binaryen pass.`);
     } else {
       console.warn('[build_wasm] WARN: wasm-opt not found on PATH or wasm-pack cache; skipping binaryen pass.');
     }
 
-    runStep(process.execPath, ['--check', PKG_JS]);
-    const wasmBytes = fs.readFileSync(PKG_WASM);
+    runStep(process.execPath, ['--check', stagedJs]);
+    const wasmBytes = fs.readFileSync(stagedWasm);
     if (!WebAssembly.validate(wasmBytes)) {
-      const err = new Error(`[build_wasm] ERROR: ${path.relative(ROOT, PKG_WASM)} failed WebAssembly.validate()`);
+      const err = new Error(`[build_wasm] ERROR: ${path.relative(ROOT, stagedWasm)} failed WebAssembly.validate()`);
       err.exitCode = 1;
       throw err;
     }
-    if (requireWasmOpt && wasmBytes.length > MAX_WASM_BUDGET_BYTES) {
+    if ((canOptimize || requireWasmOpt) && wasmBytes.length > MAX_WASM_BUDGET_BYTES) {
       const err = new Error(
         `[build_wasm] ERROR: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} KiB) exceeds size budget (${(MAX_WASM_BUDGET_BYTES / 1024).toFixed(1)} KiB)`,
       );
       err.exitCode = 1;
       throw err;
     }
+
+    // Promote validated staged artifacts into pkg/ only after all checks pass.
+    fs.mkdirSync(pkgDir, { recursive: true });
+    assertNotSymlink(pkgDir);
+    const stagedEntries = fs.readdirSync(stageDir);
+    for (const entry of stagedEntries) {
+      const srcPath = path.join(stageDir, entry);
+      if (!isRegularNonSymlink(srcPath, false)) continue;
+      const dstPath = path.join(pkgDir, entry);
+      assertNotSymlink(dstPath);
+      renameWithRetry(srcPath, dstPath);
+    }
+
     console.log(
       `[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} / ${(MAX_WASM_BUDGET_BYTES / 1024).toFixed(1)} KiB budget, valid=true)`,
     );
@@ -417,6 +442,10 @@ function main() {
       console.error(err && err.message ? err.message : err);
     }
     process.exit(err && Number.isInteger(err.exitCode) ? err.exitCode : 1);
+  } finally {
+    if (stageDir) {
+      try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+    }
   }
 }
 

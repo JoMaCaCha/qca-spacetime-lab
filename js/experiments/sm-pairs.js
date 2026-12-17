@@ -32,7 +32,7 @@ export function registerSmPairs(api, helpers) {
     resonantShells,
     yieldFrame: nextFrame,
   } = api;
-  const { auxScenario } = helpers;
+  const { auxScenario, readZBranching } = helpers;
 
 // ---------------------------------------------------------------- experimentos de la fase 8
 /** Filas [ε, peso ν, e, u, d] de `sm_spectrum_weights`. */
@@ -321,12 +321,7 @@ addExperiment({
       rows.push({ label: `nodo ${nodeLabel(n)}`, pred: `M²φ₀²/(48π) = ${e3(p)} para L y para R (ref. 1,009)`, meas: `L ${fmt(l, 4)}, R ${fmt(r, 4)}`, ok: Math.abs(l - 1) < 0.03 && Math.abs(r - 1) < 0.03 });
       ctx.progress((j + 1) / nodes.length); await nextFrame();
     }
-    const readZBranch = (s2w) => {
-      const ptr = u.z_branching_ptr(s2w);
-      const len = typeof u.z_branching_len === 'function' ? Math.min(4, u.z_branching_len()) : 4;
-      return len > 0 ? Array.from(f64view(ptr, len)) : [];
-    };
-    const b = readZBranch(0.2312), bl = readZBranch(0.16 / 0.52);
+    const b = readZBranching(u, 0.2312), bl = readZBranching(u, 0.16 / 0.52);
     rows.push({ label: 'invisible (3 neutrinos), s² = 0,2312', pred: 'PDG 20,00 %', meas: `${fmt(100 * b[0], 2)} %`, ok: Math.abs(b[0] - 0.2054) < 1e-3 });
     rows.push({ label: 'hadrones (sin el top), s² = 0,2312', pred: 'PDG 69,91 %', meas: `${fmt(100 * b[1], 2)} %`, ok: Math.abs(b[1] - 0.6913) < 1e-3 });
     rows.push({ label: 'leptones cargados, s² = 0,2312', pred: 'PDG 3 × 3,366 % = 10,10 %', meas: `${fmt(100 * b[2], 2)} %; Γ(νν̄)/Γ(ℓ⁺ℓ⁻) = ${fmt(b[3], 3)} (ref. 1,99)`, ok: Math.abs(b[2] - 0.1033) < 1e-3 });

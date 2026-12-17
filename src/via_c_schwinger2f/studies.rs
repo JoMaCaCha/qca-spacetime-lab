@@ -266,7 +266,7 @@ pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
     let mpo10_pi2 = schwinger_1f_theta_exact_mpo(10, w_hop, m_heavy, j_gauge, 0.5 * PI);
     let (e_dmrg_0, _) = run_u1_dmrg(&mpo10_0, chi, 6);
     let (e_dmrg_pi2, _) = run_u1_dmrg(&mpo10_pi2, chi, 6);
-    let ed_dmrg_err = (e_dmrg_0 - e_ed_0).abs().max((e_dmrg_pi2 - e_ed_pi2).abs());
+    let ed_dmrg_err = crate::util::max_propagating_nan((e_dmrg_0 - e_ed_0).abs(), (e_dmrg_pi2 - e_ed_pi2).abs());
 
     // 2. Barrido en θ/π ∈ {0, 0,25, 0,50, 0,80, 1,20, 1,50} en L = 16 (y L = 12 en θ = 0, π/4
     //    para extraer la susceptibilidad topológica de VOLUMEN χ_top^bulk libre de bordes abiertos!)

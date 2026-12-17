@@ -215,34 +215,10 @@ pub(super) fn lanczos_ir_pole_2f(
     let k_lim = 48usize.min(dim).max(1);
     let (alphas, betas, _) = lanczos_real_tridiag(&v0, k_lim, |x, y| sec.matvec(x, y, v_a, v_b, j_gauge));
     let (evals, vecs) = diag_sym_tridiag(&alphas, &betas);
-    let m = evals.len().min(vecs.len());
-    let mut poles: Vec<(f64, f64)> = (0..m)
-        .filter_map(|k| {
-            let y0 = *vecs[k].first()?;
-            Some((evals[k] - e0, y0 * y0))
-        })
-        .filter(|&(wx, p)| wx > 1e-5 && p > 1e-4)
-        .collect();
-    poles.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Primer cúmulo infrarrojo con peso apreciable ≥ 8 %
-    let mut clusters: Vec<(f64, f64)> = Vec::new();
-    for &(wx, p) in &poles {
-        if let Some(last) = clusters.last_mut() {
-            if (wx - last.0).abs() <= 0.05 {
-                let pn = last.1 + p;
-                last.0 = (last.0 * last.1 + wx * p) / pn;
-                last.1 = pn;
-                continue;
-            }
-        }
-        clusters.push((wx, p));
+    let omega_ir = crate::studies::extract_lanczos_ir_pole(e0, &evals, &vecs, 1e-5, 0.05, 0.08);
+    if !omega_ir.is_finite() {
+        return (f64::NAN, f64::NAN);
     }
-    let omega_ir = clusters
-        .iter()
-        .find(|&&(_, p)| p >= 0.08)
-        .or_else(|| clusters.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
-        .map(|&(wx, _)| wx)
-        .unwrap_or(0.0);
     let q_scale = 2.0 * (PI / (2.0 * (nr + 1) as f64)).sin();
     (omega_ir / q_scale, omega_ir)
 }

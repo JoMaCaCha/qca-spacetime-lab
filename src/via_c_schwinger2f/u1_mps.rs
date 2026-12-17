@@ -2,8 +2,8 @@
 //! de H_eff sin BTreeMap y DMRG variacional de dos sitios con workspaces reutilizables.
 
 use crate::linalg::{
-    lanczos_real_ground_into, lq_complex_thin, lq_real_thin, svd_complex_tall, svd_real_tall,
-    LanczosWorkspace,
+    lanczos_real_ground_into, lq_complex_thin, lq_real_thin, qr_complex_thin, qr_real_thin,
+    svd_complex_tall, svd_real_tall, LanczosWorkspace,
 };
 use crate::rng::SplitMix64;
 use crate::spinor::cx;
@@ -206,6 +206,8 @@ pub trait MpsScalar: Copy + PartialEq + Add<Output = Self> + AddAssign + Sub<Out
     fn norm_sqr(self) -> f64;
     fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>);
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>);
+    fn qr_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>);
+    fn slice_norm(v: &[Self]) -> f64;
 }
 
 impl MpsScalar for f64 {
@@ -255,6 +257,12 @@ impl MpsScalar for f64 {
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
         lq_real_thin(mat, m, n)
     }
+    fn qr_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
+        qr_real_thin(mat, m, n)
+    }
+    fn slice_norm(v: &[Self]) -> f64 {
+        crate::util::scaled_norm_f64(v)
+    }
 }
 
 impl MpsScalar for C {
@@ -303,6 +311,12 @@ impl MpsScalar for C {
     }
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
         lq_complex_thin(mat, m, n)
+    }
+    fn qr_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
+        qr_complex_thin(mat, m, n)
+    }
+    fn slice_norm(v: &[Self]) -> f64 {
+        crate::util::scaled_norm_c64(v)
     }
 }
 
@@ -692,24 +706,25 @@ impl<T: MpsScalar> U1TwoSiteCtx<T> {
     }
 }
 
-/// Contrae dos tensores vecinos `ta` y `tb` en el subespacio válido U(1).
-pub(super) fn u1_contract_two_site<T: MpsScalar>(
+/// Contrae dos tensores vecinos `ta` y `tb` en el subespacio válido U(1) reutilizando `out`.
+pub(super) fn u1_contract_two_site_into<T: MpsScalar>(
     ta: &[T],
     tb: &[T],
     dl: usize,
     dm: usize,
     dr: usize,
     valid: &[(usize, usize, usize, usize, usize)],
-) -> Vec<T> {
-    let mut v0 = Vec::with_capacity(valid.len());
+    out: &mut Vec<T>,
+) {
+    out.clear();
+    out.reserve(valid.len());
     for &(s1, s2, a, b, _) in valid {
         let mut sum = T::zero();
         for m in 0..dm {
             sum += ta[s1 * dl * dm + a * dm + m] * tb[s2 * dm * dr + m * dr + b];
         }
-        v0.push(sum);
+        out.push(sum);
     }
-    v0
 }
 
 /// Contracción factorizada en 3 pasos del entorno izquierdo MPO in-place sobre `out`:
@@ -1197,22 +1212,53 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     Some((new_q, new_a, new_b, s_vec))
 }
 
-/// Norma Euclídea escalada de un slice `MpsScalar`, propagando `NaN` sin overflow ni underflow.
+/// Norma Euclídea escalada de un slice `MpsScalar`, delegada a `crate::util::scaled_norm_{f64,c64}`.
+#[inline]
 fn slice_norm_scaled<T: MpsScalar>(v: &[T]) -> f64 {
-    let mut max_a = 0.0f64;
-    for &z in v {
-        if !z.is_finite() {
-            return f64::NAN;
+    T::slice_norm(v)
+}
+
+/// Recorre en dos punteros los sectores U(1) coincidentes entre dos slices ordenados por carga `q`.
+/// Devuelve `false` de inmediato si el callback `on_sector` aborta por error numérico.
+fn for_each_matching_u1_sector<'a, L, R, F>(
+    left: &'a [L],
+    right: &'a [R],
+    key_l: impl Fn(&L) -> i32,
+    key_r: impl Fn(&R) -> i32,
+    mut on_sector: F,
+) -> bool
+where
+    F: FnMut(i32, &'a [L], &'a [R]) -> bool,
+{
+    let (mut li, mut ri) = (0usize, 0usize);
+    while li < left.len() && ri < right.len() {
+        let ql = key_l(&left[li]);
+        let qr = key_r(&right[ri]);
+        if ql < qr {
+            while li < left.len() && key_l(&left[li]) == ql {
+                li += 1;
+            }
+            continue;
         }
-        let a = z.abs_max();
-        if a > max_a {
-            max_a = a;
+        if qr < ql {
+            while ri < right.len() && key_r(&right[ri]) == qr {
+                ri += 1;
+            }
+            continue;
+        }
+        let l0 = li;
+        while li < left.len() && key_l(&left[li]) == ql {
+            li += 1;
+        }
+        let r0 = ri;
+        while ri < right.len() && key_r(&right[ri]) == qr {
+            ri += 1;
+        }
+        if !on_sector(ql, &left[l0..li], &right[r0..ri]) {
+            return false;
         }
     }
-    if max_a == 0.0 {
-        return 0.0;
-    }
-    max_a * v.iter().map(|z| z.div_real(max_a).norm_sqr()).sum::<f64>().sqrt()
+    true
 }
 
 impl<T: MpsScalar> U1MpsGen<T> {
@@ -1267,66 +1313,52 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 k: usize,
             }
             let mut sector_lqs: Vec<BondSectorLq<'_, T>> = Vec::new();
-            let mut li = 0usize;
-            let mut ri = 0usize;
-            while li < left_entries.len() && ri < right_entries.len() {
-                let ql_cur = left_entries[li].0;
-                let qr_cur = right_entries[ri].0;
-                if ql_cur < qr_cur {
-                    while li < left_entries.len() && left_entries[li].0 == ql_cur {
-                        li += 1;
-                    }
-                    continue;
-                }
-                if qr_cur < ql_cur {
-                    while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
-                        ri += 1;
-                    }
-                    continue;
-                }
-                let l0 = li;
-                while li < left_entries.len() && left_entries[li].0 == ql_cur {
-                    li += 1;
-                }
-                let r0 = ri;
-                while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
-                    ri += 1;
-                }
-                let l_idx = &left_entries[l0..li];
-                let r_idx = &right_entries[r0..ri];
-                let bm = l_idx.len();
-                let bn = r_idx.len();
-                mat.clear();
-                mat.resize(bm * bn, T::zero());
-                let mut has_nonzero = false;
-                for (ii, &(_, a)) in l_idx.iter().enumerate() {
-                    for (jj, &(_, s, b)) in r_idx.iter().enumerate() {
-                        let v = self.tensors[i][s * dl * dr + a * dr + b];
-                        if !v.is_zero() {
-                            has_nonzero = true;
+            let ok_lq = for_each_matching_u1_sector(
+                &left_entries,
+                &right_entries,
+                |e| e.0,
+                |e| e.0,
+                |ql_cur, l_idx, r_idx| {
+                    let bm = l_idx.len();
+                    let bn = r_idx.len();
+                    mat.clear();
+                    mat.resize(bm * bn, T::zero());
+                    let mut has_nonzero = false;
+                    for (ii, &(_, a)) in l_idx.iter().enumerate() {
+                        for (jj, &(_, s, b)) in r_idx.iter().enumerate() {
+                            let v = self.tensors[i][s * dl * dr + a * dr + b];
+                            if !v.is_zero() {
+                                has_nonzero = true;
+                            }
+                            mat[ii * bn + jj] = v;
                         }
-                        mat[ii * bn + jj] = v;
                     }
-                }
-                if !has_nonzero {
-                    continue;
-                }
-                let (l_mat, q_mat) = T::lq_thin(&mat, bm, bn);
-                let k = bm.min(bn);
-                if l_mat.len() != bm * k
-                    || q_mat.len() != k * bn
-                    || !l_mat.iter().all(|z| z.is_finite())
-                    || !q_mat.iter().all(|z| z.is_finite())
-                {
-                    return false;
-                }
-                sector_lqs.push(BondSectorLq { q: ql_cur, l_idx, r_idx, l_mat, q_mat, k });
+                    if !has_nonzero {
+                        return true;
+                    }
+                    let (l_mat, q_mat) = T::lq_thin(&mat, bm, bn);
+                    let k = bm.min(bn);
+                    if l_mat.len() != bm * k
+                        || q_mat.len() != k * bn
+                        || !l_mat.iter().all(|z| z.is_finite())
+                        || !q_mat.iter().all(|z| z.is_finite())
+                    {
+                        return false;
+                    }
+                    sector_lqs.push(BondSectorLq { q: ql_cur, l_idx, r_idx, l_mat, q_mat, k });
+                    true
+                },
+            );
+            if !ok_lq {
+                return false;
             }
             if sector_lqs.is_empty() {
                 if renorm_left {
                     return false;
                 }
-                let q_iso = self.q_bonds[i + 1].first().copied().unwrap_or(0) - PHYS_Q[0];
+                let Some(q_iso) = self.q_bonds[i + 1].first().copied().unwrap_or(0).checked_sub(PHYS_Q[0]) else {
+                    return false;
+                };
                 let mut new_right = vec![T::zero(); 2 * dr];
                 if !new_right.is_empty() {
                     new_right[0] = T::one();
@@ -1391,55 +1423,39 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         let mut sector_svds: Vec<BondSectorSvd<'_, T>> = Vec::new();
         let mut s_max_global = 0.0f64;
-        let mut li = 0usize;
-        let mut ri = 0usize;
-        while li < left_entries.len() && ri < right_entries.len() {
-            let ql_cur = left_entries[li].0;
-            let qr_cur = right_entries[ri].0;
-            if ql_cur < qr_cur {
-                while li < left_entries.len() && left_entries[li].0 == ql_cur {
-                    li += 1;
+        let ok_svd = for_each_matching_u1_sector(
+            &left_entries,
+            &right_entries,
+            |e| e.0,
+            |e| e.0,
+            |ql_cur, l_idx, r_idx| {
+                let bm = l_idx.len();
+                let bn = r_idx.len();
+                mat.clear();
+                mat.resize(bm * bn, T::zero());
+                for (ii, &(_, a)) in l_idx.iter().enumerate() {
+                    for (jj, &(_, s, b)) in r_idx.iter().enumerate() {
+                        mat[ii * bn + jj] = self.tensors[i][s * dl * dr + a * dr + b];
+                    }
                 }
-                continue;
-            }
-            if qr_cur < ql_cur {
-                while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
-                    ri += 1;
+                let (u, svals, vh) = T::svd_tall(&mat, bm, bn);
+                if !svals.iter().all(|v| v.is_finite())
+                    || !u.iter().all(|z| z.is_finite())
+                    || !vh.iter().all(|z| z.is_finite())
+                {
+                    return false;
                 }
-                continue;
-            }
-            let l0 = li;
-            while li < left_entries.len() && left_entries[li].0 == ql_cur {
-                li += 1;
-            }
-            let r0 = ri;
-            while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
-                ri += 1;
-            }
-            let l_idx = &left_entries[l0..li];
-            let r_idx = &right_entries[r0..ri];
-            let bm = l_idx.len();
-            let bn = r_idx.len();
-            mat.clear();
-            mat.resize(bm * bn, T::zero());
-            for (ii, &(_, a)) in l_idx.iter().enumerate() {
-                for (jj, &(_, s, b)) in r_idx.iter().enumerate() {
-                    mat[ii * bn + jj] = self.tensors[i][s * dl * dr + a * dr + b];
+                if let Some(&s0) = svals.first() {
+                    if s0 > s_max_global {
+                        s_max_global = s0;
+                    }
                 }
-            }
-            let (u, svals, vh) = T::svd_tall(&mat, bm, bn);
-            if !svals.iter().all(|v| v.is_finite())
-                || !u.iter().all(|z| z.is_finite())
-                || !vh.iter().all(|z| z.is_finite())
-            {
-                return false;
-            }
-            if let Some(&s0) = svals.first() {
-                if s0 > s_max_global {
-                    s_max_global = s0;
-                }
-            }
-            sector_svds.push(BondSectorSvd { q: ql_cur, l_idx, r_idx, u, svals, vh });
+                sector_svds.push(BondSectorSvd { q: ql_cur, l_idx, r_idx, u, svals, vh });
+                true
+            },
+        );
+        if !ok_svd {
+            return false;
         }
         // Umbral relativo global `1e-13 * s_max_global`; nunca inyecta norma 1.0 en bloques nulos.
         let tol_abs = if s_max_global > 0.0 { 1e-13 * s_max_global } else { f64::INFINITY };
@@ -1472,7 +1488,9 @@ impl<T: MpsScalar> U1MpsGen<T> {
             } else if renorm_left {
                 return false;
             } else {
-                let q_iso = self.q_bonds[i + 1].first().copied().unwrap_or(0) - PHYS_Q[0];
+                let Some(q_iso) = self.q_bonds[i + 1].first().copied().unwrap_or(0).checked_sub(PHYS_Q[0]) else {
+                    return false;
+                };
                 new_q.push(q_iso);
                 kept_s.push(0.0);
                 trivial_empty = true;
@@ -1539,6 +1557,142 @@ impl<T: MpsScalar> U1MpsGen<T> {
         true
     }
 
+    /// Ortogonaliza a la izquierda el enlace `i + 1` (factorización QR delgada de Householder por
+    /// bloque U(1), absorbiendo `R` en `tensors[i + 1]` y dejando `tensors[i]` isométrico a la izquierda).
+    fn left_canonicalize_bond(&mut self, i: usize) -> bool {
+        if i + 1 >= self.l || self.q_bonds.len() <= i + 2 || self.tensors.len() <= i + 1 {
+            return false;
+        }
+        let dl = self.q_bonds[i].len();
+        let dr = self.q_bonds[i + 1].len();
+        let dr_next = self.q_bonds[i + 2].len();
+        if dl == 0
+            || dr == 0
+            || dr_next == 0
+            || self.tensors[i].len() < 2 * dl * dr
+            || self.tensors[i + 1].len() < 2 * dr * dr_next
+            || self.tensors[i].iter().any(|z| !z.is_finite())
+        {
+            return false;
+        }
+
+        let mut left_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dl);
+        for (s, &pq) in PHYS_Q.iter().enumerate() {
+            for (a, &qa) in self.q_bonds[i].iter().enumerate() {
+                let Some(q) = qa.checked_add(pq) else {
+                    return false;
+                };
+                left_entries.push((q, s, a));
+            }
+        }
+        left_entries.sort_by_key(|&(q, _, _)| q);
+
+        let mut right_entries: Vec<(i32, usize)> = Vec::with_capacity(dr);
+        for (b, &qb) in self.q_bonds[i + 1].iter().enumerate() {
+            right_entries.push((qb, b));
+        }
+        right_entries.sort_by_key(|&(q, _)| q);
+
+        struct BondSectorQr<'a, T> {
+            q: i32,
+            l_idx: &'a [(i32, usize, usize)],
+            r_idx: &'a [(i32, usize)],
+            q_mat: Vec<T>,
+            r_mat: Vec<T>,
+            k: usize,
+        }
+        let mut mat: Vec<T> = Vec::new();
+        let mut sector_qrs: Vec<BondSectorQr<'_, T>> = Vec::new();
+        let ok_qr = for_each_matching_u1_sector(
+            &left_entries,
+            &right_entries,
+            |e| e.0,
+            |e| e.0,
+            |ql_cur, l_idx, r_idx| {
+                let bm = l_idx.len();
+                let bn = r_idx.len();
+                mat.clear();
+                mat.resize(bm * bn, T::zero());
+                let mut has_nonzero = false;
+                for (ii, &(_, s, a)) in l_idx.iter().enumerate() {
+                    for (jj, &(_, b)) in r_idx.iter().enumerate() {
+                        let v = self.tensors[i][s * dl * dr + a * dr + b];
+                        if !v.is_zero() {
+                            has_nonzero = true;
+                        }
+                        mat[ii * bn + jj] = v;
+                    }
+                }
+                if !has_nonzero {
+                    return true;
+                }
+                let (q_mat, r_mat) = T::qr_thin(&mat, bm, bn);
+                let k = bm.min(bn);
+                if q_mat.len() != bm * k
+                    || r_mat.len() != k * bn
+                    || !q_mat.iter().all(|z| z.is_finite())
+                    || !r_mat.iter().all(|z| z.is_finite())
+                {
+                    return false;
+                }
+                sector_qrs.push(BondSectorQr { q: ql_cur, l_idx, r_idx, q_mat, r_mat, k });
+                true
+            },
+        );
+        if !ok_qr {
+            return false;
+        }
+
+        if sector_qrs.is_empty() {
+            let Some(q_iso) = self.q_bonds[i].first().copied().unwrap_or(0).checked_add(PHYS_Q[0]) else {
+                return false;
+            };
+            let mut new_left = vec![T::zero(); 2 * dl];
+            if !new_left.is_empty() {
+                new_left[0] = T::one();
+            }
+            self.q_bonds[i + 1] = vec![q_iso];
+            self.tensors[i] = new_left;
+            self.tensors[i + 1] = vec![T::zero(); 2 * dr_next];
+            return true;
+        }
+
+        let kn: usize = sector_qrs.iter().map(|s| s.k).sum();
+        let mut new_q = Vec::with_capacity(kn);
+        let mut new_left = vec![T::zero(); 2 * dl * kn];
+        let mut new_right = vec![T::zero(); 2 * kn * dr_next];
+        let mut col_off = 0usize;
+        for sec in &sector_qrs {
+            let bn = sec.r_idx.len();
+            let k = sec.k;
+            for c in 0..k {
+                new_q.push(sec.q);
+                let gcol = col_off + c;
+                for (ii, &(_, s, a)) in sec.l_idx.iter().enumerate() {
+                    new_left[s * dl * kn + a * kn + gcol] = sec.q_mat[ii * k + c];
+                }
+                for s in 0..2 {
+                    let src_s = s * dr * dr_next;
+                    let dst_row = s * kn * dr_next + gcol * dr_next;
+                    for (jj, &(_, b)) in sec.r_idx.iter().enumerate().skip(c) {
+                        let rv = sec.r_mat[c * bn + jj];
+                        if !rv.is_zero() {
+                            let src_row = src_s + b * dr_next;
+                            for bp in 0..dr_next {
+                                new_right[dst_row + bp] += rv * self.tensors[i + 1][src_row + bp];
+                            }
+                        }
+                    }
+                }
+            }
+            col_off += k;
+        }
+        self.q_bonds[i + 1] = new_q;
+        self.tensors[i] = new_left;
+        self.tensors[i + 1] = new_right;
+        true
+    }
+
     /// Verifica los invariantes de forma (`q_bonds` y `tensors`) antes de contraer el MPS.
     pub fn validate_shapes(&self) -> bool {
         if self.l == 0
@@ -1562,16 +1716,69 @@ impl<T: MpsScalar> U1MpsGen<T> {
         true
     }
 
-    /// Ortogonaliza a la derecha (forma canónica derecha con centro en el sitio 0) y devuelve la norma.
-    /// Renormaliza por enlace acumulando `log_norm` para evitar subdesbordamiento/desbordamiento en cadenas largas.
-    pub fn right_canonicalize(&mut self) -> f64 {
+    /// Canoniza mediante barrido completo izquierda→derecha (QR U(1)) seguido de derecha→izquierda
+    /// (SVD U(1)), dejando el estado en forma canónica derecha normalizada con centro en el sitio 0,
+    /// refrescando exactamente todos los espectros de Schmidt (`bond_s` y `center_s`), y devolviendo
+    /// la norma original (en escala logarítmica para evitar overflow/underflow en cadenas largas).
+    pub fn canonicalize_and_normalize(&mut self) -> f64 {
         if self.l == 0 {
             return 0.0;
         }
         if !self.validate_shapes() {
             return f64::NAN;
         }
+        if self.tensors.iter().any(|t| t.iter().any(|z| !z.is_finite())) {
+            return f64::NAN;
+        }
+        let clear_zero = |mps: &mut Self| {
+            if let Some(t0) = mps.tensors.first_mut() {
+                t0.fill(T::zero());
+            }
+            for bs in &mut mps.bond_s {
+                bs.clear();
+            }
+            mps.center_s.clear();
+        };
+
+        // Pre-normalización por sitio: evita overflow/underflow tanto en tensores subnormales
+        // (1e-315) como en cadenas largas escaladas ((1e40)^L) antes de QR y SVD.
         let mut log_norm = 0.0f64;
+        for t in &mut self.tensors {
+            let s = slice_norm_scaled(t);
+            if !s.is_finite() {
+                return f64::NAN;
+            }
+            if s == 0.0 {
+                clear_zero(self);
+                return 0.0;
+            }
+            for z in t.iter_mut() {
+                *z = z.div_real(s);
+            }
+            log_norm += s.ln();
+        }
+
+        // 1. Barrido izquierda -> derecha (QR delgada por sector U(1)): deja `0..l-1` isométricos a la izquierda.
+        for i in 0..self.l.saturating_sub(1) {
+            if !self.left_canonicalize_bond(i) {
+                return f64::NAN;
+            }
+            let step_nrm = slice_norm_scaled(&self.tensors[i + 1]);
+            if !step_nrm.is_finite() {
+                return f64::NAN;
+            }
+            if step_nrm == 0.0 {
+                clear_zero(self);
+                return 0.0;
+            }
+            for z in &mut self.tensors[i + 1] {
+                *z = z.div_real(step_nrm);
+            }
+            log_norm += step_nrm.ln();
+        }
+
+        // 2. Barrido derecha -> izquierda (SVD por sector U(1)): con `0..i` isométricos a la izquierda,
+        //    los valores singulares en cada enlace `i` son exactamente el espectro de Schmidt del corte.
         for i in (1..self.l).rev() {
             if !self.right_canonicalize_bond(i, false, true) {
                 return f64::NAN;
@@ -1581,6 +1788,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 return f64::NAN;
             }
             if step_nrm == 0.0 {
+                clear_zero(self);
                 return 0.0;
             }
             for z in &mut self.tensors[i - 1] {
@@ -1588,17 +1796,25 @@ impl<T: MpsScalar> U1MpsGen<T> {
             }
             log_norm += step_nrm.ln();
         }
+
         let nrm = slice_norm_scaled(&self.tensors[0]);
         if !nrm.is_finite() {
             return f64::NAN;
         }
         if nrm == 0.0 {
+            clear_zero(self);
             return 0.0;
         }
         for z in &mut self.tensors[0] {
             *z = z.div_real(nrm);
         }
         (log_norm + nrm.ln()).exp()
+    }
+
+    /// Ortogonaliza a la derecha (forma canónica derecha con centro en el sitio 0), actualiza los
+    /// espectros de Schmidt exactos (`bond_s` y `center_s`) y devuelve la norma original.
+    pub fn right_canonicalize(&mut self) -> f64 {
+        self.canonicalize_and_normalize()
     }
 
     /// Entornos de identidad derechos `r_id[stop..=L]` para observadores locales y correladores.
@@ -1641,37 +1857,53 @@ impl<T: MpsScalar> U1MpsGen<T> {
         r_id
     }
 
-    fn step_left_channels(l_mat: &[T], a: &[T], dl: usize, dr: usize) -> (Vec<T>, Vec<T>) {
-        let mut ms = [vec![T::zero(); dr * dr], vec![T::zero(); dr * dr]];
-        let mut tmp = vec![T::zero(); dl * dr];
-        for (s, m_s) in ms.iter_mut().enumerate() {
-            tmp.fill(T::zero());
-            let off = s * dl * dr;
+    fn step_left_channels_into(
+        l_mat: &[T],
+        a: &[T],
+        dl: usize,
+        dr: usize,
+        tmp: &mut Vec<T>,
+        m0: &mut Vec<T>,
+        m1: &mut Vec<T>,
+    ) {
+        let dr2 = dr * dr;
+        let dldr = dl * dr;
+        m0.resize(dr2, T::zero());
+        m0[..dr2].fill(T::zero());
+        m1.resize(dr2, T::zero());
+        m1[..dr2].fill(T::zero());
+        tmp.resize(dldr, T::zero());
+        for (s, m_s) in [&mut m0[..dr2], &mut m1[..dr2]].into_iter().enumerate() {
+            tmp[..dldr].fill(T::zero());
+            let off = s * dldr;
             for al in 0..dl {
+                let t_row = al * dr;
                 for bl in 0..dl {
                     let lv = l_mat[al * dl + bl];
                     if lv.is_zero() {
                         continue;
                     }
+                    let a_row = off + bl * dr;
                     for br in 0..dr {
-                        tmp[al * dr + br] += lv * a[off + bl * dr + br];
+                        tmp[t_row + br] += lv * a[a_row + br];
                     }
                 }
             }
-            for ar in 0..dr {
-                for al in 0..dl {
-                    let av = a[off + al * dr + ar].conj();
+            for al in 0..dl {
+                let a_row = off + al * dr;
+                let t_row = &tmp[al * dr..(al + 1) * dr];
+                for ar in 0..dr {
+                    let av = a[a_row + ar].conj();
                     if av.is_zero() {
                         continue;
                     }
-                    for br in 0..dr {
-                        m_s[ar * dr + br] += av * tmp[al * dr + br];
+                    let dst_row = &mut m_s[ar * dr..(ar + 1) * dr];
+                    for (dst, &tv) in dst_row.iter_mut().zip(t_row) {
+                        *dst += av * tv;
                     }
                 }
             }
         }
-        let [m0, m1] = ms;
-        (m0, m1)
     }
 
     /// Calcula las ocupaciones locales ⟨n_i⟩ (i = 0..L−1) en forma canónica derecha (`R[i] = I`
@@ -1726,16 +1958,17 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 }
                 *tr_s = acc;
                 if need_next {
-                    for ar in 0..dr {
-                        for al in 0..dl {
-                            let av = a[off + al * dr + ar].conj();
+                    for al in 0..dl {
+                        let a_row = off + al * dr;
+                        let t_row = &tmp[al * dr..(al + 1) * dr];
+                        for ar in 0..dr {
+                            let av = a[a_row + ar].conj();
                             if av.is_zero() {
                                 continue;
                             }
-                            let t_row = al * dr;
-                            let n_row = ar * dr;
-                            for br in 0..dr {
-                                next_l[n_row + br] += av * tmp[t_row + br];
+                            let dst_row = &mut next_l[ar * dr..(ar + 1) * dr];
+                            for (dst, &tv) in dst_row.iter_mut().zip(t_row) {
+                                *dst += av * tv;
                             }
                         }
                     }
@@ -1767,14 +2000,19 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         let r_id = self.build_right_id_envs(0);
         let mut l_id = vec![T::one()];
+        let mut tmp: Vec<T> = Vec::new();
+        let mut m0: Vec<T> = Vec::new();
+        let mut m1: Vec<T> = Vec::new();
+        let mut next_l: Vec<T> = Vec::new();
         let mut occ = vec![0.0; l];
         for (i, occ_slot) in occ.iter_mut().enumerate() {
             let dl = self.q_bonds[i].len();
             let dr = self.q_bonds[i + 1].len();
-            let (m0, m1) = Self::step_left_channels(&l_id, &self.tensors[i], dl, dr);
+            let dr2 = dr * dr;
+            Self::step_left_channels_into(&l_id, &self.tensors[i], dl, dr, &mut tmp, &mut m0, &mut m1);
             let rn = &r_id[i + 1];
-            let tr0: f64 = m0.iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
-            let tr1: f64 = m1.iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
+            let tr0: f64 = m0[..dr2].iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
+            let tr1: f64 = m1[..dr2].iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
             let denom = tr0 + tr1;
             *occ_slot = if !tr0.is_finite() || !denom.is_finite() {
                 f64::NAN
@@ -1783,14 +2021,16 @@ impl<T: MpsScalar> U1MpsGen<T> {
             } else {
                 tr0 / denom
             };
-            l_id = m0.iter().zip(&m1).map(|(&x, &y)| x + y).collect();
+            next_l.resize(dr2, T::zero());
+            for k in 0..dr2 {
+                next_l[k] = m0[k] + m1[k];
+            }
+            std::mem::swap(&mut l_id, &mut next_l);
         }
         occ
     }
 
-    /// Correlador de Néel alternado de peldaños C_Néel(d) = (−1)^d ⟨(n_r − 1)(n_{r+d} − 1)⟩
-    /// con n_r = n_{A,r} + n_{B,r} ∈ {0, 1, 2}, reutilizando entornos compartidos izquierda/derecha.
-    pub fn rung_neel_correlator(&self, r0: usize, dist: usize) -> f64 {
+    fn rung_neel_correlator_impl(&self, r0: usize, dist: usize, right_canonical: bool) -> f64 {
         let Some(r1) = r0.checked_add(dist) else {
             return 0.0;
         };
@@ -1803,28 +2043,60 @@ impl<T: MpsScalar> U1MpsGen<T> {
         if !self.validate_shapes() {
             return f64::NAN;
         }
-        let contract = |l_mat: &[T], r_mat: &[T]| -> f64 {
-            l_mat.iter().zip(r_mat).map(|(&lv, &rv)| (lv * rv).real_part()).sum()
+        let r_stop = 2 * r0 + 2;
+        let r_id = if right_canonical {
+            Vec::new()
+        } else {
+            self.build_right_id_envs(r_stop)
+        };
+        let contract = |l_mat: &[T], bond_idx: usize, dim: usize| -> f64 {
+            if right_canonical {
+                let mut tr = 0.0;
+                for a in 0..dim {
+                    tr += l_mat[a * dim + a].real_part();
+                }
+                tr
+            } else {
+                l_mat[..dim * dim]
+                    .iter()
+                    .zip(&r_id[bond_idx])
+                    .map(|(&lv, &rv)| (lv * rv).real_part())
+                    .sum()
+            }
         };
 
-        let r_stop = 2 * r0 + 2;
-        let r_id = self.build_right_id_envs(r_stop);
-
+        let mut tmp: Vec<T> = Vec::new();
+        let mut m0: Vec<T> = Vec::new();
+        let mut m1: Vec<T> = Vec::new();
         let mut l_id = vec![T::one()];
+        let mut next_l: Vec<T> = Vec::new();
         for i in 0..(2 * r0) {
-            let (m0, m1) = Self::step_left_channels(&l_id, &self.tensors[i], self.q_bonds[i].len(), self.q_bonds[i + 1].len());
-            l_id = m0.iter().zip(&m1).map(|(&x, &y)| x + y).collect();
+            let dl = self.q_bonds[i].len();
+            let dr = self.q_bonds[i + 1].len();
+            let dr2 = dr * dr;
+            Self::step_left_channels_into(&l_id, &self.tensors[i], dl, dr, &mut tmp, &mut m0, &mut m1);
+            next_l.resize(dr2, T::zero());
+            for k in 0..dr2 {
+                next_l[k] = m0[k] + m1[k];
+            }
+            std::mem::swap(&mut l_id, &mut next_l);
         }
         let i0a = 2 * r0;
-        let (m0a, m1a) = Self::step_left_channels(&l_id, &self.tensors[i0a], self.q_bonds[i0a].len(), self.q_bonds[i0a + 1].len());
-        let l_id1: Vec<T> = m0a.iter().zip(&m1a).map(|(&x, &y)| x + y).collect();
-        let l_o1: Vec<T> = m0a.iter().zip(&m1a).map(|(&x, &y)| (x - y).scale_real(0.5)).collect();
+        let dr0a = self.q_bonds[i0a + 1].len();
+        let dr0a2 = dr0a * dr0a;
+        Self::step_left_channels_into(&l_id, &self.tensors[i0a], self.q_bonds[i0a].len(), dr0a, &mut tmp, &mut m0, &mut m1);
+        let l_id1: Vec<T> = (0..dr0a2).map(|k| m0[k] + m1[k]).collect();
+        let l_o1: Vec<T> = (0..dr0a2).map(|k| (m0[k] - m1[k]).scale_real(0.5)).collect();
 
         let i0b = i0a + 1;
-        let (im0, im1) = Self::step_left_channels(&l_id1, &self.tensors[i0b], self.q_bonds[i0b].len(), self.q_bonds[i0b + 1].len());
-        let (om0, om1) = Self::step_left_channels(&l_o1, &self.tensors[i0b], self.q_bonds[i0b].len(), self.q_bonds[i0b + 1].len());
-        let l_id2: Vec<T> = im0.iter().zip(&im1).map(|(&x, &y)| x + y).collect();
-        let norm2 = contract(&l_id2, &r_id[r_stop]);
+        let dr0b = self.q_bonds[i0b + 1].len();
+        let dr0b2 = dr0b * dr0b;
+        let mut im0: Vec<T> = Vec::new();
+        let mut im1: Vec<T> = Vec::new();
+        Self::step_left_channels_into(&l_id1, &self.tensors[i0b], dr0a, dr0b, &mut tmp, &mut im0, &mut im1);
+        Self::step_left_channels_into(&l_o1, &self.tensors[i0b], dr0a, dr0b, &mut tmp, &mut m0, &mut m1);
+        let l_id2: Vec<T> = (0..dr0b2).map(|k| im0[k] + im1[k]).collect();
+        let norm2 = contract(&l_id2, r_stop, dr0b);
         if !norm2.is_finite() {
             return f64::NAN;
         }
@@ -1832,40 +2104,55 @@ impl<T: MpsScalar> U1MpsGen<T> {
             return 0.0;
         }
         if dist == 0 {
-            let l_fin: Vec<T> = l_id2
-                .iter()
-                .zip(om0.iter().zip(&om1))
-                .map(|(&idv, (&o0, &o1))| idv.scale_real(0.5) + (o0 - o1))
+            let l_fin: Vec<T> = (0..dr0b2)
+                .map(|k| l_id2[k].scale_real(0.5) + (m0[k] - m1[k]))
                 .collect();
-            return contract(&l_fin, &r_id[r_stop]) / norm2;
+            return contract(&l_fin, r_stop, dr0b) / norm2;
         }
-        let mut l_op: Vec<T> = om0
-            .iter()
-            .zip(&om1)
-            .zip(im0.iter().zip(&im1))
-            .map(|((&o0, &o1), (&i0, &i1))| (o0 + o1) + (i0 - i1).scale_real(0.5))
+        let mut l_op: Vec<T> = (0..dr0b2)
+            .map(|k| (m0[k] + m1[k]) + (im0[k] - im1[k]).scale_real(0.5))
             .collect();
         for i in r_stop..(2 * r1) {
-            let (m0, m1) = Self::step_left_channels(&l_op, &self.tensors[i], self.q_bonds[i].len(), self.q_bonds[i + 1].len());
-            l_op = m0.iter().zip(&m1).map(|(&x, &y)| x + y).collect();
+            let dl = self.q_bonds[i].len();
+            let dr = self.q_bonds[i + 1].len();
+            let dr2 = dr * dr;
+            Self::step_left_channels_into(&l_op, &self.tensors[i], dl, dr, &mut tmp, &mut m0, &mut m1);
+            next_l.resize(dr2, T::zero());
+            for k in 0..dr2 {
+                next_l[k] = m0[k] + m1[k];
+            }
+            std::mem::swap(&mut l_op, &mut next_l);
         }
         let i1a = 2 * r1;
-        let (o1m0, o1m1) = Self::step_left_channels(&l_op, &self.tensors[i1a], self.q_bonds[i1a].len(), self.q_bonds[i1a + 1].len());
-        let l_done: Vec<T> = o1m0.iter().zip(&o1m1).map(|(&x, &y)| (x - y).scale_real(0.5)).collect();
-        let l_cont: Vec<T> = o1m0.iter().zip(&o1m1).map(|(&x, &y)| x + y).collect();
+        let dr1a = self.q_bonds[i1a + 1].len();
+        let dr1a2 = dr1a * dr1a;
+        Self::step_left_channels_into(&l_op, &self.tensors[i1a], self.q_bonds[i1a].len(), dr1a, &mut tmp, &mut m0, &mut m1);
+        let l_done: Vec<T> = (0..dr1a2).map(|k| (m0[k] - m1[k]).scale_real(0.5)).collect();
+        let l_cont: Vec<T> = (0..dr1a2).map(|k| m0[k] + m1[k]).collect();
 
         let i1b = i1a + 1;
-        let (dm0, dm1) = Self::step_left_channels(&l_done, &self.tensors[i1b], self.q_bonds[i1b].len(), self.q_bonds[i1b + 1].len());
-        let (cm0, cm1) = Self::step_left_channels(&l_cont, &self.tensors[i1b], self.q_bonds[i1b].len(), self.q_bonds[i1b + 1].len());
-        let l_fin: Vec<T> = dm0
-            .iter()
-            .zip(&dm1)
-            .zip(cm0.iter().zip(&cm1))
-            .map(|((&d0, &d1), (&c0, &c1))| (d0 + d1) + (c0 - c1).scale_real(0.5))
+        let dr1b = self.q_bonds[i1b + 1].len();
+        let dr1b2 = dr1b * dr1b;
+        Self::step_left_channels_into(&l_done, &self.tensors[i1b], dr1a, dr1b, &mut tmp, &mut im0, &mut im1);
+        Self::step_left_channels_into(&l_cont, &self.tensors[i1b], dr1a, dr1b, &mut tmp, &mut m0, &mut m1);
+        let l_fin: Vec<T> = (0..dr1b2)
+            .map(|k| (im0[k] + im1[k]) + (m0[k] - m1[k]).scale_real(0.5))
             .collect();
-        let val = contract(&l_fin, &r_id[i1b + 1]);
+        let val = contract(&l_fin, i1b + 1, dr1b);
         let sgn = if dist.is_multiple_of(2) { 1.0 } else { -1.0 };
         sgn * val / norm2
+    }
+
+    /// Correlador de Néel alternado de peldaños C_Néel(d) = (−1)^d ⟨(n_r − 1)(n_{r+d} − 1)⟩
+    /// con n_r = n_{A,r} + n_{B,r} ∈ {0, 1, 2}, reutilizando entornos compartidos izquierda/derecha.
+    pub fn rung_neel_correlator(&self, r0: usize, dist: usize) -> f64 {
+        self.rung_neel_correlator_impl(r0, dist, false)
+    }
+
+    /// Vía rápida de `rung_neel_correlator` para estados en forma canónica derecha (`R[i] = I`,
+    /// p. ej. salida directa de `run_u1_dmrg`), evitando reconstruir `r_id` en O(L · χ³).
+    pub fn rung_neel_correlator_right_canonical(&self, r0: usize, dist: usize) -> f64 {
+        self.rung_neel_correlator_impl(r0, dist, true)
     }
 
     pub fn entanglement_at(&self, bond: usize) -> f64 {
@@ -2031,6 +2318,7 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
     let mut ctx = U1TwoSiteCtx::<f64>::new();
     let mut lanczos_ws = LanczosWorkspace::new();
     let mut psi_opt: Vec<f64> = Vec::new();
+    let mut v0_buf: Vec<f64> = Vec::new();
     for i in (0..l).rev() {
         let dl = mps.q_bonds[i].len();
         let dr = mps.q_bonds[i + 1].len();
@@ -2060,10 +2348,10 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
                 // Evita dejar l_env[i + 1] o r_env[i + 1] vacío y provocar panic OOB en el enlace siguiente.
                 return (f64::NAN, mps);
             }
-            let v0 = u1_contract_two_site(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid);
+            u1_contract_two_site_into(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid, &mut v0_buf);
             let e_bond = lanczos_real_ground_into(
                 n_val,
-                &v0,
+                &v0_buf,
                 18,
                 &mut lanczos_ws,
                 &mut psi_opt,

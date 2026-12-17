@@ -283,6 +283,10 @@ export async function runExperiment(id) {
   S.lastExpResults.delete(id);
   res.replaceChildren();
   pr.value = 0;
+  if (st.dataset) {
+    delete st.dataset.statusKey;
+    delete st.dataset.statusDetail;
+  }
   st.textContent = tr('exp_running');
 
   const ctx = {
@@ -336,16 +340,29 @@ export async function runExperiment(id) {
     if (S.cancelRequested) throw new CancelledError(tr('cancelled_msg'));
     cacheExperimentResult(id, out);
     renderResult(res, out);
+    if (st.dataset) {
+      st.dataset.statusKey = 'exp_done';
+      delete st.dataset.statusDetail;
+    }
     st.textContent = tr('exp_done');
     pr.value = 100;
     if (out.plot) drawPlot($('plot-' + id), out.plot);
   } catch (err) {
     if (err instanceof CancelledError) {
+      if (st.dataset) {
+        st.dataset.statusKey = 'exp_cancelled';
+        delete st.dataset.statusDetail;
+      }
       st.textContent = tr('exp_cancelled');
       pr.value = 0;
     } else {
       console.error(err);
-      st.textContent = `${tr('exp_error')} ${err && err.message ? err.message : err}`;
+      const detail = String(err && err.message ? err.message : err);
+      if (st.dataset) {
+        st.dataset.statusKey = 'exp_error';
+        st.dataset.statusDetail = detail;
+      }
+      st.textContent = `${tr('exp_error')} ${detail}`;
       if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
         haltWithFatalError(err);
       }
@@ -363,6 +380,8 @@ export async function runExperiment(id) {
           if (typeof S.u.set_dark_photon === 'function') S.u.set_dark_photon(false, 0, 0);
           if (typeof S.u.set_absorbing_layer === 'function') S.u.set_absorbing_layer(0, 0);
           if (typeof S.u.set_current_ramp === 'function') S.u.set_current_ramp(0);
+          if (typeof S.u.set_current_oscillation === 'function') S.u.set_current_oscillation(0);
+          if (typeof S.u.set_harmonic_potential === 'function') S.u.set_harmonic_potential(0, 0, 0, 0);
           if (typeof S.u.stop_w_condensate_record === 'function') S.u.stop_w_condensate_record();
         }
         S.relaxLeft = 0;
@@ -468,6 +487,13 @@ export function applyLang(lang) {
     if (prev && resEl && e.id !== S.activeExpId) {
       renderResult(resEl, prev);
       if (prev.plot) drawPlot($('plot-' + e.id), prev.plot);
+    }
+    const stEl = $('exp-st-' + e.id);
+    if (stEl && stEl.dataset && stEl.dataset.statusKey && e.id !== S.activeExpId) {
+      const key = stEl.dataset.statusKey;
+      stEl.textContent = key === 'exp_error'
+        ? `${tr('exp_error')} ${stEl.dataset.statusDetail || ''}`.trim()
+        : tr(key);
     }
   }
   lastRenderedExpLang = cur;

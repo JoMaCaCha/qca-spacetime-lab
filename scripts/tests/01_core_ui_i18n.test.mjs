@@ -1,0 +1,1848 @@
+// Modular frontend test suite (01_core_ui_i18n.test.mjs)
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+import {
+  ROOT,
+  WASM_PATH,
+  REQUIRE_WASM,
+  SKIP_WASM,
+  hasWasmOrFail,
+  ensureWasmInit,
+  createMockCanvas2D,
+  createMockDocument,
+  withRestoredGlobals,
+  withRestoredState,
+} from '../test_helpers.mjs';
+import { fmt, peakFreq, quadFit, linFit } from '../../js/utils.js';
+import { readF32View, readF64View, readF64Slice } from '../../js/wasm-mem.js';
+import { ALLOWED_TASKS, executeAllowedTask } from '../../js/worker-tasks.js';
+import { createWorkerClient } from '../../js/worker-client.js';
+import { getLang, setLangState } from '../../js/i18n.js';
+import { drawPlot } from '../../js/plots.js';
+
+test('WASM artifact presence guard (fails fast in CI / REQUIRE_WASM=1)', () => {
+  hasWasmOrFail();
+});
+
+test('utils.fmt handles finite numbers, non-finite values, and invalid types', () => {
+  assert.equal(fmt(3.14159, 2), '3.14');
+  assert.equal(fmt(0, 3), '0.000');
+  assert.equal(fmt(NaN, 2), '—');
+  assert.equal(fmt(Infinity, 2), '—');
+  assert.equal(fmt(-Infinity, 2), '—');
+  assert.equal(fmt('abc', 2), '—');
+  assert.equal(fmt(null, 2), '—');
+  assert.equal(fmt(undefined, 2), '—');
+});
+
+test('utils.peakFreq recovers exact frequency with precomputed Hann window under high DC offset', () => {
+  const wTrue = 0.27;
+  const n = 160;
+  const ys = Array.from({ length: n }, (_, t) => 1e5 + 0.05 * Math.cos(wTrue * t + 0.7));
+  const wFit = peakFreq(ys, 0.05, 0.55);
+  assert.ok(Number.isFinite(wFit) && Math.abs(wFit - wTrue) < 2e-3, `peakFreq got ${wFit} vs ${wTrue}`);
+  assert.ok(Number.isNaN(peakFreq([1.0], 0.1, 0.5)));
+});
+
+test('utils.linFit, quadFit, and canonical wasm-mem readers edge cases', () => {
+  const xs = [0, 1, 2, 3, 4];
+  const lin = linFit(xs, xs.map((x) => 2.5 * x - 1.0));
+  assert.ok(Math.abs(lin.b - 2.5) < 1e-10 && Math.abs(lin.a + 1.0) < 1e-10);
+  const quad = quadFit(xs, xs.map((x) => 0.5 * x * x - 3.0 * x + 2.0));
+  assert.ok(Math.abs(quad.c - 0.5) < 1e-10 && Math.abs(quad.b + 3.0) < 1e-10 && Math.abs(quad.a - 2.0) < 1e-10);
+
+  const buf = new ArrayBuffer(64);
+  new Float32Array(buf, 4, 3).set([1.25, -0.5, 2.0]);
+  assert.deepEqual(Array.from(readF32View(buf, 4, 3)), [1.25, -0.5, 2.0]);
+  assert.equal(readF32View(buf, 2, 0).length, 0);
+  assert.throws(() => readF32View(buf, 2, 2), RangeError); // unaligned f32
+  assert.throws(() => readF32View(buf, 60, 2), RangeError); // OOB f32
+
+  new Float64Array(buf, 8, 3).set([1.5, -2.5, 4.0]);
+  const view = readF64View(buf, 8, 3);
+  const copy = readF64Slice(buf, 8, 3);
+  assert.deepEqual(Array.from(view), [1.5, -2.5, 4.0]);
+  assert.deepEqual(Array.from(copy), [1.5, -2.5, 4.0]);
+  assert.notEqual(copy.buffer, buf, 'readF64Slice must detach from WASM memory');
+  assert.equal(readF64Slice(buf, 4, 0).length, 0);
+  assert.throws(() => readF64Slice(buf, 0, 2), RangeError); // null ptr
+  assert.throws(() => readF64Slice(buf, 4, 2), RangeError); // unaligned
+  assert.throws(() => readF64Slice(buf, 56, 4), RangeError); // OOB
+  assert.throws(() => readF64Slice(null, 8, 1), TypeError); // bad buffer
+});
+
+test('worker-tasks allowlist, argument validation, and pointer bounds checks', () => {
+  assert.equal(ALLOWED_TASKS.pair_rate_decay_window.mode, 'scalar');
+  assert.equal(ALLOWED_TASKS.via_a_coupled_yee4_3d.mode, 'typedArray');
+  assert.equal(ALLOWED_TASKS.wigner_open_oscillator.mode, 'wigner');
+
+  const mem = { buffer: new ArrayBuffer(256) };
+  new Float64Array(mem.buffer, 16, 4).set([10, 20, 30, 40]);
+
+  const mockU = {
+    pair_rate_decay_window: (...args) => args.reduce((a, b) => a + b, 0),
+    via_a_coupled_yee4_3d: () => new Float64Array([11, 22, 33, 44]),
+    wigner_open_oscillator: () => new Float64Array(11).fill(1.25),
+    wigner_grid_size: () => {
+      // Simulate WASM memory growth returning a fresh ArrayBuffer before reading grid
+      const grown = new ArrayBuffer(512);
+      new Float64Array(grown, 16, 4).set([1, 2, 3, 4]);
+      mem.buffer = grown;
+      return 2;
+    },
+    wigner_grid_ptr: () => 16,
+  };
+
+  const sc = executeAllowedTask(mockU, mem, 'pair_rate_decay_window', [0, 0, 0.05, 0.2, 1e-4, 200, 0.1, 0.5, 0.01]);
+  assert.ok(Number.isFinite(sc.out));
+
+  // Verify typedArray batch export clones cleanly and transfers buffer
+  const ta = executeAllowedTask(mockU, mem, 'via_a_coupled_yee4_3d', [0.25]);
+  assert.deepEqual(Array.from(ta.out), [11, 22, 33, 44]);
+  assert.equal(ta.transfer.length, 1);
+
+  // Verify wigner reads typed stats + re-reads mem.buffer after wigner_grid_size()
+  const wg = executeAllowedTask(mockU, mem, 'wigner_open_oscillator', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 2, 4.0]);
+  assert.equal(wg.out.stats.length, 11);
+  assert.deepEqual(Array.from(wg.out.grid), [1, 2, 3, 4]);
+  assert.equal(wg.transfer.length, 2);
+
+  assert.throws(() => executeAllowedTask(mockU, mem, 'eval', []), /Disallowed worker task/);
+  assert.throws(() => executeAllowedTask(mockU, mem, 'pair_rate_decay_window', [NaN]), TypeError);
+  assert.throws(() => executeAllowedTask(mockU, mem, 'pair_rate_decay_window', [Infinity]), TypeError);
+  assert.throws(() => executeAllowedTask(mockU, mem, 'pair_rate_decay_window', new Array(17).fill(0)), TypeError);
+  assert.throws(() => readF64Slice(mem.buffer, 0, 2), RangeError);
+  assert.throws(() => readF64Slice(mem.buffer, 12, 2), RangeError);
+  assert.equal(readF64Slice(mem.buffer, 4, 0).length, 0);
+});
+
+test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, and ImageData heatmap', async () => {
+  const prevLang = getLang();
+  setLangState('en');
+  const ops = [];
+  const offCtx = createMockCanvas2D({ ops });
+  try {
+    await withRestoredGlobals({
+      window: { devicePixelRatio: 2 },
+      document: {
+        createElement: (tag) => {
+          assert.equal(tag, 'canvas');
+          return { width: 0, height: 0, getContext: () => offCtx };
+        },
+      },
+    }, () => {
+      let mainCtx = createMockCanvas2D({ ops });
+      const canvas = {
+        width: 0,
+        height: 0,
+        getBoundingClientRect: () => ({ width: 320, height: 180 }),
+        getContext: () => mainCtx,
+      };
+
+      // 1. Constant 1e17 series + clipping + DPR=2
+      drawPlot(canvas, {
+        xlabel: 'x',
+        ylabel: 'y',
+        series: [{ x: [1e17, 1e17], y: [1e17, 1e17], color: '#58a6ff', label: 'const' }],
+      });
+      assert.equal(canvas.width, 640);
+      assert.equal(canvas.height, 360);
+      assert.ok(ops.some((o) => o[0] === 'clip'), 'series plot must clip');
+
+      // 2. Heatmap uses ImageData + drawImage (zero N^2 fillRect) & localized EN label
+      ops.length = 0;
+      mainCtx = createMockCanvas2D({ ops });
+      drawPlot(canvas, {
+        xlabel: 'q',
+        ylabel: 'p',
+        heatmap: { n: 4, lim: 3.0, wmin: -0.25, data: Float64Array.from({ length: 16 }, (_, i) => (i - 8) * 0.05) },
+      });
+      assert.ok(ops.some((o) => o[0] === 'putImageData' && o[1] === 4 && o[2] === 4), 'heatmap should write ImageData');
+      assert.ok(ops.some((o) => o[0] === 'drawImage'), 'heatmap should blit via drawImage');
+      assert.equal(ops.filter((o) => o[0] === 'fillRect').length, 0, 'ImageData heatmap should emit 0 fillRect calls');
+      assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('min ')), 'EN localization expected');
+    });
+  } finally {
+    setLangState(prevLang);
+  }
+});
+
+test('WASM SIMD128 runtime smoke & physics/render/memory regression test', { skip: SKIP_WASM }, async () => {
+  const mod = await import('../../pkg/qca_spacetime_lab.js');
+  const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
+  const mem = wasm.memory;
+  const { QuantumSpacetimeUniverse } = mod;
+
+  // 1. 2D packet injection, strong nonlinear SIMD128 phase (|x| > 4096 fallback + Cody-Waite), norm conservation
+  const u2 = new QuantumSpacetimeUniverse(16, 16, 1, 0.5, 5000.0, 1.0);
+  try {
+    u2.inject_energy_blob(8, 8, 0, 2.0, 10.0);
+    const n0 = u2.total_norm();
+    assert.ok(Number.isFinite(n0) && n0 > 1.0, `Expected non-zero injected norm, got ${n0}`);
+    u2.step_n(20);
+    const n1 = u2.total_norm();
+    assert.ok(Number.isFinite(n1) && Math.abs(n1 - n0) / n0 < 1e-4, `2D norm drift: ${n0} -> ${n1}`);
+
+    // 2. w_condensate_rates, pairs edge cases, open_quantum symmetry & spinodal, analog Gaussian r=4 & overflow
+    const rates = u2.w_condensate_rates(0, 1);
+    assert.equal(rates.length, 2);
+    assert.equal(u2.pair_rate_decay_window(0, 0, 0.05, 0.2, 1e-4, 200, 0.1, 0.1, 0.01), 0.0);
+    assert.ok(Number.isNaN(u2.pair_rate_schwinger(0.1, 1e-5, 64, 0.0)));
+
+    const vPos = Array.from(u2.false_vacuum_lockdown(0.5, 1.0, 0.15, 0.5, 0.2, 1, 4.0, 80));
+    const vNeg = Array.from(u2.false_vacuum_lockdown(0.5, 1.0, -0.15, 0.5, 0.2, 1, 4.0, 80));
+    assert.ok(Math.abs(vPos[0] - vNeg[0]) < 1e-12, 'false_vacuum_lockdown must be symmetric in ±eps');
+
+    const vSp = Array.from(u2.false_vacuum_lockdown(0.05, 0.5, 1.0, 0.5, 0.0, 0, 4.0, 80));
+    assert.ok(Number.isNaN(vSp[0]) && vSp[9] === 0);
+
+    const pAn = u2.gaussian_desqueezing_run(0.0, 1.0, 0.0, 0.0, 0.0, 4.0, 400);
+    const vAn = Array.from(new Float64Array(mem.buffer, pAn, 7));
+    assert.ok(Math.abs(vAn[0] - 1.0) < 1e-4 && Math.abs(vAn[3] - 0.5) < 1e-3);
+
+    const pOv = u2.gaussian_desqueezing_run(0.0, 10.0, 0.0, 0.0, 0.0, 50.0, 200);
+    const vOv = Array.from(new Float64Array(mem.buffer, pOv, 7));
+    assert.ok(Number.isNaN(vOv[0]), 'gaussian overflow must propagate NaN');
+
+    u2.hawking_cancel();
+    assert.equal(u2.field_energy_density_len(), 0);
+    assert.equal(u2.soliton_stats_len(), 0);
+  } finally {
+    u2.free();
+  }
+
+  // 3. 3D lattice (8^3): injection, norm conservation, render_rgba() non-black, clear() gravity & Gauss
+  const u3 = new QuantumSpacetimeUniverse(8, 8, 8, 0.5, 0.1, 1.0);
+  try {
+    u3.set_gravity(2, 0.05);
+    u3.set_em(2, 0.5, 0.25);
+    u3.inject_wavepacket(4, 4, 4, 1.5, 8.0, 0.2, 0.0, 0.0, 0.0);
+    const n0 = u3.total_norm();
+    u3.step_n(6);
+    const n1 = u3.total_norm();
+    assert.ok(Number.isFinite(n1) && Math.abs(n1 - n0) / n0 < 1e-4, `3D norm drift: ${n0} -> ${n1}`);
+    u3.render_rgba();
+    const img3 = new Uint8Array(mem.buffer, u3.get_image_ptr(), 8 * 8 * 4);
+    let lit3 = 0;
+    for (let i = 0; i < img3.length; i += 4) if (img3[i] || img3[i + 1] || img3[i + 2]) lit3++;
+    assert.ok(lit3 > 0, '3D render_rgba() must produce visible pixels');
+
+    u3.clear();
+    u3.step_n(4);
+    assert.equal(u3.gravity_phi_range(), 0);
+    assert.ok(u3.gauss_residual() < 1e-12);
+  } finally {
+    u3.free();
+  }
+
+  // 4. Vacuum SU(2) gluon mode 4 & vacuum gravity mode 2 rendering non-black
+  const ug = new QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1.0);
+  try {
+    ug.set_gauge_group(2);
+    ug.set_em(2, 0.5, 0.25);
+    ug.set_colour_flux_tube(4, 4, 1.5, 2);
+    ug.set_render_mode(4);
+    ug.render_rgba();
+    const imgG = new Uint8Array(mem.buffer, ug.get_image_ptr(), 8 * 8 * 4);
+    let litG = 0;
+    for (let i = 0; i < imgG.length; i += 4) if (imgG[i] || imgG[i + 1] || imgG[i + 2]) litG++;
+    assert.ok(litG > 0, 'Vacuum SU(2) gluon field must render visible pixels');
+
+    // 5. P0 regression: autonomous engines (buffer_read freed) tolerate add_wall / mask_near_dirac_wall / add_field_from
+    ug.set_scenario(4); // Light
+    const ug2 = new QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1.0);
+    try {
+      ug2.set_scenario(4);
+      ug.add_wall(1, 1, 0, 2, 2, 1);
+      ug.mask_near_dirac_wall(2);
+      ug.add_field_from(ug2, 0, 0, 0, 0.0);
+    } finally {
+      ug2.free();
+    }
+
+    // 6. P0 regression: hawking_begin clamps u32::MAX ramp to 50_000 and finishes instantaneously
+    ug.set_scenario(10);
+    ug.acoustic_strip_init(64, 2, -0.05, -0.01, 20.0, 1.35);
+    assert.equal(ug.hawking_begin(0, 0xffffffff, 4, 32), true);
+    const vinfo = ug.hawking_vacuum_info();
+    assert.equal(vinfo[2], 50000);
+    assert.equal(ug.hawking_advance(100), 1);
+    const lobe = ug.hawking_lobe(0.5, 0.1, 0.5, 0.1);
+    assert.ok(lobe.length >= 4);
+    ug.hawking_cancel();
+  } finally {
+    ug.free();
+  }
+});
+
+test('P0 regression: worker-client main-thread RuntimeError escalates via onFatal and skips buffer reset', async () => {
+  const prevWorker = globalThis.Worker;
+  const prevRaf = globalThis.requestAnimationFrame;
+  try {
+    globalThis.Worker = undefined;
+    globalThis.requestAnimationFrame = (cb) => setTimeout(() => cb(0), 0);
+
+    let fatalSeen = null;
+    let resetCalls = 0;
+    const client = createWorkerClient({
+      getWasm: () => ({ memory: { buffer: new ArrayBuffer(64) } }),
+      getPlLab: () => ({
+        pair_rate_decay_window: () => {
+          throw new WebAssembly.RuntimeError('unreachable');
+        },
+      }),
+      resetPlLabBuffers: () => { resetCalls++; },
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+      onCancel: () => {},
+      onFatal: (err) => { fatalSeen = err; },
+    });
+
+    await assert.rejects(
+      () => client.runInWorker('pair_rate_decay_window', [0]),
+      WebAssembly.RuntimeError,
+    );
+    assert.ok(fatalSeen instanceof WebAssembly.RuntimeError, 'onFatal must be called on main-thread WASM trap');
+    assert.equal(resetCalls, 0, 'resetPlLabBuffers must be skipped after a fatal WASM trap');
+  } finally {
+    globalThis.Worker = prevWorker;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('P0 regression: runExperiment finally unlocks UI on RuntimeError and createUniverse({ strict: true }) rethrows', async () => {
+  const prevConsoleError = console.error;
+  const { doc, getEl } = createMockDocument({
+    autoCreate: true,
+    elementOpts: { rectWidth: 0, rectHeight: 0 },
+  });
+  try {
+    console.error = () => {};
+    await withRestoredGlobals({
+      document: doc,
+      window: { devicePixelRatio: 1 },
+    }, async () => {
+      const stateMod = await import('../../js/state.js');
+      const labUi = await import('../../js/lab-ui.js');
+      const univMod = await import('../../js/universe.js');
+
+      // 1. runExperiment catches WebAssembly.RuntimeError, sets S.crashed, shows fatal banner, and ALWAYS clears S.busy
+      const prevExpLen = labUi.EXP.length;
+      await withRestoredState(stateMod, async () => {
+        try {
+          stateMod.S.u = {
+            width() { throw new WebAssembly.RuntimeError('poisoned'); },
+            gauge_group() { throw new WebAssembly.RuntimeError('poisoned'); },
+            higgs_mode() { throw new WebAssembly.RuntimeError('poisoned'); },
+          };
+          stateMod.S.crashed = false;
+          stateMod.S.busy = false;
+          stateMod.S.labRunning = false;
+          stateMod.S.plBusy = false;
+          getEl('fatal-banner').hidden = true;
+
+          labUi.addExperiment({
+            id: 9999,
+            title: 'Trap Test',
+            desc: 'test',
+            async run() {
+              throw new WebAssembly.RuntimeError('unreachable');
+            },
+          });
+          await labUi.runExperiment(9999);
+          assert.equal(stateMod.S.crashed, true, 'S.crashed must be set on RuntimeError');
+          assert.equal(stateMod.S.busy, false, 'S.busy must be cleared even when WASM is poisoned');
+          assert.equal(stateMod.S.labRunning, false, 'S.labRunning must be cleared');
+          assert.equal(stateMod.S.u, null, 'S.u must be cleared after fatal WASM trap');
+          assert.equal(getEl('fatal-banner').hidden, false, 'fatal-banner must be shown on RuntimeError');
+
+          // 2. createUniverse({ strict: true }) must throw on allocation failure instead of silently falling back
+          stateMod.S.crashed = false;
+          stateMod.S.u = null;
+          let calls = 0;
+          const mockFallback = () => ({
+            width: () => 128,
+            height: () => 128,
+            depth: () => 1,
+            dim: () => 2,
+            channels: () => 4,
+            free() {},
+          });
+          const strictFactory = (w) => {
+            calls++;
+            if (w === 256) throw new RangeError('simulated OOM');
+            return mockFallback();
+          };
+          assert.throws(
+            () => univMod.createUniverse('2d-256', { strict: true, factory: strictFactory }),
+            /simulated OOM/,
+          );
+          assert.equal(calls, 2, 'strict OOM should restore safe 128² fallback after rejecting');
+          assert.equal(stateMod.S.grid, '2d-128');
+
+          // 3. createUniverse({ strict: true }) must also throw when WASM silently clamps oversized geometry
+          if (hasWasmOrFail()) {
+            await ensureWasmInit();
+            assert.throws(
+              () => univMod.createUniverse('2d-4096x4096', { strict: true }),
+              RangeError,
+            );
+            assert.equal(stateMod.S.grid, '2d-128');
+          }
+        } finally {
+          if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {
+            try { stateMod.S.u.free(); } catch (_) { /* ignore */ }
+          }
+          labUi.EXP.length = prevExpLen;
+        }
+      });
+    });
+  } finally {
+    console.error = prevConsoleError;
+  }
+});
+
+test('ES module graph across js/, js/phases/, and js/experiments/ is strictly acyclic and links cleanly', async () => {
+  const jsDir = path.join(ROOT, 'js');
+  const phasesDir = path.join(jsDir, 'phases');
+  const expDir = path.join(jsDir, 'experiments');
+  const files = [
+    ...fs.readdirSync(jsDir).filter((f) => f.endsWith('.js')).map((f) => `js/${f}`),
+    ...fs.readdirSync(phasesDir).filter((f) => f.endsWith('.js')).map((f) => `js/phases/${f}`),
+    ...fs.readdirSync(expDir).filter((f) => f.endsWith('.js')).map((f) => `js/experiments/${f}`),
+  ];
+  assert.ok(files.length >= 28, `Expected modularized ES files, found ${files.length}`);
+
+  const graph = new Map();
+  const importRe = /(?:import|export)\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"]/g;
+  for (const f of files) {
+    const txt = fs.readFileSync(path.join(ROOT, f), 'utf8');
+    const deps = [];
+    for (const m of txt.matchAll(importRe)) {
+      const spec = m[1];
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        deps.push(path.posix.normalize(path.posix.join(path.posix.dirname(f), spec)));
+      }
+    }
+    graph.set(f, deps);
+  }
+
+  const visit = new Map();
+  const dfs = (u, trail) => {
+    visit.set(u, 1);
+    for (const v of graph.get(u) || []) {
+      assert.notEqual(visit.get(v), 1, `Circular ES import detected: ${[...trail, v].join(' -> ')}`);
+      if (!visit.get(v)) dfs(v, [...trail, v]);
+    }
+    visit.set(u, 2);
+  };
+  for (const f of files) {
+    if (!visit.get(f)) dfs(f, [f]);
+  }
+
+  // Link Layer 7 (controls.js) through Node's native ESM resolver (validates every named import/export across Layers 0..7)
+  const ctrl = await import('../../js/controls.js');
+  assert.equal(typeof ctrl.bindPreBootUI, 'function');
+  assert.equal(typeof ctrl.bindSimulationControls, 'function');
+});
+
+test('registerExperiments registers all 143 experiments in canonical order across 9 submodules', async () => {
+  const { registerExperiments } = await import('../../js/experiments.js');
+  const exps = [];
+  const noop = () => {};
+  registerExperiments({
+    Universe: class {},
+    S: {},
+    addExperiment: (e) => exps.push(e),
+    sliderSet: noop,
+    scenarioUniverse: noop,
+    f32view: noop,
+    f64view: noop,
+    applyGroupUI: noop,
+    plLab: noop,
+    runInWorker: noop,
+    analogConfigure: noop,
+    setGravUI: noop,
+    SM_SPECIES: [],
+    nodeLabel: noop,
+    nodeOdd: noop,
+    schPred: noop,
+    higgsPred: noop,
+    wPred: noop,
+    zPred: noop,
+    decayRate: noop,
+    colourDir: noop,
+    cubicInv: noop,
+    shellPower: noop,
+    resonantShells: noop,
+    yieldFrame: noop,
+  });
+  assert.equal(exps.length, 143, `Expected 143 experiments, got ${exps.length}`);
+  const ids = exps.map((e) => e.id);
+  assert.equal(new Set(ids).size, 143, 'Experiment IDs must be unique');
+  assert.equal(ids[0], 1);
+  assert.equal(ids[ids.length - 1], 143);
+  for (const e of exps) {
+    assert.equal(typeof e.title, 'string');
+    assert.equal(typeof e.desc, 'string');
+    assert.equal(typeof e.run, 'function');
+  }
+});
+
+test('P1: ALLOWED_TASKS matches WASM exports, rejects sparse arrays / DataView, and worker-client falls back on pre-boot onerror', async () => {
+  const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
+  const { createWorkerClient } = await import('../../js/worker-client.js');
+
+  // 1. Every allowlisted task method (and declared lenGetter) must exist on QuantumSpacetimeUniverse.prototype
+  if (hasWasmOrFail()) {
+    const mod = await import('../../pkg/qca_spacetime_lab.js');
+    const proto = mod.QuantumSpacetimeUniverse.prototype;
+    const missing = Object.keys(ALLOWED_TASKS).filter((k) => typeof proto[k] !== 'function');
+    assert.deepEqual(missing, [], `Missing WASM methods for ALLOWED_TASKS: ${missing.join(', ')}`);
+    const missingGetters = Object.entries(ALLOWED_TASKS)
+      .filter(([, spec]) => spec.lenGetter && typeof proto[spec.lenGetter] !== 'function')
+      .map(([k, spec]) => `${k} -> ${spec.lenGetter}`);
+    assert.deepEqual(missingGetters, [], `Missing WASM lenGetter methods: ${missingGetters.join(', ')}`);
+  }
+
+  // 2. Sparse arrays and DataView outputs must be rejected
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const sparse = new Array(2);
+  sparse[1] = 1;
+  assert.throws(
+    () => executeAllowedTask({ pair_rate_decay_window: () => 0 }, mem, 'pair_rate_decay_window', sparse),
+    TypeError,
+  );
+  assert.throws(
+    () => executeAllowedTask(
+      { dirac_strip_modes: () => new DataView(new ArrayBuffer(8)) },
+      mem,
+      'dirac_strip_modes',
+      [1],
+    ),
+    TypeError,
+  );
+
+  // 3. Async pre-boot w.onerror falls back transparently to main thread and disables further worker creation
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  try {
+    let createdWorkers = 0;
+    let mainThreadCalls = 0;
+    class FailingBootWorker {
+      constructor() {
+        createdWorkers++;
+      }
+      postMessage() {
+        setTimeout(() => {
+          if (this.onerror) this.onerror({ message: 'Module worker blocked by CSP' });
+        }, 0);
+      }
+      terminate() {}
+    }
+    const client = createWorkerClient({
+      getWasm: () => ({ memory: mem }),
+      getPlLab: () => ({
+        pair_rate_decay_window(a, b) {
+          mainThreadCalls++;
+          return a + b;
+        },
+      }),
+      resetPlLabBuffers: () => {},
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+      WorkerCtor: FailingBootWorker,
+    });
+
+    const r1 = await client.runInWorker('pair_rate_decay_window', [2, 3]);
+    const r2 = await client.runInWorker('pair_rate_decay_window', [10, 5]);
+    assert.equal(r1, 5);
+    assert.equal(r2, 15);
+    assert.equal(createdWorkers, 1, 'Worker should not be recreated after pre-boot failure');
+    assert.equal(mainThreadCalls, 2);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('P1: classic js/file-guard.js activates on file:// and stays silent on http:', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'js', 'file-guard.js'), 'utf8');
+  const runGuard = (protocol, legacyBody = false) => {
+    let replaced = null;
+    const makeNode = (tag) => ({
+      tag,
+      className: '',
+      textContent: '',
+      children: [],
+      append(...nodes) { this.children.push(...nodes); },
+      appendChild(node) { this.children.push(node); return node; },
+    });
+    const body = legacyBody
+      ? {
+        children: [{ tag: 'old' }],
+        get firstChild() { return this.children[0] || null; },
+        removeChild(n) {
+          const i = this.children.indexOf(n);
+          if (i >= 0) this.children.splice(i, 1);
+          return n;
+        },
+        appendChild(n) {
+          this.children.push(n);
+          replaced = this.children.slice();
+          return n;
+        },
+      }
+      : {
+        replaceChildren(...nodes) { replaced = nodes; },
+      };
+    const sandbox = {
+      window: { location: { protocol } },
+      document: {
+        readyState: 'complete',
+        body,
+        createElement: makeNode,
+        addEventListener() {},
+      },
+    };
+    vm.runInNewContext(src, sandbox);
+    return replaced;
+  };
+
+  assert.equal(runGuard('http:'), null, 'file-guard must stay silent over http:');
+  assert.equal(runGuard('https:'), null, 'file-guard must stay silent over https:');
+  const nodes = runGuard('file:');
+  assert.ok(Array.isArray(nodes) && nodes.length === 1, 'file-guard must replace body on file://');
+  assert.equal(nodes[0].className, 'boot-err');
+  assert.ok(nodes[0].children.some((c) => c.textContent.includes('file://')));
+  const legacyNodes = runGuard('file:', true);
+  assert.ok(Array.isArray(legacyNodes) && legacyNodes.length === 1, 'file-guard must work without replaceChildren');
+  assert.equal(legacyNodes[0].className, 'boot-err');
+});
+
+test('P1: lazy compute_power_spectrum in drawDiag, dirty flag separation, #lang-seg busy gating, and applyScenario S.an preservation', async () => {
+  const langBtns = [{ disabled: false, dataset: { lang: 'es' } }, { disabled: false, dataset: { lang: 'en' } }];
+  let diagStrokeCount = 0;
+  const diagCoords = [];
+  const { doc, getEl } = createMockDocument({
+    autoCreate: true,
+    querySelectorAll: (sel) => (sel === '#lang-seg button' ? langBtns : []),
+    elementOpts: {
+      ctxOpts: {
+        onMoveTo: (x, y) => diagCoords.push([x, y]),
+        onLineTo: (x, y) => diagCoords.push([x, y]),
+        onStroke: () => { diagStrokeCount++; },
+      },
+    },
+  });
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.document = doc;
+    globalThis.window = { devicePixelRatio: 1 };
+
+    const stateMod = await import('../../js/state.js');
+    const renderMod = await import('../../js/render.js');
+    const univMod = await import('../../js/universe.js');
+    const phasesMod = await import('../../js/phases.js');
+    stateMod.refreshCanvasBindings();
+
+    const prevS = { ...stateMod.S };
+    try {
+      // 1. Dirty flag separation: markRenderDirty / markOverlayDirty must NOT set diagDirty or spectrumDirty
+      stateMod.S.dirty = false;
+      stateMod.S.overlayDirty = false;
+      stateMod.S.diagDirty = false;
+      stateMod.S.spectrumDirty = false;
+      stateMod.markOverlayDirty();
+      assert.equal(stateMod.S.overlayDirty, true);
+      assert.equal(stateMod.S.dirty, false);
+      assert.equal(stateMod.S.diagDirty, false);
+      assert.equal(stateMod.S.spectrumDirty, false);
+
+      stateMod.markRenderDirty();
+      assert.equal(stateMod.S.dirty, true);
+      assert.equal(stateMod.S.overlayDirty, true);
+      assert.equal(stateMod.S.diagDirty, false);
+      assert.equal(stateMod.S.spectrumDirty, false);
+
+      // 2. drawDiag skips compute_power_spectrum when S.autoSpec handles right panel, and caches per step otherwise
+      let fftCalls = 0;
+      let step = 10;
+      stateMod.S.u = {
+        time_step: () => step,
+        compute_power_spectrum: () => { fftCalls++; },
+        spectrum_len: () => 0,
+        spectrum_ptr: () => 0,
+        spectrum_dk: () => 0.1,
+        total_norm: () => 1,
+        g: () => 0,
+        e_max: () => 1,
+        effective_mass: () => 1,
+        set_scenario: () => {},
+        take_message: () => 'Solo en 3D',
+        gauge_group: () => 1,
+        higgs_mode: () => 0,
+      };
+      stateMod.S.hist = [];
+      stateMod.S.scenario = 0;
+      stateMod.S.an = null;
+      stateMod.S.diagSeries = null;
+      stateMod.S.autoSpec = [-0.5, 0.25, 0.0, 1.0, 0.5, 2.0];
+      stateMod.S.spectrumDirty = true;
+      stateMod.S.lastSpectrumStep = -1;
+
+      const strokesBeforeAuto = diagStrokeCount;
+      renderMod.drawDiag();
+      assert.equal(fftCalls, 0, 'drawDiag must not run FFT when S.autoSpec draws the right panel');
+      assert.ok(stateMod.dctx, 'refreshCanvasBindings must bind mock dctx');
+      assert.ok(diagStrokeCount > strokesBeforeAuto, `drawAutoSpec must actually stroke on mock dctx (got ${diagStrokeCount} vs ${strokesBeforeAuto})`);
+      assert.ok(diagCoords.length > 0 && diagCoords.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y)), 'all stroke coordinates must be finite');
+
+      stateMod.S.autoSpec = null;
+      renderMod.drawDiag();
+      assert.equal(fftCalls, 1, 'drawDiag must run FFT once when drawing P(k)');
+      renderMod.drawDiag();
+      assert.equal(fftCalls, 1, 'drawDiag must reuse cached spectrum at same step without dirty flag');
+      step = 11;
+      renderMod.drawDiag();
+      assert.equal(fftCalls, 2, 'drawDiag must recompute spectrum when time_step advances');
+
+      // 3. setBusy(true/false) disables and re-enables #lang-seg buttons
+      univMod.setBusy(true, 'exp');
+      assert.ok(langBtns.every((b) => b.disabled === true), '#lang-seg buttons must be disabled when busy');
+      univMod.setBusy(false);
+      assert.ok(langBtns.every((b) => b.disabled === false), '#lang-seg buttons must be re-enabled when idle');
+
+      // 4. applyScenario preserves S.an when WASM rejects scenario change
+      const sentinelAn = { setup: 0, w: 512 };
+      const prevHudUpdater = stateMod.registerHudUpdater;
+      prevHudUpdater(() => {});
+      try {
+        stateMod.S.scenario = 10;
+        stateMod.S.an = sentinelAn;
+        stateMod.S.dim = 2;
+        const ok = phasesMod.applyScenario(8);
+        assert.equal(ok, false, 'applyScenario should return false when WASM rejects transition');
+        assert.equal(stateMod.S.an, sentinelAn, 'S.an must remain intact after rejected scenario transition');
+      } finally {
+        const hudMod = await import('../../js/hud.js');
+        stateMod.registerHudUpdater(hudMod.updateHUD);
+      }
+    } finally {
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    const stateMod = await import('../../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+
+  // 5. Verify index.html wires classic file-guard.js, #btn-higgs-apply, #row-inj-colour, and #pl-cdir
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.ok(html.includes('<script defer src="./js/file-guard.js"></script>'));
+  assert.ok(html.includes('id="btn-higgs-apply"'));
+  assert.ok(html.includes('id="row-inj-colour"'));
+  assert.match(html, /<option value="all" selected\b/);
+});
+
+test('P2: readU8ClampedView bounds validation and worker-tasks zero-copy vs safe WASM-memory slicing', async () => {
+  const { readU8ClampedView } = await import('../../js/wasm-mem.js');
+  const mem = new WebAssembly.Memory({ initial: 1 });
+
+  // 1. readU8ClampedView accepts valid bounds and rejects OOB / zero ptr / huge length
+  const view = readU8ClampedView(mem.buffer, 16, 64);
+  assert.equal(view.length, 64);
+  assert.equal(view.buffer, mem.buffer);
+  assert.throws(() => readU8ClampedView(mem.buffer, 0, 4), RangeError);
+  assert.throws(() => readU8ClampedView(mem.buffer, mem.buffer.byteLength - 2, 4), RangeError);
+
+  // 2. worker-tasks transfers independent wasm-bindgen TypedArray without redundant copy
+  const detached = new Float64Array([1.5, 2.5, 3.5]);
+  const rDetached = executeAllowedTask(
+    { dirac_strip_modes: () => detached },
+    mem,
+    'dirac_strip_modes',
+    [1],
+  );
+  assert.equal(rDetached.out, detached, 'Already-detached TypedArray should be transferred zero-copy');
+  assert.deepEqual(rDetached.transfer, [detached.buffer]);
+
+  // 3. worker-tasks MUST slice a TypedArray backed by WASM linear memory so mem.buffer is never transferred
+  const wasmBacked = new Float64Array(mem.buffer, 16, 3);
+  wasmBacked.set([4, 5, 6]);
+  const rWasm = executeAllowedTask(
+    { dirac_strip_modes: () => wasmBacked },
+    mem,
+    'dirac_strip_modes',
+    [1],
+  );
+  assert.notEqual(rWasm.out.buffer, mem.buffer, 'WASM-backed view must be copied before transfer');
+  assert.deepEqual(Array.from(rWasm.out), [4, 5, 6]);
+});
+
+test('P3: i18n coverage (HTML keys, ARIA keys, HUD ES/EN, Exp 46/135/136) and accessibility invariants', async () => {
+  const { I18N_EN, I18N_ARIA_EN, EXP_EN, setLangState, tr } = await import('../../js/i18n.js');
+
+  // 1. Every data-i18n and data-i18n-aria key in index.html must exist in I18N_EN / I18N_ARIA_EN
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const i18nKeys = [...html.matchAll(/data-i18n="([^"]+)"/g)].map((m) => m[1]);
+  const ariaKeys = [...html.matchAll(/data-i18n-aria="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(i18nKeys.length >= 90, `Expected expanded i18n key coverage, got ${i18nKeys.length}`);
+  assert.ok(ariaKeys.length >= 12, `Expected static ARIA localization keys, got ${ariaKeys.length}`);
+  for (const k of i18nKeys) {
+    assert.ok(Object.prototype.hasOwnProperty.call(I18N_EN, k), `Missing I18N_EN key: ${k}`);
+  }
+  for (const k of ariaKeys) {
+    assert.ok(Object.prototype.hasOwnProperty.call(I18N_ARIA_EN, k), `Missing I18N_ARIA_EN key: ${k}`);
+  }
+
+  // 2. Every <output id="o-..."> in index.html must carry a matching for="s-..." attribute
+  const allOutputs = [...html.matchAll(/<output\b[^>]*>/g)].map((m) => m[0]);
+  assert.ok(allOutputs.length >= 50, `Expected >=50 output elements, got ${allOutputs.length}`);
+  for (const tag of allOutputs) {
+    const idM = tag.match(/\bid="o-([^"]+)"/);
+    const forM = tag.match(/\bfor="s-([^"]+)"/);
+    assert.ok(idM && forM && idM[1] === forM[1], `Output element missing matching for="s-...": ${tag}`);
+  }
+
+  // 3. .seg in styles/main.css must NOT clip focus-visible outlines via overflow: hidden
+  const css = fs.readFileSync(path.join(ROOT, 'styles', 'main.css'), 'utf8');
+  const segRule = css.match(/\.seg\s*\{[^}]*\}/);
+  assert.ok(segRule, 'Expected .seg rule in styles/main.css');
+  assert.ok(!/overflow\s*:\s*hidden/.test(segRule[0]), '.seg must not use overflow: hidden (clips focus ring)');
+
+  // 4. Factual accuracy fixes: Exp 46 (1200 steps), EXP_EN[135] (WASM 16,22,28), EXP_EN[136] (no BKT Néel claim)
+  const hw = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'higgs-walls.js'), 'utf8');
+  assert.ok(hw.includes('1200 pasos'), 'Exp 46 description should state 1200 pasos');
+  assert.ok(EXP_EN[135].desc.includes('16, 22, 28'), 'EXP_EN[135] should reflect WASM sizes {16, 22, 28}');
+  assert.ok(!/BKT|Néel/.test(EXP_EN[136].desc), 'EXP_EN[136] should not conflate Exp 139 BKT Néel gap');
+
+  // 5. Live HUD localization (ES vs EN) and <progress aria-label> in renderExperiments
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevLang = getLang();
+  setLangState('es');
+  try {
+    const elements = new Map();
+    const makeEl = (tag) => {
+      const attrs = new Map();
+      return {
+        tagName: tag.toUpperCase(),
+        id: '',
+        className: '',
+        textContent: '',
+        hidden: false,
+        checked: false,
+        value: '20',
+        dataset: {},
+        children: [],
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k); },
+        addEventListener() {},
+        append(...nodes) { this.children.push(...nodes); },
+        replaceChildren(...nodes) { this.children = nodes; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+      };
+    };
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        const el = makeEl('div');
+        el.id = id;
+        elements.set(id, el);
+      }
+      return elements.get(id);
+    };
+    globalThis.document = {
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createDocumentFragment: () => makeEl('frag'),
+      createTextNode: (t) => ({ textContent: t }),
+      documentElement: { lang: 'es' },
+    };
+    globalThis.window = { devicePixelRatio: 1 };
+
+    const stateMod = await import('../../js/state.js');
+    const hudMod = await import('../../js/hud.js');
+    const labUi = await import('../../js/lab-ui.js');
+    const prevS = { ...stateMod.S };
+    const prevExpLen = labUi.EXP.length;
+    try {
+      stateMod.S.u = {
+        time_step: () => 12,
+        mass: () => 0.5,
+        g: () => 0.1,
+        e_max: () => 1.0,
+        capacity: () => 20.0,
+        ipr: () => 1.5,
+        total_norm: () => 10.0,
+        max_density: () => 0.25,
+        capacity_activity: () => 0.0,
+        effective_mass: () => 1.1,
+        higgs_mode: () => 0,
+        em_mode: () => 0,
+        gravity_mode: () => 0,
+        gauge_group: () => 1,
+      };
+      stateMod.S.dim = 2;
+      stateMod.S.W = 64;
+      stateMod.S.H = 64;
+      stateMod.S.D = 1;
+      stateMod.S.nc = 4;
+      stateMod.S.scenario = 0;
+      stateMod.S.hist = [];
+      stateMod.S.paused = false;
+      stateMod.S.fps = 60;
+      stateMod.S.solCount = 2;
+      stateMod.S.lastHudText = '';
+      stateMod.S.lastWarnKey = '';
+
+      setLangState('es');
+      hudMod.updateHUD();
+      const hudEs = getEl('hud').textContent;
+      assert.ok(hudEs.includes('solitones = 2') && hudEs.includes('norma 𝒩'), `Expected ES HUD, got: ${hudEs}`);
+
+      setLangState('en');
+      stateMod.S.lastHudText = '';
+      hudMod.updateHUD();
+      const hudEn = getEl('hud').textContent;
+      assert.ok(hudEn.includes('solitons = 2') && hudEn.includes('norm 𝒩'), `Expected EN HUD, got: ${hudEn}`);
+
+      // renderExperiments must set localized aria-label on <progress>
+      const prevExpItems = labUi.EXP.slice();
+      try {
+        labUi.EXP.length = 0;
+        labUi.addExperiment({ id: 777, title: 'A11y Check', desc: 'desc', async run() { return { id: 777, rows: [] }; } });
+        labUi.renderExperiments();
+        const frag = getEl('exps').children[0];
+        const card = frag.tagName === 'FRAG' ? frag.children[0] : frag;
+        const prog = card.children.find((c) => c.tagName === 'PROGRESS');
+        assert.ok(prog, 'Expected <progress> element in rendered experiment card');
+        assert.equal(prog.getAttribute('aria-label'), tr('exp_progress_aria', 777));
+      } finally {
+        labUi.EXP.splice(0, labUi.EXP.length, ...prevExpItems);
+      }
+    } finally {
+      labUi.EXP.length = prevExpLen;
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    setLangState(prevLang);
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
+});
+
+test('P1 audit regressions: Exp 140-143 research group, pure syncControlsFromUniverse, HUD single-eval, setBusy RuntimeError, and pre-boot worker fallback', async () => {
+  // 1. EXP_GROUPS.research includes Exp 140-143 and UI labels match 128-143
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.ok(html.includes('128–143'), 'index.html research filter button must list 128–143');
+  const { I18N_EN } = await import('../../js/i18n.js');
+  assert.ok(I18N_EN.flt_research.includes('128–143'), `EN flt_research must include 128–143, got: ${I18N_EN.flt_research}`);
+
+  // 2. Background-tab-safe nextFrame() resolves without requestAnimationFrame when document.hidden === true
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  try {
+    let rafCalled = false;
+    globalThis.requestAnimationFrame = () => { rafCalled = true; };
+    globalThis.document = { hidden: true };
+    const { nextFrame } = await import('../../js/utils.js');
+    await nextFrame();
+    assert.equal(rafCalled, false, 'nextFrame must yield via setTimeout(0) when document.hidden is true');
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  // 3. worker-client falls back to main thread on pre-boot { ok: false, fatal: false } and ignores stale worker errors
+  {
+    const { createWorkerClient } = await import('../../js/worker-client.js');
+    let workerCreated = 0;
+    let mainRuns = 0;
+    class FailingInitWorker {
+      constructor() {
+        workerCreated += 1;
+        this.terminated = false;
+      }
+      postMessage(msg) {
+        queueMicrotask(() => {
+          if (this.onmessage) {
+            this.onmessage({ data: { id: msg.id, ok: false, fatal: false, error: 'WASM fetch failed in worker' } });
+          }
+        });
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    }
+    const client = createWorkerClient({
+      WorkerCtor: FailingInitWorker,
+      getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+      getPlLab: () => ({
+        chiral_mode_counts: () => {
+          mainRuns += 1;
+          return new Float64Array([1, 2, 0, 3]);
+        },
+        reset_lab_buffers: () => {},
+      }),
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+      resetPlLabBuffers: () => {},
+      onFatal: () => { throw new Error('should not call onFatal on pre-boot non-fatal fallback'); },
+    });
+    const out = await client.runInWorker('chiral_mode_counts', [0, 3, 0]);
+    assert.equal(workerCreated, 1);
+    assert.equal(mainRuns, 1, 'Pre-boot !ok must fall back to main thread');
+    assert.deepEqual(Array.from(out), [1, 2, 0, 3]);
+  }
+
+  // 4. syncControlsFromUniverse does not mutate S.u or wipe overlays; setBusy(false) traps RuntimeError; HUD calls WASM once
+  const { doc: syncDoc, elements: els, makeEl } = createMockDocument({
+    autoCreate: false,
+    elementOpts: {
+      onDispatch: (_ev, el) => {
+        throw new Error(`syncControlsFromUniverse must not dispatch synthetic events on #${el.id}`);
+      },
+    },
+  });
+  for (const id of [
+    'hud', 'warnings', 'fatal-banner', 'fatal-msg', 'scenario', 'grid', 'gauge-group', 'dirac-colour',
+    'higgs-mode', 'sun-tools', 'row-inj-colour', 'inj-colour', 's-cap', 's-q', 'o-q', 's-subs', 'o-subs',
+    'row-hq', 'row-hg', 'row-hgp', 'btn-higgs-apply', 'btn-hflux', 'btn-mpair', 'btn-hedgehog', 'ew-boson-tools',
+    'p-vortex', 'p-dirac', 'p-dirac3d', 'p-weyl', 'row-kz', 'p-nord', 'p-light', 'p-kaplan', 'p-sm',
+    'p-flavour', 'p-twd', 'p-sky', 'p-flq', 'p-analog', 'p-em', 'p-grav', 'p-higgs', 'p-walls',
+    'dirac-colour-tools', 'row-group', 's-m', 's-g', 's-emax', 's-alpha', 'weyl-warn', 'weyl-var',
+    'chk-compact', 'chk-exp', 'btn-exp-cancel', 'aside-busy-bar', 'btn-pl-stop',
+  ]) {
+    makeEl(id);
+  }
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.document = syncDoc;
+    globalThis.window = { devicePixelRatio: 1 };
+
+    const stateMod = await import('../../js/state.js');
+    const univMod = await import('../../js/universe.js');
+    const hudMod = await import('../../js/hud.js');
+    const labUi = await import('../../js/lab-ui.js');
+    assert.ok(labUi.EXP_GROUPS.research.has(140), 'EXP_GROUPS.research must include Exp 140');
+    assert.ok(labUi.EXP_GROUPS.research.has(141), 'EXP_GROUPS.research must include Exp 141');
+    assert.ok(labUi.EXP_GROUPS.research.has(142), 'EXP_GROUPS.research must include Exp 142');
+    assert.ok(labUi.EXP_GROUPS.research.has(143), 'EXP_GROUPS.research must include Exp 143');
+
+    const prevS = { ...stateMod.S };
+    try {
+      const counts = { norm: 0, maxE: 0, emE: 0, setEm: 0 };
+      const mockU = {
+        width: () => 32, height: () => 32, depth: () => 1, dim: () => 2, channels: () => 4,
+        scenario: () => 0, gauge_group: () => 2, higgs_mode: () => 0,
+        time_step: () => 10, mass: () => 0.5, g: () => 0.1, e_max: () => 1, capacity: () => 0,
+        total_norm: () => { counts.norm += 1; return 12.3; },
+        max_density: () => { counts.maxE += 1; return 0.4; },
+        capacity_activity: () => 0,
+        effective_mass: () => 0.5,
+        ipr: () => 1.2,
+        em_mode: () => 2, em_q: () => 0.0123, em_kappa: () => 0.25, field_substeps: () => 2,
+        em_energy: () => { counts.emE += 1; return 0.05; },
+        gauss_residual: () => 1e-14, em_e_rms: () => 0.01,
+        gravity_mode: () => 0,
+        set_em: () => { counts.setEm += 1; },
+      };
+      stateMod.S.u = mockU;
+      stateMod.S.crashed = false;
+      stateMod.S.W = 32; stateMod.S.H = 32; stateMod.S.D = 1; stateMod.S.dim = 2; stateMod.S.nc = 4;
+      stateMod.S.scenario = 0; stateMod.S.hist = []; stateMod.S.sol = []; stateMod.S.solCount = 0;
+      stateMod.S.stringOn = true;
+      stateMod.S.lightTraj = [[1, 2]];
+      stateMod.S.an = { setup: 2 };
+
+      // syncControlsFromUniverse must not call set_em or wipe active overlays
+      univMod.syncControlsFromUniverse();
+      assert.equal(counts.setEm, 0, 'syncControlsFromUniverse must never mutate S.u via set_em');
+      assert.equal(stateMod.S.stringOn, true, 'syncControlsFromUniverse must preserve S.stringOn');
+      assert.equal(stateMod.S.lightTraj.length, 1, 'syncControlsFromUniverse must preserve S.lightTraj');
+      assert.equal(stateMod.S.an.setup, 2, 'syncControlsFromUniverse must preserve S.an');
+
+      // updateHUD must invoke total_norm, max_density, and em_energy at most once per tick (no eager bi() duplication)
+      hudMod.updateHUD();
+      assert.equal(counts.norm, 1, `Expected 1 total_norm() call, got ${counts.norm}`);
+      assert.equal(counts.maxE, 1, `Expected 1 max_density() call, got ${counts.maxE}`);
+      assert.equal(counts.emE, 1, `Expected 1 em_energy() call in SU(2) mode, got ${counts.emE}`);
+
+      // runAnalysis in non-soliton scenario must not bump S.solVersion when S.sol is already empty
+      stateMod.S.scenario = 2;
+      stateMod.S.solVersion = 7;
+      stateMod.S.sol = [];
+      stateMod.S.solCount = 0;
+      mockU.center_of_mass = () => 16;
+      mockU.dirac_spin = () => 0;
+      hudMod.refreshAnalysis(true);
+      assert.equal(stateMod.S.solVersion, 7, 'refreshAnalysis must not bump solVersion when S.sol stays empty');
+
+      // setBusy(false) must catch WebAssembly.RuntimeError and halt cleanly
+      stateMod.S.u = {
+        gauge_group: () => { throw new WebAssembly.RuntimeError('unreachable'); },
+        higgs_mode: () => 0,
+      };
+      stateMod.S.crashed = false;
+      stateMod.S.scenario = 0;
+      univMod.setBusy(false);
+      assert.equal(stateMod.S.crashed, true, 'setBusy(false) must escalate RuntimeError via haltWithFatalError');
+    } finally {
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    const stateMod = await import('../../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+});
+
+test('P2 audit regressions: setSafeRichText XSS strip, quadFit conditioning, sinFit bounds, halt cleanup, NaN table/IPR, applyLang, and setBusy aside lock', async () => {
+  const { setSafeRichText, quadFit, sinFit, sinFitDrift } = await import('../../js/utils.js');
+
+  // 1. quadFit under large x-offset (ill-conditioned uncentered Vandermonde)
+  const xsOff = Array.from({ length: 10 }, (_, i) => 1e6 + i);
+  const ysOff = xsOff.map((x) => 2.5 - 0.3 * (x - 1e6) + 0.07 * (x - 1e6) ** 2);
+  const qf = quadFit(xsOff, ysOff);
+  assert.ok(Math.abs(qf.c - 0.07) < 1e-10, `quadFit c expected 0.07, got ${qf.c}`);
+  const yPred = qf.a + qf.b * xsOff[5] + qf.c * xsOff[5] * xsOff[5];
+  assert.ok(Math.abs(yPred - ysOff[5]) < 1e-3, `quadFit prediction mismatch: ${yPred} vs ${ysOff[5]}`);
+
+  // 2. sinFit and sinFitDrift stay strictly within [wlo, whi] even when true frequency is outside
+  const ts = Array.from({ length: 40 }, (_, i) => i * 0.5);
+  const ysEdge = ts.map((t) => Math.cos(0.95 * t));
+  const sf = sinFit(ts, ysEdge, 0.2, 0.6);
+  const sfd = sinFitDrift(ts, ysEdge, 0.2, 0.6);
+  assert.ok(sf.w >= 0.2 && sf.w <= 0.6, `sinFit escaped [0.2, 0.6]: ${sf.w}`);
+  assert.ok(sfd.w >= 0.2 && sfd.w <= 0.6, `sinFitDrift escaped [0.2, 0.6]: ${sfd.w}`);
+
+  // 3. Mock DOM for setSafeRichText, haltWithFatalError, updatePopulation NaN sort, applyLang, setBusy aside loop
+  const els = new Map();
+  const makeEl = (id, tag = 'div') => {
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      value: '0',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      className: '',
+      children: [],
+      options: [],
+      width: 400,
+      height: 200,
+      getBoundingClientRect: () => ({ width: 400, height: 200, left: 0, top: 0 }),
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && n._isFrag) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+      },
+      querySelector(sel) {
+        if (sel === 'thead') return this._thead || null;
+        if (sel === 'tbody') return this._tbody || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      dispatchEvent() {},
+      closest() { return null; },
+      getContext() {
+        return {
+          clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+          stroke() {}, setLineDash() {}, fillText() {},
+          measureText: (s) => ({ width: String(s).length * 7 }),
+        };
+      },
+    };
+    if (id) els.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'hud', 'warnings', 'fatal-banner', 'insp-body', 'pop-count', 'hist', 'diag',
+    'header-subtitle', 'seed', 'exp-search', 'btn-pause', 'units-hint', 'em-hint',
+    'weyl-warn', 'weyl-var', 'an-help', 'an-setup', 'exp-count', 'en-legacy-note',
+    'btn-exp-cancel', 'aside-busy-bar', 'btn-pl-stop', 's-m', 's-g', 's-emax', 's-alpha',
+    'row-hq', 'row-hg', 'row-hgp', 'btn-higgs-apply', 'btn-hflux', 'btn-mpair',
+    'btn-hedgehog', 'ew-boson-tools', 'sun-tools', 'row-inj-colour', 's-cap', 's-q',
+    'o-q', 's-subs', 'o-subs', 'chk-compact', 'chk-exp',
+  ]) {
+    makeEl(id);
+  }
+  const popTable = makeEl('pop-table', 'table');
+  popTable._thead = makeEl('', 'thead');
+  popTable._tbody = makeEl('', 'tbody');
+
+  // Fake i18n elements & aside controls
+  const i18nEl = makeEl('i18n-sample', 'button');
+  i18nEl.dataset.i18n = 'btn_tube';
+  i18nEl.textContent = 'Tubo de flujo (clic)';
+  const ariaEl = makeEl('aria-sample', 'canvas');
+  ariaEl.dataset.i18nAria = 'aria_view';
+  ariaEl.setAttribute('aria-label', 'Simulación de campo cuántico en red');
+  const asideUnsafeBtn = makeEl('btn-clear', 'button');
+  const asideSafeBtn = makeEl('color-mode', 'select');
+  const asidePauseBtn = makeEl('btn-pause', 'button');
+  const asideEl = {
+    querySelectorAll: () => [asideUnsafeBtn, asideSafeBtn, asidePauseBtn],
+  };
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.document = {
+      hidden: false,
+      documentElement: { lang: 'es' },
+      getElementById: (id) => els.get(id) ?? null,
+      querySelector: (sel) => (sel === 'aside' ? asideEl : null),
+      querySelectorAll: (sel) => {
+        if (sel === '[data-i18n]') return [i18nEl];
+        if (sel === '[data-i18n-aria]') return [ariaEl];
+        return [];
+      },
+      createElement: (tag) => makeEl('', tag),
+      createDocumentFragment: () => ({ _isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
+      createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+    };
+    globalThis.window = { devicePixelRatio: 1 };
+
+    // setSafeRichText strips XSS tags and preserves allowed formatting tags
+    const richTarget = makeEl('rich-box');
+    setSafeRichText(richTarget, '<b>ok</b><script>alert(1)</script><img src=x onerror=evil()><code>x</code>');
+    const tags = richTarget.children.map((n) => n.tagName || '#text');
+    assert.ok(tags.includes('B') && tags.includes('CODE'), `Expected B and CODE tags, got ${tags}`);
+    assert.ok(!tags.includes('SCRIPT') && !tags.includes('IMG'), `Unsafe tags leaked: ${tags}`);
+
+    const stateMod = await import('../../js/state.js');
+    const univMod = await import('../../js/universe.js');
+    const hudMod = await import('../../js/hud.js');
+    const renderMod = await import('../../js/render.js');
+    const labUi = await import('../../js/lab-ui.js');
+
+    const prevS = { ...stateMod.S };
+    try {
+      // 4. updatePopulation sorts NaN to the bottom and sets aria-hidden on sort arrow
+      stateMod.S.u = {
+        gauge_group: () => 1, higgs_mode: () => 0, width: () => 32, height: () => 32, depth: () => 1,
+        dim: () => 2, channels: () => 4, scenario: () => 0, time_step: () => 1, mass: () => 0.5,
+        g: () => 0.1, e_max: () => 1, capacity: () => 0, total_norm: () => 1, max_density: () => 0.1,
+        capacity_activity: () => 0, effective_mass: () => 0.5, ipr: () => 1, em_mode: () => 0,
+        gravity_mode: () => 0, expansion_stopped: () => false,
+        compute_power_spectrum: () => {}, spectrum_len: () => 0, spectrum_ptr: () => 0, spectrum_dk: () => 0.1,
+      };
+      stateMod.S.crashed = false;
+      stateMod.S.dim = 2;
+      stateMod.S.sortKey = 'omega';
+      stateMod.S.sortDir = 1; // ascending
+      stateMod.S.sol = [
+        { id: 1, N: 10, x: 1, y: 1, z: 0, vx: 0, vy: 0, vz: 0, rg: 1, peak: 1, omega: Number.NaN, type: 0, age: 5 },
+        { id: 2, N: 20, x: 2, y: 2, z: 0, vx: 0, vy: 0, vz: 0, rg: 1, peak: 1, omega: 0.4, type: 0, age: 5 },
+        { id: 3, N: 30, x: 3, y: 3, z: 0, vx: 0, vy: 0, vz: 0, rg: 1, peak: 1, omega: 0.1, type: 0, age: 5 },
+      ];
+      stateMod.S.solVersion++;
+      hudMod.updatePopulation(true);
+      const bodyRows = popTable._tbody.children;
+      assert.equal(bodyRows[0].children[0].textContent, '3', 'Lowest finite omega should sort first ascending');
+      assert.equal(bodyRows[2].children[0].textContent, '1', 'NaN omega must sort last');
+      const headerBtns = popTable._thead.children[0].children.map((th) => th.children[0]);
+      const omegaBtn = headerBtns.find((b) => b.dataset.k === 'omega');
+      assert.ok(omegaBtn.children.some((c) => c.getAttribute && c.getAttribute('aria-hidden') === 'true'), 'Sort arrow must be aria-hidden');
+
+      // 5. drawDiag handles NaN samples in S.hist without crashing or NaN axis scaling
+      stateMod.S.hist = [{ t: 1, ipr: 1.5, n: 2 }, { t: 2, ipr: Number.NaN, n: Number.NaN }, { t: 3, ipr: 2.5, n: 4 }];
+      stateMod.S.nc = 4;
+      assert.doesNotThrow(() => renderMod.drawDiag());
+
+      // 6. resetHistory restores inspector hint with non-empty localized text instead of leaving stale/blank soliton
+      stateMod.S.inspectId = 2;
+      stateMod.resetHistory();
+      assert.equal(stateMod.S.inspectId, null);
+      assert.ok(els.get('insp-body').children.length > 0, 'resetHistory must restore insp-body hint');
+      assert.ok(
+        String(els.get('insp-body').children[0].textContent || '').trim().length > 0,
+        'resetHistory must populate non-empty insp_hint text',
+      );
+
+      // 7. applyLang toggles EN/ES across data-i18n, data-i18n-aria, em-hint, weyl-warn, an-help
+      const prevLang7 = getLang();
+      try {
+        labUi.applyLang('en');
+        assert.equal(i18nEl.textContent, 'Flux tube (click)');
+        assert.equal(ariaEl.getAttribute('aria-label'), 'Lattice quantum field simulation');
+        assert.ok(els.get('em-hint').textContent.includes('electromagnetism') || els.get('em-hint').textContent.includes('electrodynamics'));
+        assert.ok(els.get('an-help').textContent.includes('512'));
+        labUi.applyLang('es');
+        assert.equal(i18nEl.textContent, 'Tubo de flujo (clic)');
+      } finally {
+        setLangState(prevLang7);
+      }
+
+      // 8. setBusy(true) disables unsafe aside controls (including btn-pause) while keeping safe controls enabled, and restores on false
+      stateMod.S.scenario = 0;
+      univMod.setBusy(true);
+      assert.equal(asideUnsafeBtn.disabled, true);
+      assert.equal(asidePauseBtn.disabled, true);
+      assert.equal(asideSafeBtn.disabled, false);
+      univMod.setBusy(false);
+      assert.equal(asideUnsafeBtn.disabled, false);
+      assert.equal(asidePauseBtn.disabled, false);
+
+      // 9. haltWithFatalError clears S.imageData and S.anTimer cleanly
+      stateMod.S.imageData = { width: 8, height: 8 };
+      stateMod.S.anTimer = setTimeout(() => {}, 60000);
+      stateMod.haltWithFatalError(new Error('synthetic fatal'));
+      assert.equal(stateMod.S.crashed, true);
+      assert.equal(stateMod.S.paused, true);
+      assert.equal(stateMod.S.imageData, null);
+      assert.equal(stateMod.S.anTimer, null);
+    } finally {
+      Object.assign(stateMod.S, prevS);
+    }
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    const stateMod = await import('../../js/state.js');
+    stateMod.refreshCanvasBindings();
+  }
+});
+
+test('P3 audit regressions: unpackVortices, unruhModeTemperature, drawVortexRings, and modular js/phases.js barrel', async () => {
+  const { unpackVortices, unruhModeTemperature } = await import('../../js/utils.js');
+  const { drawVortexRings } = await import('../../js/state.js');
+  const phases = await import('../../js/phases.js');
+
+  // 1. unpackVortices handles normal views, truncation bounds, and empty/null views
+  const flat = new Float32Array([1.5, 2.5, 1, 8.0, 9.0, -1, 99.0]);
+  assert.deepEqual(unpackVortices(flat, 2), [[1.5, 2.5, 1], [8.0, 9.0, -1]]);
+  assert.deepEqual(unpackVortices(flat, 10), [[1.5, 2.5, 1], [8.0, 9.0, -1]]);
+  assert.deepEqual(unpackVortices(flat, 0), []);
+  assert.deepEqual(unpackVortices(null, 3), []);
+
+  // 2. unruhModeTemperature recovers exact T = 1.0 on Fermi-Dirac occupancy and guards degenerate edges
+  for (const x of [-4.0, -0.7, 0.7, 3.2]) {
+    const occ = 1 / (Math.exp(x) + 1);
+    const T = unruhModeTemperature(x, occ);
+    assert.ok(Math.abs(T - 1.0) < 1e-12, `Expected T = 1.0 at x=${x}, got ${T}`);
+  }
+  assert.ok(Number.isNaN(unruhModeTemperature(1.0, 0.0)));
+  assert.ok(Number.isNaN(unruhModeTemperature(1.0, 1.0)));
+  assert.ok(Number.isNaN(unruhModeTemperature(1.0, 0.5)));
+  assert.ok(Number.isNaN(unruhModeTemperature(Number.NaN, 0.25)));
+
+  // 3. drawVortexRings renders white (+q) and black (-q) rings with DPR scaling
+  const strokes = [];
+  const fakeCtx = {
+    lineWidth: 0,
+    strokeStyle: '',
+    beginPath() {},
+    arc(x, y, r) { strokes.push({ x, y, r, color: this.strokeStyle, lw: this.lineWidth }); },
+    stroke() {},
+  };
+  drawVortexRings(fakeCtx, [[2, 3, 1], [4, 5, -1]], 2, 3, 2, 5);
+  assert.equal(strokes.length, 2);
+  assert.deepEqual(strokes[0], { x: 4, y: 9, r: 10, color: '#ffffff', lw: 4 });
+  assert.deepEqual(strokes[1], { x: 8, y: 15, r: 10, color: '#000000', lw: 4 });
+  assert.doesNotThrow(() => drawVortexRings(fakeCtx, [], 1, 1, 1));
+
+  // 4. js/phases.js barrel re-exports all expected Phase 7/8/10/11 + scenario symbols
+  const expectedExports = [
+    'SPIN_DIR', 'applyPacketSpin', 'spinorInject', 'applyKaplan', 'applyNordstrom',
+    'phase7Click', 'phase7Drag', 'phase7Analysis', 'phase7HUD', 'phase7Overlay', 'phase7Frame',
+    'smConfigure', 'smYukawa', 'smRandomYukawa', 'smSeed', 'smInject', 'parseList', 'flavourInject',
+    'phase8Click', 'phase8Drag', 'phase8Analysis', 'phase8HUD', 'phase8Warnings',
+    'twdConfigure', 'skyInit', 'flqConfigure', 'phase10Click', 'phase10Analysis', 'phase10HUD', 'phase10Warnings',
+    'AN_GRID', 'AN_SPF', 'AN_HELP', 'AN_HELP_EN', 'getAnalogHelp', 'analogUI', 'analogEnsureGrid',
+    'analogConfigure', 'phase11Click', 'phase11Analysis', 'phase11HUD', 'phase11Warnings',
+    'phase11Diag', 'phase11Overlay', 'scenarioSeed', 'applyScenario',
+  ];
+  for (const name of expectedExports) {
+    assert.ok(name in phases && phases[name] !== undefined, `js/phases.js missing export: ${name}`);
+  }
+});
+
+test('P0 audit regressions: insp_hint ES/EN, smConfigure 3d-32 fallback, and worker fatal reset notification', async () => {
+  const { setLangState, tr } = await import('../../js/i18n.js');
+  const { createWorkerClient } = await import('../../js/worker-client.js');
+
+  // 1. insp_hint must exist and be non-empty in both ES and EN
+  const prevLangInsp = getLang();
+  try {
+    setLangState('es');
+    assert.ok(typeof tr('insp_hint') === 'string' && tr('insp_hint').trim().length > 10, 'Missing ES insp_hint');
+    setLangState('en');
+    assert.ok(typeof tr('insp_hint') === 'string' && tr('insp_hint').trim().length > 10, 'Missing EN insp_hint');
+  } finally {
+    setLangState(prevLangInsp);
+  }
+
+  // 2. Worker fatal post-task notification (id: null, fatal: true from reset_lab_buffers trap)
+  //    must reject all queued tasks and respawn a fresh worker for subsequent calls
+  {
+    let workerSpawns = 0;
+    let terminated = 0;
+    class ResetTrappingWorker {
+      constructor() {
+        this.spawn = ++workerSpawns;
+        this.calls = 0;
+      }
+      postMessage(msg) {
+        this.calls += 1;
+        if (this.spawn === 1 && this.calls === 1) {
+          // Task 1 succeeds, then reset_lab_buffers traps and sends { id: null, fatal: true } before close
+          queueMicrotask(() => {
+            if (this.onmessage) this.onmessage({ data: { id: msg.id, ok: true, result: 42 } });
+            if (this.onmessage) this.onmessage({ data: { id: null, ok: false, fatal: true, error: 'reset trap' } });
+          });
+        } else if (this.spawn === 1) {
+          // Queued task 2 arrives before fatal teardown completes; must be rejected by fatal broadcast
+        } else {
+          queueMicrotask(() => {
+            if (this.onmessage) this.onmessage({ data: { id: msg.id, ok: true, result: 99 } });
+          });
+        }
+      }
+      terminate() { terminated += 1; }
+    }
+    const client = createWorkerClient({
+      WorkerCtor: ResetTrappingWorker,
+      getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+      getPlLab: () => ({}),
+      resetPlLabBuffers: () => {},
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+    });
+    const p1 = client.runInWorker('pair_rate_decay_window', [0.1, 0.2]);
+    const p2 = client.runInWorker('pair_rate_decay_window', [0.1, 0.2]);
+    assert.equal(await p1, 42);
+    await assert.rejects(p2, /reset trap/);
+    assert.equal(terminated, 1);
+    const p3 = await client.runInWorker('pair_rate_decay_window', [0.1, 0.2]);
+    assert.equal(p3, 99);
+    assert.equal(workerSpawns, 2);
+    client.cancelActiveWork();
+  }
+
+  // 3. smConfigure falls back to 1 generation in WASM when 3 generations are rejected on 3d-32
+  const prevDoc = globalThis.document;
+  try {
+    const els = new Map();
+    const mk = (id, init = {}) => {
+      const el = { id, value: '', checked: false, hidden: false, textContent: '', ...init };
+      els.set(id, el);
+      return el;
+    };
+    mk('sm-gen', { value: '3' });
+    mk('sm-quarks', { checked: true });
+    mk('sm-colour', { checked: true });
+    mk('s-smg', { value: '0.6' });
+    mk('s-smgp', { value: '0.4' });
+    mk('s-smgs', { value: '0.8' });
+    mk('sm-y3', { hidden: false });
+    mk('s-sye', { value: '0.4' });
+    mk('s-syd', { value: '0.3' });
+    mk('s-syu', { value: '0.5' });
+    mk('warnings');
+    globalThis.document = {
+      getElementById: (id) => els.get(id) || null,
+      querySelectorAll: () => [],
+    };
+    const stateMod = await import('../../js/state.js');
+    const hudMod = await import('../../js/hud.js');
+    const smMod = await import('../../js/phases/sm-flavour.js');
+    const prevS = {
+      u: stateMod.S.u, scenario: stateMod.S.scenario, smCfg: stateMod.S.smCfg,
+      W: stateMod.S.W, H: stateMod.S.H, D: stateMod.S.D, toast: stateMod.S.toast,
+    };
+    stateMod.registerHudUpdater(() => {});
+    try {
+      const smCalls = [];
+      let pendingMsg = '';
+      let yukawaCalled = 0;
+      let seedCalled = 0;
+      stateMod.S.scenario = 6;
+      stateMod.S.W = 32; stateMod.S.H = 32; stateMod.S.D = 32;
+      stateMod.S.u = {
+        set_scenario_sm(ng) {
+          smCalls.push(ng);
+          pendingMsg = ng === 3 ? '3 generaciones limitadas a 24³' : '';
+        },
+        take_message() {
+          const m = pendingMsg;
+          pendingMsg = '';
+          return m;
+        },
+        set_yukawa_sm() { yukawaCalled += 1; },
+        clear() {},
+        set_packet_norm() {},
+        inject_sm_packet() { seedCalled += 1; },
+        sm_store_gauss_reference() {},
+      };
+      smMod.smConfigure();
+      assert.deepEqual(smCalls, [3, 1], 'smConfigure must re-invoke set_scenario_sm(1, ...) after 3-gen rejection');
+      assert.equal(els.get('sm-gen').value, '1');
+      assert.equal(stateMod.S.smCfg.ng, 1);
+      assert.equal(yukawaCalled, 1);
+      assert.ok(seedCalled > 0);
+    } finally {
+      Object.assign(stateMod.S, prevS);
+      stateMod.registerHudUpdater(hudMod.updateHUD);
+    }
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('P1 audit regressions: worker bootError distinction, workerBooted reset, clearPlacement, and NaN gap breaking in drawPlot', async () => {
+  // 1. Task error with bootError: false on first call must NOT permanently disable worker
+  let spawns = 0;
+  let mainCalls = 0;
+  class TaskErrorFirstWorker {
+    constructor() {
+      spawns += 1;
+      this.calls = 0;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+    }
+    postMessage(msg) {
+      this.calls += 1;
+      queueMicrotask(() => {
+        if (this.calls === 1) {
+          if (this.onmessage) {
+            this.onmessage({ data: { id: msg.id, ok: false, fatal: false, bootError: false, error: 'Bad arg' } });
+          }
+        } else if (this.onmessage) {
+          this.onmessage({ data: { id: msg.id, ok: true, result: 77 } });
+        }
+      });
+    }
+    terminate() {}
+  }
+  const client = createWorkerClient({
+    WorkerCtor: TaskErrorFirstWorker,
+    getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+    getPlLab: () => ({
+      pair_rate_decay_window: () => { mainCalls += 1; return 1; },
+    }),
+    resetPlLabBuffers: () => {},
+    isCancelled: () => false,
+    getCancelMessage: () => 'cancelled',
+  });
+  await assert.rejects(client.runInWorker('pair_rate_decay_window', [0.1]), /Bad arg/);
+  assert.equal(mainCalls, 0, 'Task-level error with bootError:false must not trigger main-thread fallback');
+  assert.equal(await client.runInWorker('pair_rate_decay_window', [0.1]), 77);
+  assert.equal(spawns, 1, 'Worker must remain active after non-boot task error');
+
+  // 2. After cancelActiveWork, workerBooted resets so a subsequent boot failure still falls back
+  client.cancelActiveWork();
+  let spawns2 = 0;
+  let mainFallbackCalls = 0;
+  class FailsAfterCancelWorker {
+    constructor() {
+      spawns2 += 1;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+    }
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (spawns2 === 1) {
+          if (this.onmessage) this.onmessage({ data: { id: msg.id, ok: true, result: 11 } });
+        } else if (this.onmessage) {
+          this.onmessage({ data: { id: msg.id, ok: false, fatal: false, bootError: true, error: 'WASM boot failed' } });
+        }
+      });
+    }
+    terminate() {}
+  }
+  const client2 = createWorkerClient({
+    WorkerCtor: FailsAfterCancelWorker,
+    getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+    getPlLab: () => ({
+      pair_rate_decay_window: () => { mainFallbackCalls += 1; return 55; },
+    }),
+    resetPlLabBuffers: () => {},
+    isCancelled: () => false,
+    getCancelMessage: () => 'cancelled',
+  });
+  assert.equal(await client2.runInWorker('pair_rate_decay_window', [0.1]), 11);
+  client2.cancelActiveWork();
+  assert.equal(await client2.runInWorker('pair_rate_decay_window', [0.1]), 55);
+  assert.equal(mainFallbackCalls, 1, 'workerBooted must reset after cancelActiveWork so boot failure falls back');
+
+  // 3. drawPlot breaks polyline on NaN gaps (calls moveTo again after NaN instead of lineTo bridging)
+  const ops = [];
+  const fakeCtx = {
+    font: '',
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 1,
+    clearRect() {},
+    strokeRect() {},
+    fillText() {},
+    measureText: () => ({ width: 20 }),
+    save() {},
+    restore() {},
+    beginPath() {},
+    rect() {},
+    clip() {},
+    setLineDash() {},
+    moveTo(x, y) { ops.push(['M', x, y]); },
+    lineTo(x, y) { ops.push(['L', x, y]); },
+    stroke() {},
+    fillRect() {},
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getBoundingClientRect: () => ({ width: 200, height: 120 }),
+    getContext: () => fakeCtx,
+  };
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    drawPlot(fakeCanvas, {
+      xlabel: 'x',
+      ylabel: 'y',
+      series: [{ x: [0, 1, 2, 3, 4], y: [1, 2, Number.NaN, 4, 5], color: '#6cb6ff' }],
+    });
+  } finally {
+    globalThis.window = prevWin;
+  }
+  const moveOps = ops.filter((o) => o[0] === 'M');
+  assert.equal(moveOps.length, 2, `Expected 2 moveTo segments across NaN gap, got ${JSON.stringify(ops)}`);
+
+  // 4. clearPlacement resets S.place and aria-pressed="false" on all placement buttons
+  const prevDoc2 = globalThis.document;
+  try {
+    const btnMap = new Map();
+    for (const id of ['btn-tube', 'btn-charge', 'btn-quark', 'btn-ctube']) {
+      const attrs = new Map();
+      btnMap.set(id, {
+        setAttribute: (k, v) => attrs.set(k, v),
+        getAttribute: (k) => attrs.get(k) ?? null,
+      });
+    }
+    globalThis.document = { getElementById: (id) => btnMap.get(id) ?? null };
+    const stateMod = await import('../../js/state.js');
+    const univMod = await import('../../js/universe.js');
+    const prevPlace = stateMod.S.place;
+    try {
+      univMod.setPlacement('tube');
+      assert.equal(stateMod.S.place, 'tube');
+      assert.equal(btnMap.get('btn-tube').getAttribute('aria-pressed'), 'true');
+      univMod.clearPlacement();
+      assert.equal(stateMod.S.place, null);
+      for (const btn of btnMap.values()) {
+        assert.equal(btn.getAttribute('aria-pressed'), 'false');
+      }
+    } finally {
+      stateMod.S.place = prevPlace;
+    }
+  } finally {
+    globalThis.document = prevDoc2;
+  }
+});
+
+test('P2 audit regressions: pair-lab worker offload, Float32Array args, and updateInspector memoization', async () => {
+  // 1. Allowlist contains newly offloaded Pair Lab tasks and validates Float32Array args safely
+  assert.equal(ALLOWED_TASKS.pair_rate_schwinger.mode, 'pairSchwinger');
+  assert.equal(ALLOWED_TASKS.pair_rate_colour_schwinger.mode, 'scalar');
+  assert.equal(ALLOWED_TASKS.parametric_resonance.mode, 'typedArray');
+  assert.equal(ALLOWED_TASKS.dirac_strip_spectrum.mode, 'typedArray');
+
+  const mem = { buffer: new ArrayBuffer(64) };
+  const mockU = {
+    pair_rate_schwinger: (m, qe) => m * qe,
+    pair_max_occupation: () => 0.91,
+    pair_rate_colour_schwinger: (n, qe) => n.reduce((a, b) => a + b, 0) * qe,
+  };
+  const ps = executeAllowedTask(mockU, mem, 'pair_rate_schwinger', [0.1, 0.02, 4096, 0.3]);
+  assert.deepEqual(ps.out, { rate: 0.002, maxOcc: 0.91 });
+
+  const dir = new Float32Array([0, 0, 1, 0, 0, 0, 0, 0]);
+  const pc = executeAllowedTask(mockU, mem, 'pair_rate_colour_schwinger', [dir, 0.06, 0.1, 0.3, 2048]);
+  assert.ok(Math.abs(pc.out - 0.06) < 1e-6);
+
+  // Reject non-finite or oversized Float32Array arguments
+  const badNan = new Float32Array([0, Number.NaN, 1]);
+  assert.throws(() => executeAllowedTask(mockU, mem, 'pair_rate_colour_schwinger', [badNan, 0.06, 0.1, 0.3, 2048]), TypeError);
+  const badHuge = new Float32Array(65);
+  assert.throws(() => executeAllowedTask(mockU, mem, 'pair_rate_colour_schwinger', [badHuge, 0.06, 0.1, 0.3, 2048]), TypeError);
+
+  // 2. Source routing check: Exps 45, 86, 90, 108 and pair-lab use runInWorker()
+  const oqSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'open-quantum-mps.js'), 'utf8');
+  assert.ok(oqSrc.includes("runInWorker('parametric_resonance'"), 'Exp 108 must route parametric_resonance via Worker');
+  const hwSrc = fs.readFileSync(path.join(ROOT, 'js', 'experiments', 'higgs-walls.js'), 'utf8');
+  assert.ok(hwSrc.includes("runInWorker('dirac_strip_spectrum'"), 'Exp 45 must route dirac_strip_spectrum via Worker');
+  const plSrc = fs.readFileSync(path.join(ROOT, 'js', 'pair-lab.js'), 'utf8');
+  assert.ok(plSrc.includes("runInWorker('pair_rate_schwinger'"), 'pair-lab must route pair_rate_schwinger via Worker');
+  assert.ok(plSrc.includes("runInWorker('pair_rate_colour_schwinger'"), 'pair-lab must route pair_rate_colour_schwinger via Worker');
+
+  // 3. updateInspector memoization via S.lastInspKey skips redundant DOM rebuilds
+  const prevDoc = globalThis.document;
+  const stateMod = await import('../../js/state.js');
+  const hudMod = await import('../../js/hud.js');
+  const prevInspect = stateMod.S.inspectId;
+  const prevKey = stateMod.S.lastInspKey;
+  const prevLang = getLang();
+  try {
+    let rebuilds = 0;
+    const inspEl = {
+      children: [],
+      replaceChildren(...nodes) {
+        rebuilds += 1;
+        this.children = nodes;
+      },
+    };
+    globalThis.document = {
+      getElementById: (id) => (id === 'insp-body' ? inspEl : null),
+      createElement: (tag) => ({ tag, className: '', textContent: '' }),
+    };
+    setLangState('es');
+    stateMod.S.inspectId = null;
+    stateMod.S.lastInspKey = '';
+    hudMod.updateInspector();
+    hudMod.updateInspector();
+    hudMod.updateInspector();
+    assert.equal(rebuilds, 1, 'updateInspector must memoize identical empty state instead of rebuilding DOM');
+    setLangState('en');
+    hudMod.updateInspector();
+    assert.equal(rebuilds, 2, 'updateInspector must rebuild DOM when language changes');
+  } finally {
+    setLangState(prevLang);
+    stateMod.S.inspectId = prevInspect;
+    stateMod.S.lastInspKey = prevKey;
+    globalThis.document = prevDoc;
+  }
+});
+
+test('P3 audit regressions: complete aside i18n, #toast/#warnings a11y split, haltWithFatalError .free(), Object.hasOwn, and shared helpers', async () => {
+  const { I18N_EN, I18N_RICH_EN, I18N_ARIA_EN, tr } = await import('../../js/i18n.js');
+  const { SPIN_DIR } = await import('../../js/phases/spinor-kaplan.js');
+  const { createExperimentHelpers } = await import('../../js/experiments/helpers.js');
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'styles', 'main.css'), 'utf8');
+
+  // 1. Every data-i18n / data-i18n-rich / data-i18n-aria key in index.html has a non-empty EN entry
+  for (const [, k] of html.matchAll(/data-i18n="([^"]+)"/g)) {
+    assert.ok(Object.hasOwn(I18N_EN, k) && I18N_EN[k].length > 0, `Missing I18N_EN key: ${k}`);
+  }
+  for (const [, k] of html.matchAll(/data-i18n-rich="([^"]+)"/g)) {
+    assert.ok(Object.hasOwn(I18N_RICH_EN, k) && I18N_RICH_EN[k].length > 0, `Missing I18N_RICH_EN key: ${k}`);
+  }
+  for (const [, k] of html.matchAll(/data-i18n-aria="([^"]+)"/g)) {
+    assert.ok(Object.hasOwn(I18N_ARIA_EN, k) && I18N_ARIA_EN[k].length > 0, `Missing I18N_ARIA_EN key: ${k}`);
+  }
+
+  // Every prose hint / w-warn / about paragraph in <aside> carries data-i18n or data-i18n-rich
+  const aside = html.match(/<aside[\s\S]*?<\/aside>/)[0];
+  for (const m of aside.matchAll(/<(div|p)([^>]*class="[^"]*(hint|w-warn)[^"]*"[^>]*)>([\s\S]*?)<\/\1>/gi)) {
+    const [, , attrs, , body] = m;
+    const txt = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.startsWith('(η =')) continue;
+    assert.ok(/data-i18n(-rich)?=/.test(attrs), `Untranslated aside prose: ${txt.slice(0, 60)}`);
+  }
+
+  // 2. Accessibility invariants: #toast separated from #warnings, #view keyboard focusable, .sr-only clip-path
+  assert.match(html, /<canvas id="view"[^>]*tabindex="0"/);
+  assert.match(html, /<div id="toast" role="status" aria-live="polite" aria-atomic="true"><\/div>/);
+  const warnTag = html.match(/<div id="warnings"[^>]*>/)[0];
+  assert.ok(!warnTag.includes('aria-live'), '#warnings must not spam aria-live now that #toast owns live announcements');
+  assert.match(css, /\.sr-only\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+
+  // 3. Object.hasOwn safety against Object.prototype keys
+  assert.equal(tr('toString'), undefined);
+  assert.equal(tr('constructor'), undefined);
+  assert.ok(Object.isFrozen(SPIN_DIR));
+  assert.equal(Object.hasOwn(SPIN_DIR, 'toString'), false);
+
+  // 4. Dead typedArrayOrPtr branch removed from worker-tasks.js
+  assert.equal(ALLOWED_TASKS.discover_envelope_equation.mode, 'typedArray');
+  assert.equal(ALLOWED_TASKS.envelope_eft_complexity.mode, 'typedArray');
+  const wtSrc = fs.readFileSync(path.join(ROOT, 'js', 'worker-tasks.js'), 'utf8');
+  assert.ok(!wtSrc.includes('typedArrayOrPtr'), 'dead typedArrayOrPtr branch should be removed');
+
+  // 5. haltWithFatalError frees S.u / S.plU on non-WASM JS errors, skips .free() on WebAssembly.RuntimeError
+  const prevDoc = globalThis.document;
+  const stateMod = await import('../../js/state.js');
+  const prevState = {
+    crashed: stateMod.S.crashed,
+    paused: stateMod.S.paused,
+    u: stateMod.S.u,
+    plU: stateMod.S.plU,
+    toast: stateMod.S.toast,
+  };
+  try {
+    const banner = { hidden: true, replaceChildren() {} };
+    const toastEl = { children: [], replaceChildren(...n) { this.children = n; } };
+    globalThis.document = {
+      getElementById: (id) => (id === 'fatal-banner' ? banner : (id === 'toast' ? toastEl : null)),
+      createElement: (tag) => ({
+        tag, className: '', textContent: '', type: '',
+        append() {}, addEventListener() {},
+      }),
+    };
+    let uFreed = 0;
+    let plFreed = 0;
+    stateMod.S.u = { free() { uFreed += 1; } };
+    stateMod.S.plU = { free() { plFreed += 1; } };
+    stateMod.haltWithFatalError(new TypeError('non-WASM error'));
+    assert.equal(uFreed, 1, 'haltWithFatalError must free S.u on non-WASM JS error');
+    assert.equal(plFreed, 1, 'haltWithFatalError must free S.plU on non-WASM JS error');
+
+    let trapFreed = 0;
+    stateMod.S.u = { free() { trapFreed += 1; } };
+    stateMod.haltWithFatalError(new WebAssembly.RuntimeError('wasm trap'));
+    assert.equal(trapFreed, 0, 'haltWithFatalError must skip .free() on WebAssembly.RuntimeError');
+  } finally {
+    Object.assign(stateMod.S, prevState);
+    globalThis.document = prevDoc;
+  }
+
+  // 6. Shared experiment helpers (unwrapPeriodic, specPeaks)
+  const helpers = createExperimentHelpers({ Universe: null, S: { dim: 2 }, f32view: () => new Float32Array(0), yieldFrame: async () => {} });
+  assert.deepEqual(helpers.unwrapPeriodic([126, 2, 6], 128), [126, 130, 134]);
+  const pks = helpers.specPeaks([0.0, 0.1, 0.1, 1.0, 0.2, 0.2, 0.3, 0.8, 0.4, 0.1], 0.5, 0.5);
+  assert.deepEqual(pks, [0.1, 0.3]);
+
+  // 7. WASM get_image_len() export and 2D set_view(2, 0) guard
+  if (hasWasmOrFail()) {
+    const mod = await import('../../pkg/qca_spacetime_lab.js');
+    const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
+    const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
+    try {
+      assert.equal(u.get_image_len(), 16 * 16 * 4);
+      u.set_view(2, 0);
+      u.inject_energy_blob(8, 8, 0, 2.0, 20.0);
+      u.render_rgba();
+      const img = new Uint8Array(wasm.memory.buffer, u.get_image_ptr(), u.get_image_len());
+      assert.ok(img.some((v, idx) => idx % 4 !== 3 && v > 0), '2D render_rgba must not freeze after set_view(2, 0)');
+    } finally {
+      u.free();
+    }
+  }
+});

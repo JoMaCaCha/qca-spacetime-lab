@@ -16,6 +16,9 @@ import {
   drawAxes,
 } from '../plots.js';
 import {
+  readVortexLinePoints,
+} from '../experiments/helpers.js';
+import {
   S,
   octx,
   dctx,
@@ -181,7 +184,7 @@ export function analogConfigure() {
             }
             const re = Array.from(await runInWorker(
               'vortex_radial_bdg',
-              [2, Math.min(76, S.W / 2 - 2) / anRef.fluid[4], 2],
+              [2, Math.min(76, Math.min(S.W, S.H) / 2 - 2) / anRef.fluid[4], 2],
               { background: true },
             ));
             if (!isCurrent()) return;
@@ -233,9 +236,7 @@ export function phase11Analysis(stepChanged) {
       a.t.push(t);
       a.a.push(u.vortex_line_distance());
       a.linfo = Array.from(u.vortex_line_info());
-      a.pts = typeof u.vortex_line_points_ptr === 'function'
-        ? f32view(u.vortex_line_points_ptr(), u.vortex_line_points_len()).slice()
-        : u.vortex_line_points();
+      a.pts = readVortexLinePoints(u, f32view);
     }
     if (a.t.length > 2256) {
       const drop = a.t.length - 2000;
@@ -482,7 +483,7 @@ export function phase11Diag(x1, y0, w, h) {
 export function phase11Overlay(sx, sy, dpr) {
   if (S.scenario !== 10 || !S.an) return;
   const a = S.an;
-  if (a.setup === 0 && a.info) {
+  if (a.setup === 0 && a.info && Number.isFinite(a.info[0]) && a.info[0] > 0) {
     octx.strokeStyle = '#f2cc60';
     octx.setLineDash([4 * dpr, 4 * dpr]);
     octx.lineWidth = 1 * dpr;
@@ -496,7 +497,7 @@ export function phase11Overlay(sx, sy, dpr) {
     }
     octx.setLineDash([]);
   }
-  if (a.setup === 1 && a.info && S.u.hawking_map_size() > 0) {
+  if (a.setup === 1 && a.info && Number.isFinite(a.info[0]) && a.info[0] > 0 && S.u.hawking_map_size() > 0) {
     const W0 = a.info[0];
     const P = (x, xp) => [xp / W0 * S.W * sx, (S.H - x / W0 * S.H) * sy];
     const xh = a.info[8];
@@ -522,7 +523,7 @@ export function phase11Overlay(sx, sy, dpr) {
     octx.setLineDash([]);
   }
   if (a.setup === 2) {
-    const R = Math.min(76, S.W / 2 - 2);
+    const R = Math.min(76, Math.min(S.W, S.H) / 2 - 2);
     const c = [S.W / 2 - 0.5, S.H / 2 - 0.5];
     const rx = R * sx;
     const ry = R * sy;

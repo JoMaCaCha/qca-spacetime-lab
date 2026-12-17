@@ -275,8 +275,8 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
     """Atomically write UTF-8 LF text via a sibling temporary file + fsync + os.replace."""
     _reject_symlink_target_and_parent(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.is_symlink():
-        raise ValueError(f"Refusing to write through symlink parent directory: {path.parent}")
+    if _is_symlink_or_junction(path.parent):
+        raise ValueError(f"Refusing to write through symlink or junction parent directory: {path.parent}")
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
     fd_owned = True
@@ -304,8 +304,8 @@ def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> N
     """Atomically render a Matplotlib figure to `target` without closing/reopening or following symlinks."""
     _reject_symlink_target_and_parent(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.parent.is_symlink():
-        raise ValueError(f"Refusing to write through symlink parent directory: {target.parent}")
+    if _is_symlink_or_junction(target.parent):
+        raise ValueError(f"Refusing to write through symlink or junction parent directory: {target.parent}")
     out_fmt = (fmt or target.suffix.lstrip(".") or "png").lower()
     suffix = target.suffix or f".{out_fmt}"
     meta: dict[str, Any] | None = None

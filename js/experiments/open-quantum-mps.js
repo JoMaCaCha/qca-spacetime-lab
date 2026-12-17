@@ -15,7 +15,7 @@ export function registerOpenQuantumMps(api, helpers) {
     runInWorker,
     yieldFrame: nextFrame,
   } = api;
-  const { auxScenario } = helpers;
+  const { auxScenario, auxUniverse } = helpers;
 
   // ---------------------------------------------------------------- experimento de la fase 12: la ecuación efectiva
   const ENV_TERMS = [
@@ -951,7 +951,7 @@ export function registerOpenQuantumMps(api, helpers) {
       const e1 = Array.from(ue.dark_photon_energy());
       const gr = ue.gauss_residual();
 
-      const probe = (w) => withAux(new Universe(16, 16, 1, 0.5, 0.0, 1.0), (ur) => {
+      const probe = (w) => withAux(auxUniverse(16, 16, 1, 0.5, 0.0), (ur) => {
         ur.set_field_substeps(4);
         ur.set_em(2, 0.05, 0.25);
         ur.set_relaxation(0.0);

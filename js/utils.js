@@ -215,6 +215,32 @@ export function quad3(ts, ys) {
   return { c0: f.a, c1: f.b, c2: f.c };
 }
 
+/** 1-evaluation-per-iteration golden-section search on [a, b] (2x fewer evals). */
+function goldenSection(a, b, fn, maximize = false, iters = 50) {
+  const g = (Math.sqrt(5) - 1) / 2;
+  let c = b - g * (b - a);
+  let d = a + g * (b - a);
+  let fc = fn(c);
+  let fd = fn(d);
+  for (let it = 0; it < iters; it++) {
+    const pickLeft = maximize ? fc > fd : fc < fd;
+    if (pickLeft) {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - g * (b - a);
+      fc = fn(c);
+    } else {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + g * (b - a);
+      fd = fn(d);
+    }
+  }
+  return 0.5 * (a + b);
+}
+
 /** Fit y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoid with linear drift, centered in t and y). */
 export function sinFitDrift(ts, ys, wlo, whi) {
   const n = Math.min(ts ? ts.length : 0, ys ? ys.length : 0);
@@ -265,16 +291,9 @@ export function sinFitDrift(ts, ys, wlo, whi) {
     if (f.s < best.s) best = { s: f.s, w };
   }
   if (!Number.isFinite(best.s)) return { w: NaN, amp: NaN, drift: NaN };
-  let a = Math.max(wlo, best.w - (whi - wlo) / N);
-  let b = Math.min(whi, best.w + (whi - wlo) / N);
-  const g = 0.6180339887;
-  for (let it = 0; it < 50; it++) {
-    const c = b - g * (b - a);
-    const d = a + g * (b - a);
-    if (fit(c).s < fit(d).s) b = d;
-    else a = c;
-  }
-  const w = Math.min(whi, Math.max(wlo, (a + b) / 2));
+  const a = Math.max(wlo, best.w - (whi - wlo) / N);
+  const b = Math.min(whi, best.w + (whi - wlo) / N);
+  const w = Math.min(whi, Math.max(wlo, goldenSection(a, b, (x) => fit(x).s, false, 50)));
   const p = fit(w).p;
   return { w, amp: Math.hypot(p[2], p[3]), drift: p[1] };
 }
@@ -284,26 +303,35 @@ export function sinFit(ts, ys, wlo, whi) {
   if (n < 3 || !Number.isFinite(wlo) || !Number.isFinite(whi) || !(whi > wlo)) {
     return { w: NaN, amp: NaN };
   }
+  let t0 = 0;
+  let y0 = 0;
   for (let i = 0; i < n; i++) {
     if (!Number.isFinite(ts[i]) || !Number.isFinite(ys[i])) {
       return { w: NaN, amp: NaN };
     }
+    t0 += ts[i];
+    y0 += ys[i];
   }
+  t0 /= n;
+  y0 /= n;
   const resid = (w) => {
     const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     const r = [0, 0, 0];
     for (let i = 0; i < n; i++) {
-      const f = [1, Math.cos(w * ts[i]), Math.sin(w * ts[i])];
+      const dt = ts[i] - t0;
+      const dy = ys[i] - y0;
+      const f = [1, Math.cos(w * dt), Math.sin(w * dt)];
       for (let a = 0; a < 3; a++) {
         for (let b = 0; b < 3; b++) m[a][b] += f[a] * f[b];
-        r[a] += f[a] * ys[i];
+        r[a] += f[a] * dy;
       }
     }
     const p = solve3(m, r);
     if (!p.every(Number.isFinite)) return { s: Infinity, amp: NaN };
     let s = 0;
     for (let i = 0; i < n; i++) {
-      const e = ys[i] - (p[0] + p[1] * Math.cos(w * ts[i]) + p[2] * Math.sin(w * ts[i]));
+      const dt = ts[i] - t0;
+      const e = (ys[i] - y0) - (p[0] + p[1] * Math.cos(w * dt) + p[2] * Math.sin(w * dt));
       s += e * e;
     }
     return { s, amp: Math.hypot(p[1], p[2]) };
@@ -316,16 +344,9 @@ export function sinFit(ts, ys, wlo, whi) {
     if (r.s < best.s) best = { s: r.s, w };
   }
   if (!Number.isFinite(best.s)) return { w: NaN, amp: NaN };
-  let a = Math.max(wlo, best.w - (whi - wlo) / N);
-  let b = Math.min(whi, best.w + (whi - wlo) / N);
-  const g = 0.6180339887;
-  for (let it = 0; it < 50; it++) {
-    const c = b - g * (b - a);
-    const d = a + g * (b - a);
-    if (resid(c).s < resid(d).s) b = d;
-    else a = c;
-  }
-  const w = Math.min(whi, Math.max(wlo, (a + b) / 2));
+  const a = Math.max(wlo, best.w - (whi - wlo) / N);
+  const b = Math.min(whi, best.w + (whi - wlo) / N);
+  const w = Math.min(whi, Math.max(wlo, goldenSection(a, b, (x) => resid(x).s, false, 50)));
   return { w, amp: resid(w).amp };
 }
 
@@ -364,16 +385,9 @@ export function peakFreq(ys, lo, hi) {
     if (p > best[0]) best = [p, w];
   }
   if (!Number.isFinite(best[0])) return NaN;
-  let a = Math.max(lo, best[1] - step);
-  let b = Math.min(hi, best[1] + step);
-  const g = 0.6180339887;
-  for (let it = 0; it < 50; it++) {
-    const c = b - g * (b - a);
-    const d = a + g * (b - a);
-    if (pw(c) > pw(d)) b = d;
-    else a = c;
-  }
-  return (a + b) / 2;
+  const a = Math.max(lo, best[1] - step);
+  const b = Math.min(hi, best[1] + step);
+  return goldenSection(a, b, pw, true, 50);
 }
 
 /** Amplitudes of fit y = c + Σ a_k cos ω_k t + b_k sin ω_k t. */
@@ -605,4 +619,19 @@ export function unruhModeTemperature(x, occ) {
   if (!Number.isFinite(x) || !Number.isFinite(occ) || occ <= 1e-15 || occ >= 1 - 1e-15) return NaN;
   const denom = Math.log((1 - occ) / occ);
   return (Number.isFinite(denom) && Math.abs(denom) > 1e-15) ? x / denom : NaN;
+}
+
+/**
+ * Unpack flat `[x_0, n_0, x_1, n_1, ...]` Unruh occupation pairs into `{ x, n, T }`.
+ */
+export function unpackUnruhModes(lv, maxModes = 10) {
+  if (!lv || !lv.length || !(maxModes > 0)) return [];
+  const count = Math.min(Math.floor(maxModes), Math.floor(lv.length / 2));
+  const out = new Array(count);
+  for (let k = 0; k < count; k++) {
+    const x = lv[2 * k];
+    const n = lv[2 * k + 1];
+    out[k] = { x, n, T: unruhModeTemperature(x, n) };
+  }
+  return out;
 }

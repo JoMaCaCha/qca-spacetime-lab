@@ -11,7 +11,7 @@ import {
   nextFrame,
   fmt,
   e3,
-  unruhModeTemperature,
+  unpackUnruhModes,
 } from './utils.js';
 import {
   bi,
@@ -384,7 +384,11 @@ function bindEmAndGaugeControls(setPlacement) {
   $('btn-efield').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     if (S.u.em_mode() === 0) { $('em-mode').value = '1'; applyEM(); }
-    const q = readFinite('s-q', 1, 0, 2) || 1;
+    const q = readFinite('s-q', 1, 0, 2);
+    if (!(q > 0)) {
+      showToast(bi('El campo eléctrico necesita carga q > 0.', 'Electric field requires charge q > 0.'), 'w-warn');
+      return;
+    }
     S.u.set_uniform_electric_field(readFinite('s-qe', 0.005, 0, 0.04) / q, 0, 0);
     markDirty();
   });
@@ -430,17 +434,20 @@ function bindEmAndGaugeControls(setPlacement) {
     consumeWasmMessage(S.u, 'w-warn');
     const actual = S.u.gauge_group();
     $('dirac-colour').value = String(actual);
-    S.flavourOn = false;
-    S.flavourN = 0;
-    if (actual === 1) emDefaults();
     applyGroupUI();
-    if (S.dim === 3) {
-      colourOptions(actual);
-      spinorInject(S.W / 2, S.H / 2, S.D / 2, 0.3, 0, 0);
-    } else if (actual > 1) {
-      S.u.inject_dirac_colour_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 0);
-    } else {
-      S.u.inject_dirac_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 1);
+    if (actual === n) {
+      S.flavourOn = false;
+      S.flavourN = 0;
+      if ($('fl-n')) $('fl-n').value = '0';
+      if (actual === 1) emDefaults();
+      if (S.dim === 3) {
+        colourOptions(actual);
+        spinorInject(S.W / 2, S.H / 2, S.D / 2, 0.3, 0, 0);
+      } else if (actual > 1) {
+        S.u.inject_dirac_colour_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 0);
+      } else {
+        S.u.inject_dirac_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 1);
+      }
     }
     markDirty();
   });
@@ -683,6 +690,8 @@ function bindGravityAndSimControls() {
     if (!S.u || S.crashed) return;
     S.u.set_render_mode(parseInt(e.target.value, 10));
     S.lastHudText = '';
+    S.lastWarnKey = '';
+    if (S.paused && !isBusy()) updateHUD();
     markRenderDirty();
   });
   $('units').addEventListener('change', (e) => {
@@ -1100,6 +1109,17 @@ function bindPhase9To11Controls() {
         await nextFrame();
       }
       if (S.u !== u || S.cancelRequested || !S.an) return;
+      const hawkingMsg = typeof u.take_message === 'function' ? u.take_message() : '';
+      const mapN = typeof u.hawking_map_size === 'function' ? u.hawking_map_size() : 0;
+      if (hawkingMsg || !(mapN > 0)) {
+        const errMsg = hawkingMsg || bi(
+          'Memoria insuficiente para ensamblar el mapa de correlación de Hawking.',
+          'Insufficient memory to assemble the Hawking correlation map.',
+        );
+        showToast(errMsg, 'w-warn');
+        statusEl.textContent = errMsg;
+        return;
+      }
       S.an.lobe = Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001));
       S.an.mapT = t;
       S.an.mapRamp = ramp;
@@ -1149,12 +1169,8 @@ function bindPhase9To11Controls() {
     fn: async (statusEl) => {
       const ell = readInt('an-ell', 100, 10, 300);
       const dt = readFinite('an-dt', 0, 0, 2);
-      const lv = Array.from(await runInWorker('unruh_occupations', [ell, dt]));
-      const pts = [];
-      for (let k = 0; k < 10; k++) {
-        const occ = lv[2 * k + 1];
-        pts.push({ x: lv[2 * k], n: occ, T: unruhModeTemperature(lv[2 * k], occ) });
-      }
+      const lv = await runInWorker('unruh_occupations', [ell, dt]);
+      const pts = unpackUnruhModes(lv, 10);
       S.an = S.an || { setup: 4 };
       S.an.unruh = pts;
       statusEl.textContent = bi(

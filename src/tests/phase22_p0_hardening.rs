@@ -1152,3 +1152,321 @@ fn t282_wave1_p0_null_ptrs_self_alias_oob_and_fsm_atomicity() {
     assert_eq!(u_sky.engine, u_sky.compute_engine());
     assert!(u_sky.skyrme_charge().is_finite());
 }
+
+#[test]
+fn t284_ola1_audit_p0_regressions() {
+    use crate::linalg::{lanczos_complex_tridiag, svd_real_tall, C};
+    use crate::mps::Mps;
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo, U1Cmps, U1Mps};
+
+    // 1. H-01: right_canonicalize() reconstruye el espectro de Schmidt exacto (comparado con SVD denso del vector de estado)
+    //    y maneja escalas extremas (1e200 / 1e-200) sin corrupción ni espectro plano ln χ
+    let mpo = schwinger_2f_exact_mpo(4, 1.0, 0.5, 1.0); // L = 8 sitios (2^8 = 256 amplitudes)
+    let (e_dmrg, mut gs_r) = run_u1_dmrg(&mpo, 16, 4);
+    assert!(e_dmrg.is_finite());
+    let l = gs_r.l;
+    let mid = l / 2;
+    let dim_half = 1usize << mid;
+    // Contraer gs_r al vector denso 2^(L/2) × 2^(L/2) y calcular la entropía de Schmidt exacta
+    let mut psi_mat = vec![0.0f64; dim_half * dim_half];
+    for cfg in 0..(1usize << l) {
+        let mut v = vec![1.0f64];
+        for site in 0..l {
+            let s = (cfg >> site) & 1;
+            let dl = gs_r.q_bonds[site].len();
+            let dr = gs_r.q_bonds[site + 1].len();
+            let mut next = vec![0.0f64; dr];
+            let a = &gs_r.tensors[site];
+            for (al, &va) in v.iter().enumerate().take(dl) {
+                if va == 0.0 {
+                    continue;
+                }
+                let base = s * dl * dr + al * dr;
+                for (br, slot) in next.iter_mut().enumerate().take(dr) {
+                    *slot += va * a[base + br];
+                }
+            }
+            v = next;
+        }
+        let left_bits = cfg & (dim_half - 1);
+        let right_bits = cfg >> mid;
+        psi_mat[left_bits * dim_half + right_bits] = v[0];
+    }
+    let (_, sv_dense, _) = svd_real_tall(&psi_mat, dim_half, dim_half);
+    let s_exact = crate::util::von_neumann_entropy_from_sv(&sv_dense, true);
+    let chi_mid = gs_r.q_bonds[mid].len();
+    assert!(chi_mid >= 2 && s_exact < (chi_mid as f64).ln() - 0.05);
+
+    let mut gs_c = U1Cmps::from_real(&gs_r);
+    gs_c.bond_s.iter_mut().for_each(|v| v.fill(0.0));
+    gs_c.center_s.fill(0.0);
+    let norm_c = gs_c.right_canonicalize();
+    assert!((norm_c - 1.0).abs() < 1e-12, "H-01: norma compleja inesperada: {norm_c}");
+    assert!(
+        (gs_c.entanglement_at(mid) - s_exact).abs() < 1e-12,
+        "H-01: right_canonicalize(U1Cmps) difiere del SVD denso exacto: exact={s_exact}, rc={}",
+        gs_c.entanglement_at(mid)
+    );
+    // Segunda invocación en estado ya canónico derecho: estrictamente idempotente
+    gs_c.bond_s.iter_mut().for_each(|v| v.fill(0.0));
+    gs_c.center_s.fill(0.0);
+    let norm_c2 = gs_c.right_canonicalize();
+    assert!((norm_c2 - 1.0).abs() < 1e-12);
+    assert!((gs_c.entanglement_at(mid) - s_exact).abs() < 1e-12);
+
+    // Escala extrema en U1Mps real (1e200 en sitio 0 y 1e-200 en último sitio): norma total sigue siendo 1 y S exacto
+    for v in &mut gs_r.tensors[0] {
+        *v *= 1e200;
+    }
+    for v in &mut gs_r.tensors[l - 1] {
+        *v *= 1e-200;
+    }
+    let norm_r = gs_r.right_canonicalize();
+    assert!((norm_r - 1.0).abs() < 1e-12, "H-01: preescalado real falló: {norm_r}");
+    assert!(
+        (gs_r.entanglement_at(mid) - s_exact).abs() < 1e-12,
+        "H-01: right_canonicalize(U1Mps) difiere del SVD denso exacto: exact={s_exact}, rc={}",
+        gs_r.entanglement_at(mid)
+    );
+
+    // 2. H-02: weyl_filtered_packet no entra en pánico si sw_build_packet devuelve búfer vacío o corto
+    let mut u_weyl = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    u_weyl.set_scenario(3);
+    let saved_ns = u_weyl.sw.ns;
+    u_weyl.sw.ns = 0; // fuerza sw_build_packet -> raw vacío (simula fallo de presupuesto/OOM)
+    let (w_empty, w_w) = u_weyl.weyl_filtered_packet([4.0, 4.0, 4.0], 1.5, [0.2, 0.0, 0.0], 1, 0.25, 2);
+    assert!(w_empty.is_empty() && w_w == 0.0, "H-02: sw_build_packet vacío debe abortar sin pánico");
+    u_weyl.sw.ns = saved_ns;
+    let (w_ok, w_ok_frac) = u_weyl.weyl_filtered_packet([4.0, 4.0, 4.0], 1.5, [0.2, 0.0, 0.0], 1, 0.25, 2);
+    assert_eq!(w_ok.len(), 4 * u_weyl.n, "H-02: camino válido de weyl_filtered_packet debe funcionar");
+    assert!(w_ok_frac.is_finite());
+
+    // 3. H-03: aritmética segura frente a i32::MAX / i32::MIN en MPS y U1Mps
+    let mut mps2 = Mps::from_product(&[0, 1]);
+    mps2.apply_schwinger_electric_mpo_theta(C::new(0.0, 0.1), &[i32::MAX, 0], 0.0, 4, 4, 1e-12);
+    mps2.apply_schwinger_electric_mpo_theta(C::new(0.0, 0.1), &[i32::MIN, 0], 0.0, 4, 4, 1e-12);
+    assert!(mps2.a.iter().flatten().all(|c| c.re.is_finite() && c.im.is_finite()));
+    let mut u1_min = U1Mps {
+        l: 2,
+        tensors: vec![vec![0.0; 2], vec![0.0; 2]],
+        q_bonds: vec![vec![i32::MIN], vec![i32::MIN], vec![i32::MIN]],
+        bond_s: vec![vec![0.0]],
+        center_s: vec![0.0],
+    };
+    assert_eq!(u1_min.right_canonicalize(), 0.0);
+
+    // 4. H-04: set_dirac_slice(true) con potencial conforme activo limpia conf/dmass y mantiene invariantes
+    let mut u_sl = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    u_sl.set_scenario(2);
+    u_sl.set_conformal_potential(1, 0.2, 8.0, 8.0, 3.0);
+    assert_eq!(u_sl.conf.kind, 1);
+    u_sl.set_dirac_slice(true);
+    assert_eq!(u_sl.conf.kind, 0, "H-04: conf.kind debe limpiarse al activar corte Dirac");
+    assert!(!u_sl.dmass.active, "H-04: dmass.active debe limpiarse al activar corte Dirac");
+    assert!(u_sl.sw.active);
+    u_sl.step_n(2);
+
+    // 5. H-05: wall_distance detecta paredes con masa exactamente 0 (seed_higgs_kinks) y guarda dmass.m.len() != n
+    let mut u_kink = QuantumSpacetimeUniverse::new(128, 8, 1, 0.3, 0.0, 1.0);
+    u_kink.set_scenario(2);
+    u_kink.set_yukawa(1, 0.3, 1.0, 0.8);
+    u_kink.seed_higgs_kinks(32, 96, 0.0);
+    assert_eq!(u_kink.dmass.m[32], 0.0, "seed_higgs_kinks debe producir masa exactamente cero en x1");
+    u_kink.clear();
+    u_kink.inject_dirac_packet(32.0, 4.0, 2.0, 0.0, 0.0, 1);
+    let near = u_kink.near_wall_fraction(1);
+    assert!(near > 0.3, "H-05: near_wall_fraction debe detectar el nodo exacto m==0: near={near}");
+    u_kink.mask_near_dirac_wall(1);
+    assert!(u_kink.total_norm() > 0.3, "H-05: mask_near_dirac_wall no debe borrar el paquete sobre la pared");
+    u_kink.dmass.m.clear();
+    assert_eq!(u_kink.near_wall_fraction(2), 0.0, "H-05: dmass.m desalineado no debe entrar en pánico");
+
+    // 6. H-06: grover_speed sigue la rama simétrica sin saltar a la banda plana ω = 0 cuando dk ≳ m
+    let v2_axis = crate::planck::grover_speed(2, 1e-6, 1e4, [1.0, 0.0, 0.0]);
+    let v3_axis = crate::planck::grover_speed(3, 1e-6, 1e4, [1.0, 0.0, 0.0]);
+    let v2_diag = crate::planck::grover_speed(2, 1e-6, 1e4, [1.0, 1.0, 0.0]);
+    assert!((v2_axis - 1.0).abs() < 0.02, "H-06: grover_speed 2D axial debe ser ≈ 1: {v2_axis}");
+    assert!((v3_axis - 1.0).abs() < 0.02, "H-06: grover_speed 3D axial debe ser ≈ 1: {v3_axis}");
+    assert!(
+        (v2_diag - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.03,
+        "H-06: grover_speed 2D diagonal debe ser ≈ 1/√2: {v2_diag}"
+    );
+
+    // 7. H-08: copy_em_from y copy_gauge_from respetan invariantes SM/Higgs/CFL y asignan búferes completos
+    let mut u_sm = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_sm.set_scenario(6);
+    assert!(u_sm.sm.active, "escenario 6 en 3D debe activar SM");
+    let mut u_src_em3d = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_src_em3d.set_em(1, 0.7, 0.1);
+    let sm_em_mode_before = u_sm.em.mode;
+    u_sm.copy_em_from(&u_src_em3d);
+    assert_eq!(u_sm.em.mode, sm_em_mode_before, "H-08: copy_em_from no debe mutar un universo SM activo");
+    let mut u_src_em = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_src_em.set_em(1, 0.7, 0.1);
+
+    let mut u_h1 = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h1.set_higgs(1, 1.0, 0.05);
+    u_h1.copy_em_from(&u_src_em);
+    assert_eq!(u_h1.em.mode, 2, "H-08: copy_em_from no debe copiar EM estático sobre Higgs");
+
+    let mut u_ew = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ew.set_higgs(2, 1.0, 0.05);
+    let expected_q = 0.5 * u_ew.higgs.gp;
+    let mut u_dyn = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_dyn.set_em(2, 2.0, 0.1);
+    u_ew.copy_em_from(&u_dyn);
+    assert!((u_ew.em.q - expected_q).abs() < 1e-12, "H-08: copy_em_from debe preservar q = g'/2 en Higgs modo 2");
+    let hg_parts = u_ew.higgs_gauss_residual_parts();
+    assert!(hg_parts[0] < 1e-10 && hg_parts[1] < 1e-10, "H-08: copy_em_from debe resincronizar Gauss en Higgs: {hg_parts:?}");
+
+    let mut u_cb = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_cb.set_uniform_colour_b(1, 0.0);
+    assert_eq!(u_cb.em.mode, 2);
+    assert!(u_cb.em.a.is_empty());
+    let mut u_dst = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_dst.copy_em_from(&u_cb);
+    assert_eq!(u_dst.em.mode, 2);
+    assert_eq!(u_dst.em.e.len(), u_dst.dim * u_dst.n, "H-08: copy_em_from debe asignar búferes completos aunque other.em.a esté vacío");
+    u_dst.step_n(1);
+
+    let mut u_dirac = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_dirac.set_scenario(2);
+    u_dirac.inject_dirac_packet(4.0, 4.0, 1.5, 0.1, 0.0, 1);
+    let norm_dirac_before = u_dirac.total_norm();
+    let u_grover = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_dirac.copy_gauge_from(&u_grover);
+    assert!(
+        (u_dirac.total_norm() - norm_dirac_before).abs() < 1e-12,
+        "H-08: copy_gauge_from debe rechazar motores distintos"
+    );
+
+    // 8. M-08: set_higgs(0, ...) es no-op si Higgs ya está apagado (no corrompe Dirac SU(2))
+    let mut u_d2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.set_dirac_colour(2);
+    u_d2.inject_dirac_packet(8.0, 8.0, 2.0, 0.1, 0.0, 1);
+    let n_d2 = u_d2.total_norm();
+    u_d2.set_higgs(0, 1.0, 0.0);
+    assert_eq!(u_d2.ncol, 2, "M-08: set_higgs(0) no debe borrar color SU(2) en Dirac");
+    assert!((u_d2.total_norm() - n_d2).abs() < 1e-12, "M-08: set_higgs(0) no debe limpiar el campo en otros escenarios");
+
+    // 9. M-12: lanczos_complex_tridiag no produce NaN en vectores complejos subnormales
+    let v_sub = [C::new(1e-310, 0.0), C::new(0.0, 0.0)];
+    let (alphas, betas, _) = lanczos_complex_tridiag(
+        &v_sub,
+        2,
+        |x, y| {
+            y[0] = x[0] * 2.0 + x[1];
+            y[1] = x[0] + x[1] * 3.0;
+        },
+    );
+    assert!(!alphas.is_empty() && alphas.iter().all(|a| a.is_finite()) && betas.iter().all(|b| b.is_finite()));
+
+    // 10. M-15.1..8: métrica, Dirac 2D, SU(N) g_ref, vórtices/ergo, Floquet khat2, horizontes análogos
+    assert_eq!(crate::metric::schwarzschild_omega(1.0, 1e-310), 1.0, "M-15.1: u=+Inf debe dar Ω=1");
+
+    let mut u_yk = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    u_yk.set_scenario(2);
+    u_yk.set_yukawa(2, 0.5, 0.2, 0.1);
+    assert_eq!(u_yk.dmass.yukawa, 2);
+    u_yk.set_conformal_potential(0, 0.0, 0.0, 0.0, 1.0);
+    assert_eq!(u_yk.dmass.yukawa, 0, "M-15.2: set_conformal_potential(0) debe desactivar Yukawa");
+    assert!(!u_yk.dmass.active && u_yk.dmass.phi.is_empty());
+
+    let mut u_ym = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ym.set_gauge_group(2);
+    u_ym.set_em(2, 0.5, 0.1);
+    u_ym.seed_gluon_bath(0.2, 7);
+    u_ym.set_uniform_colour_links(0.1, 0, 0.2, 1);
+    assert!(u_ym.gauss_residual() < 1e-12, "M-15.3: set_uniform_colour_links debe actualizar g_ref");
+    u_ym.set_colour_link(2, 3, 0, 0, 2, 0.4);
+    assert!(u_ym.gauss_residual() < 1e-12, "M-15.3: set_colour_link debe actualizar g_ref");
+    u_ym.set_colour_flux_tube(4, 4, 0.5, 0);
+    assert!(u_ym.gauss_residual() < 1e-12, "M-15.3: set_colour_flux_tube debe actualizar g_ref");
+    u_ew.inject_gluon_pulse(4, 0, 0.2, 1.5);
+    let hg_parts2 = u_ew.higgs_gauss_residual_parts();
+    assert!(hg_parts2[0] < 1e-12 && hg_parts2[1] < 1e-12, "M-15.3: inject_gluon_pulse debe actualizar higgs.g_ref en modo 2: {hg_parts2:?}");
+
+    let mut u_pg = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_pg.set_scenario(2);
+    u_pg.set_dirac_colour(2);
+    u_pg.em.mode = 1;
+    u_pg.em.q = 1.0;
+    u_pg.em.a = vec![1.0; 2 * u_pg.n];
+    assert_eq!(u_pg.packet_gauge_phase(4.0, 4.0), (0.0, 0.0), "M-15.4: packet_gauge_phase debe ignorar U(1) si ncol > 1");
+
+    let mut u_bg = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, -0.05, 1.0);
+    u_bg.set_em(2, 0.5, 0.1);
+    u_bg.inject_wavepacket(8, 8, 0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+    u_bg.step_n(2);
+    u_bg.seed_uniform_background(0.5, 0.01, 9);
+    assert_eq!(u_bg.t, 0);
+    assert!(u_bg.em_gauss_residual() < 1e-12, "M-15.5: seed_uniform_background debe resincronizar Gauss");
+
+    let mut u_sw = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    u_sw.set_scenario(3);
+    u_sw.inject_wavepacket(4, 4, 4, 1.5, 1.0, 0.1, 0.0, 0.0, 0.0);
+    let sw_buf_before = u_sw.buffer_read.clone();
+    u_sw.seed_uniform_background(0.5, 0.0, 1);
+    u_sw.imprint_vortex(4.0, 4.0, 1);
+    u_sw.seed_disk_multipole(2, 0.5);
+    assert_eq!(u_sw.buffer_read, sw_buf_before, "M-15.5: mutadores de materia no deben corromper buffer_read en Spinor");
+    u_sw.add_disk_wall(4.0, 4.0, 2.0);
+    let corner = u_sw.idx(0, 0, 0);
+    let sw_st = 2 * u_sw.sw_namp();
+    assert!(
+        u_sw.sw.psi[corner * sw_st..(corner + 1) * sw_st].iter().all(|&v| v == 0.0),
+        "M-15.5: add_disk_wall debe poner a cero sw.psi en celdas de muro"
+    );
+
+    let (_, prof_half) = crate::ergo::free_vortex_profile(1, 0.5, 1.0);
+    let (_, prof_two) = crate::ergo::free_vortex_profile(1, 2.0, 1.0);
+    let max_diff = prof_half
+        .iter()
+        .zip(&prof_two)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_diff > 1e-3, "M-15.6: free_vortex_profile debe depender de rho_bg en régimen saturable: diff={max_diff}");
+
+    let mut u_fl = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_fl.set_higgs(2, 1.0, 0.05);
+    u_fl.set_higgs_oscillation(0.3, 1e-4, 42);
+    assert!(u_fl.floquet_exponent(-0.5, 0).is_nan(), "M-15.7: khat2 < 0 debe devolver NaN");
+    assert!(u_fl.floquet_exponent(100.0, 0).is_nan(), "M-15.7: khat2 > 4*dim debe devolver NaN");
+    assert!(u_fl.floquet_exponent(f32::NAN, 0).is_nan(), "M-15.7: khat2 NaN debe devolver NaN");
+
+    let st_pos = crate::analog::Strip::new(128, 4, -0.02, -0.0025, 32.0, 1.4, 1.0);
+    let st_neg = crate::analog::Strip::new(128, 124, -0.02, -0.0025, 32.0, 1.4, 1.0);
+    assert!(st_pos.vg > 0.0 && st_neg.vg < 0.0 && (st_pos.vg + st_neg.vg).abs() < 1e-12);
+    let (xb_p, xw_p) = st_pos.horizons(1.0);
+    let (xb_n, xw_n) = st_neg.horizons(1.0);
+    assert!(xb_p < xw_p && xb_n > xw_n, "M-15.8: horizontes deben invertirse cuando v_g < 0");
+    assert!((xb_n - xw_p).abs() < 1e-9 && (xw_n - xb_p).abs() < 1e-9);
+
+    // 11. fit_schive (t123_bose_star): conjunto fijo de puntos evita el sobreajuste a 3 puntos (rc = 0.98)
+    let synth: Vec<(f64, f64)> = (0..20)
+        .map(|b| {
+            let r = b as f64;
+            let v = 38.0 / (1.0 + 0.091 * (r / 2.6).powi(2)).powi(8) + 0.5;
+            (r, v)
+        })
+        .collect();
+    let (r0_fit, rc_fit) = super::phase2::fit_schive(&synth);
+    assert!((r0_fit - 38.0).abs() < 0.05 && (rc_fit - 2.6).abs() < 0.03, "fit_schive sintético: r0={r0_fit}, rc={rc_fit}");
+    let mut halo_prof = vec![
+        (0.0, 40.496), (1.0, 33.240), (2.0, 22.818), (3.0, 13.952),
+        (4.0, 8.051), (5.0, 4.494), (6.0, 2.827), (7.0, 1.983),
+        (8.0, 1.413), (9.0, 0.960), (10.0, 0.692), (11.0, 0.556),
+        (12.0, 0.507), (13.0, 0.482),
+    ];
+    for r in 14..24 {
+        halo_prof.push((r as f64, 0.49));
+    }
+    let (r0_h, rc_h) = super::phase2::fit_schive(&halo_prof);
+    let m_star3 = 3.0 * (0.5f64).tan();
+    let rc_h_pred = (0.385 / (r0_h * 7.2e-5 * m_star3 * m_star3)).powf(0.25);
+    assert!(
+        rc_h > 2.35 && (rc_h / rc_h_pred - 1.0).abs() < 0.12,
+        "fit_schive no debe colapsar por ventana móvil: r0={r0_h}, rc={rc_h}, pred={rc_h_pred}"
+    );
+}

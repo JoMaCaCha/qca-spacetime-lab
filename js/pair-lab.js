@@ -333,7 +333,7 @@ export function phase9Diag(x1, y0, w, h) {
   let lmax = -Infinity;
   for (const [, ys] of ser) {
     for (const v of ys) {
-      if (v > 0) {
+      if (Number.isFinite(v) && v > 0) {
         const l = Math.log10(v);
         lmin = Math.min(lmin, l);
         lmax = Math.max(lmax, l);

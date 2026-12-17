@@ -908,7 +908,7 @@ fn t272_p0_audit_fixes() {
     );
 
     // C-03: free_vortex_profile satura en 1.0 para r >= 20ξ (sin caer a la pared en 40ξ) y add_disk_wall preserva interior si rad/ξ > 200
-    let (vh, vtab) = crate::ergo::free_vortex_profile(1, 1.0);
+    let (vh, vtab) = crate::ergo::free_vortex_profile(1, 0.5, 1.0);
     assert!(
         vtab.last().copied().unwrap_or(0.0) > 0.99,
         "C-03: free_vortex_profile no debe incluir la caída de la pared en 40ξ (last={:?}, h={vh})",
@@ -2209,4 +2209,147 @@ fn t285_wave4_p3_clean_code_edges_and_arch() {
         assert_eq!(ufsm.scenario(), sc);
         assert!(ufsm.check_engine_invariants(), "LOW-07: invariantes violados en escenario {sc}");
     }
+}
+
+#[test]
+fn t287_ola4_audit_p3_regressions() {
+    use crate::linalg::C;
+    use crate::open_quantum::{eval_wigner_grid, lorentz_cutoff_one_minus_a, lorentz_cutoff_survival};
+    use crate::util::{scaled_norm_c64, scaled_norm_f64};
+    use crate::via_b_causal_pt::run_parallel_tempering_2d;
+
+    // 1. 4.1.1: QuantumSpacetimeUniverse::new aplica mass_cos_sin idéntico a set_mass(FRAC_PI_2)
+    let u_pi2 = QuantumSpacetimeUniverse::new(8, 8, 1, std::f32::consts::FRAC_PI_2, 0.0, 1.0);
+    assert_eq!(u_pi2.cos_m, 0.0, "4.1.1: new(FRAC_PI_2) debe tener cos_m == 0.0 (no negativo)");
+    assert_eq!(u_pi2.sin_m, 1.0, "4.1.1: new(FRAC_PI_2) debe tener sin_m == 1.0");
+
+    // 2. 4.1.2: NaN en potential o mapa Hawking no inyecta tintes espurios por NaN.min(1.0)
+    let mut u_ren = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ren.potential[0] = f32::NAN;
+    u_ren.has_potential = true;
+    u_ren.render_rgba();
+    assert_eq!(&u_ren.image[0..3], &[0, 0, 0], "4.1.2: potential=NaN no debe teñir el píxel");
+    u_ren.set_scenario(10);
+    u_ren.set_analog_setup(1);
+    u_ren.an.map_n = 2;
+    u_ren.an.map = vec![f64::NAN, 0.0, 0.0, 0.0];
+    u_ren.render_rgba();
+    // píxel (0, h-1) corresponde a (i=0, j=0) -> NaN -> color neutro ~(20, 20, 26), nunca rojo/azul saturado
+    let p_nan = (7 * 8) * 4;
+    assert!(
+        u_ren.image[p_nan] < 40 && u_ren.image[p_nan + 2] < 40,
+        "4.1.2: an.map=NaN no debe saturar color divergente: {:?}",
+        &u_ren.image[p_nan..p_nan + 4]
+    );
+
+    // 3. 4.1.4: sigma subnormal en add_dirac_packet no genera NaN y light_step reancla centroide NaN
+    let mut u_d2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.add_dirac_packet(8.0, 8.0, 1e-200, 0.2, 0.0, 1);
+    assert!(u_d2.buffer_read.iter().all(|v| v.is_finite()), "4.1.4: sigma subnormal no debe producir NaN");
+
+    let mut u_l = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_l.set_scenario(4);
+    u_l.inject_light_packet(8.0, 8.0, 2.0, 2.0, 0.3);
+    if let Some(l) = u_l.scenario_state.light_mut() {
+        l.last = [f64::NAN, f64::NAN];
+        l.unwrapped = [f64::NAN, f64::NAN];
+    }
+    u_l.step();
+    assert!(
+        u_l.light_centroid(0).is_finite() && u_l.light_centroid(1).is_finite(),
+        "4.1.4: light_step debe reanclar centroide desplegado tras NaN"
+    );
+
+    // 4. 4.1.5: set_flavour_mixing desactiva EM + inject_flavour_packet con muros normaliza a 1.0
+    let mut u_fl = QuantumSpacetimeUniverse::new(32, 4, 1, 0.2, 0.0, 1.0);
+    u_fl.set_scenario(2);
+    u_fl.set_em(2, 0.2, 0.25);
+    u_fl.set_flavour_mixing(&[0.1, 0.25], &[0.5], 0.0);
+    assert_eq!(u_fl.em_mode(), 0, "4.1.5: set_flavour_mixing debe desactivar EM dinámico");
+    for x in 0..8 {
+        for y in 0..4 {
+            u_fl.wall[y * 32 + x] = 1;
+        }
+    }
+    u_fl.has_walls = true;
+    u_fl.inject_flavour_packet(16.0, 4.0, 0.4, 0);
+    let fl_tot: f64 = u_fl.flavour_norms().iter().sum();
+    assert!((fl_tot - 1.0).abs() < 1e-10, "4.1.5: inject_flavour_packet con muros debe normalizar a 1.0 (got {fl_tot})");
+
+    // hawking_cancel limpia mapa obsoleto solo al cancelar un trabajo inacabado, preservando mapas terminados
+    let mut u_hk = QuantumSpacetimeUniverse::new(32, 32, 1, 0.5, 0.0, 1.0);
+    u_hk.acoustic_strip_init(32, 2, -1.2, -0.05, 8.0, 0.4);
+    assert!(u_hk.hawking_begin(0, 4, 8, 4));
+    while u_hk.hawking_advance(4) < 1.0 {}
+    let n_done = u_hk.hawking_map_size();
+    assert!(n_done > 0);
+    u_hk.hawking_cancel();
+    assert_eq!(u_hk.hawking_map_size(), n_done, "4.1.5: hawking_cancel tras job.done() debe conservar el mapa final");
+    assert!(u_hk.hawking_begin(0, 4, 8, 4));
+    assert_eq!(u_hk.hawking_map_size(), 0, "4.1.5: hawking_begin nuevo debe limpiar mapa previo");
+    u_hk.an.map = vec![1.0; 4];
+    u_hk.an.map_n = 2;
+    u_hk.hawking_cancel();
+    assert_eq!(u_hk.hawking_map_size(), 0, "4.1.5: hawking_cancel en curso debe limpiar mapa parcial/obsoleto");
+
+    // core_half_radius en campo vacío devuelve NaN en lugar de 0.5
+    let u_empty = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, -0.05, 1.0);
+    let chr = u_empty.core_half_radius();
+    assert!(chr[0].is_nan(), "4.1.5: core_half_radius en campo vacío debe ser NaN, obtenido {chr:?}");
+
+    // pt_summarize_run con todos betas < 0 devuelve chi_peak = NaN (no -1.0) y con 1 réplica min_pair_swap = 0.0
+    let pt_neg = run_parallel_tempering_2d(8, &[-0.4, -0.1], 10, 0, 123);
+    assert!(pt_neg.chi_peak.is_nan(), "4.1.5: betas < 0 debe dar chi_peak=NaN, obtenido {}", pt_neg.chi_peak);
+    let pt_one = run_parallel_tempering_2d(8, &[0.1], 10, 0, 124);
+    assert_eq!(pt_one.min_pair_swap, 0.0, "4.1.5: 1 réplica debe dar min_pair_swap=0.0, obtenido {}", pt_one.min_pair_swap);
+
+    // bos_radial_amplitude en modo de Nyquist k = w/2 recupera amplitud exacta A (sin factor 2x)
+    let mut u_bos = QuantumSpacetimeUniverse::new(8, 4, 1, 0.5, 0.0, 1.0);
+    u_bos.set_higgs(2, 1.0, 0.02);
+    for y in 0..4 {
+        for x in 0..8 {
+            let i = y * 8 + x;
+            let amp = 1.0 + 0.15 * if x % 2 == 0 { 1.0 } else { -1.0 };
+            u_bos.higgs.phi[4 * i] = amp;
+            u_bos.higgs.phi[4 * i + 1] = 0.0;
+            u_bos.higgs.phi[4 * i + 2] = 0.0;
+            u_bos.higgs.phi[4 * i + 3] = 0.0;
+        }
+    }
+    let a_nyq = u_bos.bos_radial_amplitude(4);
+    assert!((a_nyq - 0.15).abs() < 1e-12, "4.1.5: modo Nyquist k=w/2 debe recuperar 0.15, obtenido {a_nyq}");
+
+    // lorentz_cutoff_survival y one_minus_a en límite degenerado Lambda == Gamma/2 y lim <= 0 en Wigner
+    let surv_deg = lorentz_cutoff_survival(1.0, 2.0, 1.0);
+    let surv_want = 2.0 * (-1.0f64).exp();
+    assert!((surv_deg - surv_want).abs() < 1e-12, "4.1.5: límite degenerado Λ=Γ/2: {surv_deg} vs {surv_want}");
+    let oma_deg = lorentz_cutoff_one_minus_a(1.0, 2.0, 1.0);
+    assert!((oma_deg - (1.0 - surv_want)).abs() < 1e-12, "4.1.5: one_minus_a Λ=Γ/2: {oma_deg}");
+    let (_, w_neg_bad, w_min_bad, _, _) = eval_wigner_grid(&[C::new(1.0, 0.0)], 1, 4, -1.0);
+    assert!(w_neg_bad.is_nan() && w_min_bad.is_nan(), "4.1.5: eval_wigner_grid con lim<=0 debe devolver NaN");
+
+    // 5. 4.2.1: norma escalada única (util.rs) cubre subnormales, overflow, cero y NaN
+    let sub_r = [0.0, 3.0e-315, 4.0e-315];
+    assert!((scaled_norm_f64(&sub_r) - 5.0e-315).abs() < 1e-320);
+    let big_r = [3.0e305, 4.0e305];
+    assert!((scaled_norm_f64(&big_r) - 5.0e305).abs() < 1e293);
+    assert!(scaled_norm_f64(&[1.0, f64::NAN]).is_nan());
+    let sub_c = [C::new(0.0, 0.0), C::new(3.0e-315, 4.0e-315)];
+    assert!((scaled_norm_c64(&sub_c) - 5.0e-315).abs() < 1e-320);
+    let big_c = [C::new(3.0e305, 0.0), C::new(0.0, 4.0e305)];
+    assert!((scaled_norm_c64(&big_c) - 5.0e305).abs() < 1e293);
+    assert!(scaled_norm_c64(&[C::new(1.0, f64::NAN)]).is_nan());
+
+    // 6. 4.2.3: escenario 10 en check_engine_invariants y kaplan_modes con hermitian_eig
+    let mut u_sc10 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_sc10.set_scenario(10);
+    assert!(u_sc10.check_engine_invariants());
+    u_sc10.higgs.mode = 1;
+    assert!(!u_sc10.check_engine_invariants(), "4.2.3: escenario 10 con higgs activo debe violar invariante");
+
+    let mut u_kap = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_kap.set_scenario_kaplan(24, 0.4, 0.1, 0.0, 0.0, false);
+    let kmodes = u_kap.kaplan_modes(0.6);
+    assert!(!kmodes.is_empty() && kmodes.iter().all(|m| m.iter().all(|v| v.is_finite())));
 }

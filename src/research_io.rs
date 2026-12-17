@@ -844,12 +844,14 @@ fn safe_research_path_in_dir(base_dir: &std::path::Path, rel_path: &str) -> std:
     let rel = Path::new(rel_path);
     if rel_path.is_empty()
         || rel_path.contains('\\')
+        || rel_path.ends_with('/')
         || rel_path.chars().any(|c| c.is_control())
         || rel.is_absolute()
+        || rel_path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "research path must be a non-empty relative path without backslashes or control characters",
+            "research path must be a non-empty relative path with clean '/' segments",
         ));
     }
     let mut clean = base_dir.to_path_buf();
@@ -924,6 +926,13 @@ fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Exportación reproducible, duradera (`sync_all`) y atómica dentro de `base_dir` (solo nativo).
+///
+/// Modelo de amenaza: protege frente a *path traversal*, nombres reservados de Windows, enlaces
+/// simbólicos/junctions preexistentes y carreras benignas de creación de directorios usando solo
+/// `std::fs` portable. Sin primitivas `openat`/`renameat2` sobre un descriptor de directorio anclado,
+/// un atacante local con permiso de escritura simultáneo sobre `base_dir` podría intercambiar un
+/// directorio padre entre la canonicalización y el `rename`; ese modelo multiusuario hostil queda
+/// fuera del alcance del laboratorio local monousuario.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_research_file_in_dir(
     base_dir: &std::path::Path,
@@ -1092,10 +1101,10 @@ pub const MAX_RESEARCH_READ_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn unix_open_nofollow_nonblock_flags_for(os: &str, arch: &str) -> i32 {
     match (os.as_bytes(), arch.as_bytes()) {
-        (b"linux", b"x86_64" | b"x86" | b"riscv64" | b"s390x" | b"loongarch64") => 0x20000 | 0x0800,
-        (b"linux", b"aarch64" | b"arm" | b"powerpc" | b"powerpc64" | b"m68k") => 0x8000 | 0x0800,
-        (b"linux", b"mips" | b"mips64") => 0x20000 | 0x0080,
-        (b"linux", b"sparc" | b"sparc64") => 0x20000 | 0x4000,
+        (b"linux" | b"android", b"x86_64" | b"x86" | b"riscv64" | b"s390x" | b"loongarch64") => 0x20000 | 0x0800,
+        (b"linux" | b"android", b"aarch64" | b"arm" | b"powerpc" | b"powerpc64" | b"m68k") => 0x8000 | 0x0800,
+        (b"linux" | b"android", b"mips" | b"mips64") => 0x20000 | 0x0080,
+        (b"linux" | b"android", b"sparc" | b"sparc64") => 0x20000 | 0x4000,
         (b"macos" | b"ios" | b"freebsd" | b"openbsd" | b"netbsd" | b"dragonfly", _) => 0x0100 | 0x0004,
         _ => 0,
     }

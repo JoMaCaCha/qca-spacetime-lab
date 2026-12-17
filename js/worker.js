@@ -77,6 +77,7 @@ self.addEventListener('message', (ev) => {
     let fatal = false;
     let bootError = false;
     let keepBuffers = false;
+    let isStatelessFree = false;
     try {
       try {
         await ensureWasm();
@@ -97,13 +98,13 @@ self.addEventListener('message', (ev) => {
       const spec = typeof method === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_TASKS, method)
         ? ALLOWED_TASKS[method]
         : null;
-      const isStatelessFree = Boolean(
+      isStatelessFree = Boolean(
         spec && spec.freeFn && typeof wasmExports[spec.freeFn] === 'function' && (!opts || opts.setup === undefined),
       );
       const u = isStatelessFree ? null : ensureLabU();
       const { out, transfer, keepBuffers: keep } = executeAllowedTask(u, wasmMod.memory, method, args, opts, wasmExports);
       keepBuffers = Boolean(keep) || isStatelessFree;
-      safePostMessage({ id, ok: true, result: out }, transfer);
+      safePostMessage({ id, ok: true, result: out, preservedBuffers: isStatelessFree }, transfer);
     } catch (err) {
       fatal = err instanceof WebAssembly.RuntimeError;
       safePostMessage({
@@ -111,6 +112,7 @@ self.addEventListener('message', (ev) => {
         ok: false,
         fatal,
         bootError,
+        preservedBuffers: isStatelessFree,
         error: String(err && err.message ? err.message : err),
       });
       if (fatal) {

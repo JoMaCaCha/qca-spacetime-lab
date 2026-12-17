@@ -624,6 +624,7 @@ const WASM_MSG_EN = Object.freeze({
   'Memoria insuficiente para las fases gauge del espinor.': 'Insufficient memory for spinor gauge phases.',
   'Memoria insuficiente para construir el paquete de espinores.': 'Insufficient memory to construct the spinor wavepacket.',
   'Memoria insuficiente para asignar el fondo de monopolos.': 'Insufficient memory to allocate the monopole background.',
+  'Memoria insuficiente para asignar la cuerda de Higgs.': 'Insufficient memory to allocate the Higgs string.',
   'Memoria insuficiente para asignar el paquete sobre la cuerda.': 'Insufficient memory to allocate the string wavepacket.',
   'Memoria insuficiente en las fases de Wilson–Dirac 3D.': 'Insufficient memory for 3D Wilson–Dirac phases.',
   'Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.': 'Insufficient memory in the 3D Wilson–Dirac Maxwell step.',
