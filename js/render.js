@@ -270,11 +270,16 @@ export function drawOverlay() {
 
 
 // ---------------------------------------------------------------- main animation loop (H-3, H-4, M-13)
+function isStaticBatchEngine() {
+  return Boolean(S.scenario === 10 && S.an && (S.an.setup === 1 || S.an.setup === 4));
+}
+
 export function shouldKeepLoopRunning() {
   if (S.crashed || !S.u) return false;
   if (typeof document !== 'undefined' && document.hidden) return false;
   if (isBusy()) return Boolean(S.dirty || S.overlayDirty);
-  return Boolean(!S.paused || S.pointer || S.dirty || S.overlayDirty || S.diagDirty || S.diagPending || S.spectrumPending);
+  const activeRun = !S.paused && !isStaticBatchEngine();
+  return Boolean(activeRun || S.pointer || S.dirty || S.overlayDirty || S.diagDirty || S.diagPending || S.spectrumPending);
 }
 
 export function scheduleFrame() {
@@ -318,7 +323,7 @@ export function frame(now) {
     let advanced = false;
     if (!isBusy()) {
       if (applyPointer()) markLiveDirty();
-      if (!S.paused) {
+      if (!S.paused && !isStaticBatchEngine()) {
         advanced = stepSimulation(S.spf);
       } else {
         phase7Frame(false);
@@ -355,12 +360,15 @@ export function frame(now) {
     S.frame++;
     if (!isBusy()) {
       if (advanced || S.diagDirty || S.diagPending || S.spectrumPending) {
-        if (S.diagDirty || S.frame % 10 === 0) {
+        // When paused and no longer receiving live input (`!wasDirty && !S.pointer`), flush pending
+        // diagnostics immediately on the idle frame instead of spinning up to 29 empty rAF frames.
+        const flushPausedIdle = Boolean(S.paused && !wasDirty && !S.pointer && (S.diagPending || S.spectrumPending));
+        if (S.diagDirty || flushPausedIdle || S.frame % 10 === 0) {
           const changed = refreshAnalysis();
           updateHUD();
           if (changed) updateInspector();
         }
-        if (S.diagDirty || S.frame % 30 === 0) {
+        if (S.diagDirty || flushPausedIdle || S.frame % 30 === 0) {
           const step = S.u.time_step();
           if (step !== S.lastDiagStep || S.diagDirty || S.diagPending || S.spectrumPending) {
             if (S.spectrumPending) {

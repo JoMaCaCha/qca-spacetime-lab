@@ -180,6 +180,7 @@ fn bogoliubov_apply_shifts(base: &[C], sp: &[C], sm_conj: &[C], nc: usize) -> Ve
 /// a′ = e^{iω₀}·S(k₀ + q)·C·[a + iΘ′·u·(u†a + uᵀb)],
 /// b′ = e^{−iω₀}·S̄(k₀ − q)·C̄·[b − iΘ′·ū·(u†a + uᵀb)],
 /// con Θ′ = g·f′(ρ̄) (f′ sin |g|) y |u|² = ρ̄. La parte local es exp(iΘ′·P) = 1 + iΘ′·P (P² = 0).
+#[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
 pub(crate) fn bogoliubov_block(coin: &[C], u: &[C], w0: f64, th: f64, kp: [f64; 3], km: [f64; 3], dim: u32) -> Vec<C> {
     let nc = u.len();
     let base = bogoliubov_base(coin, u, w0, th);
@@ -239,8 +240,17 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
     };
     // Incluir el modo de Nyquist j = nq/2 (q = π) cuando nq es par y offset == 0
     let half = if offset == 0.0 { nq / 2 + 1 } else { nq.div_ceil(2) };
-    let qs: Vec<f64> = (0..half).map(|j| 2.0 * PI * (j as f64 + offset) / nq as f64).collect();
-    let ep_q: Vec<C> = qs.iter().map(|&q| cis(q)).collect();
+    let (Some(mut qs), Some(mut ep_q)) = (
+        crate::util::try_alloc_vec(half, 0.0f64),
+        crate::util::try_alloc_vec(half, C::new(0.0, 0.0)),
+    ) else {
+        return (f64::NAN, [f64::NAN; 3]);
+    };
+    for j in 0..half {
+        let q = 2.0 * PI * (j as f64 + offset) / nq as f64;
+        qs[j] = q;
+        ep_q[j] = cis(q);
+    }
     let ek0 = cis(k0);
     let ek0_c = ek0.conj();
     let one = C::new(1.0, 0.0);
@@ -617,14 +627,26 @@ impl Strip {
             return f64::NAN;
         };
         let fp = self.fprime();
-        let beta: Vec<f64> = self.g.iter().map(|g| self.rho * g.abs() * fp).collect();
-        let ka: Vec<C> = (0..w).map(|j| cis(-(self.band[(n + j) % w] - self.band[n]))).collect();
-        let kb: Vec<C> = (0..w).map(|j| cis(self.band[(n + w - j) % w] - self.band[n])).collect();
+        let (Some(mut beta), Some(mut ka), Some(mut kb), Some(mut a), Some(mut b)) = (
+            crate::util::try_alloc_vec(w, 0.0f64),
+            crate::util::try_alloc_vec(w, cz()),
+            crate::util::try_alloc_vec(w, cz()),
+            crate::util::try_alloc_vec(w, cz()),
+            crate::util::try_alloc_vec(w, cz()),
+        ) else {
+            return f64::NAN;
+        };
         let mut rng = SplitMix64::new(seed ^ 0xB0D6);
-        let mut a: Vec<C> = (0..w).map(|_| C::new(rng.gauss(), rng.gauss())).collect();
-        let mut b: Vec<C> = (0..w).map(|_| C::new(rng.gauss(), rng.gauss())).collect();
+        for j in 0..w {
+            beta[j] = self.rho * self.g[j].abs() * fp;
+            ka[j] = cis(-(self.band[(n + j) % w] - self.band[n]));
+            kb[j] = cis(self.band[(n + w - j) % w] - self.band[n]);
+            a[j] = C::new(rng.gauss(), rng.gauss());
+            b[j] = C::new(rng.gauss(), rng.gauss());
+        }
         let inv_w = 1.0 / w as f64;
-        let steps = steps.clamp(200, 200_000) as usize;
+        let max_steps = bdg_power_max_steps(w, cfg!(target_arch = "wasm32"));
+        let steps = (steps as usize).clamp(200, max_steps);
         let mut log_sum = 0.0;
         let mut counted = 0usize;
         let mut since = 0usize;
@@ -1049,6 +1071,7 @@ pub struct Analog {
     pub job: Option<HawkingJob>,
     pub map: Vec<f64>,
     pub map_n: usize,
+    #[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
     pub out: Vec<f64>,
     /// Centro y radio del disco de muros.
     pub disk: Option<(f64, f64, f64)>,
@@ -1085,18 +1108,49 @@ impl QuantumSpacetimeUniverse {
     }
 }
 
+fn parametric_resonance_for_emax(m: f32, g: f32, rho: f32, e_max: f64, dim: u32, nq: u32, k0: f32) -> Vec<f64> {
+    let (r, q) = parametric_rate_impl(m as f64, g as f64, rho as f64, e_max, dim, nq as usize, k0 as f64);
+    let rf = if rho.is_finite() && g.is_finite() && rho > 0.0 && e_max > 0.0 {
+        rho as f64 * (g as f64).abs() / (1.0 + rho as f64 / e_max).powi(2)
+    } else {
+        0.0
+    };
+    let ratio = if rf > 1e-30 { r / (2f64.sqrt() * rf) } else { 0.0 };
+    vec![r, q[0], q[1], q[2], ratio]
+}
+
+/// Presupuesto de pasos síncronos en `bdg_power_rate` proporcional a la anchura `w` en `wasm32`.
+#[inline]
+pub(crate) fn bdg_power_max_steps(w: usize, is_wasm: bool) -> usize {
+    if is_wasm {
+        (40_000_000u64 / (w.max(1) as u64)).clamp(200, 200_000) as usize
+    } else {
+        200_000
+    }
+}
+
+/// Presupuesto de pasos síncronos en `strip_step` proporcional a la anchura `w` en `wasm32`.
+#[inline]
+pub(crate) fn strip_step_max_n(w: usize, is_wasm: bool) -> u32 {
+    if is_wasm {
+        (64_000_000u64 / (w.max(1) as u64)).clamp(1, 100_000) as u32
+    } else {
+        100_000
+    }
+}
+
+/// Versión libre sin estado de `parametric_resonance` (con `e_max = 1.0`) para sondas en Web Worker
+/// sin tocar ni reiniciar los búferes de `labU`.
+#[wasm_bindgen]
+pub fn batch_parametric_resonance(m: f32, g: f32, rho: f32, dim: u32, nq: u32, k0: f32) -> Vec<f64> {
+    parametric_resonance_for_emax(m, g, rho, 1.0, dim, nq, k0)
+}
+
 #[wasm_bindgen]
 impl QuantumSpacetimeUniverse {
     /// [tasa, q_x, q_y, q_z, tasa/(c_s/ξ)] con c_s/ξ = √2·ρ̄f′ (independiente de m\*).
     pub fn parametric_resonance(&self, m: f32, g: f32, rho: f32, dim: u32, nq: u32, k0: f32) -> Vec<f64> {
-        let (r, q) = parametric_rate_impl(m as f64, g as f64, rho as f64, self.e_max as f64, dim, nq as usize, k0 as f64);
-        let rf = if rho.is_finite() && g.is_finite() && rho > 0.0 && self.e_max > 0.0 {
-            rho as f64 * (g as f64).abs() / (1.0 + rho as f64 / self.e_max as f64).powi(2)
-        } else {
-            0.0
-        };
-        let ratio = if rf > 1e-30 { r / (2f64.sqrt() * rf) } else { 0.0 };
-        vec![r, q[0], q[1], q[2], ratio]
+        parametric_resonance_for_emax(m, g, rho, self.e_max as f64, dim, nq, k0)
     }
 
     /// §2.28 (escenario 10): tira W × 1, onda plana de la banda en k₀ = 2πn/W con ρ̄ = 0,5, g(x)
@@ -1125,8 +1179,9 @@ impl QuantumSpacetimeUniverse {
 
     /// Avanza la tira n pasos sin pasar por `step` (para los cálculos por lotes en otro universo).
     pub fn strip_step(&mut self, n: u32) {
-        let n = n.min(100_000);
         if let Some(st) = self.an.strip.as_mut() {
+            let cap = strip_step_max_n(st.w, cfg!(target_arch = "wasm32"));
+            let n = n.min(cap);
             for _ in 0..n {
                 st.step();
             }

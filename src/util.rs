@@ -1,6 +1,8 @@
 //! Utilidades numéricas compartidas: seno/coseno rápidos renormalizados, color HSV,
 //! envolturas toroidales, saturación segura, paralelismo acotado y ajustes usados por el laboratorio y los tests.
 
+#![cfg_attr(not(feature = "research-batch"), allow(dead_code))]
+
 use rustfft::num_complex::Complex;
 use std::f32::consts::{FRAC_2_PI, PI as PI32};
 use std::f64::consts::PI;
@@ -639,39 +641,51 @@ pub fn fit_linear_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
     let nf = n as f64;
-    let x_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    let y_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
-    let mx = if x_scale > 0.0 {
-        (xs[..n].iter().map(|&x| x / x_scale).sum::<f64>() / nf) * x_scale
+    let pow2 = |v: f64| -> f64 {
+        let bits = v.to_bits() & 0x7ff0_0000_0000_0000;
+        if bits == 0 { f64::MIN_POSITIVE } else { f64::from_bits(bits) }
+    };
+    let x_max = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    let y_max = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(y.abs()));
+    let x_scale = if x_max > 0.0 { pow2(x_max) } else { 1.0 };
+    let y_scale = if y_max > 0.0 { pow2(y_max) } else { 1.0 };
+    let mx0_s = if x_max > 0.0 { xs[..n].iter().map(|&x| x / x_scale).sum::<f64>() / nf } else { 0.0 };
+    let my0_s = if y_max > 0.0 { ys[..n].iter().map(|&y| y / y_scale).sum::<f64>() / nf } else { 0.0 };
+    let mx_s = if x_max > 0.0 {
+        mx0_s + xs[..n].iter().map(|&x| (x / x_scale) - mx0_s).sum::<f64>() / nf
     } else {
         0.0
     };
-    let my = if y_scale > 0.0 {
-        (ys[..n].iter().map(|&y| y / y_scale).sum::<f64>() / nf) * y_scale
+    let my_s = if y_max > 0.0 {
+        my0_s + ys[..n].iter().map(|&y| (y / y_scale) - my0_s).sum::<f64>() / nf
     } else {
         0.0
     };
-    if !mx.is_finite() || !my.is_finite() {
+    let mx = mx_s * x_scale;
+    let my = my_s * y_scale;
+    if !(mx_s.is_finite() && my_s.is_finite() && mx.is_finite() && my.is_finite()) {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let sx_scale = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max((x - mx).abs()));
-    let sy_scale = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max((y - my).abs()));
-    if !sx_scale.is_finite() || !sy_scale.is_finite() {
+    let sx_s = xs[..n].iter().fold(0.0f64, |acc, &x| acc.max(((x / x_scale) - mx_s).abs()));
+    let sy_s = ys[..n].iter().fold(0.0f64, |acc, &y| acc.max(((y / y_scale) - my_s).abs()));
+    if !sx_s.is_finite() || !sy_s.is_finite() {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    if sx_scale <= 1e-14 * x_scale.max(f64::MIN_POSITIVE) {
-        let r2 = if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) { 1.0 } else { 0.0 };
+    let x_tol = 1e-14 * if x_max > 0.0 { x_max / x_scale } else { f64::MIN_POSITIVE };
+    let y_tol = 1e-14 * if y_max > 0.0 { y_max / y_scale } else { f64::MIN_POSITIVE };
+    if sx_s <= x_tol {
+        let r2 = if sy_s <= y_tol { 1.0 } else { 0.0 };
         return (my, 0.0, r2);
     }
-    if sy_scale <= 1e-14 * y_scale.max(f64::MIN_POSITIVE) {
+    if sy_s <= y_tol {
         return (my, 0.0, 1.0);
     }
     let mut sxx = 0.0;
     let mut sxy = 0.0;
     let mut syy = 0.0;
     for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
-        let dx = (x - mx) / sx_scale;
-        let dy = (y - my) / sy_scale;
+        let dx = ((x / x_scale) - mx_s) / sx_s;
+        let dy = ((y / y_scale) - my_s) / sy_s;
         sxx += dx * dx;
         sxy += dx * dy;
         syy += dy * dy;
@@ -679,8 +693,9 @@ pub fn fit_linear_r2(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     if !(sxx.is_finite() && sxy.is_finite() && syy.is_finite()) || sxx <= 0.0 || syy <= 0.0 {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
-    let b = (sxy / sxx) * (sy_scale / sx_scale);
-    let a = my - b * mx;
+    let b_s = (sxy / sxx) * (sy_s / sx_s);
+    let b = b_s * (y_scale / x_scale);
+    let a = (my_s - b_s * mx_s) * y_scale;
     let r2 = (sxy * sxy) / (sxx * syy);
     if !(a.is_finite() && b.is_finite() && r2.is_finite()) {
         return (f64::NAN, f64::NAN, f64::NAN);

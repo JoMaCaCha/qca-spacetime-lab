@@ -2,8 +2,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import {
@@ -1054,48 +1056,69 @@ test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-
   const Universe = pkgMod.QuantumSpacetimeUniverse;
   const compiledMod = await WebAssembly.compile(wasmBytes);
 
-  // 1. Real js/worker.js protocol execution (init with WebAssembly.Module, valid run, disallowed rejection)
-  const prevSelf = globalThis.self;
-  try {
-    const listeners = [];
-    const posted = [];
-    globalThis.self = {
-      addEventListener(type, fn) {
-        if (type === 'message') listeners.push(fn);
-      },
-      postMessage(msg) {
-        posted.push(msg);
-      },
-    };
-    await import(`../../js/worker.js?p3=${Date.now()}`);
-    assert.equal(listeners.length, 1, 'worker.js must register a single message listener');
-    const dispatch = (data) => listeners[0]({ data });
-    dispatch({ type: 'init', module: compiledMod });
-
-    const waitMsg = (id) => new Promise((resolve, reject) => {
-      const deadline = Date.now() + 5000;
-      const poll = () => {
-        const hit = posted.find((m) => m && m.id === id);
-        if (hit) return resolve(hit);
-        if (Date.now() > deadline) return reject(new Error(`Timeout waiting for worker message id=${id}`));
-        setTimeout(poll, 5);
+  // 1. Real js/worker.js protocol execution in a fresh cold Node subprocess (zero prior initSync cache):
+  //    genuinely exercises init({ module_or_path: compiledMod }), stateless freeFn, stateful ensureLabU()
+  //    + opts.setup + labU.reset_lab_buffers() in finally, and non-allowlisted method rejection (ARCH-01).
+  {
+    const workerUrl = pathToFileURL(path.join(ROOT, 'js', 'worker.js')).href;
+    const childScript = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      const wasmBytes = fs.readFileSync(${JSON.stringify(WASM_PATH)});
+      const compiledMod = await WebAssembly.compile(wasmBytes);
+      const listeners = [];
+      const posted = [];
+      globalThis.self = {
+        addEventListener(type, fn) { if (type === 'message') listeners.push(fn); },
+        postMessage(msg) { posted.push(msg); },
       };
-      poll();
+      await import(${JSON.stringify(workerUrl)});
+      assert.equal(listeners.length, 1, 'worker.js must register a single message listener');
+      const dispatch = (data) => listeners[0]({ data });
+      dispatch({ type: 'init', module: compiledMod });
+      const waitMsg = (id) => new Promise((resolve, reject) => {
+        const deadline = Date.now() + 10000;
+        const poll = () => {
+          const hit = posted.find((m) => m && m.id === id);
+          if (hit) return resolve(hit);
+          if (Date.now() > deadline) return reject(new Error('Timeout waiting for worker message id=' + id));
+          setTimeout(poll, 5);
+        };
+        poll();
+      });
+      // (a) Stateless freeFn task (does not touch labU; preservedBuffers must be true)
+      dispatch({ id: 101, method: 'parametric_resonance', args: [1.4, -0.01, 0.5, 1, 128, 0] });
+      const freeMsg = await waitMsg(101);
+      assert.equal(freeMsg.ok, true, 'worker.js freeFn task failed: ' + freeMsg.error);
+      assert.equal(freeMsg.preservedBuffers, true, 'stateless freeFn must report preservedBuffers=true');
+      assert.ok(freeMsg.result instanceof Float64Array && freeMsg.result.length === 5);
+      assert.ok(Array.from(freeMsg.result).every((v) => Number.isFinite(v)));
+      // (b) Stateful Universe method (constructs labU lazily and clears buffers in finally)
+      dispatch({ id: 102, method: 'spin2_emergent_gravity_check', args: [] });
+      const okMsg = await waitMsg(102);
+      assert.equal(okMsg.ok, true, 'worker.js stateful task failed: ' + okMsg.error);
+      assert.equal(okMsg.preservedBuffers, false, 'non-keepBuffers Universe task must report preservedBuffers=false');
+      assert.ok(okMsg.result instanceof Float64Array && okMsg.result.length >= 7);
+      assert.ok(Array.from(okMsg.result).every((v) => Number.isFinite(v)));
+      // (c) Stateful task with opts.setup: exercises ensureLabU() + opts.setup + reset_lab_buffers()
+      dispatch({ id: 103, method: 'bdg_power_rate', args: [20], opts: { setup: [['acoustic_strip_init', [64, 4, -0.05, -0.4, 8, 0.5]]] } });
+      const stMsg = await waitMsg(103);
+      assert.equal(stMsg.ok, true, 'worker.js setup task failed: ' + stMsg.error);
+      assert.equal(stMsg.preservedBuffers, false, 'non-keepBuffers setup task must report preservedBuffers=false');
+      assert.equal(typeof stMsg.result, 'number');
+      assert.ok(Number.isFinite(stMsg.result));
+      // (d) Disallowed method rejection
+      dispatch({ id: 104, method: 'clear', args: [] });
+      const badMsg = await waitMsg(104);
+      assert.equal(badMsg.ok, false, 'worker.js must reject non-allowlisted method');
+      assert.match(badMsg.error, /Disallowed worker task/);
+    `;
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', childScript], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 20000,
     });
-
-    dispatch({ id: 101, method: 'spin2_emergent_gravity_check', args: [] });
-    const okMsg = await waitMsg(101);
-    assert.equal(okMsg.ok, true, `worker.js valid task failed: ${okMsg.error}`);
-    assert.ok(okMsg.result instanceof Float64Array && okMsg.result.length >= 7);
-    assert.ok(Array.from(okMsg.result).every((v) => Number.isFinite(v)));
-
-    dispatch({ id: 102, method: 'clear', args: [] });
-    const badMsg = await waitMsg(102);
-    assert.equal(badMsg.ok, false, 'worker.js must reject non-allowlisted method');
-    assert.match(badMsg.error, /Disallowed worker task/);
-  } finally {
-    if (prevSelf === undefined) delete globalThis.self;
-    else globalThis.self = prevSelf;
+    assert.equal(proc.status, 0, `Isolated worker.js protocol test failed (status=${proc.status}):\n${proc.stderr || proc.stdout}`);
   }
 
   // 2. Real executeAllowedTask execution for `prefixPtr` (gaussian_desqueezing_run) and `opts.setup` (bdg_power_rate)
@@ -1393,7 +1416,7 @@ test('Phase 26 (Papers 2026): WASM execution of Exps 141-143, allowlisted tasks,
   }
 });
 
-test('P0 audit regressions (round 4): step_n accounting, analog cancel, diagSeries clear, paused diagPending flush, fatal UI lock, applyLang HUD guard, CI & SECURITY parity', async () => {
+test('P0 audit regressions (round 4): step_n accounting, analog cancel, diagSeries clear, paused diagPending flush, fatal UI lock, applyLang HUD guard, CI & SECURITY parity', async (t) => {
   // 1. SECURITY.md CSP parity with index.html (img-src 'self' without data:) and CI workflow hardening
   const secMd = fs.readFileSync(path.join(ROOT, 'SECURITY.md'), 'utf8');
   assert.ok(secMd.includes("img-src 'self';"), 'SECURITY.md CSP must match index.html (img-src \'self\';)');
@@ -1414,7 +1437,7 @@ test('P0 audit regressions (round 4): step_n accounting, analog cancel, diagSeri
   );
 
   // 2. Real WASM step_n return value (when WASM artifact exists)
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const { mod } = await ensureWasmInit();
     const uWasm = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
     try {
@@ -1681,7 +1704,7 @@ test('P0 audit regressions (round 4): step_n accounting, analog cancel, diagSeri
   }
 });
 
-test('P1 audit regressions (round 4): WASM view=2 exports, pinned Binaryen SHA-256, and build_wasm hardening', async () => {
+test('P1 audit regressions (round 4): WASM view=2 exports, pinned Binaryen SHA-256, and build_wasm hardening', async (t) => {
   // 1. CI pins hash-verified Binaryen version_117 matching local wasm-pack
   const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(ciYml.includes('VER="version_117"'), 'ci.yml must pin Binaryen version_117');
@@ -1695,7 +1718,7 @@ test('P1 audit regressions (round 4): WASM view=2 exports, pinned Binaryen SHA-2
   assert.ok(bwSrc.includes('renameWithRetry'), 'build_wasm.mjs must retry transient Windows rename errors');
 
   // 3. WASM exports e_eff_ptr, e_eff_len, reset_capacity_stats so 3D view=2 is functional from JS
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const { mod, wasm } = await ensureWasmInit();
     const u3 = new mod.QuantumSpacetimeUniverse(4, 4, 4, 0.5, 0.0, 1);
     try {
@@ -1716,7 +1739,7 @@ test('P1 audit regressions (round 4): WASM view=2 exports, pinned Binaryen SHA-2
   }
 });
 
-test('P2 audit regressions (round 4): string_breaking worker offload, qs dedup, Dirac3D HUD skips, wasm stream cancel & CI filters', async () => {
+test('P2 audit regressions (round 4): string_breaking worker offload, qs dedup, Dirac3D HUD skips, wasm stream cancel & CI filters', async (t) => {
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
   const { compileSharedWasmModule } = await import('../../js/app.js');
 
@@ -1725,7 +1748,7 @@ test('P2 audit regressions (round 4): string_breaking worker offload, qs dedup, 
   assert.equal(ALLOWED_TASKS.string_breaking_step.mode, 'stringStep');
   assert.equal(ALLOWED_TASKS.string_breaking_pairs.mode, 'typedArray');
 
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const { mod, wasm } = await ensureWasmInit();
     const u = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1);
     try {

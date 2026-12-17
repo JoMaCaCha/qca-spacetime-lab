@@ -29,6 +29,8 @@ import {
   runInWorker,
   cancelBackgroundWork,
   showToast,
+  takeTranslatedWasmMessage,
+  clearSolitons,
   clearAnalogTimer,
   resetHistory,
   refreshVortices,
@@ -72,7 +74,7 @@ export function analogEnsureGrid() {
   const g = AN_GRID[readInt('an-setup', 0, 0, 4)];
   if (g && S.grid !== g) {
     createUniverse(g);
-    $('grid').value = g;
+    if ($('grid')) $('grid').value = S.grid;
   }
 }
 
@@ -99,7 +101,7 @@ export function analogConfigure() {
   $('an-setup').value = String(st);
   analogUI();
   u.set_analog_setup(st);
-  const msg = u.take_message();
+  const msg = takeTranslatedWasmMessage(u);
   if (msg) showToast(msg, 'w-warn');
   S.spf = AN_SPF[st];
   $('s-spf').value = String(Math.min(64, AN_SPF[st]));
@@ -243,11 +245,7 @@ export function phase11Analysis(stepChanged) {
       for (const k of ['t', 'a', 'b']) if (a[k].length >= drop) a[k].splice(0, drop);
     }
     pushCapped(S.hist, { t, ipr: 0, n: 0 }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
   }
   const outTxt = $('an-out').textContent;
   if (a.fluid && Number.isFinite(a.fluid[7]) && (outTxt.startsWith('calculando la tasa') || outTxt.startsWith('computing background'))) {

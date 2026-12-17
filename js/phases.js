@@ -183,8 +183,10 @@ export function applyScenario(sc, keepGrid = false) {
   scenarioPanels(sc);
   scenarioSeed(sc);
   syncControlsFromUniverse();
-  if (d.spf) sliderSet('s-spf', d.spf);
-  else if (sc === 2 && S.dim === 3) sliderSet('s-spf', 1);
+  if (sc !== 10) {
+    if (d.spf) sliderSet('s-spf', d.spf);
+    else if (sc === 2 && S.dim === 3) sliderSet('s-spf', 1);
+  }
   markDirty();
   return true;
 }

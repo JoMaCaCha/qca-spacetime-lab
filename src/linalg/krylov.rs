@@ -84,7 +84,9 @@ fn lanczos_restart_flat(
         return false;
     }
     let stride = coprime_stride(dim);
-    cand.resize(dim, 0.0);
+    if !crate::util::try_resize_vec(cand, dim, 0.0) {
+        return false;
+    }
     for attempt in 0..(2 + dim) {
         if attempt < 2 {
             for (i, x) in cand.iter_mut().enumerate() {
@@ -146,9 +148,11 @@ where
 
     let v0 = &mut ws.vs[..dim];
     if init.len() == dim {
-        for (dst, &x) in v0.iter_mut().zip(init) {
-            *dst = if x.is_finite() { x } else { 0.0 };
+        if !init.iter().all(|v| v.is_finite()) {
+            out.clear();
+            return f64::NAN;
         }
+        v0.copy_from_slice(init);
     } else {
         v0.fill(0.0);
     }
@@ -303,12 +307,7 @@ where
         matvec(&vs[j], &mut w);
         let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x * y).sum();
         if !a.is_finite() {
-            // Preservar el invariante `vs.len() == alphas.len()` y `betas.len() + 1 == alphas.len()`.
-            vs.pop();
-            if j > 0 {
-                betas.pop();
-            }
-            break;
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         op_scale = op_scale.max(a.abs());
         alphas.push(a);
@@ -323,7 +322,7 @@ where
         }
         let b = reorth_real_dgks(&mut w, &vs);
         if !b.is_finite() {
-            break;
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         op_scale = op_scale.max(b);
         let tol_b = if op_scale > 0.0 { 1e-12 * op_scale } else { 0.0 };
@@ -365,11 +364,7 @@ where
         matvec(&vs[j], &mut w);
         let a: f64 = vs[j].iter().zip(&w).map(|(x, y)| x.re * y.re + x.im * y.im).sum();
         if !a.is_finite() {
-            vs.pop();
-            if j > 0 {
-                betas.pop();
-            }
-            break;
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         op_scale = op_scale.max(a.abs());
         alphas.push(a);
@@ -384,7 +379,7 @@ where
         }
         let b = reorth_complex_dgks(&mut w, &vs);
         if !b.is_finite() {
-            break;
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         op_scale = op_scale.max(b);
         let tol_b = if op_scale > 0.0 { 1e-12 * op_scale } else { 0.0 };

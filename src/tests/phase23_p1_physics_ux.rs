@@ -1973,3 +1973,163 @@ fn t285_ola2_audit_p1_regressions() {
         assert_eq!(unix_open_nofollow_nonblock_flags_for("android", "aarch64"), 0x8000 | 0x0800);
     }
 }
+
+#[test]
+fn t286_ola2_p1_dos_oom_numerics_physics_and_checkpoints() {
+    // 1. SEC-04: cotas DoS WASM proporcionales al coste real
+    let mut u_light = QuantumSpacetimeUniverse::new(64, 64, 1, 0.5, 0.0, 1.0);
+    let cap_grover = u_light.wasm_step_n_cap(u32::MAX);
+    u_light.set_scenario(4); // Light
+    let cap_light = u_light.wasm_step_n_cap(u32::MAX);
+    assert!(cap_light < cap_grover, "SEC-04: ActiveEngine::Light debe tener mayor coste que Grover: {cap_light} vs {cap_grover}");
+    assert!(crate::weyl::weyl_adiabatic_max_iters(512, true) < 64);
+    assert!(crate::weyl::weyl_adiabatic_max_iters(288, true) >= 128);
+    assert!(crate::analog::strip_step_max_n(16_384, true) < 10_000);
+    assert!(crate::analog::bdg_power_max_steps(16_384, true) < 5_000);
+    assert!(crate::analog::bdg_power_max_steps(512, true) >= 60_000);
+    assert!(QuantumSpacetimeUniverse::wasm_imaginary_time_cap(1_000_000) <= 50);
+
+    // 2. SEC-06: try_plan_fft_forward_f64 acotado, recuperación perezosa de self.image y Gauss SU(3) sin pico O(N·ng)
+    assert!(crate::fftn::try_plan_fft_forward_f64(0).is_none());
+    assert!(crate::fftn::try_plan_fft_forward_f64((1 << 20) + 1).is_none());
+    assert!(crate::fftn::try_plan_fft_forward_f64(64).is_some());
+
+    let mut u_img = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_img.inject_energy_blob(4, 4, 0, 1.5, 2.0);
+    u_img.image.clear();
+    u_img.render_rgba();
+    assert_eq!(u_img.image.len(), 8 * 8 * 4, "SEC-06: render_rgba debe recuperar self.image vacío");
+
+    let mut u_ym = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_ym.set_gauge_group(3);
+    u_ym.set_em(2, 0.5, 0.25);
+    u_ym.add_static_colour_vector(4, 4, 0, 1.0, 1.0, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(u_ym.gauss_residual() < 1e-11, "SEC-06: Gauss SU(3) tras add_static_colour_vector");
+    u_ym.ym_init_gauss();
+    assert!(u_ym.gauss_residual() < 1e-11, "SEC-06: Gauss SU(3) tras ym_init_gauss por componente");
+
+    // 3. BUG-07: series asimétricas de signos opuestos cerca de 1.5e308 sin overflow en x - mu
+    let big = [-1.5e308_f64, -1.5e308, 1.5e308];
+    let (mu_b, std_b) = crate::research_io::mean_and_std(&big);
+    assert!(mu_b.is_finite() && (mu_b / (-0.5e308) - 1.0).abs() < 1e-12, "BUG-07: mu={mu_b}");
+    assert!(std_b.is_finite() && (std_b / (3.0f64.sqrt() * 1e308) - 1.0).abs() < 1e-12, "BUG-07: std={std_b}");
+    let big_rep = [-1.5e308_f64, -1.5e308, 1.5e308, -1.5e308, -1.5e308, 1.5e308, -1.5e308, -1.5e308, 1.5e308];
+    let tau_b = crate::research_io::integrated_autocorr_time(&big_rep);
+    assert!(tau_b.is_finite() && tau_b >= 0.5, "BUG-07: tau={tau_b}");
+    let (bm_b, be_b) = crate::research_io::block_bootstrap_mean_err(&big_rep, 2, 16, 7);
+    assert!(bm_b.is_finite() && be_b.is_finite(), "BUG-07: bootstrap=({bm_b}, {be_b})");
+    let (_, _, binder_b) = crate::research_io::susceptibility_cv_binder(&big_rep, 0.1, 16);
+    assert!(binder_b.is_finite(), "BUG-07: binder={binder_b}");
+    let rhat_b = crate::research_io::gelman_rubin_rhat(&[&big_rep, &big_rep]);
+    assert!(rhat_b.is_finite() && (rhat_b - 1.0).abs() < 0.25, "BUG-07: rhat={rhat_b}");
+    let (fa, fb, fr2) = crate::util::fit_linear_r2(&big, &big);
+    assert!(fa.is_finite() && (fb - 1.0).abs() < 1e-12 && (fr2 - 1.0).abs() < 1e-12, "BUG-07: fit=({fa},{fb},{fr2})");
+
+    // 4. BUG-08: longitud de bloque dinámica en block-bootstrap de Vía B
+    assert_eq!(crate::via_b_causal_pt::adaptive_bootstrap_block_len(1000, 80.0), Some(160));
+    assert_eq!(crate::via_b_causal_pt::adaptive_bootstrap_block_len(100, 80.0), Some(20));
+    assert_eq!(crate::via_b_causal_pt::adaptive_bootstrap_block_len(100, f64::NAN), None);
+
+    // 5. BUG-09: render_spinor suma sw.parts incoherentemente, tdvp_2site_step actualiza r_env[0],
+    //    y RealMps::right_canonicalize envenena limpiamente ante NaN
+    let mut u_sp = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_sp.set_scenario(2);
+    u_sp.set_dirac_slice(true);
+    u_sp.set_packet_parts(true);
+    u_sp.sw.distinct = true;
+    let st_sw = 2 * u_sp.sw.ns * u_sp.ncol;
+    let mut p1 = vec![0.0f64; u_sp.n * st_sw];
+    let mut p2 = vec![0.0f64; u_sp.n * st_sw];
+    let center = (8 * 16 + 8) * st_sw;
+    p1[center] = 1.0;
+    p2[center] = -1.0; // contrafase exacta: psi = p1 + p2 == 0, pero |p1|² + |p2|² == 2
+    u_sp.sw.parts = vec![p1, p2];
+    u_sp.sw.psi.fill(0.0);
+    u_sp.render_rgba();
+    let pix = (8 * 16 + 8) * 4;
+    let luma = u_sp.image[pix] as u32 + u_sp.image[pix + 1] as u32 + u_sp.image[pix + 2] as u32;
+    assert!(luma > 0, "BUG-09.1: render_spinor con sw.distinct debe sumar sw.parts incoherentemente");
+
+    {
+        use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps};
+        let mpo_c = schwinger_2f_exact_mpo(2, 1.0, 0.45, 0.25);
+        let (e0_c, gs_r) = run_u1_dmrg(&mpo_c, 8, 4);
+        let mut gs_tdvp = U1Cmps::from_real(&gs_r);
+        let l = gs_tdvp.l;
+        let mut l_env: Vec<Vec<rustfft::num_complex::Complex<f64>>> = vec![Vec::new(); l + 1];
+        l_env[0] = vec![crate::util::cx(1.0, 0.0)];
+        let mut r_env: Vec<Vec<rustfft::num_complex::Complex<f64>>> = vec![Vec::new(); l + 1];
+        r_env[l] = vec![crate::util::cx(1.0, 0.0)];
+        for i in (0..l).rev() {
+            let dli = gs_tdvp.q_bonds[i].len();
+            let dri = gs_tdvp.q_bonds[i + 1].len();
+            let w = &mpo_c.sites[i];
+            let a = &gs_tdvp.tensors[i];
+            let rnext = &r_env[i + 1];
+            let mut rn = vec![crate::util::cx(0.0, 0.0); dli * w.dl * dli];
+            for t in &w.terms {
+                for s0 in 0..2 {
+                    for s1 in 0..2 {
+                        let c = t.c * t.op[s0][s1];
+                        if c == 0.0 { continue; }
+                        for al in 0..dli {
+                            for bl in 0..dli {
+                                let mut sum = crate::util::cx(0.0, 0.0);
+                                for ar in 0..dri {
+                                    let av = a[(s0 * dli + al) * dri + ar].conj();
+                                    for br in 0..dri {
+                                        sum += av * rnext[(ar * w.dr + t.r) * dri + br] * a[(s1 * dli + bl) * dri + br];
+                                    }
+                                }
+                                rn[(al * w.dl + t.l) * dli + bl] += sum * c;
+                            }
+                        }
+                    }
+                }
+            }
+            r_env[i] = rn;
+        }
+        // Sobrescribir r_env[0] con centinela y comprobar que tdvp_2site_step lo refresca al paso final
+        r_env[0] = vec![crate::util::cx(999.0, 0.0)];
+        assert!(tdvp_2site_step(&mut gs_tdvp, &mpo_c, &mut l_env, &mut r_env, 0.05, 8));
+        assert!(
+            (r_env[0][0].re - e0_c).abs() < 1e-4,
+            "BUG-09.2: tdvp_2site_step debe refrescar r_env[0] (~{e0_c}), obtenido {:?}",
+            r_env[0][0]
+        );
+    }
+
+    let mut bad_mps = crate::dmrg::RealMps::initial_neel_perturbed(4, 1);
+    bad_mps.a[2][0] = f64::NAN;
+    bad_mps.right_canonicalize();
+    assert!(!bad_mps.right_canonical && bad_mps.a[0][0].is_nan(), "BUG-09.4: right_canonicalize debe envenenar NaN sin pánico");
+
+    // 6. BUG-10: coherencia estricta en guardado y carga de checkpoints PT
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::via_b_checkpoint_json::{parse_pt_checkpoint_json, save_pt_checkpoint_result, PtCheckpointMeta};
+        let dummy = crate::via_b_causal_pt::run_parallel_tempering_adaptive(12, &[-0.1, 0.0, 0.1], 1, 2, 0, 1, None);
+        let meta = PtCheckpointMeta { tag: "ola2_bad_ckpt", n_elem: 2, matter_mode: 0, sweeps: 2, rng_seed: 1 };
+        assert!(save_pt_checkpoint_result(meta, &[11.0], &[vec![0, 1]], &[vec![1, -1]], &dummy).is_err());
+        assert!(save_pt_checkpoint_result(meta, &[0.1, 0.1], &[vec![0, 1], vec![1, 0]], &[vec![1, -1], vec![-1, 1]], &dummy).is_err());
+        assert!(save_pt_checkpoint_result(meta, &[0.0], &[vec![0, 0]], &[vec![1, -1]], &dummy).is_err());
+        assert!(save_pt_checkpoint_result(meta, &[0.0], &[vec![0, 1]], &[vec![1, 0]], &dummy).is_err());
+
+        let stripped_modern = r#"{"crate_version":"1.1.2","n_elem":2,"matter_mode":0,"betas":[0.0],"perms":[[0,1]],"spins":[[1,-1]]}"#;
+        assert!(
+            parse_pt_checkpoint_json(stripped_modern, 2, 0, 1).is_none(),
+            "BUG-10: JSON moderno con crate_version pero sin schema_version debe rechazarse"
+        );
+    }
+
+    // 7. BUG-12: two_branch_lorentz_p_exc sin overflow para lambda*h > 709.78 e ipr() escalado
+    let (p_exc, denom, pf) = crate::open_quantum::two_branch_lorentz_p_exc(100.0, 900.0, 1.0, 1.0, 0.8, 0.02, 2.0, 4.0);
+    assert!(
+        p_exc.is_finite() && denom.is_finite() && pf.is_finite() && (0.0..=1.0).contains(&p_exc),
+        "BUG-12: two_branch_lorentz_p_exc con lambda*h=1800 debe ser finito: ({p_exc}, {denom}, {pf})"
+    );
+    let mut u_ipr = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    u_ipr.buffer_read.fill(0.0);
+    u_ipr.buffer_read[0] = 1e19_f32; // densidad 1e38 en una sola celda => IPR exacto = N = 16
+    assert!((u_ipr.ipr() - 16.0).abs() < 1e-9, "BUG-12: ipr() escalado debe dar 16.0, obtenido {}", u_ipr.ipr());
+}

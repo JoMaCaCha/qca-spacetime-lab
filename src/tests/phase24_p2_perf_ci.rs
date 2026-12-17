@@ -1993,3 +1993,225 @@ fn t286_ola3_audit_p2_regressions() {
     u_ex.set_expansion(false, 4.0);
     assert!(!u_ex.expansion_active(), "M-20: expansion_active debe volver a false tras set_expansion(false)");
 }
+
+#[test]
+fn t288_ola3_p2_perf_eigen_sm_openq_seed_analysis_and_analog_batch() {
+    use crate::dmrg::run_two_species_lorentz_rg;
+    use crate::linalg::{eig, hermitian_eig};
+    use crate::open_quantum::{run_false_vacuum_lockdown, DoubleWellConfig};
+    use crate::sun::{quat_apply_dag_doublet, quat_apply_doublet, quat_exp_minus_i, quat_store, Mat};
+    use crate::via_a_qca4::run_via_a_chiral_kaplan_sen_n4;
+    use rustfft::num_complex::Complex;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // 1. PERF-03: ActiveEngine::AnalogBatch no avanza el reloj en step_n() ni hace pasos vacíos
+    let mut u_batch = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_batch.set_scenario(10);
+    u_batch.an.setup = 1;
+    u_batch.engine = u_batch.compute_engine();
+    assert_eq!(u_batch.compute_engine(), crate::ActiveEngine::AnalogBatch);
+    let done = u_batch.step_n(10);
+    assert_eq!(done, 0, "PERF-03: AnalogBatch step_n debe devolver 0");
+    assert_eq!(u_batch.time_step(), 0, "PERF-03: AnalogBatch no debe incrementar time_step");
+
+    // 2. PERF-05: eigen.rs (schur_eig por filas, hermitian_eig real plano y complejo hermítico por filas)
+    let mut rng = SplitMix64::new(0x01A3_E16E);
+    // 2a. No simétrica 8x8 -> schur_eig + autovectores complejos
+    let n_ns = 8usize;
+    let a_ns: Vec<Complex<f64>> = (0..n_ns * n_ns).map(|_| cx(rng.gauss(), rng.gauss() * 0.5)).collect();
+    let res_ns = eig(a_ns.clone(), n_ns);
+    assert_eq!(res_ns.values.len(), n_ns);
+    assert_eq!(res_ns.vectors.len(), n_ns);
+    let mut max_res_ns = 0.0f64;
+    for k in 0..n_ns {
+        let lam = res_ns.values[k];
+        let v = &res_ns.vectors[k];
+        let v_norm: f64 = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        assert!(v_norm > 0.5 && v_norm.is_finite());
+        for i in 0..n_ns {
+            let mut av = cx(0.0, 0.0);
+            for j in 0..n_ns {
+                av += a_ns[i * n_ns + j] * v[j];
+            }
+            max_res_ns = max_res_ns.max((av - lam * v[i]).norm());
+        }
+    }
+    assert!(max_res_ns < 1e-11, "PERF-05: residuo eig(8x8) excesivo: {max_res_ns:.3e}");
+
+    // 2b. Real simétrica 14x14 -> ruta plana symmetric_eig_flat en hermitian_eig
+    let n_rs = 14usize;
+    let mut a_rs = vec![cx(0.0, 0.0); n_rs * n_rs];
+    for i in 0..n_rs {
+        a_rs[i * n_rs + i] = cx(rng.gauss(), 0.0);
+        for j in (i + 1)..n_rs {
+            let val = rng.gauss();
+            a_rs[i * n_rs + j] = cx(val, 0.0);
+            a_rs[j * n_rs + i] = cx(val, 0.0);
+        }
+    }
+    let (ev_rs, vec_rs) = hermitian_eig(a_rs.clone(), n_rs);
+    assert_eq!(ev_rs.len(), n_rs);
+    for k in 1..n_rs {
+        assert!(ev_rs[k] >= ev_rs[k - 1] - 1e-12, "PERF-05: autovalores reales no ordenados");
+    }
+    let mut max_res_rs = 0.0f64;
+    let mut max_orth_rs = 0.0f64;
+    for k in 0..n_rs {
+        for i in 0..n_rs {
+            let mut av = cx(0.0, 0.0);
+            for j in 0..n_rs {
+                av += a_rs[i * n_rs + j] * vec_rs[j * n_rs + k];
+            }
+            max_res_rs = max_res_rs.max((av - cx(ev_rs[k], 0.0) * vec_rs[i * n_rs + k]).norm());
+        }
+        for l in 0..n_rs {
+            let mut dot = cx(0.0, 0.0);
+            for i in 0..n_rs {
+                dot += vec_rs[i * n_rs + k].conj() * vec_rs[i * n_rs + l];
+            }
+            let target = if k == l { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+            max_orth_rs = max_orth_rs.max((dot - target).norm());
+        }
+    }
+    assert!(max_res_rs < 1e-11 && max_orth_rs < 1e-11, "PERF-05: real flat hermitian_eig res={max_res_rs:.3e} orth={max_orth_rs:.3e}");
+
+    // 2c. Compleja hermítica 12x12 -> hermitian_tridiag_core por filas con phis precalculadas
+    let n_ch = 12usize;
+    let mut a_ch = vec![cx(0.0, 0.0); n_ch * n_ch];
+    for i in 0..n_ch {
+        a_ch[i * n_ch + i] = cx(rng.gauss(), 0.0);
+        for j in (i + 1)..n_ch {
+            let z = cx(rng.gauss(), rng.gauss());
+            a_ch[i * n_ch + j] = z;
+            a_ch[j * n_ch + i] = z.conj();
+        }
+    }
+    let (ev_ch, vec_ch) = hermitian_eig(a_ch.clone(), n_ch);
+    let mut max_res_ch = 0.0f64;
+    let mut max_orth_ch = 0.0f64;
+    for k in 0..n_ch {
+        for i in 0..n_ch {
+            let mut av = cx(0.0, 0.0);
+            for j in 0..n_ch {
+                av += a_ch[i * n_ch + j] * vec_ch[j * n_ch + k];
+            }
+            max_res_ch = max_res_ch.max((av - cx(ev_ch[k], 0.0) * vec_ch[i * n_ch + k]).norm());
+        }
+        for l in 0..n_ch {
+            let mut dot = cx(0.0, 0.0);
+            for i in 0..n_ch {
+                dot += vec_ch[i * n_ch + k].conj() * vec_ch[i * n_ch + l];
+            }
+            let target = if k == l { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+            max_orth_ch = max_orth_ch.max((dot - target).norm());
+        }
+    }
+    assert!(max_res_ch < 1e-11 && max_orth_ch < 1e-11, "PERF-05: complex hermitian_eig res={max_res_ch:.3e} orth={max_orth_ch:.3e}");
+
+    // 3. PERF-06: HopLink compacto con Quat SU(2), quat_apply_doublet y SM 1G/3G Gauss + norma
+    assert!(
+        std::mem::size_of::<crate::sm::HopLink>() <= 280,
+        "PERF-06: HopLink debe usar Quat compacto (<=280 B), actual={}",
+        std::mem::size_of::<crate::sm::HopLink>()
+    );
+    let q = quat_exp_minus_i(&[0.37, -0.81, 0.54]);
+    let mut raw_u2 = [0.0f64; 8];
+    quat_store(&q, &mut raw_u2);
+    let mat_u2 = Mat::load(2, &raw_u2);
+    let dbl = [cx(0.7, -0.3), cx(-0.2, 0.9)];
+    let q_fwd = quat_apply_doublet(&q, dbl);
+    let m_fwd = mat_u2.apply(&[dbl[0], dbl[1], cx(0.0, 0.0)]);
+    let q_dag = quat_apply_dag_doublet(&q, dbl);
+    let m_dag = mat_u2.apply_dag(&[dbl[0], dbl[1], cx(0.0, 0.0)]);
+    for idx in 0..2 {
+        assert!((q_fwd[idx] - m_fwd[idx]).norm() < 1e-14);
+        assert!((q_dag[idx] - m_dag[idx]).norm() < 1e-14);
+    }
+    for gens in [1u32, 3u32] {
+        let mut usm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.0, 0.0, 1.0);
+        usm.set_scenario_sm(gens, true, true, 0.6, 0.4, 0.8);
+        usm.seed_sm_random(0.12, 300 + gens);
+        usm.sm_store_gauss_reference();
+        let n0: f64 = usm.sm.psi.iter().map(|v| v * v).sum();
+        usm.step_n(4);
+        let n1: f64 = usm.sm.psi.iter().map(|v| v * v).sum();
+        let g = usm.sm_gauss_residuals();
+        assert!((n1 - n0).abs() < 1e-11 * n0.max(1.0), "PERF-06 SM {gens}G norma: {n0} vs {n1}");
+        assert!(g.iter().all(|&v| v.is_finite() && v < 1e-11), "PERF-06 SM {gens}G Gauss: {g:?}");
+    }
+
+    // 4. PERF-06: run_false_vacuum_lockdown real×complejo y modo unitario fusionado
+    let fv_unitary = run_false_vacuum_lockdown(DoubleWellConfig {
+        lambda: 0.5,
+        v: 1.1,
+        eps: 0.15,
+        hbar: 0.5,
+        gamma_dec: 0.0,
+        monitor_kind: 0,
+        t_max: 6.0,
+        steps: 120,
+    });
+    assert!(fv_unitary.len() >= 10 && fv_unitary.iter().all(|v| v.is_finite()));
+    assert!(fv_unitary[4] < 1e-11, "PERF-06 FV unitario trace_err={}", fv_unitary[4]);
+    assert!((fv_unitary[3] - 1.0).abs() < 1e-10, "PERF-06 FV unitario purity={}", fv_unitary[3]);
+
+    let fv_open = run_false_vacuum_lockdown(DoubleWellConfig {
+        lambda: 0.5,
+        v: 1.1,
+        eps: 0.15,
+        hbar: 0.5,
+        gamma_dec: 0.3,
+        monitor_kind: 0,
+        t_max: 6.0,
+        steps: 120,
+    });
+    assert!(fv_open.len() >= 10 && fv_open.iter().all(|v| v.is_finite()));
+    assert!(fv_open[4] < 1e-11, "PERF-06 FV abierto trace_err={}", fv_open[4]);
+    assert!(fv_open[3] > 0.0 && fv_open[3] < 0.9999, "PERF-06 FV abierto purity={}", fv_open[3]);
+
+    // 5. PERF-06: yukawa_step puebla tablas de vecinos O(1) aunque em.mode == 0, y FftN::try_new acota tile_buf a TILE.min(w)
+    let mut uy = QuantumSpacetimeUniverse::new(12, 12, 1, 0.25, 0.0, 1.0);
+    uy.set_scenario(2);
+    uy.set_em(0, 0.0, 0.25);
+    uy.set_yukawa(2, 0.4, 1.0, 0.35);
+    uy.inject_energy_blob(6, 6, 0, 1.8, 4.0);
+    uy.step_n(3);
+    assert_eq!(uy.em.nbp.len(), 2 * uy.n, "PERF-06: yukawa_step debe construir tablas de vecinos nbp");
+    assert!(uy.dmass.phi.iter().all(|v| v.is_finite()));
+    let fft_narrow = crate::fftn::FftN::try_new(4, 32, 1).expect("FftN::try_new(4, 32, 1)");
+    assert_eq!(fft_narrow.tile_buf_len(), 33 * 4, "PERF-06: tile_buf debe acotarse a TILE.min(w) cuando w < TILE");
+
+    // 6. PERF-06: run_soliton_analysis (tablas trig 1D 2D/3D) y box_blur_axis (sin rem_euclid)
+    let mut us2 = QuantumSpacetimeUniverse::new(24, 24, 1, 0.4, 0.0, 1.0);
+    us2.inject_energy_blob(7, 15, 0, 1.8, 8.0);
+    assert!(us2.analyze_solitons() >= 1);
+    let st2 = &us2.sol.stats;
+    assert!((st2[2] - 7.0).abs() < 0.15 && (st2[3] - 15.0).abs() < 0.15, "PERF-06 2D centroid={:?}", &st2[2..4]);
+
+    let mut us3 = QuantumSpacetimeUniverse::new(12, 12, 12, 0.4, 0.0, 1.0);
+    us3.inject_energy_blob(4, 7, 9, 1.6, 8.0);
+    assert!(us3.analyze_solitons() >= 1);
+    let st3 = &us3.sol.stats;
+    assert!(
+        (st3[2] - 4.0).abs() < 0.2 && (st3[3] - 7.0).abs() < 0.2 && (st3[4] - 9.0).abs() < 0.2,
+        "PERF-06 3D centroid={:?}",
+        &st3[2..5]
+    );
+
+    let mut usoup = QuantumSpacetimeUniverse::new(6, 6, 1, 0.3, 0.0, 1.0);
+    usoup.seed_random_soup(9.0, 42);
+    let snorm = usoup.total_norm();
+    assert!(snorm.is_finite() && snorm > 0.0, "PERF-06 box_blur_axis con r>len falló: {snorm}");
+
+    // 7. PERF-04: determinismo exacto bajo par_map en DMRG dos especies y Kaplan-Sen N=4
+    let rg1 = run_two_species_lorentz_rg(6, 1.0, 0.35, 0.25, 16);
+    let rg2 = run_two_species_lorentz_rg(6, 1.0, 0.35, 0.25, 16);
+    assert_eq!(rg1, rg2, "PERF-04: run_two_species_lorentz_rg debe ser determinista bajo par_map");
+    assert!(!rg1.is_empty() && rg1.iter().all(|v| v.is_finite()));
+
+    let ks1 = run_via_a_chiral_kaplan_sen_n4(6, 0.55);
+    let ks2 = run_via_a_chiral_kaplan_sen_n4(6, 0.55);
+    assert_eq!(ks1, ks2, "PERF-04: run_via_a_chiral_kaplan_sen_n4 debe ser determinista bajo par_map");
+    assert!(!ks1.is_empty() && ks1.iter().all(|v| v.is_finite()));
+}

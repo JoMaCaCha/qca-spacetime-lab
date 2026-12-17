@@ -1,6 +1,8 @@
 //! PRNG propio con semilla (SplitMix64): sin `rand` ni `getrandom` (§4.1), para que las
 //! sopas y los ruidos sean reproducibles bit a bit.
 
+#![cfg_attr(not(feature = "research-batch"), allow(dead_code))]
+
 #[derive(Clone, Debug)]
 pub struct SplitMix64 {
     state: u64,

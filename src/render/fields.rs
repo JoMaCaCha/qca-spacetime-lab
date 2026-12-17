@@ -85,7 +85,7 @@ impl QuantumSpacetimeUniverse {
         let n = self.w * self.h;
         let nco = self.ncol;
         let stride = self.stride();
-        if stride < 4 * nco || self.buffer_read.len() < n.saturating_mul(stride) {
+        if self.nc != 2 || stride < 4 * nco || self.buffer_read.len() < n.saturating_mul(stride) {
             return;
         }
         let want_gauge = self.render_mode == 4 && self.em.mode != 0 && nco == 1;
@@ -182,11 +182,26 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Solo densidad total `|ψ|²` de una celda del motor de espinores (evita calcular espín y fases en MIP).
+    /// Cuando `sw.distinct` está activo, suma incoherentemente `sw.parts` en coherencia con `sw_density`.
     #[inline]
     fn spinor_density_only(&self, i: usize) -> f32 {
         let st = 2 * self.sw.ns * self.ncol;
         let off = i.saturating_mul(st);
-        if st == 0 || off.saturating_add(st) > self.sw.psi.len() {
+        if st == 0 {
+            return 0.0;
+        }
+        if self.sw.distinct && !self.sw.parts.is_empty() {
+            let mut e = 0.0f64;
+            for part in &self.sw.parts {
+                if off.saturating_add(st) <= part.len() {
+                    for &v in &part[off..off + st] {
+                        e += v * v;
+                    }
+                }
+            }
+            return e as f32;
+        }
+        if off.saturating_add(st) > self.sw.psi.len() {
             return 0.0;
         }
         let mut e = 0.0f64;
@@ -197,29 +212,55 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Densidad y espín (⟨Σ_x⟩, ⟨Σ_z⟩) de una celda del motor de espinores (Dirac 3D o Weyl).
+    /// Con `sw.distinct` activo, suma incoherentemente densidad y espín sobre `sw.parts` y toma
+    /// la fase de la parte dominante en la celda para evitar interferencia destructiva espuria.
     #[inline]
     fn spinor_cell(&self, i: usize) -> (f32, f32, f32, f32, f32) {
         let ns = self.sw.ns;
         let nco = self.ncol;
         let st = 2 * ns * nco;
         let off = i.saturating_mul(st);
-        if st == 0 || off.saturating_add(st) > self.sw.psi.len() {
+        if st == 0 {
             return (0.0, 0.0, 0.0, 0.0, 0.0);
         }
-        let p = &self.sw.psi[off..off + st];
-        let (mut e, mut sx, mut sz, mut re, mut im) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for blk in 0..ns / 2 {
-            for a in 0..nco {
-                let u = (p[2 * ((2 * blk) * nco + a)], p[2 * ((2 * blk) * nco + a) + 1]);
-                let d = (p[2 * ((2 * blk + 1) * nco + a)], p[2 * ((2 * blk + 1) * nco + a) + 1]);
-                let (nu, nd) = (u.0 * u.0 + u.1 * u.1, d.0 * d.0 + d.1 * d.1);
-                e += nu + nd;
-                sx += 2.0 * (u.0 * d.0 + u.1 * d.1);
-                sz += nu - nd;
-                re += u.0 + d.0;
-                im += u.1 + d.1;
+        let eval_slice = |p: &[f64]| -> (f64, f64, f64, f64, f64) {
+            let (mut e, mut sx, mut sz, mut re, mut im) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for blk in 0..ns / 2 {
+                for a in 0..nco {
+                    let u = (p[2 * ((2 * blk) * nco + a)], p[2 * ((2 * blk) * nco + a) + 1]);
+                    let d = (p[2 * ((2 * blk + 1) * nco + a)], p[2 * ((2 * blk + 1) * nco + a) + 1]);
+                    let (nu, nd) = (u.0 * u.0 + u.1 * u.1, d.0 * d.0 + d.1 * d.1);
+                    e += nu + nd;
+                    sx += 2.0 * (u.0 * d.0 + u.1 * d.1);
+                    sz += nu - nd;
+                    re += u.0 + d.0;
+                    im += u.1 + d.1;
+                }
             }
+            (e, sx, sz, re, im)
+        };
+        if self.sw.distinct && !self.sw.parts.is_empty() {
+            let (mut e_tot, mut sx_tot, mut sz_tot) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut best_e, mut best_re, mut best_im) = (-1.0f64, 0.0f64, 0.0f64);
+            for part in &self.sw.parts {
+                if off.saturating_add(st) <= part.len() {
+                    let (ep, sxp, szp, rep, imp) = eval_slice(&part[off..off + st]);
+                    e_tot += ep;
+                    sx_tot += sxp;
+                    sz_tot += szp;
+                    if ep > best_e {
+                        best_e = ep;
+                        best_re = rep;
+                        best_im = imp;
+                    }
+                }
+            }
+            return (e_tot as f32, sx_tot as f32, sz_tot as f32, best_re as f32, best_im as f32);
         }
+        if off.saturating_add(st) > self.sw.psi.len() {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let (e, sx, sz, re, im) = eval_slice(&self.sw.psi[off..off + st]);
         (e as f32, sx as f32, sz as f32, re as f32, im as f32)
     }
 
@@ -231,7 +272,9 @@ impl QuantumSpacetimeUniverse {
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let st = 2 * self.sw.ns * self.ncol;
-        if st == 0 || self.sw.psi.len() < self.n.saturating_mul(st) {
+        let need_len = self.n.saturating_mul(st);
+        let has_distinct = self.sw.distinct && self.sw.parts.iter().any(|p| p.len() >= need_len);
+        if st == 0 || (self.sw.psi.len() < need_len && !has_distinct) {
             return;
         }
         if !(self.dim == 3 && self.view == 2) && self.image.len() < wh.saturating_mul(4) {
@@ -240,12 +283,8 @@ impl QuantumSpacetimeUniverse {
         let use_mip = self.dim == 3 && self.view != 1;
         let mut emax = 0.0f32;
         if self.dim == 3 && self.view == 2 {
-            if self.e_eff.len() != self.n {
-                let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
-                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
-                    return;
-                };
-                self.e_eff = v;
+            if !self.ensure_render_e_eff() {
+                return;
             }
             for i in 0..self.n {
                 let e = self.spinor_density_only(i);
@@ -389,12 +428,8 @@ impl QuantumSpacetimeUniverse {
         }
         let mut emax = 0.0f32;
         if self.view == 2 {
-            if self.e_eff.len() != self.n {
-                let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
-                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
-                    return;
-                };
-                self.e_eff = v;
+            if !self.ensure_render_e_eff() {
+                return;
             }
             for i in 0..self.n {
                 let e: f64 = (0..5).map(|f| self.sm_field_density(i, f)).sum();
@@ -531,12 +566,8 @@ impl QuantumSpacetimeUniverse {
     pub(super) fn render_higgs(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
         if self.dim == 3 && self.view == 2 {
-            if self.e_eff.len() != self.n {
-                let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
-                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
-                    return;
-                };
-                self.e_eff = v;
+            if !self.ensure_render_e_eff() {
+                return;
             }
             let scale = self.e_max;
             for i in 0..self.n {

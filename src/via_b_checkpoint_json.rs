@@ -72,7 +72,13 @@ pub(crate) fn save_pt_checkpoint_result(
     let PtCheckpointMeta { tag, n_elem, matter_mode, sweeps, rng_seed } = meta;
     let clean_tag = sanitize_ckpt_tag(tag)
         .ok_or_else(|| format!("etiqueta de checkpoint inválida rechazada: {tag:?}"))?;
-    if n_elem == 0 || betas.is_empty() || perms.len() != betas.len() || spins.len() != betas.len() {
+    if n_elem == 0
+        || n_elem > 128
+        || betas.is_empty()
+        || betas.len() > 64
+        || perms.len() != betas.len()
+        || spins.len() != betas.len()
+    {
         return Err(format!(
             "dimensiones inconsistentes en checkpoint {clean_tag}: n_elem={n_elem}, betas={}, perms={}, spins={}",
             betas.len(),
@@ -80,10 +86,25 @@ pub(crate) fn save_pt_checkpoint_result(
             spins.len()
         ));
     }
-    if !betas.iter().all(|b| b.is_finite())
-        || perms.iter().any(|p| p.len() != n_elem)
-        || spins.iter().any(|sp| sp.len() != n_elem)
-    {
+    let betas_ok = betas.iter().all(|b| b.is_finite() && (-10.0..=10.0).contains(b))
+        && betas.windows(2).all(|w| w[1] - w[0] > 1e-12);
+    let perms_ok = perms.iter().all(|p| {
+        if p.len() != n_elem {
+            return false;
+        }
+        let mut seen = [false; 128];
+        for &v in p {
+            if v >= n_elem || seen[v] {
+                return false;
+            }
+            seen[v] = true;
+        }
+        true
+    });
+    let spins_ok = spins
+        .iter()
+        .all(|sp| sp.len() == n_elem && sp.iter().all(|&s| s == 1 || s == -1));
+    if !betas_ok || !perms_ok || !spins_ok {
         return Err(format!("datos de réplicas inválidos o no finitos en checkpoint {clean_tag}"));
     }
     let mut s = String::with_capacity(512 + perms.len().saturating_mul(n_elem.saturating_mul(6) + 24));
@@ -663,6 +684,12 @@ pub(crate) fn parse_pt_checkpoint_json(
         return None;
     }
 
+    let has_modern_provenance = root_keys.contains("crate_version")
+        || root_keys.contains("git_sha")
+        || root_keys.contains("rustc_version");
+    if has_modern_provenance && parsed_schema.is_none() {
+        return None;
+    }
     if let Some(sv) = parsed_schema {
         if sv != crate::research_io::RESEARCH_SCHEMA_VERSION || rng_seed.is_none() {
             return None;

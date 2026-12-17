@@ -35,40 +35,74 @@ pub fn build_provenance_json_fields() -> String {
     )
 }
 
-/// Calcula la media compensada en dos pasadas y la desviación máxima `max |x − μ|` sin overflow
-/// en `~1e308` ni underflow en subnormales. Devuelve `None` si alguna entrada es no finita.
-fn scaled_mean_and_max_dev(xs: &[f64]) -> Option<(f64, f64)> {
+/// Devuelve una potencia exacta de 2 cercana a `abs_max` (o `2^-1022` para subnormales) de modo que
+/// dividir `x / scale` desplaza únicamente el exponente IEEE-754 sin error de redondeo en mantisa
+/// y garantiza `u_i = x_i / scale ∈ [-2, 2]` (inmune a overflow en `x - mu` cerca de `±1.7e308`).
+#[inline]
+fn exact_pow2_scale(abs_max: f64) -> f64 {
+    let bits = abs_max.to_bits() & 0x7ff0_0000_0000_0000;
+    if bits == 0 {
+        f64::MIN_POSITIVE
+    } else {
+        f64::from_bits(bits)
+    }
+}
+
+/// Resultado del centrado compensado en dos pasadas invariante a escala, expresado en coordenadas
+/// normalizadas `u_i = x_i / scale` (`scale` potencia exacta de 2) para eliminar overflow en `x - μ`.
+enum ScaledCenter {
+    NonFinite,
+    Constant(f64),
+    Valid {
+        scale: f64,
+        mu_s: f64,
+        dev_s: f64,
+        mu: f64,
+    },
+}
+
+/// Calcula media compensada en dos pasadas y desviación máxima `dev_s = max |x/scale − mu_s|` sin
+/// overflow en `~1.7e308` (incluso en series asimétricas de signo opuesto) ni pérdida en subnormales.
+fn compensated_mean_and_scale(xs: &[f64], treat_eps_as_const: bool) -> ScaledCenter {
     let n = xs.len();
     if n == 0 {
-        return Some((0.0, 0.0));
+        return ScaledCenter::Constant(0.0);
     }
     if xs.iter().any(|x| !x.is_finite()) {
-        return None;
+        return ScaledCenter::NonFinite;
     }
     if n == 1 || xs.iter().all(|&x| x == xs[0]) {
-        return Some((xs[0], 0.0));
+        return ScaledCenter::Constant(xs[0]);
     }
     let abs_max = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
     if !abs_max.is_finite() {
-        return None;
+        return ScaledCenter::NonFinite;
     }
     if abs_max == 0.0 {
-        return Some((0.0, 0.0));
+        return ScaledCenter::Constant(0.0);
     }
+    let scale = exact_pow2_scale(abs_max);
     let nf = n as f64;
-    let mu0 = (xs.iter().map(|&x| x / abs_max).sum::<f64>() / nf) * abs_max;
-    if !mu0.is_finite() {
-        return None;
+    let mu0_s = xs.iter().map(|&x| x / scale).sum::<f64>() / nf;
+    if !mu0_s.is_finite() {
+        return ScaledCenter::NonFinite;
     }
-    let mu = mu0 + (xs.iter().map(|&x| (x - mu0) / abs_max).sum::<f64>() / nf) * abs_max;
+    let mu_s = mu0_s + xs.iter().map(|&x| (x / scale) - mu0_s).sum::<f64>() / nf;
+    if !mu_s.is_finite() {
+        return ScaledCenter::NonFinite;
+    }
+    let dev_s = xs.iter().fold(0.0f64, |acc, &x| acc.max(((x / scale) - mu_s).abs()));
+    if !dev_s.is_finite() {
+        return ScaledCenter::NonFinite;
+    }
+    let mu = mu_s * scale;
     if !mu.is_finite() {
-        return None;
+        return ScaledCenter::NonFinite;
     }
-    let dev_scale = xs.iter().fold(0.0f64, |acc, &x| acc.max((x - mu).abs()));
-    if !dev_scale.is_finite() {
-        return None;
+    if dev_s == 0.0 || (treat_eps_as_const && dev_s <= 4.0 * f64::EPSILON * (abs_max / scale)) {
+        return ScaledCenter::Constant(mu);
     }
-    Some((mu, dev_scale))
+    ScaledCenter::Valid { scale, mu_s, dev_s, mu }
 }
 
 /// Media y desviación estándar muestral (con denominador `n - 1`), resistente a overflow en `~1e308`.
@@ -82,22 +116,24 @@ pub fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     if xs.is_empty() {
         return (0.0, 0.0);
     }
-    let Some((mu, dev_scale)) = scaled_mean_and_max_dev(xs) else {
-        return (f64::NAN, f64::NAN);
+    let (scale, mu_s, dev_s, mu) = match compensated_mean_and_scale(xs, false) {
+        ScaledCenter::NonFinite => return (f64::NAN, f64::NAN),
+        ScaledCenter::Constant(m) => return (m, 0.0),
+        ScaledCenter::Valid { scale, mu_s, dev_s, mu } => (scale, mu_s, dev_s, mu),
     };
-    if xs.len() <= 1 || dev_scale == 0.0 {
+    if xs.len() <= 1 {
         return (mu, 0.0);
     }
     let denom = (xs.len() as f64 - 1.0).max(1.0);
     let var_s = xs
         .iter()
         .map(|&x| {
-            let d = (x - mu) / dev_scale;
+            let d = ((x / scale) - mu_s) / dev_s;
             d * d
         })
         .sum::<f64>()
         / denom;
-    (mu, var_s.max(0.0).sqrt() * dev_scale)
+    (mu, (var_s.max(0.0).sqrt() * dev_s) * scale)
 }
 
 /// Media y error estándar de la media (`std / √n`).
@@ -109,52 +145,6 @@ pub fn mean_and_sem(xs: &[f64]) -> (f64, f64) {
     (mu, std / (xs.len() as f64).sqrt())
 }
 
-/// Resultado del centrado compensado en dos pasadas invariante a escala (`μ` y `max |x − μ|`).
-enum ScaledCenter {
-    NonFinite,
-    Constant,
-    Valid { mu: f64, dev_scale: f64 },
-}
-
-/// Calcula media compensada en dos pasadas y escala de desviación `max |x − μ|` sin overflow en
-/// `~1e307` ni pérdida de precisión en subnormales o series con offset `μ >> σ`.
-fn compensated_mean_and_scale(xs: &[f64]) -> ScaledCenter {
-    let n = xs.len();
-    if n == 0 {
-        return ScaledCenter::Constant;
-    }
-    if xs.iter().any(|x| !x.is_finite()) {
-        return ScaledCenter::NonFinite;
-    }
-    if xs.iter().all(|&x| x == xs[0]) {
-        return ScaledCenter::Constant;
-    }
-    let abs_max = xs.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-    if !abs_max.is_finite() {
-        return ScaledCenter::NonFinite;
-    }
-    if abs_max == 0.0 {
-        return ScaledCenter::Constant;
-    }
-    let nf = n as f64;
-    let mu0 = (xs.iter().map(|&x| x / abs_max).sum::<f64>() / nf) * abs_max;
-    if !mu0.is_finite() {
-        return ScaledCenter::NonFinite;
-    }
-    let mu = mu0 + (xs.iter().map(|&x| (x - mu0) / abs_max).sum::<f64>() / nf) * abs_max;
-    if !mu.is_finite() {
-        return ScaledCenter::NonFinite;
-    }
-    let dev_scale = xs.iter().fold(0.0f64, |acc, &x| acc.max((x - mu).abs()));
-    if !dev_scale.is_finite() {
-        return ScaledCenter::NonFinite;
-    }
-    if dev_scale <= 4.0 * f64::EPSILON * abs_max {
-        return ScaledCenter::Constant;
-    }
-    ScaledCenter::Valid { mu, dev_scale }
-}
-
 /// Tiempo de autocorrelación integrado τ_int = ½ + Σ_{t=1}^W ρ(t) mediante ventana automática
 /// de Madras–Sokal (corta cuando t ≥ 6·τ_int o ρ(t) ≤ 0, hasta `n / 3`).
 /// Usa FFT con relleno de ceros O(n log n) para series largas (`n >= 256`) y suma directa para series cortas.
@@ -163,15 +153,15 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     if n < 8 {
         return 0.5;
     }
-    let (mu, dev_scale) = match compensated_mean_and_scale(xs) {
+    let (scale, mu_s, dev_s) = match compensated_mean_and_scale(xs, true) {
         ScaledCenter::NonFinite => return f64::NAN,
-        ScaledCenter::Constant => return 0.5,
-        ScaledCenter::Valid { mu, dev_scale } => (mu, dev_scale),
+        ScaledCenter::Constant(_) => return 0.5,
+        ScaledCenter::Valid { scale, mu_s, dev_s, .. } => (scale, mu_s, dev_s),
     };
     let c0: f64 = xs
         .iter()
         .map(|&x| {
-            let d = (x - mu) / dev_scale;
+            let d = ((x / scale) - mu_s) / dev_s;
             d * d
         })
         .sum::<f64>()
@@ -188,14 +178,26 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
         let Some(n_fft) = n.checked_mul(2).and_then(usize::checked_next_power_of_two) else {
             return f64::NAN;
         };
-        let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n_fft];
+        let Some(mut buf) =
+            crate::util::try_alloc_vec(n_fft, rustfft::num_complex::Complex::new(0.0f64, 0.0))
+        else {
+            return f64::NAN;
+        };
         for (i, &x) in xs.iter().enumerate() {
-            buf[i].re = (x - mu) / dev_scale;
+            buf[i].re = ((x / scale) - mu_s) / dev_s;
         }
-        let fwd = crate::fftn::plan_fft_forward_f64(n_fft);
-        let inv = crate::fftn::plan_fft_inverse_f64(n_fft);
+        let (Some(fwd), Some(inv)) = (
+            crate::fftn::try_plan_fft_forward_f64(n_fft),
+            crate::fftn::try_plan_fft_inverse_f64(n_fft),
+        ) else {
+            return f64::NAN;
+        };
         let sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
-        let mut scratch = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); sc_len];
+        let Some(mut scratch) =
+            crate::util::try_alloc_vec(sc_len, rustfft::num_complex::Complex::new(0.0f64, 0.0))
+        else {
+            return f64::NAN;
+        };
         fwd.process_with_scratch(&mut buf, &mut scratch);
         for v in &mut buf {
             *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
@@ -222,7 +224,7 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
             let mut num = 0.0;
             let cnt = n - lag;
             for i in 0..cnt {
-                num += ((xs[i] - mu) / dev_scale) * ((xs[i + lag] - mu) / dev_scale);
+                num += (((xs[i] / scale) - mu_s) / dev_s) * (((xs[i + lag] / scale) - mu_s) / dev_s);
             }
             let rho = (num / cnt as f64) / c0;
             if !rho.is_finite() {
@@ -250,26 +252,26 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     if !xs.iter().all(|v| v.is_finite()) {
         return (f64::NAN, f64::NAN);
     }
-    let Some((mu, dev_scale)) = scaled_mean_and_max_dev(xs) else {
-        return (f64::NAN, f64::NAN);
+    let (scale, mu_s, dev_s, mu) = match compensated_mean_and_scale(xs, false) {
+        ScaledCenter::NonFinite => return (f64::NAN, f64::NAN),
+        ScaledCenter::Constant(m) => return (m, 0.0),
+        ScaledCenter::Valid { scale, mu_s, dev_s, mu } => (scale, mu_s, dev_s, mu),
     };
     if n < 4 || n_boot < 2 {
         let (_, s) = mean_and_std(xs);
         return (mu, s / (n.max(1) as f64).sqrt());
     }
-    if dev_scale == 0.0 {
-        return (mu, 0.0);
-    }
     let b = block_len.clamp(1, (n / 2).max(1));
     let n_blocks = n.div_ceil(b);
     let max_start = n - b + 1;
-    // Sumas prefijas centradas en μ y normalizadas por `dev_scale`: eliminan cancelación y overflow en ~1e308.
-    let mut prefix = Vec::with_capacity(n + 1);
-    prefix.push(0.0f64);
+    // Sumas prefijas centradas en `mu_s` y normalizadas por `dev_s`: eliminan cancelación y overflow en ~1.7e308.
+    let Some(mut prefix) = crate::util::try_alloc_vec(n + 1, 0.0f64) else {
+        return (mu, f64::NAN);
+    };
     let mut run = 0.0f64;
-    for &x in xs {
-        run += (x - mu) / dev_scale;
-        prefix.push(run);
+    for (i, &x) in xs.iter().enumerate() {
+        run += ((x / scale) - mu_s) / dev_s;
+        prefix[i + 1] = run;
     }
     let mut rng = SplitMix64::new(seed ^ 0xB007_574A);
     // Varianza en línea de Welford en memoria O(1) sobre desplazamientos adimensionales respecto a μ.
@@ -294,7 +296,7 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
     if !w_m2.is_finite() {
         return (mu, f64::NAN);
     }
-    let err = (w_m2 / (n_boot - 1) as f64).max(0.0).sqrt() * dev_scale;
+    let err = ((w_m2 / (n_boot - 1) as f64).max(0.0).sqrt() * dev_s) * scale;
     (mu, err)
 }
 
@@ -308,15 +310,15 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     if n < 4 {
         return (0.0, 0.0, 0.0);
     }
-    let (mu, dev_scale) = match compensated_mean_and_scale(s_total) {
+    let (scale, mu_s, dev_s) = match compensated_mean_and_scale(s_total, true) {
         ScaledCenter::NonFinite => return (f64::NAN, f64::NAN, f64::NAN),
-        ScaledCenter::Constant => return (0.0, 0.0, 0.0),
-        ScaledCenter::Valid { mu, dev_scale } => (mu, dev_scale),
+        ScaledCenter::Constant(_) => return (0.0, 0.0, 0.0),
+        ScaledCenter::Valid { scale, mu_s, dev_s, .. } => (scale, mu_s, dev_s),
     };
     let mut m2_s = 0.0;
     let mut m4_s = 0.0;
     for &x in s_total {
-        let d = (x - mu) / dev_scale;
+        let d = ((x / scale) - mu_s) / dev_s;
         let d2 = d * d;
         m2_s += d2;
         m4_s += d2 * d2;
@@ -324,7 +326,7 @@ pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f
     m2_s /= n as f64;
     m4_s /= n as f64;
     let inv_sqrt_n = 1.0 / (n_elem.max(1) as f64).sqrt();
-    let root_chi = m2_s.max(0.0).sqrt() * (dev_scale * inv_sqrt_n);
+    let root_chi = (m2_s.max(0.0).sqrt() * dev_s) * (scale * inv_sqrt_n);
     let chi = root_chi * root_chi;
     let root_cv = beta.abs() * root_chi;
     let cv = root_cv * root_cv;
@@ -384,48 +386,49 @@ pub fn gelman_rubin_rhat(chains: &[&[f64]]) -> f64 {
     let nf = n as f64;
     let nf_m1 = (n - 1) as f64;
     let mf = m as f64;
-    // Media global compensada y normalización por `dev_scale = max(|x - grand_mean|)` para invarianza
-    // exacta de escala (tanto en observables diminutos/subnormales como en escalas enormes ~1e200).
-    let mut grand_s = 0.0f64;
+    // Media global compensada en coordenadas normalizadas `u_i = x_i / scale` (`scale` potencia exacta
+    // de 2) para invarianza exacta de escala y cero overflow en `x - grand` cerca de `±1.7e308`.
+    let scale = exact_pow2_scale(abs_max);
+    let mut grand0_s = 0.0f64;
     for &c in chains {
         let tail = &c[c.len() - n..];
-        grand_s += tail.iter().map(|&x| x / abs_max).sum::<f64>() / nf;
+        grand0_s += tail.iter().map(|&x| x / scale).sum::<f64>() / nf;
     }
-    let grand0 = (grand_s / mf) * abs_max;
-    if !grand0.is_finite() {
+    grand0_s /= mf;
+    if !grand0_s.is_finite() {
         return f64::NAN;
     }
     let mut corr_s = 0.0f64;
     for &c in chains {
         let tail = &c[c.len() - n..];
-        corr_s += tail.iter().map(|&x| (x - grand0) / abs_max).sum::<f64>() / nf;
+        corr_s += tail.iter().map(|&x| (x / scale) - grand0_s).sum::<f64>() / nf;
     }
-    let grand = grand0 + (corr_s / mf) * abs_max;
-    if !grand.is_finite() {
+    let grand_s = grand0_s + corr_s / mf;
+    if !grand_s.is_finite() {
         return f64::NAN;
     }
-    let mut dev_scale = 0.0f64;
+    let mut dev_s = 0.0f64;
     for &c in chains {
         let tail = &c[c.len() - n..];
         for &x in tail {
-            dev_scale = dev_scale.max((x - grand).abs());
+            dev_s = dev_s.max(((x / scale) - grand_s).abs());
         }
     }
-    if !dev_scale.is_finite() {
+    if !dev_s.is_finite() {
         return f64::NAN;
     }
-    if dev_scale <= 4.0 * f64::EPSILON * abs_max {
+    if dev_s <= 4.0 * f64::EPSILON * (abs_max / scale) {
         return 1.0;
     }
     let mut means = Vec::with_capacity(m);
     let mut vars = Vec::with_capacity(m);
     for &c in chains {
         let tail = &c[c.len() - n..];
-        let mu = tail.iter().map(|&x| (x - grand) / dev_scale).sum::<f64>() / nf;
+        let mu = tail.iter().map(|&x| ((x / scale) - grand_s) / dev_s).sum::<f64>() / nf;
         let v = tail
             .iter()
             .map(|&x| {
-                let d = (x - grand) / dev_scale - mu;
+                let d = ((x / scale) - grand_s) / dev_s - mu;
                 d * d
             })
             .sum::<f64>()
@@ -632,7 +635,9 @@ fn is_windows_reserved_name(seg: &str) -> bool {
         upper.as_str(),
         "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
             | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "COM\u{00B9}" | "COM\u{00B2}" | "COM\u{00B3}"
             | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            | "LPT\u{00B9}" | "LPT\u{00B2}" | "LPT\u{00B3}"
     )
 }
 
@@ -904,7 +909,22 @@ fn safe_research_path(rel_path: &str) -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn next_tmp_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static TMP_SEQ: OnceLock<AtomicU64> = OnceLock::new();
+    let counter = TMP_SEQ.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() as u64) ^ ((d.as_nanos() >> 64) as u64))
+            .unwrap_or(0);
+        let mut rng = SplitMix64::new(
+            nanos ^ ((std::process::id() as u64).rotate_left(32)) ^ 0x544D_5053_4551_0001,
+        );
+        AtomicU64::new(rng.next_u64() & 0xFFFF_FFFF)
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
@@ -941,7 +961,6 @@ pub(crate) fn write_research_file_in_dir(
 ) -> std::io::Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::sync::atomic::Ordering;
 
     let p = safe_research_path_in_dir(base_dir, rel_path)?;
     let parent = p.parent().ok_or_else(|| {
@@ -988,7 +1007,7 @@ pub(crate) fn write_research_file_in_dir(
         let mut opened = None;
         let mut last_open_err = None;
         for _ in 0..32 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let seq = next_tmp_seq();
             let cand = canon_parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&cand) {
                 Ok(f) => {
@@ -1062,8 +1081,11 @@ pub fn write_research_file(rel_path: &str, content: &str) -> std::io::Result<()>
 /// assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
 /// ```
 pub fn escape_csv_field(field: &str) -> String {
-    let starts_raw_ctrl = field.bytes().next().is_some_and(|b| matches!(b, b'\t' | b'\r'));
-    let trimmed = field.trim_start();
+    let starts_raw_ctrl = field
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_control() || c == '\u{FEFF}');
+    let trimmed = field.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
     let starts_formula_trimmed = trimmed
         .bytes()
         .next()
@@ -1122,15 +1144,25 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
 
     // `safe_research_path_in_dir` ya validó `reject_if_symlink` en `base_dir` y cada componente relativo.
     let p = safe_research_path_in_dir(base_dir, rel_path)?;
+    let parent = p.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "research path missing parent directory")
+    })?;
+    let fname = p.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "research path missing file name")
+    })?;
     let canon_base = std::fs::canonicalize(base_dir)?;
-    let canon_p = std::fs::canonicalize(&p)?;
-    if !canon_p.starts_with(&canon_base) {
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(&canon_base) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "resolved research file escapes base directory",
         ));
     }
-    let pre_meta = std::fs::symlink_metadata(&canon_p)?;
+    // Canonicalizar solo `parent` y anexar `fname` sin resolver el segmento hoja, para que
+    // `symlink_metadata` y `O_NOFOLLOW` rechacen un symlink hoja incluso si apunta dentro de `base_dir`.
+    let target = canon_parent.join(fname);
+    reject_if_symlink(&target)?;
+    let pre_meta = std::fs::symlink_metadata(&target)?;
     if !pre_meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1138,20 +1170,24 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
         ));
     }
     #[cfg(windows)]
-    let pre_file_id = {
-        use std::os::windows::fs::OpenOptionsExt;
+    let (pre_file_id, pre_is_reparse) = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let pre_handle = std::fs::OpenOptions::new()
             .access_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&canon_p)?;
+            .open(&target)?;
         if windows_handle_is_name_surrogate(&pre_handle)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing surrogate reparse point before open",
             ));
         }
-        windows_handle_file_id(&pre_handle)?
+        (
+            windows_handle_file_id(&pre_handle)?,
+            (pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+        )
     };
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -1163,7 +1199,17 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
             opts.custom_flags(flags);
         }
     }
-    let file = opts.open(&canon_p)?;
+    #[cfg(windows)]
+    {
+        // Para archivos locales normales (no placeholder cloud OneDrive), abrir con
+        // `FILE_FLAG_OPEN_REPARSE_POINT` evita atravesar un symlink TOCTOU hacia SMB o named pipes.
+        if !pre_is_reparse {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = opts.open(&target)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -1187,10 +1233,10 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let final_path = windows_handle_final_path(&file)?;
         let opened_file_id = windows_handle_file_id(&file)?;
-        let post_link_meta = std::fs::symlink_metadata(&canon_p)?;
+        let post_link_meta = std::fs::symlink_metadata(&target)?;
         let post_is_surrogate = post_link_meta.file_type().is_symlink()
             || ((post_link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                && windows_path_is_name_surrogate(&canon_p)?);
+                && windows_path_is_name_surrogate(&target)?);
         let handle_is_surrogate = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             && windows_handle_is_name_surrogate(&file)?;
         if !final_path.starts_with(&canon_base)

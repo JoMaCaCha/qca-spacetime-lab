@@ -365,13 +365,23 @@ export function peakFreq(ys, lo, hi) {
   for (let t = 0; t < n; t++) {
     wy[t] = (0.5 - 0.5 * Math.cos(invNm1 * t)) * (ys[t] - mean);
   }
+  // Singleton trigonometric recurrence: zero Math.cos/Math.sin inside the O(n) loop and exact
+  // conditioning even as w -> 0 (via a = 2·sin²(w/2)).
   const pw = (w) => {
+    const sinHalf = Math.sin(0.5 * w);
+    const a = 2 * sinHalf * sinHalf;
+    const b = Math.sin(w);
+    let cr = 1;
+    let ci = 0;
     let re = 0;
     let im = 0;
     for (let t = 0; t < n; t++) {
       const y = wy[t];
-      re += y * Math.cos(w * t);
-      im -= y * Math.sin(w * t);
+      re += y * cr;
+      im -= y * ci;
+      const nr = cr - (a * cr + b * ci);
+      ci = ci - (a * ci - b * cr);
+      cr = nr;
     }
     return re * re + im * im;
   };
@@ -482,16 +492,21 @@ export function ewaldGreen3(d, L) {
   return s;
 }
 
-/** Seeded Gaussian PRNG (mulberry32 + Box–Muller). */
-export function gaussRng(seed) {
+/** Seeded uniform PRNG in [0, 1) (mulberry32). */
+export function uniformRng(seed) {
   let s = seed >>> 0;
-  const uni = () => {
+  return () => {
     s = (s + 0x6D2B79F5) >>> 0;
     let t = s;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** Seeded Gaussian PRNG (mulberry32 + Box–Muller). */
+export function gaussRng(seed) {
+  const uni = uniformRng(seed);
   return () => {
     let u1 = uni();
     if (u1 < 1e-300) u1 = 1e-300;

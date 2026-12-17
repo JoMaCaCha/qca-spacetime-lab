@@ -154,6 +154,9 @@ export function createWorkerClient({
   }
 
   function fallbackPendingToMainThread(pendingEntries) {
+    if (pendingEntries.some((entry) => taskKeepsBuffers(entry.method))) {
+      hasLiveBuffers = true;
+    }
     for (const entry of pendingEntries) {
       scheduleMainTask(
         entry.method,
@@ -177,6 +180,15 @@ export function createWorkerClient({
         if (labWorker !== w) return;
         const { id, ok, fatal, bootError, result, error } = ev.data || {};
         const entry = workerPending.get(id);
+        if (!ok && !workerBooted && bootError === true) {
+          // Pre-boot WASM init failure (even a RuntimeError) inside the worker: fall back transparently to main thread.
+          workerDisabled = true;
+          const pending = Array.from(workerPending.values());
+          workerPending.clear();
+          teardownWorker(w, null);
+          fallbackPendingToMainThread(pending);
+          return;
+        }
         if (fatal) {
           workerPending.delete(id);
           const err = new Error(error || 'WebAssembly runtime error in worker');
@@ -187,6 +199,9 @@ export function createWorkerClient({
         if (ok) {
           workerBooted = true;
           if (!entry) {
+            if (ev.data && ev.data.preservedBuffers === false) {
+              hasLiveBuffers = anyPendingKeepsBuffers();
+            }
             scheduleIdleTermination();
             return;
           }
@@ -216,6 +231,9 @@ export function createWorkerClient({
         }
         if (bootError === false) workerBooted = true;
         if (!entry) {
+          if (ev.data && ev.data.preservedBuffers === false) {
+            hasLiveBuffers = anyPendingKeepsBuffers();
+          }
           scheduleIdleTermination();
           return;
         }
@@ -337,7 +355,7 @@ export function createWorkerClient({
     );
     const u = isStatelessFree ? null : getPlLab();
     let fatal = false;
-    let keepBuffers = false;
+    let keepBuffers = taskKeepsBuffers(method);
     try {
       const { out, keepBuffers: keep } = executeAllowedTask(u, wasm.memory, method, args, opts, freeExports);
       keepBuffers = Boolean(keep);

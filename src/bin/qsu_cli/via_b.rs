@@ -406,6 +406,27 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
         ctx.had_err = true;
         wl_ok = false;
     }
+    // Paralelizar los 6 diagnósticos multi-cadena Gelman–Rubin R̂ (orden LPT por N y Nf descendente)
+    let mut rhat_dispatch: Vec<(usize, usize, usize)> = wl_specs
+        .iter()
+        .enumerate()
+        .map(|(gi, &(n, nf, _))| (gi, n, nf))
+        .collect();
+    rhat_dispatch.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    let mut rhat_idx = par_map_indexed(&rhat_dispatch, |_, &(gi, n, nf)| {
+        let diag = qca_spacetime_lab::via_b_causal_pt::run_via_b_multichain_rhat(
+            n,
+            nf,
+            0.80,
+            600,
+            4,
+            0x20B5_AA01 ^ ((gi as u64 + 1).wrapping_mul(7919)),
+        );
+        (gi, diag.get(3).copied().unwrap_or(f64::NAN))
+    });
+    rhat_idx.sort_by_key(|(gi, _)| *gi);
+    let rhat_by_group: Vec<f64> = rhat_idx.into_iter().map(|(_, v)| v).collect();
+
     let mut csv_ms = String::from("N,Nf,n_seeds,beta_c_mean,beta_c_sem,chi_mean,chi_sem,ds_mean,ds_sem,df_mean,df_sem,dmm0_mean,dmm0_sem,vis_mean\n");
     for (gi, &(n, nf, _)) in wl_specs.iter().enumerate() {
         let sub: Vec<_> = wl_all.iter().filter(|(i, _)| *i == gi).map(|(_, w)| w).collect();
@@ -426,15 +447,7 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
         let (df_m, df_e) = mean_and_sem(&sub.iter().map(|w| w.barrier_df).collect::<Vec<_>>());
         let (d0_m, d0_e) = mean_and_sem(&sub.iter().map(|w| w.dmm_b0).collect::<Vec<_>>());
         let (vs_m, _) = mean_and_sem(&sub.iter().map(|w| w.visited_frac).collect::<Vec<_>>());
-        let mc_diag = qca_spacetime_lab::via_b_causal_pt::run_via_b_multichain_rhat(
-            n,
-            nf,
-            0.80,
-            600,
-            4,
-            0x20B5_AA01 ^ ((gi as u64 + 1).wrapping_mul(7919)),
-        );
-        let rhat_d0 = mc_diag.get(3).copied().unwrap_or(f64::NAN);
+        let rhat_d0 = rhat_by_group.get(gi).copied().unwrap_or(f64::NAN);
         let ms_vals = [bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m, rhat_d0];
         if !ctx.check_all_finite(&format!("via-b-multiseed(N={n},Nf={nf})"), &ms_vals) {
             wl_ok = false;

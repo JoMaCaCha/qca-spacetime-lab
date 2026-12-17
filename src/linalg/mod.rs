@@ -5,7 +5,10 @@
 //! - `mod`: tipos base (`C`, `M2`, `M2x2`, `G8`, `Eigen`), exponencial matricial (`expm_c64`),
 //!   sistemas lineales (`solve_linear_dense`), Cholesky y rotación aleatoria en `SO(3)`.
 
+#![cfg_attr(not(feature = "research-batch"), allow(dead_code, unused_imports))]
+
 mod eigen;
+#[cfg(feature = "research-batch")]
 mod krylov;
 mod svd;
 
@@ -13,11 +16,12 @@ pub use eigen::{
     diag_sym_tridiag, eig, eigvals, hermitian_eig, hermitian_eigvals, jacobi_symmetric,
 };
 pub(crate) use eigen::sym_tridiag_ql;
+#[cfg(feature = "research-batch")]
 pub use krylov::{
     lanczos_complex_tridiag, lanczos_real_ground, lanczos_real_ground_into, lanczos_real_tridiag,
     LanczosWorkspace,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 pub use krylov::lanczos_restart_vec;
 pub use svd::{
     complete_complex_isometry, lq_complex_thin, lq_real_thin, orthonormalize_columns,
@@ -504,17 +508,23 @@ mod tests {
 
     #[test]
     fn svd_and_linear_nan_safe() {
-        // SVD real con entrada NaN no debe corromper isometría U^T U = I
+        // SVD real y compleja con entrada NaN/Inf deben propagar NaN en lugar de sustituir silenciosamente por 0.0
         let a = vec![1.0, f64::NAN, 0.0, 2.0, 0.0, 0.0];
-        let (u, s, _vt) = svd_real_tall(&a, 3, 2);
-        assert!(s.iter().all(|v| v.is_finite()));
-        for i in 0..2 {
-            for j in 0..2 {
-                let dot: f64 = (0..3).map(|r| u[r * 2 + i] * u[r * 2 + j]).sum();
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!((dot - want).abs() < 1e-12);
-            }
-        }
+        let (u, s, vt) = svd_real_tall(&a, 3, 2);
+        assert_eq!((u.len(), s.len(), vt.len()), (6, 2, 4));
+        assert!(s.iter().all(|v| v.is_nan()) && u.iter().all(|v| v.is_nan()) && vt.iter().all(|v| v.is_nan()));
+        let ac = vec![
+            C::new(1.0, 0.0), C::new(0.0, f64::INFINITY),
+            C::new(0.0, 0.0), C::new(2.0, 0.0),
+            C::new(0.0, 0.0), C::new(0.0, 0.0),
+        ];
+        let (uc, sc, vhc) = svd_complex_tall(&ac, 3, 2);
+        assert_eq!((uc.len(), sc.len(), vhc.len()), (6, 2, 4));
+        assert!(
+            sc.iter().all(|v| v.is_nan())
+                && uc.iter().all(|z| z.re.is_nan() && z.im.is_nan())
+                && vhc.iter().all(|z| z.re.is_nan() && z.im.is_nan())
+        );
         assert!(solve_linear_dense(vec![f64::NAN, 0.0, 0.0, 1.0], vec![1.0, 1.0], 0.0).is_none());
         assert!(expm_c64(&[], 4).is_empty());
     }

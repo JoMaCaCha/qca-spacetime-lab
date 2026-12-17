@@ -289,6 +289,10 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
     if m == 0 || n == 0 || a.len() < mn {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+    if !a[..mn].iter().all(|v| v.is_finite()) {
+        let k = m.min(n);
+        return (vec![f64::NAN; m * k], vec![f64::NAN; k], vec![f64::NAN; k * n]);
+    }
     if m < n {
         let mut at = vec![0.0; mn];
         for i in 0..m {
@@ -312,7 +316,7 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
         }
         return (u, s, v_tr);
     }
-    if m >= 2 * n && n >= 4 && a[..mn].iter().all(|v| v.is_finite()) {
+    if m >= 2 * n && n >= 4 {
         // Prerreducción QR delgada A = Q·R (m×n, n×n) para reducir Jacobi de O(m n² sweeps) a O(n³ sweeps).
         let (q, r) = qr_thin_core(&a[..mn], m, n);
         if q.len() == mn && r.len() == n * n && r.iter().all(|v| v.is_finite()) {
@@ -336,11 +340,7 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
             }
         }
     }
-    let max_abs = a[..mn]
-        .iter()
-        .filter(|v| v.is_finite())
-        .map(|v| v.abs())
-        .fold(0.0f64, f64::max);
+    let max_abs = a[..mn].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     let mut vcols = vec![0.0f64; n * n];
     for j in 0..n {
         vcols[j * n + j] = 1.0;
@@ -357,39 +357,52 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
     let mut cols = vec![0.0f64; mn];
     for i in 0..m {
         for j in 0..n {
-            let val = a[i * n + j];
-            cols[j * m + i] = if val.is_finite() { val * inv_scale } else { 0.0 };
+            cols[j * m + i] = a[i * n + j] * inv_scale;
         }
     }
 
-    let mut col_norm2: Vec<f64> = (0..n)
-        .map(|j| cols[j * m..(j + 1) * m].iter().map(|&v| v * v).sum::<f64>())
+    let mut col_norm: Vec<f64> = (0..n)
+        .map(|j| crate::util::scaled_norm_f64(&cols[j * m..(j + 1) * m]))
         .collect();
-    let mut col_norm: Vec<f64> = col_norm2
-        .iter()
-        .map(|&n2| {
-            let nr = n2.sqrt();
-            if nr.is_finite() { nr } else { 0.0 }
-        })
-        .collect();
+    if !col_norm.iter().all(|v| v.is_finite()) {
+        return (vec![f64::NAN; mn], vec![f64::NAN; n], vec![f64::NAN; n * n]);
+    }
+    let mut col_norm2: Vec<f64> = col_norm.iter().map(|&nr| nr * nr).collect();
 
     let mut did_converge = false;
     for _ in 0..100 {
         let mut converged = true;
         for p in 0..n {
             for q in p + 1..n {
-                let app = col_norm2[p];
-                let aqq = col_norm2[q];
-                if app == 0.0 || aqq == 0.0 {
+                let np_cur = col_norm[p];
+                let nq_cur = col_norm[q];
+                if np_cur == 0.0 || nq_cur == 0.0 {
                     continue;
                 }
                 let cp = p * m;
                 let cq = q * m;
-                let mut apq = 0.0;
-                for i in 0..m {
-                    apq += cols[cp + i] * cols[cq + i];
+                let (app, aqq, apq, prod_norm) = if (1e-140..=1e140).contains(&np_cur)
+                    && (1e-140..=1e140).contains(&nq_cur)
+                {
+                    let mut dot = 0.0;
+                    for i in 0..m {
+                        dot += cols[cp + i] * cols[cq + i];
+                    }
+                    (col_norm2[p], col_norm2[q], dot, np_cur * nq_cur)
+                } else {
+                    let spq = np_cur.max(nq_cur);
+                    let np_s = np_cur / spq;
+                    let nq_s = nq_cur / spq;
+                    let mut dot = 0.0;
+                    for i in 0..m {
+                        dot += (cols[cp + i] / spq) * (cols[cq + i] / spq);
+                    }
+                    (np_s * np_s, nq_s * nq_s, dot, np_s * nq_s)
+                };
+                if !apq.is_finite() {
+                    return (vec![f64::NAN; mn], vec![f64::NAN; n], vec![f64::NAN; n * n]);
                 }
-                if apq.abs() <= 1e-14 * (col_norm[p] * col_norm[q]).max(1e-300) {
+                if apq.abs() <= 1e-14 * prod_norm {
                     continue;
                 }
                 converged = false;
@@ -412,10 +425,26 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
                     new_app += np * np;
                     new_aqq += nq * nq;
                 }
+                if !new_app.is_finite() || !new_aqq.is_finite() {
+                    return (vec![f64::NAN; mn], vec![f64::NAN; n], vec![f64::NAN; n * n]);
+                }
+                let nr_p = if new_app > 1e-280 {
+                    new_app.sqrt()
+                } else {
+                    crate::util::scaled_norm_f64(&cols[cp..cp + m])
+                };
+                let nr_q = if new_aqq > 1e-280 {
+                    new_aqq.sqrt()
+                } else {
+                    crate::util::scaled_norm_f64(&cols[cq..cq + m])
+                };
+                if !nr_p.is_finite() || !nr_q.is_finite() {
+                    return (vec![f64::NAN; mn], vec![f64::NAN; n], vec![f64::NAN; n * n]);
+                }
+                col_norm[p] = nr_p;
+                col_norm[q] = nr_q;
                 col_norm2[p] = new_app;
                 col_norm2[q] = new_aqq;
-                col_norm[p] = if new_app.is_finite() { new_app.sqrt() } else { 0.0 };
-                col_norm[q] = if new_aqq.is_finite() { new_aqq.sqrt() } else { 0.0 };
                 let vp = p * n;
                 let vq = q * n;
                 for i in 0..n {
@@ -476,6 +505,11 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
     if m == 0 || n == 0 || a.len() < mn {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+    if !a[..mn].iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        let k = m.min(n);
+        let nan_c = Complex::new(f64::NAN, f64::NAN);
+        return (vec![nan_c; m * k], vec![f64::NAN; k], vec![nan_c; k * n]);
+    }
     if m < n {
         let mut ah = vec![cz(); mn];
         for i in 0..m {
@@ -499,7 +533,7 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
         }
         return (u, s, v_dag);
     }
-    if m >= 2 * n && n >= 4 && a[..mn].iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+    if m >= 2 * n && n >= 4 {
         // Prerreducción QR compleja delgada A = Q·R para acelerar Jacobi en matrices altas (DMRG/MPS).
         let (q, r) = qr_thin_core(&a[..mn], m, n);
         if q.len() == mn && r.len() == n * n && r.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
@@ -525,7 +559,6 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
     }
     let max_abs = a[..mn]
         .iter()
-        .filter(|z| z.re.is_finite() && z.im.is_finite())
         .map(|z| z.re.abs().max(z.im.abs()))
         .fold(0.0f64, f64::max);
     let mut vcols = vec![cz(); n * n];
@@ -543,40 +576,60 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
     let mut cols = vec![cz(); mn];
     for i in 0..m {
         for j in 0..n {
-            let z = a[i * n + j];
-            cols[j * m + i] = if z.re.is_finite() && z.im.is_finite() { z * inv_scale } else { cz() };
+            cols[j * m + i] = a[i * n + j] * inv_scale;
         }
     }
 
-    let mut col_norm2: Vec<f64> = (0..n)
-        .map(|j| cols[j * m..(j + 1) * m].iter().map(|z| z.norm_sqr()).sum::<f64>())
+    let nan_out = || {
+        let nan_c = Complex::new(f64::NAN, f64::NAN);
+        (vec![nan_c; mn], vec![f64::NAN; n], vec![nan_c; n * n])
+    };
+    let mut col_norm: Vec<f64> = (0..n)
+        .map(|j| crate::util::scaled_norm_c64(&cols[j * m..(j + 1) * m]))
         .collect();
-    let mut col_norm: Vec<f64> = col_norm2
-        .iter()
-        .map(|&n2| {
-            let nr = n2.sqrt();
-            if nr.is_finite() { nr } else { 0.0 }
-        })
-        .collect();
+    if !col_norm.iter().all(|v| v.is_finite()) {
+        return nan_out();
+    }
+    let mut col_norm2: Vec<f64> = col_norm.iter().map(|&nr| nr * nr).collect();
 
     let mut did_converge = false;
     for _ in 0..100 {
         let mut converged = true;
         for p in 0..n {
             for q in p + 1..n {
-                let app = col_norm2[p];
-                let aqq = col_norm2[q];
-                if app == 0.0 || aqq == 0.0 {
+                let np_cur = col_norm[p];
+                let nq_cur = col_norm[q];
+                if np_cur == 0.0 || nq_cur == 0.0 {
                     continue;
                 }
                 let cp = p * m;
                 let cq = q * m;
-                let mut apq = cz();
-                for i in 0..m {
-                    apq += cols[cp + i].conj() * cols[cq + i];
+                let (app, aqq, apq, prod_norm) = if (1e-140..=1e140).contains(&np_cur)
+                    && (1e-140..=1e140).contains(&nq_cur)
+                {
+                    let mut dot = cz();
+                    for i in 0..m {
+                        dot += cols[cp + i].conj() * cols[cq + i];
+                    }
+                    (col_norm2[p], col_norm2[q], dot, np_cur * nq_cur)
+                } else {
+                    let spq = np_cur.max(nq_cur);
+                    let np_s = np_cur / spq;
+                    let nq_s = nq_cur / spq;
+                    let mut dot = cz();
+                    for i in 0..m {
+                        dot += (cols[cp + i] / spq).conj() * (cols[cq + i] / spq);
+                    }
+                    (np_s * np_s, nq_s * nq_s, dot, np_s * nq_s)
+                };
+                if !(apq.re.is_finite() && apq.im.is_finite()) {
+                    return nan_out();
                 }
                 let mag = apq.re.hypot(apq.im);
-                if mag <= 1e-14 * (col_norm[p] * col_norm[q]).max(1e-300) {
+                if !mag.is_finite() {
+                    return nan_out();
+                }
+                if mag <= 1e-14 * prod_norm {
                     continue;
                 }
                 converged = false;
@@ -602,10 +655,26 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
                     new_app += np.norm_sqr();
                     new_aqq += nq.norm_sqr();
                 }
+                if !new_app.is_finite() || !new_aqq.is_finite() {
+                    return nan_out();
+                }
+                let nr_p = if new_app > 1e-280 {
+                    new_app.sqrt()
+                } else {
+                    crate::util::scaled_norm_c64(&cols[cp..cp + m])
+                };
+                let nr_q = if new_aqq > 1e-280 {
+                    new_aqq.sqrt()
+                } else {
+                    crate::util::scaled_norm_c64(&cols[cq..cq + m])
+                };
+                if !nr_p.is_finite() || !nr_q.is_finite() {
+                    return nan_out();
+                }
+                col_norm[p] = nr_p;
+                col_norm[q] = nr_q;
                 col_norm2[p] = new_app;
                 col_norm2[q] = new_aqq;
-                col_norm[p] = if new_app.is_finite() { new_app.sqrt() } else { 0.0 };
-                col_norm[q] = if new_aqq.is_finite() { new_aqq.sqrt() } else { 0.0 };
                 let vp = p * n;
                 let vq = q * n;
                 for i in 0..n {

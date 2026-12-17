@@ -479,8 +479,8 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         #[cfg(target_arch = "wasm32")]
-        if self.scenario_state.kaplan().is_some_and(|k| k.ls > 96) {
-            self.set_message("El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 96 celdas.");
+        if self.scenario_state.kaplan().is_some_and(|k| k.ls > 64) {
+            self.set_message("El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 64 celdas.");
             return Vec::new();
         }
         self.kaplan_modes(emax as f64).into_iter().flatten().collect()

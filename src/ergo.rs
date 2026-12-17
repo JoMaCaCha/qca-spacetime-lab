@@ -556,13 +556,7 @@ impl QuantumSpacetimeUniverse {
     /// §2.28: [r_e/ξ, Im ω/(ρ̄f′)] con ρ̄ = 0,5: perfil por Newton radial y Crank–Nicolson como
     /// iteración de potencia (paso 0,25/(ρ̄f′)).
     pub fn vortex_radial_bdg(&mut self, charge: u32, rd_over_xi: f32, l: u32) -> *const f64 {
-        #[cfg(target_arch = "wasm32")]
-        let max_rd = 28.0;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_rd = 40.0;
-        let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
-        let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), self.e_max as f64);
-        self.batch.vortex_bdg = vec![re, rate];
+        self.batch.vortex_bdg = vortex_radial_bdg_for_emax(charge, rd_over_xi, l, self.e_max as f64);
         crate::util::slice_ptr_or_null(&self.batch.vortex_bdg)
     }
 
@@ -570,6 +564,23 @@ impl QuantumSpacetimeUniverse {
     pub fn vortex_radial_bdg_len(&self) -> u32 {
         self.batch.vortex_bdg.len() as u32
     }
+}
+
+fn vortex_radial_bdg_for_emax(charge: u32, rd_over_xi: f32, l: u32, e_max: f64) -> Vec<f64> {
+    #[cfg(target_arch = "wasm32")]
+    let max_rd = 28.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_rd = 40.0;
+    let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
+    let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), e_max);
+    vec![re, rate]
+}
+
+/// Versión libre sin estado de `vortex_radial_bdg` (con `e_max = 1.0`) para sondas en Web Worker
+/// sin mutar ni reiniciar los búferes de `labU`.
+#[wasm_bindgen]
+pub fn batch_vortex_radial_bdg(charge: u32, rd_over_xi: f32, l: u32) -> Vec<f64> {
+    vortex_radial_bdg_for_emax(charge, rd_over_xi, l, 1.0)
 }
 
 impl QuantumSpacetimeUniverse {
@@ -668,6 +679,10 @@ impl QuantumSpacetimeUniverse {
         }
         let at = |x: usize, y: usize, z: usize| (z * h + y) * w + x;
         // plaquetas: id = 3·celda + orientación (0: xy, 1: yz, 2: zx)
+        #[cfg(target_arch = "wasm32")]
+        const MAX_VORTEX_PLAQUETTES: usize = 65_536;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_VORTEX_PLAQUETTES: usize = 262_144;
         let mut pts: Vec<[f64; 3]> = Vec::new();
         let mut parent: Vec<u32> = Vec::new();
         for z in 0..d {
@@ -686,6 +701,21 @@ impl QuantumSpacetimeUniverse {
                         let s = wrap_angle(phase[c10] - phase[c00]) + wrap_angle(phase[c11] - phase[c10]) + wrap_angle(phase[c01] - phase[c11]) + wrap_angle(phase[c00] - phase[c01]);
                         if !s.is_finite() || (s / (2.0 * PI)).round() == 0.0 {
                             continue;
+                        }
+                        if pts.len() >= MAX_VORTEX_PLAQUETTES {
+                            self.set_message("Demasiadas plaquetas de vórtice 3D para analizar de forma segura.");
+                            self.an.line_info = vec![0.0, pts.len() as f64, 0.0, f64::NAN];
+                            self.an.line_pts.clear();
+                            return f64::NAN;
+                        }
+                        if pts.len() == pts.capacity() {
+                            let add = pts.len().clamp(256, 4096).min(MAX_VORTEX_PLAQUETTES - pts.len());
+                            if pts.try_reserve(add).is_err() || parent.try_reserve(add).is_err() {
+                                self.set_message("Memoria insuficiente para el análisis de líneas de vórtice 3D.");
+                                self.an.line_info = vec![0.0, pts.len() as f64, 0.0, f64::NAN];
+                                self.an.line_pts.clear();
+                                return f64::NAN;
+                            }
                         }
                         let (sx, sy) = bilinear_zero(sum[c00], sum[c10], sum[c01], sum[c11]);
                         let (xf, yf, zf) = (x as f64, y as f64, z as f64);
@@ -745,7 +775,15 @@ impl QuantumSpacetimeUniverse {
             self.an.line_pts.clear();
             return f64::NAN;
         }
-        let roots: Vec<u32> = (0..np as u32).map(|i| uf_find(&mut parent, i)).collect();
+        let Some(mut roots) = crate::util::try_alloc_vec(np, 0u32) else {
+            self.set_message("Memoria insuficiente para el análisis de líneas de vórtice 3D.");
+            self.an.line_info = vec![0.0, np as f64, 0.0, f64::NAN];
+            self.an.line_pts.clear();
+            return f64::NAN;
+        };
+        for (i, slot) in roots.iter_mut().enumerate() {
+            *slot = uf_find(&mut parent, i as u32);
+        }
         let mut sizes = std::collections::HashMap::new();
         for &r in &roots {
             *sizes.entry(r).or_insert(0usize) += 1;
@@ -758,6 +796,11 @@ impl QuantumSpacetimeUniverse {
             .map(|(idx, &(r, _))| (r, idx))
             .collect();
         self.an.line_pts.clear();
+        if self.an.line_pts.try_reserve(np.saturating_mul(4)).is_err() {
+            self.set_message("Memoria insuficiente para el análisis de líneas de vórtice 3D.");
+            self.an.line_info = vec![comps.len() as f64, np as f64, 0.0, f64::NAN];
+            return f64::NAN;
+        }
         for (i, p) in pts.iter().enumerate() {
             let k = rank_map.get(&roots[i]).copied().unwrap_or(usize::MAX);
             self.an.line_pts.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32, k.min(255) as f32]);
@@ -769,7 +812,9 @@ impl QuantumSpacetimeUniverse {
             let (ra, rb) = (comps[0].0, comps[1].0);
             let (wf, hf, df) = (w as f64, h as f64, d as f64);
             let bs = 4usize;
+            let (gx, gy, gz) = (w.div_ceil(bs).max(1), h.div_ceil(bs).max(1), d.div_ceil(bs).max(1));
             struct Bucket {
+                key: (usize, usize, usize),
                 center: [f64; 3],
                 half: [f64; 3],
                 pts: Vec<[f64; 3]>,
@@ -783,11 +828,11 @@ impl QuantumSpacetimeUniverse {
                     let px = p[0].rem_euclid(wf);
                     let py = p[1].rem_euclid(hf);
                     let pz = p[2].rem_euclid(df);
-                    let key = ((px as usize) / bs, (py as usize) / bs, (pz as usize) / bs);
+                    let key = (((px as usize) / bs).min(gx - 1), ((py as usize) / bs).min(gy - 1), ((pz as usize) / bs).min(gz - 1));
                     map.entry(key).or_default().push([px, py, pz]);
                 }
-                map.into_values()
-                    .map(|bpts| {
+                map.into_iter()
+                    .map(|(key, bpts)| {
                         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
                         for &p in &bpts {
                             for c in 0..3 {
@@ -797,7 +842,7 @@ impl QuantumSpacetimeUniverse {
                         }
                         let center = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
                         let half = [0.5 * (hi[0] - lo[0]), 0.5 * (hi[1] - lo[1]), 0.5 * (hi[2] - lo[2])];
-                        Bucket { center, half, pts: bpts }
+                        Bucket { key, center, half, pts: bpts }
                     })
                     .collect()
             };
@@ -805,45 +850,174 @@ impl QuantumSpacetimeUniverse {
             let bb = build_buckets(rb);
             let mut best = f64::INFINITY;
             if !ba.is_empty() && !bb.is_empty() {
-                let (mut b0, mut c0) = (0usize, 0usize);
-                let mut best_c = f64::INFINITY;
-                for (ia, a_b) in ba.iter().enumerate() {
-                    for (ib, b_b) in bb.iter().enumerate() {
-                        let dx = min_image(a_b.center[0] - b_b.center[0], wf);
-                        let dy = min_image(a_b.center[1] - b_b.center[1], hf);
-                        let dz = min_image(a_b.center[2] - b_b.center[2], df);
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 < best_c {
-                            best_c = d2;
-                            b0 = ia;
-                            c0 = ib;
-                        }
-                    }
-                }
-                for p in &ba[b0].pts {
-                    for q in &bb[c0].pts {
-                        let dx = min_image(p[0] - q[0], wf);
-                        let dy = min_image(p[1] - q[1], hf);
-                        let dz = min_image(p[2] - q[2], df);
-                        best = best.min(dx * dx + dy * dy + dz * dz);
-                    }
-                }
-                for a_b in &ba {
-                    for b_b in &bb {
-                        let lx = (min_image(a_b.center[0] - b_b.center[0], wf).abs() - (a_b.half[0] + b_b.half[0])).max(0.0);
-                        let ly = (min_image(a_b.center[1] - b_b.center[1], hf).abs() - (a_b.half[1] + b_b.half[1])).max(0.0);
-                        let lz = (min_image(a_b.center[2] - b_b.center[2], df).abs() - (a_b.half[2] + b_b.half[2])).max(0.0);
-                        if lx * lx + ly * ly + lz * lz >= best {
-                            continue;
-                        }
-                        for p in &a_b.pts {
-                            for q in &b_b.pts {
-                                let dx = min_image(p[0] - q[0], wf);
-                                let dy = min_image(p[1] - q[1], hf);
-                                let dz = min_image(p[2] - q[2], df);
-                                best = best.min(dx * dx + dy * dy + dz * dz);
+                if ba.len().saturating_mul(bb.len()) <= 4096 {
+                    let (mut b0, mut c0) = (0usize, 0usize);
+                    let mut best_c = f64::INFINITY;
+                    for (ia, a_b) in ba.iter().enumerate() {
+                        for (ib, b_b) in bb.iter().enumerate() {
+                            let dx = min_image(a_b.center[0] - b_b.center[0], wf);
+                            let dy = min_image(a_b.center[1] - b_b.center[1], hf);
+                            let dz = min_image(a_b.center[2] - b_b.center[2], df);
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 < best_c {
+                                best_c = d2;
+                                b0 = ia;
+                                c0 = ib;
                             }
                         }
+                    }
+                    for p in &ba[b0].pts {
+                        for q in &bb[c0].pts {
+                            let dx = min_image(p[0] - q[0], wf);
+                            let dy = min_image(p[1] - q[1], hf);
+                            let dz = min_image(p[2] - q[2], df);
+                            best = best.min(dx * dx + dy * dy + dz * dz);
+                        }
+                    }
+                    for a_b in &ba {
+                        for b_b in &bb {
+                            let lx = (min_image(a_b.center[0] - b_b.center[0], wf).abs() - (a_b.half[0] + b_b.half[0])).max(0.0);
+                            let ly = (min_image(a_b.center[1] - b_b.center[1], hf).abs() - (a_b.half[1] + b_b.half[1])).max(0.0);
+                            let lz = (min_image(a_b.center[2] - b_b.center[2], df).abs() - (a_b.half[2] + b_b.half[2])).max(0.0);
+                            if lx * lx + ly * ly + lz * lz >= best {
+                                continue;
+                            }
+                            for p in &a_b.pts {
+                                for q in &b_b.pts {
+                                    let dx = min_image(p[0] - q[0], wf);
+                                    let dy = min_image(p[1] - q[1], hf);
+                                    let dz = min_image(p[2] - q[2], df);
+                                    best = best.min(dx * dx + dy * dy + dz * dz);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Búsqueda exacta por BFS multifuente periódico en la grilla de buckets (evita O(B_a·B_b)).
+                    let (small, large) = if ba.len() <= bb.len() { (&ba, &bb) } else { (&bb, &ba) };
+                    let g_tot = gx.saturating_mul(gy).saturating_mul(gz);
+                    let g_at = |x: usize, y: usize, z: usize| (z * gy + y) * gx + x;
+                    if let (Some(mut large_idx), Some(mut dist_g), Some(mut src_b), Some(mut queue)) = (
+                        crate::util::try_alloc_vec(g_tot, u32::MAX),
+                        crate::util::try_alloc_vec(g_tot, u32::MAX),
+                        crate::util::try_alloc_vec(g_tot, u32::MAX),
+                        crate::util::try_alloc_vec(g_tot, 0usize),
+                    ) {
+                        let mut qh = 0usize;
+                        let mut qt = 0usize;
+                        for (ib, b_b) in large.iter().enumerate() {
+                            let c = g_at(b_b.key.0, b_b.key.1, b_b.key.2);
+                            large_idx[c] = ib as u32;
+                            dist_g[c] = 0;
+                            src_b[c] = ib as u32;
+                            queue[qt] = c;
+                            qt += 1;
+                        }
+                        while qh < qt {
+                            let cur = queue[qh];
+                            qh += 1;
+                            let cd = dist_g[cur];
+                            let sb = src_b[cur];
+                            let cx = cur % gx;
+                            let cy = (cur / gx) % gy;
+                            let cz = cur / (gx * gy);
+                            for dz_s in [gz - 1, 0, 1] {
+                                let nz = (cz + dz_s) % gz;
+                                for dy_s in [gy - 1, 0, 1] {
+                                    let ny = (cy + dy_s) % gy;
+                                    for dx_s in [gx - 1, 0, 1] {
+                                        if dx_s == 0 && dy_s == 0 && dz_s == 0 {
+                                            continue;
+                                        }
+                                        let nx = (cx + dx_s) % gx;
+                                        let nc = g_at(nx, ny, nz);
+                                        if dist_g[nc] == u32::MAX {
+                                            dist_g[nc] = cd + 1;
+                                            src_b[nc] = sb;
+                                            queue[qt] = nc;
+                                            qt += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut order: Vec<(u32, usize)> = small
+                            .iter()
+                            .enumerate()
+                            .map(|(ia, a_b)| (dist_g[g_at(a_b.key.0, a_b.key.1, a_b.key.2)], ia))
+                            .collect();
+                        order.sort_unstable_by_key(|&(dg, _)| dg);
+                        // Cota superior inicial desde el par más cercano en la grilla
+                        if let Some(&(_, ia0)) = order.first() {
+                            let a_b = &small[ia0];
+                            let ib0 = src_b[g_at(a_b.key.0, a_b.key.1, a_b.key.2)] as usize;
+                            if ib0 < large.len() {
+                                for p in &a_b.pts {
+                                    for q in &large[ib0].pts {
+                                        let dx = min_image(p[0] - q[0], wf);
+                                        let dy = min_image(p[1] - q[1], hf);
+                                        let dz = min_image(p[2] - q[2], df);
+                                        best = best.min(dx * dx + dy * dy + dz * dz);
+                                    }
+                                }
+                            }
+                        }
+                        let mut r_cap = ((best.sqrt() / bs as f64).floor() as usize).saturating_add(2);
+                        for &(dg, ia) in &order {
+                            if dg as usize > r_cap {
+                                break;
+                            }
+                            let a_b = &small[ia];
+                            let (ax, ay, az) = a_b.key;
+                            let rx = r_cap.min(gx / 2);
+                            let ry = r_cap.min(gy / 2);
+                            let rz = r_cap.min(gz / 2);
+                            let x_full = 2 * rx + 1 >= gx;
+                            let y_full = 2 * ry + 1 >= gy;
+                            let z_full = 2 * rz + 1 >= gz;
+                            let z_lo = if z_full { 0isize } else { -(rz as isize) };
+                            let z_hi = if z_full { gz as isize - 1 } else { rz as isize };
+                            let y_lo = if y_full { 0isize } else { -(ry as isize) };
+                            let y_hi = if y_full { gy as isize - 1 } else { ry as isize };
+                            let x_lo = if x_full { 0isize } else { -(rx as isize) };
+                            let x_hi = if x_full { gx as isize - 1 } else { rx as isize };
+                            for oz in z_lo..=z_hi {
+                                let nz = (az as isize + oz).rem_euclid(gz as isize) as usize;
+                                for oy in y_lo..=y_hi {
+                                    let ny = (ay as isize + oy).rem_euclid(gy as isize) as usize;
+                                    for ox in x_lo..=x_hi {
+                                        let nx = (ax as isize + ox).rem_euclid(gx as isize) as usize;
+                                        let ib = large_idx[g_at(nx, ny, nz)];
+                                        if ib == u32::MAX {
+                                            continue;
+                                        }
+                                        let b_b = &large[ib as usize];
+                                        let lx = (min_image(a_b.center[0] - b_b.center[0], wf).abs() - (a_b.half[0] + b_b.half[0])).max(0.0);
+                                        let ly = (min_image(a_b.center[1] - b_b.center[1], hf).abs() - (a_b.half[1] + b_b.half[1])).max(0.0);
+                                        let lz = (min_image(a_b.center[2] - b_b.center[2], df).abs() - (a_b.half[2] + b_b.half[2])).max(0.0);
+                                        if lx * lx + ly * ly + lz * lz >= best {
+                                            continue;
+                                        }
+                                        let prev_best = best;
+                                        for p in &a_b.pts {
+                                            for q in &b_b.pts {
+                                                let dx = min_image(p[0] - q[0], wf);
+                                                let dy = min_image(p[1] - q[1], hf);
+                                                let dz = min_image(p[2] - q[2], df);
+                                                best = best.min(dx * dx + dy * dy + dz * dz);
+                                            }
+                                        }
+                                        if best < prev_best {
+                                            r_cap = ((best.sqrt() / bs as f64).floor() as usize).saturating_add(2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.set_message("Memoria insuficiente para el análisis de líneas de vórtice 3D.");
+                        self.an.line_info = vec![comps.len() as f64, np as f64, outside as f64, f64::NAN];
+                        return f64::NAN;
                     }
                 }
             }

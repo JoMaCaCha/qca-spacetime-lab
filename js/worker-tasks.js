@@ -7,7 +7,7 @@ export const ALLOWED_TASKS = Object.freeze({
   // Interactive tools & Phase 10/11 heavy analyses
   skyrme_radial_quantization: Object.freeze({ mode: 'fixedPtr', len: 7, lenGetter: 'skyrme_radial_quantization_len' }),
   chiral_mode_counts: Object.freeze({ mode: 'typedArray' }),
-  vortex_radial_bdg: Object.freeze({ mode: 'fixedPtr', len: 2, lenGetter: 'vortex_radial_bdg_len' }),
+  vortex_radial_bdg: Object.freeze({ mode: 'fixedPtr', len: 2, lenGetter: 'vortex_radial_bdg_len', freeFn: 'batch_vortex_radial_bdg' }),
   unruh_occupations: Object.freeze({ mode: 'fixedPtr', len: 20, lenGetter: 'unruh_occupations_len' }),
   unruh_entanglement_spectrum: Object.freeze({ mode: 'typedArray' }),
   bdg_power_rate: Object.freeze({ mode: 'scalar', allowedSetup: Object.freeze(['acoustic_strip_init']) }),
@@ -25,7 +25,7 @@ export const ALLOWED_TASKS = Object.freeze({
   grover_relativistic_speed: Object.freeze({ mode: 'scalar' }),
   dirac_strip_modes: Object.freeze({ mode: 'typedArray' }),
   dirac_strip_spectrum: Object.freeze({ mode: 'typedArray' }),
-  parametric_resonance: Object.freeze({ mode: 'typedArray' }),
+  parametric_resonance: Object.freeze({ mode: 'typedArray', freeFn: 'batch_parametric_resonance' }),
   weyl_nodes_for: Object.freeze({ mode: 'typedArray' }),
   weyl_winding_for: Object.freeze({ mode: 'scalar' }),
   weyl_branch_autocorr_2d: Object.freeze({ mode: 'typedArray' }),
@@ -240,6 +240,16 @@ export function executeAllowedTask(u, mem, method, args = [], opts = {}, freeExp
     }
 
     case 'fixedPtr': {
+      if (useFree) {
+        if (!ArrayBuffer.isView(res) || res instanceof DataView) {
+          throw new TypeError(`Expected TypedArray result from ${method}`);
+        }
+        if (res.length < task.len) {
+          throw new RangeError(`Output buffer too short for ${method}: expected ${task.len}, got ${res.length}`);
+        }
+        const owned = ownTypedArray(res.length === task.len ? res : res.subarray(0, task.len));
+        return { out: owned, transfer: [owned.buffer], keepBuffers };
+      }
       const actualLen = authoritativeLen();
       if (actualLen !== null && actualLen < task.len) {
         throw new RangeError(`Output buffer too short for ${method}: expected ${task.len}, got ${actualLen}`);

@@ -15,11 +15,13 @@ import {
   S,
   viewCanvas,
   markDirty,
+  markLiveDirty,
   isBusy,
   haltWithFatalError,
   cancelBackgroundWork,
   showToast,
   consumeWasmMessage,
+  takeTranslatedWasmMessage,
   U,
   setCanvasAspect,
   clearAnalogTimer,
@@ -189,7 +191,7 @@ export function createUniverse(grid, opts = {}) {
     const uh = u.height();
     const needImg = uw * uh * 4;
     if (typeof u.get_image_len === 'function' && u.get_image_len() < needImg) {
-      const msg = typeof u.take_message === 'function' ? u.take_message() : '';
+      const msg = takeTranslatedWasmMessage(u);
       try { u.free(); } catch (_) { /* ignore */ }
       throw new RangeError(msg || `Insufficient WASM memory for ${uw}×${uh} image buffer`);
     }
@@ -335,7 +337,7 @@ export function scenarioUniverse(grid, sc, opts = {}) {
   const strict = opts.strict ?? Boolean(S.labRunning);
   createUniverse(grid, { ...opts, strict });
   S.u.set_scenario(sc);
-  const msg = typeof S.u.take_message === 'function' ? S.u.take_message() : '';
+  const msg = takeTranslatedWasmMessage(S.u);
   const actualSc = S.u.scenario();
   if (actualSc !== sc) {
     if (strict) {
@@ -384,13 +386,14 @@ export function autoGamma() {
   sliderSet('s-gamma', S.dim === 3 && S.view === 0 ? 2 : 0.5);
 }
 
-export function applyCap() {
+export function applyCap(live = false) {
   if (!S.u) return;
   let r = readFinite('s-cap', 20, 0, 60);
   if (r > 0 && r < 10) r = 10;
   S.u.set_capacity(r === 0 ? 0 : r * readFinite('s-emax', 1, 0.1, 4));
   consumeWasmMessage(S.u, 'w-warn');
-  markDirty();
+  if (live) markLiveDirty();
+  else markDirty();
 }
 
 export function applyAllSliders() {
@@ -470,10 +473,10 @@ export function syncEmControlsFromUniverse() {
   }
 }
 
-export function applyEM() {
+export function applyEM(live = false) {
   if (!S.u) return;
   const s = readInt('s-subs', 1, 1, 4);
-  S.u.set_field_substeps(s);
+  if (typeof S.u.set_field_substeps === 'function') S.u.set_field_substeps(s);
   const cgamEl = $('s-cgam');
   if (cgamEl) {
     cgamEl.max = (s / Math.sqrt(S.dim)).toFixed(3);
@@ -491,7 +494,8 @@ export function applyEM() {
   syncEmControlsFromUniverse();
   S.emRmsHist = [];
   S.lastEmRmsStep = -1;
-  markDirty();
+  if (live) markLiveDirty();
+  else markDirty();
 }
 
 export function updateEmHint() {
@@ -512,15 +516,16 @@ export function updateEmHint() {
 export function emDefaults() {
   const dirac = S.scenario === 2 || S.scenario === 3;
   const subs = dirac ? 2 : 1;
-  $('s-q').max = dirac ? '2' : '0.01';
-  $('s-q').step = dirac ? '0.05' : '0.0005';
-  $('em-mode').value = '0';
+  if ($('s-q')) {
+    $('s-q').max = dirac ? '2' : '0.01';
+    $('s-q').step = dirac ? '0.05' : '0.0005';
+  }
+  if ($('em-mode')) $('em-mode').value = '0';
   if ($('s-cgam')) $('s-cgam').max = (subs / Math.sqrt(S.dim || 2)).toFixed(3);
-  sliderSet('s-subs', subs);
-  sliderSet('s-q', dirac ? 1 : 0.004);
-  sliderSet('s-cgam', dirac ? 1 : 0.5);
-  if ($('o-q')) $('o-q').textContent = Number($('s-q').value).toFixed(4);
-  if ($('o-cgam')) $('o-cgam').textContent = Number($('s-cgam').value).toFixed(2);
+  setSliderDisplay('s-subs', subs, 0);
+  setSliderDisplay('s-q', dirac ? 1 : 0.004, 4);
+  setSliderDisplay('s-cgam', dirac ? 1 : 0.5, 2);
+  applyEM();
   updateEmHint();
 }
 
@@ -576,14 +581,16 @@ export function applyGroupUI() {
   syncGroupUI();
   if (n > 1) sliderSet('s-spf', 1);
   if (n > 1 && S.scenario === 0) {
-    sliderSet('s-subs', 2);
+    setSliderDisplay('s-subs', 2, 0);
     if ($('s-q')) $('s-q').max = '0.05';
-    sliderSet('s-q', 0.007);
+    setSliderDisplay('s-q', 0.007, 4);
+    applyEM();
   }
   if (n > 1 && S.scenario === 2) {
-    sliderSet('s-subs', 2);
-    sliderSet('s-cgam', 1);
-    sliderSet('s-q', 0.5);
+    setSliderDisplay('s-subs', 2, 0);
+    setSliderDisplay('s-cgam', 1, 2);
+    setSliderDisplay('s-q', 0.5, 4);
+    applyEM();
   }
 }
 
@@ -677,12 +684,13 @@ export function higgsDefaults(mode) {
 }
 
 // ---------------------------------------------------------------- domain walls & Yukawa (§2.13)
-export function applyYukawa() {
+export function applyYukawa(live = false) {
   if (!S.u) return;
   const mode = readInt('mass-mode', 0, 0, 2);
   S.u.set_yukawa(mode, readFinite('s-yy', 0.3, 0.05, 0.8), readFinite('s-yv', 1, 0.2, 2), readFinite('s-ymh', 0.3, 0.05, 1));
   consumeWasmMessage(S.u, 'w-warn');
-  markDirty();
+  if (live) markLiveDirty();
+  else markDirty();
 }
 
 // ---------------------------------------------------------------- gravity (§2.6)
@@ -692,13 +700,14 @@ export function gravGamma() {
   return readFinite('s-gamma-g', 1e-6, 0, hi);
 }
 
-export function applyGravity() {
+export function applyGravity(live = false) {
   if (!S.u) return;
   const mode = readInt('grav-mode', 0, 0, 2);
   S.u.set_gravity(mode, gravGamma());
   consumeWasmMessage(S.u, 'w-warn');
   if (mode !== 1 && $('chk-exp').checked) $('chk-exp').checked = false;
-  markDirty();
+  if (live) markLiveDirty();
+  else markDirty();
 }
 
 export function gravityDefaults() {
@@ -776,8 +785,22 @@ export function syncControlsFromUniverse() {
     const fixed = Boolean(S.u.dirac_order_fixed());
     setSegActive($('order-seg').querySelectorAll('button'), (b) => (b.dataset.order === '1') === fixed);
   }
-  if (typeof S.u.mass === 'function') setSliderDisplay('s-m', S.u.mass(), 3);
-  if (typeof S.u.g === 'function') setSliderDisplay('s-g', S.u.g(), 3);
+  if (S.scenario === 10 && S.an) {
+    const st = S.an.setup;
+    const si = st <= 1 && Array.isArray(S.an.info) ? S.an.info : null;
+    const mm = (st <= 1 && si && si.length > 12)
+      ? si[12]
+      : (typeof S.u.mass === 'function' ? S.u.mass() : NaN);
+    if (Number.isFinite(mm)) setSliderDisplay('s-m', mm, 3);
+    if (st <= 1) {
+      if ($('o-g')) $('o-g').textContent = bi('perfil g(x)', 'g(x) profile');
+    } else if (typeof S.u.g === 'function') {
+      setSliderDisplay('s-g', S.u.g(), 5);
+    }
+  } else {
+    if (typeof S.u.mass === 'function') setSliderDisplay('s-m', S.u.mass(), 3);
+    if (typeof S.u.g === 'function') setSliderDisplay('s-g', S.u.g(), 3);
+  }
   const emaxVal = typeof S.u.e_max === 'function' ? S.u.e_max() : NaN;
   if (Number.isFinite(emaxVal)) setSliderDisplay('s-emax', emaxVal, 3);
   if (typeof S.u.alpha === 'function') setSliderDisplay('s-alpha', S.u.alpha(), 2);

@@ -2353,3 +2353,102 @@ fn t287_ola4_audit_p3_regressions() {
     let kmodes = u_kap.kaplan_modes(0.6);
     assert!(!kmodes.is_empty() && kmodes.iter().all(|m| m.iter().all(|v| v.is_finite())));
 }
+
+#[test]
+fn t289_ola4_p3_arch_typed_structs_fsm_invariants_and_render_dedup() {
+    use crate::batch::{
+        run_false_vacuum_lockdown_typed, run_two_species_lorentz_rg, run_two_species_lorentz_rg_typed,
+        CoupledYee4Result,
+    };
+    use crate::open_quantum::{run_false_vacuum_lockdown, DoubleWellConfig};
+
+    // 1. ARCH-03: structs tipados internos con roundtrip exacto .to_vec() frente a API plana WASM
+    let cfg = DoubleWellConfig {
+        lambda: 0.5,
+        v: 1.0,
+        eps: 0.12,
+        hbar: 0.5,
+        gamma_dec: 0.2,
+        monitor_kind: 0,
+        t_max: 4.0,
+        steps: 80,
+    };
+    let fv_typed = run_false_vacuum_lockdown_typed(cfg);
+    let fv_flat = run_false_vacuum_lockdown(cfg);
+    assert_eq!(fv_typed.to_vec(), fv_flat, "ARCH-03: FalseVacuumResult::to_vec debe coincidir bit a bit");
+    assert!(fv_typed.max_trace_err < 1e-11 && !fv_typed.series.is_empty());
+
+    let rg_typed = run_two_species_lorentz_rg_typed(6, 1.0, 0.4, 0.25, 16);
+    let rg_flat = run_two_species_lorentz_rg(6, 1.0, 0.4, 0.25, 16);
+    assert_eq!(rg_typed.to_vec(), rg_flat, "ARCH-03: TwoSpeciesRgResult::to_vec debe coincidir bit a bit");
+    assert!(rg_typed.de_bind.is_finite() && rg_typed.curve.len() > 10);
+
+    let y4 = CoupledYee4Result {
+        norm_drift: 1e-15,
+        gauss_res: 2e-15,
+        gauge_dens_err: 3e-15,
+        gauge_e_err: 4e-15,
+        c_ax_y2: 0.99,
+        c_dg_y2: 0.98,
+        c_ax_y4: 0.9999,
+        c_dg_y4: 0.9998,
+        c_obl_y4: 0.9997,
+        pol_leak_y4: 1e-5,
+        pol_rot_mb: 0.63,
+        max_e_drift_y4: 1e-6,
+        aniso_ratio_y2_over_y4: 100.0,
+    };
+    assert_eq!(y4.to_vec().len(), 13);
+    assert_eq!(y4.to_vec()[12], 100.0);
+
+    // 2. ARCH-02: invariantes reforzadas de exclusión mutua entre motores planos y ScenarioState
+    let mut u_sm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.3, 0.0, 1.0);
+    u_sm.set_scenario_sm(1, false, false, 0.6, 0.4, 0.0);
+    assert!(u_sm.check_engine_invariants());
+    u_sm.scenario = 0;
+    assert!(!u_sm.check_engine_invariants(), "ARCH-02: sm.active con scenario != 6 debe violar invariante");
+    u_sm.scenario = 6;
+    u_sm.sw.active = true;
+    assert!(!u_sm.check_engine_invariants(), "ARCH-02: sm.active + sw.active simultáneos debe violar invariante");
+
+    let mut u_fl = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    u_fl.set_scenario(2);
+    u_fl.set_flavour_mixing(&[0.1, 0.16], &[0.6], 0.0);
+    assert!(u_fl.check_engine_invariants());
+    u_fl.higgs.mode = 1;
+    assert!(!u_fl.check_engine_invariants(), "ARCH-02: fl.active + higgs.mode!=0 debe violar invariante");
+
+    let mut u_hg = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_hg.set_higgs(1, 1.0, 0.1);
+    assert!(u_hg.check_engine_invariants());
+    u_hg.scenario = 2;
+    assert!(!u_hg.check_engine_invariants(), "ARCH-02: higgs independiente con scenario != 0 debe violar invariante");
+
+    // 3. ARCH-03: ensure_render_e_eff unificado en vista volumétrica 3D (view == 2) para Grover, Spinor, Higgs y SM
+    let mut u_vol = QuantumSpacetimeUniverse::new(4, 4, 4, 0.3, 0.0, 1.0);
+    u_vol.set_view(2, 0);
+    u_vol.inject_energy_blob(2, 2, 2, 1.0, 2.0);
+    u_vol.render_rgba();
+    assert_eq!(u_vol.e_eff.len(), u_vol.n);
+    assert!(u_vol.e_eff.iter().all(|v| v.is_finite()));
+
+    u_vol.set_scenario(2); // Spinor 3D
+    u_vol.set_view(2, 0);
+    u_vol.inject_dirac_packet_3d(2.0, 2.0, 2.0, 1.0, 0.1, 0.0, 0.0, 1, 0);
+    u_vol.render_rgba();
+    assert_eq!(u_vol.e_eff.len(), u_vol.n);
+    assert!(u_vol.e_eff.iter().all(|v| v.is_finite()));
+
+    u_vol.set_scenario(0);
+    u_vol.set_higgs(1, 1.0, 0.1);
+    u_vol.set_view(2, 0);
+    u_vol.render_rgba();
+    assert_eq!(u_vol.e_eff.len(), u_vol.n);
+    assert!(u_vol.e_eff.iter().all(|v| v.is_finite()));
+
+    u_vol.set_scenario_sm(1, false, false, 0.6, 0.4, 0.0);
+    u_vol.set_view(2, 0);
+    u_vol.render_rgba();
+    assert_eq!(u_vol.e_eff.len(), u_vol.n);
+    assert!(u_vol.e_eff.iter().all(|v| v.is_finite()));
+}

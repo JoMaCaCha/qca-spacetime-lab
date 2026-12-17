@@ -16,6 +16,8 @@ import {
   S,
   markDirty,
   showToast,
+  takeTranslatedWasmMessage,
+  clearSolitons,
   depthAt,
 } from '../state.js';
 
@@ -31,14 +33,14 @@ export function smConfigure() {
     gs: readFinite('s-smgs', 0.8, 0, 5),
   };
   u.set_scenario_sm(cfg.ng, cfg.quarks, cfg.colour, cfg.g, cfg.gp, cfg.gs);
-  const msg = u.take_message();
+  const msg = takeTranslatedWasmMessage(u);
   if (msg) {
     showToast(msg, 'w-warn');
     if (cfg.ng === 3) {
       cfg.ng = 1;
       $('sm-gen').value = '1';
       u.set_scenario_sm(1, cfg.quarks, cfg.colour, cfg.g, cfg.gp, cfg.gs);
-      const retryMsg = u.take_message();
+      const retryMsg = takeTranslatedWasmMessage(u);
       if (retryMsg) {
         showToast(retryMsg, 'w-warn');
         return;
@@ -123,11 +125,7 @@ export function phase8Analysis(stepChanged) {
   if (S.scenario !== 6) return false;
   if (stepChanged) {
     pushCapped(S.hist, { t: S.u.time_step(), ipr: 0, n: 0 }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
   }
   return true;
 }

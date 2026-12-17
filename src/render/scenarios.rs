@@ -9,24 +9,23 @@ impl QuantumSpacetimeUniverse {
     /// Escenario 7 (§2.25): brillo = |ψ|² (MIP o corte), tono = fase de Σψ; con el U(1) dinámico, la
     /// energía eléctrica de fondo en azul tenue.
     pub(super) fn render_twd(&mut self) {
-        let Some(twd) = self.scenario_state.twd() else {
+        if self.scenario_state.twd().is_none() {
             return;
-        };
+        }
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let n = self.n;
-        if twd.psi.len() < 4 * n {
+        if self.scenario_state.twd().is_none_or(|twd| twd.psi.len() < 4 * n) {
             return;
         }
+        if self.view == 2 && !self.ensure_render_e_eff() {
+            return;
+        }
+        let Some(twd) = self.scenario_state.twd() else {
+            return;
+        };
         let mut emax = 0.0f32;
         if self.view == 2 {
-            if self.e_eff.len() != n {
-                let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
-                    self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
-                    return;
-                };
-                self.e_eff = v;
-            }
             for i in 0..n {
                 let e = (0..4).map(|a| twd.psi[4 * i + a].norm_sqr()).sum::<f64>() as f32;
                 self.e_eff[i] = e;

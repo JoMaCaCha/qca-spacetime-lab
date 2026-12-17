@@ -25,8 +25,8 @@ import { createWorkerClient } from '../../js/worker-client.js';
 import { getLang, setLangState } from '../../js/i18n.js';
 import { drawPlot } from '../../js/plots.js';
 
-test('WASM artifact presence guard (fails fast in CI / REQUIRE_WASM=1)', () => {
-  hasWasmOrFail();
+test('WASM artifact presence guard (fails fast in CI / REQUIRE_WASM=1)', (t) => {
+  hasWasmOrFail(t);
 });
 
 test('utils.fmt handles finite numbers, non-finite values, and invalid types', () => {
@@ -315,7 +315,7 @@ test('P0 regression: worker-client main-thread RuntimeError escalates via onFata
   }
 });
 
-test('P0 regression: runExperiment finally unlocks UI on RuntimeError and createUniverse({ strict: true }) rethrows', async () => {
+test('P0 regression: runExperiment finally unlocks UI on RuntimeError and createUniverse({ strict: true }) rethrows', async (t) => {
   const prevConsoleError = console.error;
   const { doc, getEl } = createMockDocument({
     autoCreate: true,
@@ -386,7 +386,7 @@ test('P0 regression: runExperiment finally unlocks UI on RuntimeError and create
           assert.equal(stateMod.S.grid, '2d-128');
 
           // 3. createUniverse({ strict: true }) must also throw when WASM silently clamps oversized geometry
-          if (hasWasmOrFail()) {
+          if (hasWasmOrFail(t)) {
             await ensureWasmInit();
             assert.throws(
               () => univMod.createUniverse('2d-4096x4096', { strict: true }),
@@ -494,12 +494,12 @@ test('registerExperiments registers all 143 experiments in canonical order acros
   }
 });
 
-test('P1: ALLOWED_TASKS matches WASM exports, rejects sparse arrays / DataView, and worker-client falls back on pre-boot onerror', async () => {
+test('P1: ALLOWED_TASKS matches WASM exports, rejects sparse arrays / DataView, and worker-client falls back on pre-boot onerror', async (t) => {
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
   const { createWorkerClient } = await import('../../js/worker-client.js');
 
   // 1. Every allowlisted task method (and declared lenGetter) must exist on QuantumSpacetimeUniverse.prototype
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const mod = await import('../../pkg/qca_spacetime_lab.js');
     const proto = mod.QuantumSpacetimeUniverse.prototype;
     const missing = Object.keys(ALLOWED_TASKS).filter((k) => typeof proto[k] !== 'function');
@@ -1740,7 +1740,7 @@ test('P2 audit regressions: pair-lab worker offload, Float32Array args, and upda
   }
 });
 
-test('P3 audit regressions: complete aside i18n, #toast/#warnings a11y split, haltWithFatalError .free(), Object.hasOwn, and shared helpers', async () => {
+test('P3 audit regressions: complete aside i18n, #toast/#warnings a11y split, haltWithFatalError .free(), Object.hasOwn, and shared helpers', async (t) => {
   const { I18N_EN, I18N_RICH_EN, I18N_ARIA_EN, tr } = await import('../../js/i18n.js');
   const { SPIN_DIR } = await import('../../js/phases/spinor-kaplan.js');
   const { createExperimentHelpers } = await import('../../js/experiments/helpers.js');
@@ -1830,7 +1830,7 @@ test('P3 audit regressions: complete aside i18n, #toast/#warnings a11y split, ha
   assert.deepEqual(pks, [0.1, 0.3]);
 
   // 7. WASM get_image_len() export and 2D set_view(2, 0) guard
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const mod = await import('../../pkg/qca_spacetime_lab.js');
     const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
     const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);

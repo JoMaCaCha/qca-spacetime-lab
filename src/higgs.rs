@@ -186,6 +186,9 @@ impl QuantumSpacetimeUniverse {
     fn higgs_refresh_phases(&mut self) -> bool {
         let q = self.higgs_q();
         let links = self.dim * self.n;
+        if self.em.a.len() < links {
+            return false;
+        }
         if !crate::util::try_resize_vec(&mut self.higgs.ph, 2 * links, 0.0) {
             self.set_message("Memoria insuficiente al reservar las fases del campo de Higgs.");
             return false;
@@ -331,12 +334,26 @@ impl QuantumSpacetimeUniverse {
     fn higgs_abelian_substep(&mut self, dt: f64) {
         let n = self.n;
         let dim = self.dim;
+        let links = dim * n;
+        let n_planes = if dim == 2 { 1 } else { 3 };
+        if self.em.e.len() < links
+            || self.em.a.len() < links
+            || self.higgs.phi.len() < 2 * n
+            || self.higgs.pi.len() < 2 * n
+        {
+            return;
+        }
         let q = self.higgs_q();
         let c2 = self.higgs_c2();
         let v2 = self.higgs.v * self.higgs.v;
         let lam = self.higgs.lambda;
         let damp = 1.0 - self.em.eta;
         if !self.higgs_refresh_phases() {
+            return;
+        }
+        let mut plaq = std::mem::take(&mut self.higgs.plaq_buf);
+        if !crate::util::try_resize_vec(&mut plaq, n_planes * n, 0.0) {
+            self.higgs.plaq_buf = plaq;
             return;
         }
         let ph = std::mem::take(&mut self.higgs.ph);
@@ -366,21 +383,7 @@ impl QuantumSpacetimeUniverse {
             pi[2 * i + 1] = (pi[2 * i + 1] + dt * (c2 * li - 2.0 * lam * m2 * xi)) * damp;
         }
         // E_a ← E_a + Δt·[κ·rot B − q·J_a], J_a = 2c²·Im(φ*(r)·e^{−iqA_a(r)}·φ(r+â))
-        let n_planes = if dim == 2 { 1 } else { 3 };
-        let mut plaq = std::mem::take(&mut self.higgs.plaq_buf);
-        let mut e_new = std::mem::take(&mut self.em.j);
-        if self.em.e.len() < dim * n
-            || self.em.a.len() < dim * n
-            || !crate::util::try_resize_vec(&mut plaq, n_planes * n, 0.0)
-            || !crate::util::try_resize_vec(&mut e_new, dim * n, 0.0)
-        {
-            self.em.j = e_new;
-            self.higgs.plaq_buf = plaq;
-            self.higgs.phi = phi;
-            self.higgs.pi = pi;
-            self.higgs.ph = ph;
-            return;
-        }
+        // `higgs_curl_from_plaq` solo lee `plaq`, así que `self.em.e[l]` se actualiza in-place.
         self.higgs_fill_plaq(&mut plaq);
         for a in 0..dim {
             for i in 0..n {
@@ -391,18 +394,16 @@ impl QuantumSpacetimeUniverse {
                 let (yr, yi) = (phi[2 * ip], phi[2 * ip + 1]);
                 let (wr, wi) = (c * yr + s * yi, c * yi - s * yr);
                 let j = 2.0 * c2 * (xr * wi - xi * wr);
-                e_new[l] = (self.em.e[l] + dt * (self.higgs_curl_from_plaq(&plaq, i, a) - q * j)) * damp;
+                let curl = self.higgs_curl_from_plaq(&plaq, i, a);
+                self.em.e[l] = (self.em.e[l] + dt * (curl - q * j)) * damp;
             }
         }
-        std::mem::swap(&mut self.em.e, &mut e_new);
-        e_new.fill(0.0);
-        self.em.j = e_new;
         self.higgs.plaq_buf = plaq;
         let mut phi = phi;
         for k in 0..2 * n {
             phi[k] += dt * pi[k];
         }
-        for l in 0..dim * n {
+        for l in 0..links {
             self.em.a[l] -= dt * self.em.e[l];
         }
         self.em.invalidate_phases();
@@ -449,6 +450,18 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn higgs_doublet_substep(&mut self, dt: f64) {
         let n = self.n;
         let dim = self.dim;
+        let links = dim * n;
+        let n_planes = if dim == 2 { 1 } else { 3 };
+        if self.em.e.len() < links
+            || self.em.a.len() < links
+            || self.higgs.phi.len() < 4 * n
+            || self.higgs.pi.len() < 4 * n
+            || self.ym.e.len() < 3 * links
+            || self.ym.u.len() < 8 * links
+            || self.ym.force.len() < 3 * links
+        {
+            return;
+        }
         let q = self.higgs_q();
         let c2 = self.higgs_c2();
         let g2 = self.higgs.g * self.higgs.g;
@@ -458,15 +471,17 @@ impl QuantumSpacetimeUniverse {
         if !self.higgs_refresh_phases() {
             return;
         }
-        let phi = std::mem::take(&mut self.higgs.phi);
-        let mut pi = std::mem::take(&mut self.higgs.pi);
         let mut w_cache = std::mem::take(&mut self.higgs.work_buf);
-        if !crate::util::try_resize_vec(&mut w_cache, 4 * dim * n, 0.0) {
+        let mut plaq = std::mem::take(&mut self.higgs.plaq_buf);
+        if !crate::util::try_resize_vec(&mut w_cache, 4 * links, 0.0)
+            || !crate::util::try_resize_vec(&mut plaq, n_planes * n, 0.0)
+        {
+            self.higgs.plaq_buf = plaq;
             self.higgs.work_buf = w_cache;
-            self.higgs.phi = phi;
-            self.higgs.pi = pi;
             return;
         }
+        let phi = std::mem::take(&mut self.higgs.phi);
+        let mut pi = std::mem::take(&mut self.higgs.pi);
         let dd = 2.0 * dim as f64;
         for i in 0..n {
             let x = [cx(phi[4 * i], phi[4 * i + 1]), cx(phi[4 * i + 2], phi[4 * i + 3])];
@@ -498,21 +513,6 @@ impl QuantumSpacetimeUniverse {
         }
         // fuerzas sobre los enlaces con los campos en t (plaquetas U(1) precalculadas y W reutilizado)
         self.ym_compute_force();
-        let n_planes = if dim == 2 { 1 } else { 3 };
-        let mut plaq = std::mem::take(&mut self.higgs.plaq_buf);
-        let mut e_b = std::mem::take(&mut self.em.j);
-        if self.em.e.len() < dim * n
-            || self.em.a.len() < dim * n
-            || !crate::util::try_resize_vec(&mut plaq, n_planes * n, 0.0)
-            || !crate::util::try_resize_vec(&mut e_b, dim * n, 0.0)
-        {
-            self.em.j = e_b;
-            self.higgs.plaq_buf = plaq;
-            self.higgs.work_buf = w_cache;
-            self.higgs.phi = phi;
-            self.higgs.pi = pi;
-            return;
-        }
         self.higgs_fill_plaq(&mut plaq);
         for a in 0..dim {
             for i in 0..n {
@@ -536,19 +536,17 @@ impl QuantumSpacetimeUniverse {
                     let o = l * 3 + c;
                     self.ym.e[o] = (self.ym.e[o] + dt * (self.ym.force[o] - g2 * jtc)) * damp;
                 }
-                e_b[l] = (self.em.e[l] + dt * (self.higgs_curl_from_plaq(&plaq, i, a) - q * 2.0 * c2 * jb)) * damp;
+                let curl = self.higgs_curl_from_plaq(&plaq, i, a);
+                self.em.e[l] = (self.em.e[l] + dt * (curl - q * 2.0 * c2 * jb)) * damp;
             }
         }
-        std::mem::swap(&mut self.em.e, &mut e_b);
-        e_b.fill(0.0);
-        self.em.j = e_b;
         self.higgs.plaq_buf = plaq;
         self.higgs.work_buf = w_cache;
         let mut phi = phi;
         for k in 0..4 * n {
             phi[k] += dt * pi[k];
         }
-        for l in 0..dim * n {
+        for l in 0..links {
             self.em.a[l] -= dt * self.em.e[l];
         }
         self.em.invalidate_phases();
@@ -1474,6 +1472,9 @@ impl QuantumSpacetimeUniverse {
             for px in 0..self.w {
                 let r = min_image(px as f64 - x as f64, w).hypot(min_image(py as f64 - y as f64, h));
                 if r <= rmax as f64 {
+                    if pts.len() == pts.capacity() && pts.try_reserve(pts.len().clamp(64, 4096)).is_err() {
+                        return Vec::new();
+                    }
                     pts.push((r, self.higgs_abs_at(px as i32, py as i32, z as i32)));
                 }
             }
@@ -1488,6 +1489,9 @@ impl QuantumSpacetimeUniverse {
                 s += pts[k].1;
                 c += 1.0;
                 k += 1;
+            }
+            if out.try_reserve(2).is_err() {
+                return Vec::new();
             }
             out.push(r);
             out.push(s / c);

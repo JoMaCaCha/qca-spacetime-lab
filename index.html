@@ -327,9 +327,9 @@
           <div class="row">
             <button type="button" id="btn-lgw" data-i18n="btn_lgw">Onda gravitacional</button>
             <label for="lgw-h">h₀</label>
-            <input id="lgw-h" type="number" value="0.05" step="0.01" class="w-58">
+            <input id="lgw-h" type="number" value="0.05" min="-0.5" max="0.5" step="0.01" class="w-58">
             <label for="lgw-p" data-i18n="lbl_period">período</label>
-            <input id="lgw-p" type="number" value="120" step="10" class="w-58">
+            <input id="lgw-p" type="number" value="120" min="4" max="10000" step="10" class="w-58">
           </div>
           <div class="hint" data-i18n="hint_light">Un fermión sin masa con c(r) = cos θ(r)/2 celdas por paso: la métrica
             óptica ds² = dt² −
@@ -354,12 +354,12 @@
           </div>
           <div class="row">
             <span class="row-label" id="lbl-kap-k" data-i18n="lbl_kap_k">k físico</span>
-            <input id="kap-k1" type="number" value="0.1" step="0.02" class="w-58" aria-label="Momento físico kx"
-              data-i18n-aria="aria_kap_kx">
-            <input id="kap-k2" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico ky"
-              data-i18n-aria="aria_kap_ky">
-            <input id="kap-k3" type="number" value="0" step="0.02" class="w-58" aria-label="Momento físico kz"
-              data-i18n-aria="aria_kap_kz">
+            <input id="kap-k1" type="number" value="0.1" min="-3.1416" max="3.1416" step="0.02" class="w-58"
+              aria-label="Momento físico kx" data-i18n-aria="aria_kap_kx">
+            <input id="kap-k2" type="number" value="0" min="-3.1416" max="3.1416" step="0.02" class="w-58"
+              aria-label="Momento físico ky" data-i18n-aria="aria_kap_ky">
+            <input id="kap-k3" type="number" value="0" min="-3.1416" max="3.1416" step="0.02" class="w-58"
+              aria-label="Momento físico kz" data-i18n-aria="aria_kap_kz">
             <button type="button" id="btn-kap" data-i18n="btn_apply">Aplicar</button>
           </div>
           <div class="row">
@@ -612,7 +612,7 @@
           </div>
           <div class="row pl-str">
             <label for="pl-q">q</label>
-            <input id="pl-q" type="number" value="0.4" step="0.05" class="w-56">
+            <input id="pl-q" type="number" value="0.4" min="0.01" max="2" step="0.05" class="w-56">
             <label for="pl-d">d</label>
             <input id="pl-d" type="number" value="48" min="2" max="100" class="w-56">
           </div>
@@ -734,7 +734,7 @@
             <label for="fl-a" data-i18n="lbl_angles">ángulos</label>
             <input id="fl-a" type="text" value="0.6" class="w-110">
             <label for="fl-d">δ</label>
-            <input id="fl-d" type="number" value="1.5708" step="0.1" class="w-70">
+            <input id="fl-d" type="number" value="1.5708" min="-6.2832" max="6.2832" step="0.1" class="w-70">
             <button type="button" id="btn-fl" data-i18n="btn_apply">Aplicar</button>
           </div>
           <div class="row">
@@ -745,7 +745,7 @@
               <option value="2">τ</option>
             </select>
             <label for="fl-k">k₀</label>
-            <input id="fl-k" type="number" value="0.5" step="0.05" class="w-58">
+            <input id="fl-k" type="number" value="0.5" min="-3.1416" max="3.1416" step="0.05" class="w-58">
           </div>
           <div class="hint" data-i18n="hint_flavour">Un índice de sabor y la matriz de masas M = U·diag(m)·U† en el paso
             de masa, sobre el Dirac
@@ -921,7 +921,7 @@
             <button type="button" id="btn-charge" aria-pressed="false" data-i18n="btn_charge">Carga estática
               (clic)</button>
             <label for="chg" data-i18n="lbl_value">valor</label>
-            <input id="chg" type="number" value="10" step="1" class="w-64">
+            <input id="chg" type="number" value="10" min="-1000000" max="1000000" step="1" class="w-64">
           </div>
           <div class="row">
             <button type="button" id="btn-clear-em" data-i18n="btn_clear_em">Quitar campos</button>
@@ -943,19 +943,19 @@
               <button type="button" id="btn-quark" aria-pressed="false" data-i18n="btn_quark">Quark estático
                 (clic)</button>
               <label for="qamt" data-i18n="lbl_value">valor</label>
-              <input id="qamt" type="number" value="600" class="w-70">
+              <input id="qamt" type="number" value="600" min="-1000000" max="1000000" step="10" class="w-70">
             </div>
             <div class="row">
               <button type="button" id="btn-gpulse" data-i18n="btn_gpulse">Pulso de gluones</button>
               <label for="gcomp">T^</label>
               <input id="gcomp" type="number" value="1" min="1" max="8" class="w-48">
               <label for="gamp" data-i18n="lbl_amp">amplitud</label>
-              <input id="gamp" type="number" value="0.5" step="0.05" class="w-64">
+              <input id="gamp" type="number" value="0.5" min="-10" max="10" step="0.05" class="w-64">
             </div>
             <div class="row">
               <button type="button" id="btn-gbath" data-i18n="btn_gbath">Baño de gluones</button>
               <label for="bamp" data-i18n="lbl_amp">amplitud</label>
-              <input id="bamp" type="number" value="0.3" step="0.05" class="w-64">
+              <input id="bamp" type="number" value="0.3" min="0" max="10" step="0.05" class="w-64">
             </div>
             <div class="row">
               <button type="button" id="btn-cmb" data-i18n="btn_cmb">Campo cromomagnético uniforme (3D)</button>
@@ -1083,7 +1083,7 @@
           <div class="row">
             <button type="button" id="btn-relax" data-i18n="btn_relax">Relajar</button>
             <label for="relaxn" data-i18n="lbl_steps">pasos</label>
-            <input id="relaxn" type="number" value="3000" min="100" step="100" class="w-70">
+            <input id="relaxn" type="number" value="3000" min="100" max="1000000" step="100" class="w-70">
             <span class="hint">(η = 0,02)</span>
           </div>
           <div class="hint" data-i18n-rich="hint_higgs">El campo de Higgs es un escalar aparte, como en el modelo
@@ -1214,66 +1214,69 @@
         </div>
       </details>
     </aside>
-  </main>
 
-  <section id="lab" aria-labelledby="lab-heading">
-    <details open>
-      <summary id="lab-heading" data-i18n="sum_lab">Laboratorio de partículas</summary>
-      <div class="body">
-        <div class="lab-grid">
-          <div class="card" id="inspector">
-            <h2 data-i18n="h_insp">Solitón inspeccionado</h2>
-            <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic sobre
-              un solitón.</div>
-          </div>
-          <div class="card">
-            <h2><span data-i18n="h_pop">Población</span> <span class="hint" id="pop-count"></span></h2>
-            <div class="tablewrap">
-              <table id="pop-table">
-                <thead></thead>
-                <tbody></tbody>
-              </table>
+    <section id="lab" aria-labelledby="lab-heading">
+      <details open>
+        <summary id="lab-heading" data-i18n="sum_lab">Laboratorio de partículas</summary>
+        <div class="body">
+          <div class="lab-grid">
+            <div class="card" id="inspector">
+              <h2 data-i18n="h_insp">Solitón inspeccionado</h2>
+              <div id="insp-body" class="hint" data-i18n="insp_hint">Elige la herramienta «Inspeccionar» y haz clic
+                sobre
+                un solitón.</div>
             </div>
-            <canvas class="plot" id="hist" role="img" aria-label="Histograma de masas N de la población de solitones"
-              data-i18n-aria="aria_hist"></canvas>
-            <div class="hint" data-i18n="hist_hint">Histograma de masas N: muestra si surgen "especies" con masas
-              típicas. Detección:
-              componentes conexas con E &gt; 8·⟨E⟩ y al menos 5 celdas (umbrales orientativos).</div>
+            <div class="card">
+              <h2><span data-i18n="h_pop">Población</span> <span class="hint" id="pop-count"></span></h2>
+              <div class="tablewrap">
+                <table id="pop-table">
+                  <thead></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+              <canvas class="plot" id="hist" role="img" aria-label="Histograma de masas N de la población de solitones"
+                data-i18n-aria="aria_hist"></canvas>
+              <div class="hint" data-i18n="hist_hint">Histograma de masas N: muestra si surgen "especies" con masas
+                típicas. Detección:
+                componentes conexas con E &gt; 8·⟨E⟩ y al menos 5 celdas (umbrales orientativos).</div>
+            </div>
           </div>
-        </div>
-        <h2 class="sr-only" data-i18n="h_experiments">Experimentos de verificación</h2>
-        <div class="hint" data-i18n="exp_intro">Los experimentos se ejecutan con α = 0 y sin tope, como en §3.3, y dejan
-          esos valores en los
-          controles. Cada uno muestra la predicción, la medida y el veredicto con la tolerancia de §5.</div>
-        <div class="exp-toolbar" id="exp-toolbar">
-          <div class="row" role="group" aria-label="Filtrar experimentos por categoría"
-            data-i18n-aria="aria_exp_filter">
-            <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
-              data-i18n="flt_all">Todos</button>
-            <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
-              data-i18n="flt_research">Investigación: Vías A, B y C (128–143)</button>
-            <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
-              data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
-            <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
-              data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
-            <button type="button" class="filter-btn" data-filter="qft" aria-pressed="false" data-i18n="flt_qft">QFT,
-              Gauge
-              &amp; Tensor Networks</button>
+          <h2 class="sr-only" data-i18n="h_experiments">Experimentos de verificación</h2>
+          <div class="hint" data-i18n="exp_intro">Los experimentos se ejecutan con α = 0 y sin tope, como en §3.3, y
+            dejan
+            esos valores en los
+            controles. Cada uno muestra la predicción, la medida y el veredicto con la tolerancia de §5.</div>
+          <div class="exp-toolbar" id="exp-toolbar">
+            <div class="row" role="group" aria-label="Filtrar experimentos por categoría"
+              data-i18n-aria="aria_exp_filter">
+              <button type="button" class="filter-btn on" data-filter="all" aria-pressed="true"
+                data-i18n="flt_all">Todos</button>
+              <button type="button" class="filter-btn" data-filter="research" aria-pressed="false"
+                data-i18n="flt_research">Investigación: Vías A, B y C (128–143)</button>
+              <button type="button" class="filter-btn" data-filter="lorentz" aria-pressed="false"
+                data-i18n="flt_lorentz">Lorentz &amp; QCA 3+1D</button>
+              <button type="button" class="filter-btn" data-filter="gravity" aria-pressed="false"
+                data-i18n="flt_gravity">Gravedad &amp; Causal Sets</button>
+              <button type="button" class="filter-btn" data-filter="qft" aria-pressed="false" data-i18n="flt_qft">QFT,
+                Gauge
+                &amp; Tensor Networks</button>
+            </div>
+            <button type="button" id="btn-exp-cancel" class="danger" hidden data-i18n="btn_cancel">Detener</button>
+            <span class="hint" id="exp-count" role="status" aria-live="polite"></span>
+            <input type="search" id="exp-search" placeholder="Buscar por número o tema…"
+              aria-label="Buscar experimentos por número o tema" data-i18n-aria="aria_exp_search">
           </div>
-          <button type="button" id="btn-exp-cancel" class="danger" hidden data-i18n="btn_cancel">Detener</button>
-          <span class="hint" id="exp-count" role="status" aria-live="polite"></span>
-          <input type="search" id="exp-search" placeholder="Buscar por número o tema…"
-            aria-label="Buscar experimentos por número o tema" data-i18n-aria="aria_exp_search">
+          <div class="hint" id="en-legacy-note" hidden>Research experiments 128–143 (Pathways A, B, C, Reverse
+            Physics &amp; 2026 Papers)
+            include English titles and descriptions below; foundational interactive experiments 1–127 remain in Spanish.
+            See <a href="https://github.com/JoMaCaCha/qca-spacetime-lab/blob/main/RESEARCH_SUMMARY.md" target="_blank"
+              rel="noopener noreferrer" class="link-accent">RESEARCH_SUMMARY.md</a> for full English documentation.
+          </div>
+          <div class="exps" id="exps"></div>
         </div>
-        <div class="hint" id="en-legacy-note" hidden>Research experiments 128–143 (Pathways A, B, C, Reverse
-          Physics &amp; 2026 Papers)
-          include English titles and descriptions below; foundational interactive experiments 1–127 remain in Spanish.
-          See <a href="https://github.com/JoMaCaCha/qca-spacetime-lab/blob/main/RESEARCH_SUMMARY.md" target="_blank"
-            rel="noopener noreferrer" class="link-accent">RESEARCH_SUMMARY.md</a> for full English documentation.</div>
-        <div class="exps" id="exps"></div>
-      </div>
-    </details>
-  </section>
+      </details>
+    </section>
+  </main>
 
   <script defer src="./js/file-guard.js"></script>
   <script type="module" src="./js/app.js"></script>

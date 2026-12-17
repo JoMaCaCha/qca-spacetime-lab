@@ -21,14 +21,18 @@ mod bosons;
 mod condensate;
 mod dark_matter_tf;
 mod dirac2d;
+#[cfg(feature = "research-batch")]
 mod dmrg;
 mod em;
+#[cfg(feature = "research-batch")]
 mod envelope;
 mod ergo;
 mod fftn;
 mod floquet;
 mod flavour;
+#[cfg(feature = "research-batch")]
 mod frontier;
+#[cfg(feature = "research-batch")]
 mod gaussian_open;
 mod gravity;
 mod higgs;
@@ -36,24 +40,30 @@ mod kaplan;
 mod light;
 mod linalg;
 mod metric;
+#[cfg(feature = "research-batch")]
 mod mps;
 mod noncubic_pheno;
+#[cfg(feature = "research-batch")]
 mod open_quantum;
 mod pairs;
 mod planck;
 mod plasma;
+#[cfg(feature = "research-batch")]
 mod qgravity;
 mod render;
+#[cfg(feature = "research-batch")]
 pub mod research_io;
 mod rng;
 mod scenario_fsm;
 mod seed;
 mod skyrme;
 mod sm;
+#[cfg(feature = "research-batch")]
 mod spacetime;
 mod spectral;
 mod spinor;
 mod string;
+#[cfg(feature = "research-batch")]
 mod studies;
 mod sun;
 mod twd;
@@ -65,57 +75,82 @@ pub use util::{max_propagating_nan, par_map, par_map_indexed};
 /// Permite a `qsu_cli`, consumidores nativos y llamadas WASM libres ejecutar estudios directamente
 /// sin instanciar un `QuantumSpacetimeUniverse` ficticio, manteniendo la ABI de métodos intacta.
 pub mod batch {
-    pub use crate::dmrg::{run_dmrg_xxz_cft_scaling, run_two_species_lorentz_rg};
+    pub use crate::analog::batch_parametric_resonance;
+    #[cfg(feature = "research-batch")]
+    pub use crate::dmrg::{
+        run_dmrg_xxz_cft_scaling, run_two_species_lorentz_rg, run_two_species_lorentz_rg_typed,
+        TwoSpeciesRgResult,
+    };
+    #[cfg(feature = "research-batch")]
     pub use crate::envelope::{
         batch_discover_envelope_equation, batch_envelope_eft_complexity, run_discover_envelope_equation,
         run_envelope_eft_complexity,
     };
+    pub use crate::ergo::batch_vortex_radial_bdg;
+    #[cfg(feature = "research-batch")]
     pub use crate::frontier::{
         compute_collins_one_loop_lv, fermion_cpt_cohen_glashow_bounds, run_discover_discrete_floquet_map,
         search_3d_lightlike_obstruction,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::gaussian_open::run_gaussian_same_purity_comparison;
+    #[cfg(feature = "research-batch")]
     pub use crate::metric::run_clock_interferometry_witness;
+    #[cfg(feature = "research-batch")]
     pub use crate::mps::{
         run_mps_interacting_velocity, run_mps_schwinger_confinement, run_mps_schwinger_string_breaking,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::noncubic_pheno::{
         run_cosmo_qcd_de_and_liv_systematics, run_kaplan_sen_and_4comp_qca, run_noncubic_lattice_lv_map,
-        run_real_catalog_lv_likelihood, FlrwModel,
+        run_real_catalog_lv_likelihood,
     };
+    pub use crate::noncubic_pheno::FlrwModel;
+    #[cfg(feature = "research-batch")]
     pub use crate::open_quantum::{
-        run_proper_time_superoscillation, run_reverse_physics_high_entropy_limit,
-        run_reverse_physics_hilbert_topology, run_reverse_physics_lindblad_measurement,
+        run_false_vacuum_lockdown_typed, run_proper_time_superoscillation,
+        run_reverse_physics_high_entropy_limit, run_reverse_physics_hilbert_topology,
+        run_reverse_physics_lindblad_measurement, FalseVacuumResult,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::qgravity::{
         run_causal_set_bd_mc, run_spin2_emergent_gravity_check, run_su2_4d_mc, run_su2_4d_topological_mc,
         su2_4d_clover_flux_calibration,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::spacetime::{run_causal_set_analysis, run_dynamic_graph_walk};
+    #[cfg(feature = "research-batch")]
     pub use crate::studies::{
         batch_study1_two_species_lorentz_phases, batch_study2_3d_qca_triple_classification,
         batch_study3_causal_set_matter_backreaction, run_study1_two_species_lorentz_phases,
         run_study2_3d_qca_triple_classification, run_study3_causal_set_matter_backreaction,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::via_a_qca4::{
         batch_via_a_chiral_kaplan_sen_n4, batch_via_a_coupled_yee4_3d, batch_via_a_realspace_n4_qca,
-        run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_realspace_n4_qca,
+        run_via_a_chiral_kaplan_sen_n4, run_via_a_coupled_yee4_3d, run_via_a_coupled_yee4_3d_typed,
+        run_via_a_realspace_n4_qca, CoupledYee4Result,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::via_b_causal_pt::{
         batch_via_b_adaptive_fss, batch_via_b_causal_pt_scaling, batch_via_b_multichain_rhat,
         batch_via_b_wl_and_matter_sweep, run_via_b_adaptive_fss_compact, run_via_b_causal_pt_scaling,
         run_via_b_multichain_rhat, run_via_b_wl_and_matter_sweep,
     };
+    #[cfg(feature = "research-batch")]
     pub use crate::via_c_schwinger2f::{
         batch_schwinger_theta_vacuum_study, batch_via_c_continuum_and_scaling,
         batch_via_c_schwinger2f_lorentz, batch_via_c_tdvp_and_bkt_diagram, run_schwinger_theta_vacuum_study,
         run_via_c_continuum_and_scaling, run_via_c_schwinger2f_lorentz, run_via_c_tdvp_and_bkt_diagram,
     };
 }
+#[cfg(feature = "research-batch")]
 pub mod via_a_qca4;
+#[cfg(feature = "research-batch")]
 pub mod via_b_causal_pt;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "research-batch", not(target_arch = "wasm32")))]
 mod via_b_checkpoint_json;
+#[cfg(feature = "research-batch")]
 pub mod via_c_schwinger2f;
 mod vortex;
 mod walk;
@@ -123,7 +158,7 @@ mod walls;
 mod weyl;
 mod yangmills;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 mod tests;
 
 pub use walk::apply_coin;
@@ -285,6 +320,7 @@ pub(crate) struct BatchLabs {
     /// Laboratorio de pares (§2.23): no usa la malla.
     pub(crate) pairs: pairs::PairLab,
     /// Fase 14: sistemas cuánticos abiertos de pocos modos (falso vacío y Wigner).
+    #[cfg(feature = "research-batch")]
     pub(crate) oq: open_quantum::OpenQuantum,
     /// Búferes de salida por lotes independientes del escenario activo (sin aliasing entre métodos).
     pub(crate) twd_out: Vec<f64>,
@@ -300,6 +336,7 @@ impl BatchLabs {
     pub(crate) fn new() -> Self {
         BatchLabs {
             pairs: pairs::PairLab::new(),
+            #[cfg(feature = "research-batch")]
             oq: open_quantum::OpenQuantum::new(),
             twd_out: Vec::new(),
             sky_quant: Vec::new(),
@@ -314,7 +351,10 @@ impl BatchLabs {
     /// Libera todos los búferes de resultados y estados *batch* fuera de malla.
     pub(crate) fn release(&mut self) {
         self.pairs = pairs::PairLab::new();
-        self.oq = open_quantum::OpenQuantum::new();
+        #[cfg(feature = "research-batch")]
+        {
+            self.oq = open_quantum::OpenQuantum::new();
+        }
         self.twd_out = Vec::new();
         self.sky_quant = Vec::new();
         self.tf_radial = Vec::new();
@@ -719,7 +759,8 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             ActiveEngine::AnalogBatch => {
-                self.t = self.t.wrapping_add(1);
+                // Los modos por lotes estáticos (Hawking batch / Unruh) no tienen paso de red en reposo.
+                return false;
             }
             ActiveEngine::Higgs => self.higgs_step(),
             ActiveEngine::Flavour => self.flavour_step(),
@@ -738,7 +779,10 @@ impl QuantumSpacetimeUniverse {
                 }
             }
             ActiveEngine::Dirac2d => {
-                if !self.has_matter_read() || self.buffer_write.len() < self.n.saturating_mul(self.stride()) {
+                if self.nc != 2
+                    || !self.has_matter_read()
+                    || self.buffer_write.len() < self.n.saturating_mul(self.stride())
+                {
                     return false;
                 }
                 if self.ncol > 1 {
@@ -837,7 +881,7 @@ impl QuantumSpacetimeUniverse {
                 let sm_col = if self.sm.colour_dynamic { 2usize } else { 1usize };
                 (
                     self.n.max(1),
-                    8usize.saturating_mul(sm_ng).saturating_mul(sm_col).saturating_mul(substeps),
+                    32usize.saturating_mul(sm_ng).saturating_mul(sm_col).saturating_mul(substeps),
                     50_000usize,
                 )
             }
@@ -880,9 +924,8 @@ impl QuantumSpacetimeUniverse {
                     .saturating_add(em_cost),
                 50_000usize,
             ),
-            ActiveEngine::Light | ActiveEngine::AnalogBatch => {
-                (self.n.max(1), 1usize, 50_000usize)
-            }
+            ActiveEngine::Light => (self.n.max(1), 8usize, 50_000usize),
+            ActiveEngine::AnalogBatch => (1usize, 1usize, 50_000usize),
         };
         let work_per_step = sites.saturating_mul(cost_per_site).max(1);
         let cap = (MAX_WASM_SITE_OPS / work_per_step).clamp(1, max_cap) as u32;
@@ -897,7 +940,11 @@ impl QuantumSpacetimeUniverse {
         }
         let matter_len = self.n.saturating_mul(self.stride());
         match self.engine {
-            ActiveEngine::Dirac2d if !self.has_matter_read() || self.buffer_write.len() < matter_len => return 0,
+            ActiveEngine::Dirac2d
+                if self.nc != 2 || !self.has_matter_read() || self.buffer_write.len() < matter_len =>
+            {
+                return 0;
+            }
             ActiveEngine::Grover
                 if self.nc != self.nc_max
                     || !self.has_matter_read()

@@ -2394,16 +2394,13 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
             }
         }
     }
-    // Energía variacional exacta ⟨ψ|H|ψ⟩ del estado truncado final en forma canónica derecha
+    // Energía variacional exacta ⟨ψ|H|ψ⟩ del estado truncado final en forma canónica derecha.
+    // Si `e_var` no es finito, propagar `NaN` explícitamente (coherente con `dmrg.rs`) en lugar de
+    // devolver un `e_best` obsoleto junto con un MPS corrupto.
     let mut e_var_buf = Vec::with_capacity(1);
     u1_update_right_into(&r_env[1], &mps.tensors[0], 1, mps.q_bonds[1].len(), &mpo.sites[0], &mut scratch, &mut e_var_buf);
     let e_var = e_var_buf[0];
-    let e_out = if e_var.is_finite() {
-        e_var
-    } else if e_best.is_finite() {
-        e_best
-    } else {
-        f64::NAN
-    };
+    let _ = e_best;
+    let e_out = if e_var.is_finite() { e_var } else { f64::NAN };
     (e_out, mps)
 }

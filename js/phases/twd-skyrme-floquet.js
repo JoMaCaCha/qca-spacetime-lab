@@ -15,6 +15,8 @@ import {
   S,
   markDirty,
   showToast,
+  takeTranslatedWasmMessage,
+  clearSolitons,
   depthAt,
 } from '../state.js';
 
@@ -25,7 +27,7 @@ export function twdConfigure() {
   const q = readFinite('s-twq', 0, 0, 2);
   const dyn = $('twd-dyn').checked && q > 0;
   const ok = u.set_scenario_twd(m, 1, dt, q, dyn);
-  const msg = u.take_message();
+  const msg = takeTranslatedWasmMessage(u);
   if (msg) showToast(msg, 'w-warn');
   if (ok === false) return;
   S.twdCfg = { m, dt, q, dyn };
@@ -75,11 +77,7 @@ export function phase10Analysis(stepChanged) {
   if (S.scenario < 7 || S.scenario > 9) return false;
   if (stepChanged) {
     pushCapped(S.hist, { t: S.u.time_step(), ipr: 0, n: 0 }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
   }
   return true;
 }

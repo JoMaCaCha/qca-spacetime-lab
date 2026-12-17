@@ -120,7 +120,13 @@ impl QuantumSpacetimeUniverse {
             }
             d
         };
-        let mut src3 = vec![0.0; 3 * n];
+        let (Some(mut src3), Some(mut src)) = (
+            crate::util::try_alloc_vec(3 * n, 0.0f64),
+            crate::util::try_alloc_vec(n, 0.0f64),
+        ) else {
+            self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+            return;
+        };
         for c in 0..3 {
             for i in 0..n {
                 let e = &self.ym.e;
@@ -128,28 +134,21 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.ym_add_gradient(&src3);
-        let src: Vec<f64> = (0..n).map(|i| {
+        for (i, slot) in src.iter_mut().enumerate().take(n) {
             let e = &self.em.e;
-            -div(&|l| e[l], i, self)
-        }).collect();
+            *slot = -div(&|l| e[l], i, self);
+        }
         self.em_add_gradient_field(&src);
     }
 
-    /// Ángulos de un campo uniforme a lo largo de T³ en el plano xy con B·L_x·L_y = 4π·m: A_y = B·x y,
-    /// en la costura, A_x(L_x − 1, y) = −B·L_x·y. Devuelve (ángulo en x, ángulo en y) por celda.
-    fn bos_uniform_angles(&self, flux: u32) -> (Vec<f64>, Vec<f64>, f64) {
-        let (w, h) = (self.w, self.h);
-        let b = 4.0 * PI * flux as f64 / (w * h) as f64;
-        let mut ax = vec![0.0; self.n];
-        let mut ay = vec![0.0; self.n];
-        for i in 0..self.n {
-            let (x, y, _) = self.coords(i);
-            ay[i] = b * x as f64;
-            if x == w - 1 {
-                ax[i] = -b * w as f64 * y as f64;
-            }
-        }
-        (ax, ay, b)
+    /// Ángulo de un campo uniforme a lo largo de T³ en el plano xy con B·L_x·L_y = 4π·m: A_y = B·x y,
+    /// en la costura, A_x(L_x − 1, y) = −B·L_x·y. Calculado por sitio sin reservar vectores O(N).
+    #[inline]
+    fn bos_uniform_angle_at(&self, i: usize, b: f64) -> (f64, f64) {
+        let (x, y, _) = self.coords(i);
+        let ax = if x == self.w - 1 { -b * self.w as f64 * y as f64 } else { 0.0 };
+        let ay = b * x as f64;
+        (ax, ay)
     }
 
     /// Rotaciones aleatorias exp(−i·amp·n·T) de todos los enlaces SU(N), con Ẽ = 0 (Gauss exacta).
@@ -700,14 +699,15 @@ impl QuantumSpacetimeUniverse {
         self.clear();
         self.em.mode = 2;
         self.em.substeps = self.em.substeps.max(2);
-        let (ax, ay, _) = self.bos_uniform_angles(flux_quanta);
+        let b = 4.0 * PI * flux_quanta as f64 / (self.w * self.h) as f64;
         let n = self.n;
         let alg = Algebra::new(self.ym.n);
         let mut th = vec![0.0; self.ym.ng];
         for i in 0..n {
-            th[2] = ax[i];
+            let (ax, ay) = self.bos_uniform_angle_at(i, b);
+            th[2] = ax;
             self.ym.set_link(i, &alg.exp_minus_i(&th));
-            th[2] = ay[i];
+            th[2] = ay;
             self.ym.set_link(n + i, &alg.exp_minus_i(&th));
             th[2] = 0.0;
             self.ym.set_link(2 * n + i, &alg.exp_minus_i(&th));
@@ -756,15 +756,16 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         self.em.compact = true;
-        let (ax, ay, _) = self.bos_uniform_angles(flux_quanta);
+        let b = 4.0 * PI * flux_quanta as f64 / (self.w * self.h) as f64;
         let n = self.n;
         let alg = Algebra::new(2);
         let gp = self.higgs.gp;
         for i in 0..n {
-            self.ym.set_link(i, &alg.exp_minus_i(&[0.0, 0.0, ax[i]]));
-            self.ym.set_link(n + i, &alg.exp_minus_i(&[0.0, 0.0, ay[i]]));
-            self.em.a[i] = -ax[i] / gp;
-            self.em.a[n + i] = -ay[i] / gp;
+            let (ax, ay) = self.bos_uniform_angle_at(i, b);
+            self.ym.set_link(i, &alg.exp_minus_i(&[0.0, 0.0, ax]));
+            self.ym.set_link(n + i, &alg.exp_minus_i(&[0.0, 0.0, ay]));
+            self.em.a[i] = -ax / gp;
+            self.em.a[n + i] = -ay / gp;
         }
         self.em.invalidate_phases();
         self.bos_seed_links(amp, 0xA0B);

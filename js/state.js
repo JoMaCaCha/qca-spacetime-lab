@@ -373,10 +373,17 @@ function lockUiAfterCrash() {
   if (typeof document.querySelectorAll === 'function') {
     for (const b of document.querySelectorAll('button[data-exp]')) b.disabled = true;
     for (const b of document.querySelectorAll('#lang-seg button')) b.disabled = true;
+    for (const b of document.querySelectorAll('#exp-toolbar .filter-btn')) b.disabled = true;
+    for (const b of document.querySelectorAll('#pop-table thead button')) b.disabled = true;
   }
-  for (const id of ['btn-jump-research', 'exp-search']) {
+  for (const id of ['btn-jump-research', 'exp-search', 'btn-exp-cancel', 'btn-aside-cancel', 'btn-pl-stop']) {
     const el = $(id);
     if (el) el.disabled = true;
+  }
+  const viewEl = $('view');
+  if (viewEl) {
+    if (viewEl.style) viewEl.style.pointerEvents = 'none';
+    if (typeof viewEl.setAttribute === 'function') viewEl.setAttribute('aria-disabled', 'true');
   }
   if (typeof document.querySelector === 'function') {
     const aside = document.querySelector('aside');
@@ -461,9 +468,14 @@ export function showToast(t, level = 'w-info') {
   if (toastTimer && typeof toastTimer.unref === 'function') toastTimer.unref();
 }
 
-export function consumeWasmMessage(u = S.u, level = 'w-warn') {
+export function takeTranslatedWasmMessage(u = S.u) {
   if (!u || typeof u.take_message !== 'function') return '';
   const msg = u.take_message();
+  return msg ? translateWasmMessage(msg) : '';
+}
+
+export function consumeWasmMessage(u = S.u, level = 'w-warn') {
+  const msg = takeTranslatedWasmMessage(u);
   if (msg) showToast(msg, level);
   return msg;
 }
@@ -641,6 +653,14 @@ export function resetUiCaches() {
   S.skyB = undefined;
 }
 
+export function clearSolitons() {
+  if (S.sol.length !== 0 || S.solCount !== 0) {
+    S.sol = [];
+    S.solCount = 0;
+    S.solVersion++;
+  }
+}
+
 export function resetHistory() {
   S.hist = [];
   S.diagSeries = null;
@@ -681,12 +701,14 @@ export function ensureViews() {
     }
   }
   if (S.memBuf !== wasm.memory.buffer || S.imgPtr !== ptr || S.imgW !== w || S.imgH !== h) {
-    S.memBuf = wasm.memory.buffer;
+    const buf = wasm.memory.buffer;
+    const rgba = readU8ClampedView(buf, ptr, needBytes);
+    const img = new ImageData(rgba, w, h);
+    S.memBuf = buf;
     S.imgPtr = ptr;
     S.imgW = w;
     S.imgH = h;
-    const rgba = readU8ClampedView(S.memBuf, ptr, needBytes);
-    S.imageData = new ImageData(rgba, w, h);
+    S.imageData = img;
   }
 }
 

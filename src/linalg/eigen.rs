@@ -209,19 +209,25 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
                 a[idx(k + 1, k)] = cz();
             }
             let row_start = if want_vectors { 0 } else { lo };
-            for (t, k) in (lo..hi).enumerate() {
-                let (cx_n, cy_n) = rots[t];
-                let top = (k + 2).min(hi);
-                for i in row_start..=top {
-                    let (u, w) = (a[idx(i, k)], a[idx(i, k + 1)]);
-                    a[idx(i, k)] = cx_n * u + cy_n * w;
-                    a[idx(i, k + 1)] = -cy_n.conj() * u + cx_n.conj() * w;
+            // Rotaciones Givens derechas por streaming contiguo de filas (evita saltos de columna de 16·n B).
+            for i in row_start..=hi {
+                let k_start = if i >= 2 { lo.max(i - 2) } else { lo };
+                let a_row = &mut a[i * n..(i + 1) * n];
+                for k in k_start..hi {
+                    let (cx_n, cy_n) = rots[k - lo];
+                    let (u, w) = (a_row[k], a_row[k + 1]);
+                    a_row[k] = cx_n * u + cy_n * w;
+                    a_row[k + 1] = -cy_n.conj() * u + cx_n.conj() * w;
                 }
-                if want_vectors {
-                    for i in 0..n {
-                        let (u, w) = (z[idx(i, k)], z[idx(i, k + 1)]);
-                        z[idx(i, k)] = cx_n * u + cy_n * w;
-                        z[idx(i, k + 1)] = -cy_n.conj() * u + cx_n.conj() * w;
+            }
+            if want_vectors {
+                for i in 0..n {
+                    let z_row = &mut z[i * n..(i + 1) * n];
+                    for (t, k) in (lo..hi).enumerate() {
+                        let (cx_n, cy_n) = rots[t];
+                        let (u, w) = (z_row[k], z_row[k + 1]);
+                        z_row[k] = cx_n * u + cy_n * w;
+                        z_row[k + 1] = -cy_n.conj() * u + cx_n.conj() * w;
                     }
                 }
             }
@@ -528,23 +534,29 @@ fn hermitian_tridiag_core(mut a: Vec<C>, n: usize, want_vectors: bool) -> (Vec<f
         .collect();
     if want_vectors {
         // Transformación diagonal unitaria D = diag(φ_0..φ_{n-1}) tal que (D† T_herm D)_{i+1,i} = |t_i| ≥ 0:
-        // φ_{i+1} = (t_i / |t_i|) · φ_i, absorbida en Q ← Q · D.
+        // φ_{i+1} = (t_i / |t_i|) · φ_i, absorbida en Q ← Q · D por filas contiguas.
+        let mut phis = vec![Complex::new(1.0, 0.0); n];
         let mut phi = Complex::new(1.0, 0.0);
-        for j in 0..n {
-            if j > 0 {
-                let t = a[idx(j, j - 1)];
-                let tn = e_raw[j - 1];
-                if tn > 0.0 {
-                    phi = (t / tn) * phi;
-                    let pn = phi.re.hypot(phi.im);
-                    if pn > 0.0 {
-                        phi /= pn;
-                    }
+        let mut any_non_unit = false;
+        for j in 1..n {
+            let t = a[idx(j, j - 1)];
+            let tn = e_raw[j - 1];
+            if tn > 0.0 {
+                phi = (t / tn) * phi;
+                let pn = phi.re.hypot(phi.im);
+                if pn > 0.0 {
+                    phi /= pn;
                 }
             }
+            phis[j] = phi;
             if phi != Complex::new(1.0, 0.0) {
-                for row in 0..n {
-                    q[idx(row, j)] *= phi;
+                any_non_unit = true;
+            }
+        }
+        if any_non_unit {
+            for row in 0..n {
+                for (qij, &ph) in q[row * n..(row + 1) * n].iter_mut().zip(&phis) {
+                    *qij *= ph;
                 }
             }
         }
@@ -602,11 +614,13 @@ pub fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
     }
     if a[..n2].iter().all(|z| z.im == 0.0) {
         let real_a: Vec<f64> = a[..n2].iter().map(|z| z.re).collect();
-        let (evals, vecs) = jacobi_symmetric(&real_a, n);
+        let (evals, z_col) = symmetric_eig_flat(&real_a, n);
         let mut v = vec![C::new(0.0, 0.0); n2];
-        for (col, col_vec) in vecs.iter().enumerate() {
+        for col in 0..n {
             let nan_col = !evals.get(col).copied().unwrap_or(f64::NAN).is_finite();
-            for (row, &val) in col_vec.iter().enumerate() {
+            let base = col * n;
+            for row in 0..n {
+                let val = z_col.get(base + row).copied().unwrap_or(f64::NAN);
                 v[row * n + col] = if nan_col || !val.is_finite() {
                     C::new(f64::NAN, f64::NAN)
                 } else {
@@ -619,10 +633,9 @@ pub fn hermitian_eig(a: Vec<C>, n: usize) -> (Vec<f64>, Vec<C>) {
     hermitian_tridiag_core(a, n, true)
 }
 
-/// Autovalores (ordenados ascendentemente) y autovectores (como columnas) de una matriz real
-/// simétrica `n×n` (fila mayor) mediante tridiagonalización de Householder (`tred2`) y QL implícito
-/// (`sym_tridiag_ql`, O(n³) reducido con acceso fila-mayor + O(n²)), con pre-escalado exacto por 2^k.
-pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+/// Núcleo real simétrico sobre búfer plano (`(evals, z_col)` con columna `col` en `z_col[col*n..(col+1)*n]`)
+/// sin reservas `Vec<Vec<f64>>` y con producto simétrico fila-mayor contiguo en `tred2`.
+fn symmetric_eig_flat(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let Some(n2) = n.checked_mul(n) else {
         return (Vec::new(), Vec::new());
     };
@@ -632,20 +645,17 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     let mut a = a_in[..n2].to_vec();
     let scale = a.iter().fold(0.0f64, |acc, &x| if x.is_finite() { acc.max(x.abs()) } else { f64::NAN });
     if !scale.is_finite() {
-        return (vec![f64::NAN; n], vec![vec![f64::NAN; n]; n]);
+        return (vec![f64::NAN; n], vec![f64::NAN; n2]);
     }
     if n == 1 {
-        return (vec![a[0]], vec![vec![1.0]]);
+        return (vec![a[0]], vec![1.0]);
     }
     if scale == 0.0 {
-        let vecs = (0..n)
-            .map(|col| {
-                let mut v = vec![0.0; n];
-                v[col] = 1.0;
-                v
-            })
-            .collect();
-        return (vec![0.0; n], vecs);
+        let mut z = vec![0.0; n2];
+        for col in 0..n {
+            z[col * n + col] = 1.0;
+        }
+        return (vec![0.0; n], z);
     }
     let (inv_scale, scale_back) = pow2_scale(scale);
     if inv_scale != 1.0 {
@@ -671,43 +681,50 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
         let mut h = 0.0f64;
         let mut row_scale = 0.0f64;
         if l > 0 {
+            let row_i = i * n;
             for k in 0..=l {
-                row_scale += a[i * n + k].abs();
+                row_scale += a[row_i + k].abs();
             }
             if row_scale == 0.0 {
-                e[l] = a[i * n + l];
+                e[l] = a[row_i + l];
             } else {
                 for k in 0..=l {
-                    let v = a[i * n + k] / row_scale;
-                    a[i * n + k] = v;
+                    let v = a[row_i + k] / row_scale;
+                    a[row_i + k] = v;
                     h += v * v;
                 }
-                let f = a[i * n + l];
+                let f = a[row_i + l];
                 let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
                 e[l] = row_scale * g;
                 h -= f * g;
-                a[i * n + l] = f - g;
+                a[row_i + l] = f - g;
+                // Producto simétrico `p = A_lower · v / h` con acceso estrictamente fila-mayor contiguo
+                p_vec[..=l].fill(0.0);
+                for r in 0..=l {
+                    let vr = a[row_i + r];
+                    let row_r = r * n;
+                    let mut dot = 0.0f64;
+                    for c in 0..r {
+                        let arc = a[row_r + c];
+                        dot += arc * a[row_i + c];
+                        p_vec[c] += arc * vr;
+                    }
+                    p_vec[r] += dot + a[row_r + r] * vr;
+                }
                 let mut f_dot = 0.0f64;
                 for j in 0..=l {
-                    a[j * n + i] = a[i * n + j] / h;
-                    let mut g_acc = 0.0f64;
-                    for k in 0..=j {
-                        g_acc += a[j * n + k] * a[i * n + k];
-                    }
-                    for k in (j + 1)..=l {
-                        g_acc += a[k * n + j] * a[i * n + k];
-                    }
-                    let pj = g_acc / h;
+                    let vj = a[row_i + j];
+                    a[j * n + i] = vj / h;
+                    let pj = p_vec[j] / h;
                     p_vec[j] = pj;
-                    f_dot += pj * a[i * n + j];
+                    f_dot += pj * vj;
                 }
                 let hh = f_dot / (h + h);
                 for j in 0..=l {
-                    let f_j = a[i * n + j];
+                    let f_j = a[row_i + j];
                     let g_j = p_vec[j] - hh * f_j;
                     p_vec[j] = g_j;
                     let row_j = j * n;
-                    let row_i = i * n;
                     for k in 0..=j {
                         a[row_j + k] -= f_j * p_vec[k] + g_j * a[row_i + k];
                     }
@@ -762,14 +779,29 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     }
     let (vals_raw, z_fin) = sym_tridiag_ql_with_z(d, e, Some(z_col), true);
     if vals_raw.len() != n || z_fin.len() != n2 || !vals_raw.iter().all(|v| v.is_finite()) {
-        return (vec![f64::NAN; n], vec![vec![f64::NAN; n]; n]);
+        return (vec![f64::NAN; n], vec![f64::NAN; n2]);
     }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| vals_raw[i].total_cmp(&vals_raw[j]));
     let vals: Vec<f64> = order.iter().map(|&i| vals_raw[i] * scale_back).collect();
-    let vecs: Vec<Vec<f64>> = order
-        .iter()
-        .map(|&col| z_fin[col * n..(col + 1) * n].to_vec())
+    let mut sorted_z = vec![0.0f64; n2];
+    for (new_col, &old_col) in order.iter().enumerate() {
+        sorted_z[new_col * n..(new_col + 1) * n]
+            .copy_from_slice(&z_fin[old_col * n..(old_col + 1) * n]);
+    }
+    (vals, sorted_z)
+}
+
+/// Autovalores (ordenados ascendentemente) y autovectores (como columnas) de una matriz real
+/// simétrica `n×n` (fila mayor) mediante tridiagonalización de Householder (`tred2`) y QL implícito
+/// (`sym_tridiag_ql`, O(n³) reducido con acceso fila-mayor + O(n²)), con pre-escalado exacto por 2^k.
+pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let (vals, z_col) = symmetric_eig_flat(a_in, n);
+    if vals.len() != n || z_col.len() != n.saturating_mul(n) {
+        return (vals, Vec::new());
+    }
+    let vecs: Vec<Vec<f64>> = (0..n)
+        .map(|col| z_col[col * n..(col + 1) * n].to_vec())
         .collect();
     (vals, vecs)
 }

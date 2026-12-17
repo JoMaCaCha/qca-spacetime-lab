@@ -23,6 +23,7 @@ import {
   f32view,
   registerHudUpdater,
   consumeWasmMessage,
+  clearSolitons,
   U,
   refreshVortices,
   readHiggsVortices,
@@ -55,11 +56,7 @@ export function refreshAnalysis(force = false) {
   if (S.u.higgs_mode() !== 0) {
     S.hvort = S.u.higgs_mode() === 1 ? readHiggsVortices() : [];
     pushCapped(S.hist, { t, ipr: 0, n: S.hvort.length }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
     return true;
   }
   if (phase7Analysis(stepChanged)) return true;
@@ -73,11 +70,7 @@ export function refreshAnalysis(force = false) {
   if (S.scenario === 1) {
     refreshVortices();
     pushCapped(S.hist, { t, ipr: S.u.ipr(), n: S.vort.length }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
     return true;
   }
   if (S.scenario === 2) {
@@ -94,11 +87,7 @@ export function refreshAnalysis(force = false) {
       S.diracBandPopStep = t;
     }
     pushCapped(S.hist, { t, ipr: S.u.ipr(), n: 0 }, 600);
-    if (S.sol.length !== 0 || S.solCount !== 0) {
-      S.sol = [];
-      S.solCount = 0;
-      S.solVersion++;
-    }
+    clearSolitons();
     return true;
   }
   const prevCount = S.solCount;
@@ -301,7 +290,7 @@ export function updateHUD() {
       `U(1) ${emKind}: q = ${emQ}   c_γ = ${emCg} c   s = ${emSubs}   Gauss residual = ${e3(res)}   field energy = ${emEnergyStr}   E rms = ${e3(rms)}`,
     );
     if (S.scenario === 2 && S.dim === 2 && gg === 1) {
-      if (S.diracBandPopStep !== curStep && typeof u.dirac_band_population === 'function') {
+      if (S.diracBandPopStep < 0 && typeof u.dirac_band_population === 'function') {
         S.diracBandPop = u.dirac_band_population();
         S.diracBandPopStep = curStep;
       }
@@ -407,7 +396,7 @@ export function updateHUD() {
     )]);
   }
   if (u.em_mode() === 2 && S.emRmsHist && S.emRmsHist.length >= 30) {
-    const h = S.emRmsHist;
+    const h = S.emRmsHist.slice(-30);
     const r = h[h.length - 1] / Math.max(1e-300, h[0]);
     if (r > 20 && h.every((v, i) => i === 0 || v >= h[i - 1] * 0.98)) {
       warn.push(['w-warn', bi(
@@ -536,6 +525,7 @@ export function updatePopulation(force = false) {
     const trEl = document.createElement('tr');
     for (const [k, label] of cols) {
       const th = document.createElement('th');
+      th.scope = 'col';
       const isSorted = S.sortKey === k;
       th.setAttribute('aria-sort', isSorted ? (S.sortDir > 0 ? 'ascending' : 'descending') : 'none');
       const btn = document.createElement('button');

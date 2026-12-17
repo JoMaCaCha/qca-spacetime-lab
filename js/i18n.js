@@ -534,7 +534,8 @@ const WASM_MSG_EN = Object.freeze({
   'Primero activa el Higgs adjunto (set_adjoint_higgs).': 'Enable the adjoint Higgs first (set_adjoint_higgs).',
   'La burbuja de vacío requiere v > 0 y λ > 0.': 'Vacuum bubble requires v > 0 and λ > 0.',
   'El sesgo ε supera el límite espinodal: no existe falso vacío metaestable.': 'Bias ε exceeds the spinodal limit: no metastable false vacuum exists.',
-  'El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 96 celdas.': 'Exact Kaplan spectrum in browser supports strips up to Ls = 96 cells.',
+  'El espectro exacto de Kaplan en navegador admite tiras de hasta Ls = 64 celdas.': 'Exact Kaplan spectrum in browser supports strips up to Ls = 64 cells.',
+  'Demasiadas plaquetas de vórtice 3D para analizar de forma segura.': 'Too many 3D vortex plaquettes to analyze safely.',
   'El escenario de vórtices es solo 2D: en 3D los vórtices son líneas (§2.7).': 'Vortices scenario is 2D only: in 3D vortices are lines (§2.7).',
   'El escenario luz es solo 2D (§2.19).': 'Light scenario is 2D only (§2.19).',
   'El escenario del modelo estándar es 3D (§2.21).': 'The Standard Model scenario requires 3D (§2.21).',
@@ -584,6 +585,8 @@ const WASM_MSG_EN = Object.freeze({
   'Memoria insuficiente para la transformación gauge.': 'Insufficient memory for the gauge transformation.',
   'Memoria insuficiente para copiar el campo de fotón oscuro.': 'Insufficient memory to copy the dark photon field.',
   'Memoria insuficiente para asignar el campo de fotón oscuro.': 'Insufficient memory to allocate the dark photon field.',
+  'El fotón oscuro U(1)_D solo está disponible con electromagnetismo U(1) puro (sin SM, Higgs ni SU(N)).':
+    'The U(1)_D dark photon is only available with pure U(1) electromagnetism (no SM, Higgs, or SU(N)).',
   'Memoria insuficiente para el análisis de líneas de vórtice 3D.': 'Insufficient memory for 3D vortex line analysis.',
   'Memoria insuficiente para asignar el escenario Floquet anómalo.': 'Insufficient memory to allocate the anomalous Floquet scenario.',
   'Memoria insuficiente para asignar el desorden del escenario Floquet anómalo.': 'Insufficient memory to allocate disorder for the anomalous Floquet scenario.',

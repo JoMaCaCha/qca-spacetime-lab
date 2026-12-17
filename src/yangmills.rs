@@ -8,7 +8,7 @@
 //! Es Yang–Mills clásico real: los gluones tienen color, interactúan entre sí y la dinámica es
 //! caótica, pero **no confina** (el confinamiento es cuántico).
 
-use crate::sun::{basis_colour, quat_conj, quat_exp_minus_i, quat_load, quat_mul, quat_reunitarize, quat_store, Algebra, Mat, C};
+use crate::sun::{basis_colour, quat_conj, quat_exp_minus_i, quat_load, quat_mul, quat_reunitarize, quat_store, Algebra, Mat, Quat, C};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
@@ -140,6 +140,13 @@ impl YmField {
         Mat::load(self.n, &self.u[l * m2..(l + 1) * m2])
     }
 
+    /// Lee un enlace SU(2) directamente como cuaternión compacto de 32 bytes (sin construir `Mat`).
+    #[inline(always)]
+    pub fn link_quat(&self, l: usize) -> Quat {
+        debug_assert_eq!(self.n, 2);
+        quat_load(&self.u[l * 8..l * 8 + 8])
+    }
+
     #[inline(always)]
     pub fn set_link(&mut self, l: usize, m: &Mat) {
         let m2 = 2 * self.n * self.n;
@@ -265,7 +272,11 @@ impl QuantumSpacetimeUniverse {
         let ng = self.ym.ng;
         let kap2 = 2.0 * self.em.kappa;
         let mut force = std::mem::take(&mut self.ym.force);
-        force.resize(dim * n * ng, 0.0);
+        let need_f = dim.saturating_mul(n).saturating_mul(ng);
+        if !crate::util::try_resize_vec(&mut force, need_f, 0.0) {
+            self.ym.force = force;
+            return;
+        }
         force.fill(0.0);
         let mut tmp = [0.0f64; 8];
         for a in 0..dim {
@@ -317,7 +328,11 @@ impl QuantumSpacetimeUniverse {
         let dim = self.dim;
         let kap2 = 2.0 * self.em.kappa;
         let mut force = std::mem::take(&mut self.ym.force);
-        force.resize(dim * n * 3, 0.0);
+        let need_f = dim.saturating_mul(n).saturating_mul(3);
+        if !crate::util::try_resize_vec(&mut force, need_f, 0.0) {
+            self.ym.force = force;
+            return;
+        }
         force.fill(0.0);
         let u = &self.ym.u;
         let q = |l: usize| quat_load(&u[8 * l..8 * l + 8]);
@@ -815,17 +830,39 @@ impl QuantumSpacetimeUniverse {
         }
         self.ym.e.fill(0.0);
         let q2 = self.em.q * self.em.q;
-        let mut src = vec![0.0; n * ng];
+        let Some(mut fft) = self.take_fft() else {
+            self.ym_store_gauss_ref();
+            self.ym.bump_rev();
+            return;
+        };
+        if self.em.cbuf.len() != n {
+            let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                self.fft = Some(fft);
+                self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+                return;
+            };
+            self.em.cbuf = v;
+        }
+        let mut buf = std::mem::take(&mut self.em.cbuf);
         let mut rho = [0.0f64; 8];
         let has_ext = self.ym.rho_ext.len() >= n * ng;
-        for i in 0..n {
-            self.colour_density(i, &mut rho);
-            for c in 0..ng {
+        // Resolver componente por componente reutilizando `cbuf` reduce 8× el pico de RAM en SU(3).
+        for c in 0..ng {
+            for (i, bi) in buf.iter_mut().enumerate().take(n) {
+                self.colour_density(i, &mut rho);
                 let rext = if has_ext { self.ym.rho_ext[i * ng + c] } else { 0.0 };
-                src[i * ng + c] = q2 * (rho[c] + rext);
+                *bi = Complex::new(q2 * (rho[c] + rext), 0.0);
+            }
+            self.poisson_solve_torus_inplace(&mut buf, &mut fft);
+            for a in 0..self.dim {
+                for i in 0..n {
+                    let ip = self.nb(i, a, 1);
+                    self.ym.e[(a * n + i) * ng + c] -= buf[ip].re - buf[i].re;
+                }
             }
         }
-        self.ym_add_gradient(&src);
+        self.em.cbuf = buf;
+        self.fft = Some(fft);
         self.ym_store_gauss_ref();
         self.ym.bump_rev();
     }
@@ -864,7 +901,10 @@ impl QuantumSpacetimeUniverse {
         }
         if alloc_matter && self.sw.active {
             let sw_elems = self.n.checked_mul(2)?.checked_mul(self.sw.ns)?.checked_mul(ncol)?;
-            total = total.checked_add(sw_elems.checked_mul(2 * std::mem::size_of::<f64>())?)?;
+            let sw_ph = self.dim.checked_mul(self.n)?.checked_mul(2 * std::mem::size_of::<f64>())?;
+            total = total
+                .checked_add(sw_elems.checked_mul(2 * std::mem::size_of::<f64>())?)?
+                .checked_add(sw_ph)?;
         }
         Some(total)
     }
@@ -960,8 +1000,8 @@ impl QuantumSpacetimeUniverse {
             self.ym = new_ym;
         }
         self.em.mode = 0;
-        if alloc_matter && self.sw.active {
-            self.sw_alloc();
+        if alloc_matter && self.sw.active && !self.sw_alloc() {
+            return false;
         }
         true
     }
@@ -1240,7 +1280,10 @@ impl QuantumSpacetimeUniverse {
         let (cx, cy, cz_) = self.coords(c0);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let sg = (sigma as f64).max(0.3);
-        let mut prof = vec![0.0f64; n];
+        let Some(mut prof) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+            return;
+        };
         let mut tot = 0.0;
         for (i, p) in prof.iter_mut().enumerate() {
             let (px, py, pz) = self.coords(i);
@@ -1254,17 +1297,55 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let q2 = self.em.q * self.em.q;
-        let mut src = vec![0.0f64; n * ng];
-        for i in 0..n {
-            for c in 0..ng.min(dir.len()) {
-                let r = amount as f64 * prof[i] / tot * dir[c];
-                self.ym.rho_ext[i * ng + c] += r;
-                src[i * ng + c] = q2 * r;
-            }
+        let n_dir = ng.min(dir.len());
+        let mut coeffs = [0.0f64; 8];
+        for (c, &dc) in dir.iter().enumerate().take(n_dir) {
+            coeffs[c] = amount as f64 / tot * dc;
         }
         if self.em.mode != 0 {
-            self.ym_add_gradient(&src);
+            // Resolver el Poisson de `prof` una sola vez y escalar el gradiente por `q2 * coeffs[c]`
+            // evita reservar `n * ng` y ahorra hasta 8× FFTs en SU(3).
+            let Some(mut fft) = self.take_fft() else {
+                return;
+            };
+            if self.em.cbuf.len() != n {
+                let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                    self.fft = Some(fft);
+                    self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+                    return;
+                };
+                self.em.cbuf = v;
+            }
+            let mut buf = std::mem::take(&mut self.em.cbuf);
+            for (i, bi) in buf.iter_mut().enumerate().take(n) {
+                *bi = Complex::new(prof[i], 0.0);
+            }
+            self.poisson_solve_torus_inplace(&mut buf, &mut fft);
+            for (i, &p) in prof.iter().enumerate().take(n) {
+                for (c, &kc) in coeffs.iter().enumerate().take(n_dir) {
+                    self.ym.rho_ext[i * ng + c] += p * kc;
+                }
+            }
+            for a in 0..self.dim {
+                for i in 0..n {
+                    let ip = self.nb(i, a, 1);
+                    let grad = buf[ip].re - buf[i].re;
+                    let base = (a * n + i) * ng;
+                    for (c, &kc) in coeffs.iter().enumerate().take(n_dir) {
+                        self.ym.e[base + c] -= (q2 * kc) * grad;
+                    }
+                }
+            }
+            self.em.cbuf = buf;
+            self.fft = Some(fft);
+            self.ym.bump_rev();
             self.ym_store_gauss_ref();
+        } else {
+            for (i, &p) in prof.iter().enumerate().take(n) {
+                for (c, &kc) in coeffs.iter().enumerate().take(n_dir) {
+                    self.ym.rho_ext[i * ng + c] += p * kc;
+                }
+            }
         }
         if self.sm.active {
             self.sm_store_gauss_ref();
@@ -1562,6 +1643,10 @@ impl QuantumSpacetimeUniverse {
         if (other.w, other.h, other.d, other.ncol) != (self.w, self.h, self.d, self.ncol)
             || other.engine != self.engine
             || other.higgs.mode != self.higgs.mode
+            || (self.higgs.mode >= 1
+                && (other.higgs.nf != self.higgs.nf
+                    || other.higgs.phi.len() != self.higgs.phi.len()
+                    || other.higgs.pi.len() != self.higgs.pi.len()))
             || self.sm.active
             || other.sm.active
             || (other.sw.active, other.sw.ns, other.sw.weyl, other.sw.slice)
@@ -1570,6 +1655,39 @@ impl QuantumSpacetimeUniverse {
         {
             return;
         }
+        let higgs_cloned = if self.higgs.mode >= 1 {
+            let clone_if_diff_f64 = |dst: &[f64], src: &[f64]| -> Option<Option<Vec<f64>>> {
+                if dst.len() == src.len() {
+                    Some(None)
+                } else {
+                    crate::util::try_clone_slice(src).map(Some)
+                }
+            };
+            let clone_if_diff_u8 = |dst: &[u8], src: &[u8]| -> Option<Option<Vec<u8>>> {
+                if dst.len() == src.len() {
+                    Some(None)
+                } else {
+                    crate::util::try_clone_slice(src).map(Some)
+                }
+            };
+            match (
+                clone_if_diff_f64(&self.higgs.g_ref, &other.higgs.g_ref),
+                clone_if_diff_u8(&self.higgs.pinned, &other.higgs.pinned),
+                clone_if_diff_f64(&self.higgs.pin_val, &other.higgs.pin_val),
+                clone_if_diff_u8(&self.higgs.frozen_link, &other.higgs.frozen_link),
+                clone_if_diff_f64(&self.higgs.string_b, &other.higgs.string_b),
+            ) {
+                (Some(g_ref), Some(pinned), Some(pin_val), Some(frozen_link), Some(string_b)) => {
+                    Some((g_ref, pinned, pin_val, frozen_link, string_b))
+                }
+                _ => {
+                    self.set_message("Memoria insuficiente al asignar los búferes del campo de Higgs.");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let copy_ym = self.ncol > 1 && other.ym.u.len() == self.ym.u.len();
         let ym_rho_ext_cloned = if copy_ym
             && other.ym.rho_ext.len() != self.ym.rho_ext.len()
@@ -1664,9 +1782,51 @@ impl QuantumSpacetimeUniverse {
                 self.sw.rebuild();
             }
         }
-        if self.higgs.mode >= 1 {
+        if let Some((g_ref_c, pinned_c, pin_val_c, frozen_c, string_b_c)) = higgs_cloned {
+            self.higgs.v = other.higgs.v;
+            self.higgs.lambda = other.higgs.lambda;
+            self.higgs.bias = other.higgs.bias;
+            self.higgs.g = other.higgs.g;
+            self.higgs.gp = other.higgs.gp;
+            self.higgs.has_pins = other.higgs.has_pins;
+            self.higgs.has_frozen = other.higgs.has_frozen;
+            self.higgs.has_string = other.higgs.has_string;
+            self.higgs.phi.copy_from_slice(&other.higgs.phi);
+            self.higgs.pi.copy_from_slice(&other.higgs.pi);
+            if let Some(v) = g_ref_c {
+                self.higgs.g_ref = v;
+            } else {
+                self.higgs.g_ref.copy_from_slice(&other.higgs.g_ref);
+            }
+            if let Some(v) = pinned_c {
+                self.higgs.pinned = v;
+            } else {
+                self.higgs.pinned.copy_from_slice(&other.higgs.pinned);
+            }
+            if let Some(v) = pin_val_c {
+                self.higgs.pin_val = v;
+            } else {
+                self.higgs.pin_val.copy_from_slice(&other.higgs.pin_val);
+            }
+            if let Some(v) = frozen_c {
+                self.higgs.frozen_link = v;
+            } else {
+                self.higgs.frozen_link.copy_from_slice(&other.higgs.frozen_link);
+            }
+            if let Some(v) = string_b_c {
+                self.higgs.string_b = v;
+            } else {
+                self.higgs.string_b.copy_from_slice(&other.higgs.string_b);
+            }
+            self.higgs.vortices.clear();
+            self.higgs.energy_density.clear();
+            if self.higgs.mode == 2 {
+                self.em.q = 0.5 * self.higgs.gp;
+            }
             self.higgs_enforce_cfl();
-            self.higgs_store_gauss_ref();
+            if self.higgs.g_ref.is_empty() {
+                self.higgs_store_gauss_ref();
+            }
         }
     }
 
@@ -1699,14 +1859,14 @@ impl QuantumSpacetimeUniverse {
         }
         let n = self.n;
         let ng = self.ym.ng;
-        if self.ym.elec_density.len() != n {
-            self.ym.elec_density.resize(n, 0.0);
-        }
-        if self.ym.mag_density.len() != n {
-            self.ym.mag_density.resize(n, 0.0);
-        }
-        if self.ym.energy_density.len() != n {
-            self.ym.energy_density.resize(n, 0.0);
+        if !crate::util::try_resize_vec(&mut self.ym.elec_density, n, 0.0)
+            || !crate::util::try_resize_vec(&mut self.ym.mag_density, n, 0.0)
+            || !crate::util::try_resize_vec(&mut self.ym.energy_density, n, 0.0)
+        {
+            self.ym.elec_density.clear();
+            self.ym.mag_density.clear();
+            self.ym.energy_density.clear();
+            return;
         }
         for i in 0..n {
             let mut el = 0.0;

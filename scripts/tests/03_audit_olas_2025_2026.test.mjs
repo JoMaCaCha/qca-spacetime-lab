@@ -25,7 +25,7 @@ import { createWorkerClient } from '../../js/worker-client.js';
 import { getLang, setLangState } from '../../js/i18n.js';
 import { drawPlot } from '../../js/plots.js';
 
-test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82 SM 128x128x4, Exp 101 2D/3D, Exp 104 Rd<=28 & copy_em_from', async () => {
+test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82 SM 128x128x4, Exp 101 2D/3D, Exp 104 Rd<=28 & copy_em_from', async (t) => {
   const { ALLOWED_TASKS } = await import('../../js/worker-tasks.js');
   const { createWorkerClient } = await import('../../js/worker-client.js');
 
@@ -35,7 +35,7 @@ test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82
   assert.ok(!ALLOWED_TASKS.string_breaking_pairs.keepBuffers);
   assert.equal(ALLOWED_TASKS.reset_lab_buffers.mode, 'void');
 
-  if (!hasWasmOrFail()) return;
+  if (!hasWasmOrFail(t)) return;
   const { mod, wasm } = await ensureWasmInit();
 
   // 1b. End-to-end string_breaking session via worker-client main-thread fallback (exercises finally reset logic)
@@ -163,7 +163,7 @@ test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82
   }
 });
 
-test('Ola 2 P1 regressions: UI state/crash guards, non-cubic 3D guards, capacity_pass DoS cap, gaussian_open & bosons message hygiene', async () => {
+test('Ola 2 P1 regressions: UI state/crash guards, non-cubic 3D guards, capacity_pass DoS cap, gaussian_open & bosons message hygiene', async (t) => {
   const stateMod = await import('../../js/state.js');
   const controlsSrc = fs.readFileSync(path.join(ROOT, 'js', 'controls.js'), 'utf8');
   const hudSrc = fs.readFileSync(path.join(ROOT, 'js', 'hud.js'), 'utf8');
@@ -189,7 +189,7 @@ test('Ola 2 P1 regressions: UI state/crash guards, non-cubic 3D guards, capacity
     });
   });
 
-  if (!hasWasmOrFail()) return;
+  if (!hasWasmOrFail(t)) return;
   const { mod, wasm } = await ensureWasmInit();
 
   // 3. P1-8: applyScenario rejection (e.g. Vortex 2D on 3D grid) keeps S.scenario & #scenario synchronized with S.u.scenario()
@@ -258,7 +258,7 @@ test('Ola 2 P1 regressions: UI state/crash guards, non-cubic 3D guards, capacity
   }
 });
 
-test('Ola 3 P1/P2 CI, build_wasm, ResizeObserver & drawDiag/WASM perf regressions', async () => {
+test('Ola 3 P1/P2 CI, build_wasm, ResizeObserver & drawDiag/WASM perf regressions', async (t) => {
   // 1. P1-10: ci.yml filters, quotePath=false, HEAD validation & LaTeX table parity check
   const ciSrc = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(ciSrc.includes('core.quotePath=false'), 'ci.yml must disable Git path quoting in diff');
@@ -372,7 +372,7 @@ test('Ola 3 P1/P2 CI, build_wasm, ResizeObserver & drawDiag/WASM perf regression
   }
 
   // 5. §4.5/§4.6/§4.9 WASM smoke check: total_momentum 1D FFT, Dirac nc=2 colour & Skyrme batched step_n
-  if (!hasWasmOrFail()) return;
+  if (!hasWasmOrFail(t)) return;
   const { mod } = await ensureWasmInit();
   {
     const u = new mod.QuantumSpacetimeUniverse(32, 32, 1, 0.5, 0.0, 1);
@@ -400,7 +400,7 @@ test('Ola 3 P1/P2 CI, build_wasm, ResizeObserver & drawDiag/WASM perf regression
   }
 });
 
-test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM batch exports', async () => {
+test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM batch exports', async (t) => {
   // 1. P3-3: js/controls.js has only a single #lab > details toggle listener
   const controlsSrc = fs.readFileSync(path.join(ROOT, 'js', 'controls.js'), 'utf8');
   const toggleMatches = controlsSrc.match(/addEventListener\('toggle'/g) || [];
@@ -439,7 +439,7 @@ test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM b
   }
 
   // 4. P3-1: Free stateless WASM batch functions exist and execute without constructing QuantumSpacetimeUniverse
-  if (!hasWasmOrFail()) return;
+  if (!hasWasmOrFail(t)) return;
   const { mod } = await ensureWasmInit();
   const freeExports = [
     'batch_discover_envelope_equation',
@@ -466,7 +466,7 @@ test('Ola 4 P3 architecture, JS dedup, test_helpers isolation & stateless WASM b
   assert.ok(st2.length >= 49 && st2.every(Number.isFinite), `free batch_study2 returned invalid output: len=${st2.length}`);
 });
 
-test('Audit Wave 1 (P0): build_wasm PATH precedence/flag allowlist & WASM cap_last_iters reset', async () => {
+test('Audit Wave 1 (P0): build_wasm PATH precedence/flag allowlist & WASM cap_last_iters reset', async (t) => {
   const { selectBestWasmOptCandidate, validateWasmOptFlags } = await import('../build_wasm.mjs');
 
   // 1. M-2: Valid PATH binary (e.g. SHA-256-verified Binaryen v117) beats higher-version cached binary
@@ -504,7 +504,7 @@ test('Audit Wave 1 (P0): build_wasm PATH precedence/flag allowlist & WASM cap_la
   }
 
   // 3. A-4: WASM step_n is never permanently throttled by stale cap_last_iters after clear/set_capacity(0)/scenario switch
-  if (!hasWasmOrFail()) return;
+  if (!hasWasmOrFail(t)) return;
   const { mod } = await ensureWasmInit();
   const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.0, 1.0);
   try {
@@ -523,7 +523,7 @@ test('Audit Wave 1 (P0): build_wasm PATH precedence/flag allowlist & WASM cap_la
   }
 });
 
-test('Audit Wave 2 (P1): Higgs/EM sync (A-10), Worker keepBuffers (A-11), hasOwn (A-12), ResizeObserver & syncControls (M-14)', async () => {
+test('Audit Wave 2 (P1): Higgs/EM sync (A-10), Worker keepBuffers (A-11), hasOwn (A-12), ResizeObserver & syncControls (M-14)', async (t) => {
   // 1. A-12: Zero Object.hasOwn calls across js/ and hasOwn handles null / prototype keys safely
   const jsFiles = [];
   const walkJs = (dir) => {
@@ -670,7 +670,7 @@ test('Audit Wave 2 (P1): Higgs/EM sync (A-10), Worker keepBuffers (A-11), hasOwn
     globalThis.document = domDoc;
     globalThis.window = { devicePixelRatio: 1 };
 
-    if (hasWasmOrFail()) {
+    if (hasWasmOrFail(t)) {
       const { mod, wasm } = await ensureWasmInit();
       const u = new mod.QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
       try {
@@ -732,11 +732,11 @@ test('Audit Wave 2 (P1): Higgs/EM sync (A-10), Worker keepBuffers (A-11), hasOwn
   }
 });
 
-test('Audit Wave 3 (P2): HUD memoization (A-13), free batch_* routing & vortex ptr/len (M-12), startup/DOM/Exp88 (M-15)', async () => {
-  // 1. M-12: worker-tasks routes all 16 stateless batch_* tasks to freeExports without touching Universe `u`
+test('Audit Wave 3 (P2): HUD memoization (A-13), free batch_* routing & vortex ptr/len (M-12), startup/DOM/Exp88 (M-15)', async (t) => {
+  // 1. M-12: worker-tasks routes all 18 stateless batch_* tasks to freeExports without touching Universe `u`
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
   const freeSpecs = Object.entries(ALLOWED_TASKS).filter(([, spec]) => Boolean(spec.freeFn));
-  assert.equal(freeSpecs.length, 16, `Expected 16 stateless freeFn tasks, found ${freeSpecs.length}`);
+  assert.equal(freeSpecs.length, 18, `Expected 18 stateless freeFn tasks, found ${freeSpecs.length}`);
   const fakeMem = { buffer: new ArrayBuffer(64) };
   let freeCalled = 0;
   const freeOut = executeAllowedTask(
@@ -863,7 +863,7 @@ test('Audit Wave 3 (P2): HUD memoization (A-13), free batch_* routing & vortex p
     assert.equal(elements.get('exps').dataset.expDelegated, '1', 'M-15: #exps must attach delegated click handler');
 
     // 4e. M-12: WASM exposes vortex_line_points_ptr/len matching vortex_line_points()
-    if (hasWasmOrFail()) {
+    if (hasWasmOrFail(t)) {
       const { mod, wasm } = await ensureWasmInit();
       const u = new mod.QuantumSpacetimeUniverse(16, 16, 16, 0.5, -0.03, 1.0);
       try {
@@ -1027,7 +1027,7 @@ test('Audit Wave 4 (P3): rAF spectrumPending/paused flush, idempotent binders, a
   }
 });
 
-test('Audit 2026 Wave 1 (P0): null empty WASM ptrs, soft-OOM fallback, self-alias FFI guards & Exp 94 finally', async () => {
+test('Audit 2026 Wave 1 (P0): null empty WASM ptrs, soft-OOM fallback, self-alias FFI guards & Exp 94 finally', async (t) => {
   const { patchWasmSelfAliasGuards } = await import('../build_wasm.mjs');
   const stateMod = await import('../../js/state.js');
   const universeMod = await import('../../js/universe.js');
@@ -1239,7 +1239,7 @@ test('Audit 2026 Wave 1 (P0): null empty WASM ptrs, soft-OOM fallback, self-alia
   }
 
   // 4. Real WASM SIMD128 verification: null ptr on released e_eff & live self-aliasing safety directly on pkg/
-  if (hasWasmOrFail()) {
+  if (hasWasmOrFail(t)) {
     const { mod: wasmExports } = await ensureWasmInit();
     const { QuantumSpacetimeUniverse } = wasmExports;
     const u = new QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);

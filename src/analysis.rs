@@ -428,6 +428,33 @@ impl QuantumSpacetimeUniverse {
             return 0;
         }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
+        let mut cos_x = Vec::with_capacity(self.w);
+        let mut sin_x = Vec::with_capacity(self.w);
+        for x in 0..self.w {
+            let (s, c) = (2.0 * PI * x as f64 / dims[0]).sin_cos();
+            cos_x.push(c);
+            sin_x.push(s);
+        }
+        let mut cos_y = Vec::with_capacity(self.h);
+        let mut sin_y = Vec::with_capacity(self.h);
+        for y in 0..self.h {
+            let (s, c) = (2.0 * PI * y as f64 / dims[1]).sin_cos();
+            cos_y.push(c);
+            sin_y.push(s);
+        }
+        let is_3d = self.dim == 3;
+        let (cos_z, sin_z) = if is_3d {
+            let mut cz = Vec::with_capacity(self.d);
+            let mut sz = Vec::with_capacity(self.d);
+            for z in 0..self.d {
+                let (s, c) = (2.0 * PI * z as f64 / dims[2]).sin_cos();
+                cz.push(c);
+                sz.push(s);
+            }
+            (cz, sz)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut labels = std::mem::take(&mut self.sol.labels);
         let mut stack = std::mem::take(&mut self.sol.stack);
         labels.iter_mut().for_each(|v| *v = -1);
@@ -458,11 +485,15 @@ impl QuantumSpacetimeUniverse {
                 let (x, y, z) = self.coords(i);
                 let e64 = e as f64;
                 acc[0] += e64;
-                let c = [x as f64, y as f64, z as f64];
-                for a in 0..3 {
-                    let th = 2.0 * PI * c[a] / dims[a];
-                    acc[1 + 2 * a] += e64 * th.cos();
-                    acc[2 + 2 * a] += e64 * th.sin();
+                acc[1] += e64 * cos_x[x];
+                acc[2] += e64 * sin_x[x];
+                acc[3] += e64 * cos_y[y];
+                acc[4] += e64 * sin_y[y];
+                if is_3d {
+                    acc[5] += e64 * cos_z[z];
+                    acc[6] += e64 * sin_z[z];
+                } else {
+                    acc[5] += e64;
                 }
                 for j in self.neighbors6(i) {
                     if j != usize::MAX && labels[j] == -1 && !is_wall(self, j) {
@@ -568,7 +599,7 @@ impl QuantumSpacetimeUniverse {
                 .iter()
                 .map(|&r| if r.is_finite() && r > 0.0 { r } else { 0.0 })
                 .collect();
-            let p90_idx = ((prev_n * 9) / 10).min(prev_n - 1);
+            let p90_idx = (prev_n.saturating_sub(1) * 9) / 10;
             let (_, &mut p90_rg, _) = rg_sorted.select_nth_unstable_by(p90_idx, f64::total_cmp);
             let mut max_bucket_rg = 0.0f64;
             let mut has_bucketed = false;
@@ -798,17 +829,30 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// IPR = N_celdas·ΣE²/(ΣE)²: ≈ 1 + 1/n_c para ruido, ≈ 2 para un campo gaussiano.
+    /// Escala por `emax` para evitar overflow `Inf / Inf = NaN` con densidades > ~1e154.
     pub fn ipr(&self) -> f64 {
-        if !self.has_matter_read() {
+        if !self.has_matter_read() || self.n == 0 {
+            return 0.0;
+        }
+        let mut emax = 0.0f64;
+        for i in 0..self.n {
+            emax = crate::util::max_propagating_nan(emax, self.density(i) as f64);
+        }
+        if !emax.is_finite() {
+            return f64::NAN;
+        }
+        if emax <= 0.0 {
             return 0.0;
         }
         let (mut s1, mut s2) = (0.0f64, 0.0f64);
         for i in 0..self.n {
-            let e = self.density(i) as f64;
+            let e = (self.density(i) as f64) / emax;
             s1 += e;
             s2 += e * e;
         }
-        if s1 <= 0.0 {
+        if !s1.is_finite() || !s2.is_finite() {
+            f64::NAN
+        } else if s1 <= 0.0 {
             0.0
         } else {
             self.n as f64 * s2 / (s1 * s1)

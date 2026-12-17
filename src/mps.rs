@@ -125,7 +125,9 @@ impl Mps {
         let dr_next = self.dr[i + 1];
         let nb_len = k * 2 * dr_next;
         self.scratch.tmp.clear();
-        self.scratch.tmp.resize(nb_len, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(&mut self.scratch.tmp, nb_len, cx(0.0, 0.0)) {
+            return;
+        }
         let nb = &mut self.scratch.tmp;
         let a_next = &self.a[i + 1];
         for c in 0..k {
@@ -165,7 +167,9 @@ impl Mps {
         let dl_prev = self.dl[i - 1];
         let na_len = dl_prev * 2 * k;
         self.scratch.tmp.clear();
-        self.scratch.tmp.resize(na_len, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(&mut self.scratch.tmp, na_len, cx(0.0, 0.0)) {
+            return;
+        }
         let a_prev = &self.a[i - 1];
         if record_bond {
             if self.a[i].iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
@@ -194,7 +198,9 @@ impl Mps {
                 }
             }
             let na_svd_len = dl_prev * 2 * k_svd;
-            self.scratch.tmp.resize(na_svd_len, cx(0.0, 0.0));
+            if !crate::util::try_resize_vec(&mut self.scratch.tmp, na_svd_len, cx(0.0, 0.0)) {
+                return;
+            }
             let na = &mut self.scratch.tmp;
             for l in 0..dl_prev {
                 for s_idx in 0..2 {
@@ -559,11 +565,28 @@ impl Mps {
         #[cfg(not(target_arch = "wasm32"))]
         let chi_max = chi_max.min(512);
         let poison_mps = |mps: &mut Mps| {
+            // Restaurar invariantes dimensionales (dl == dr == 1, a[k].len() == 2) en todos los sitios
+            // sin asignar memoria nueva en el caso común, evitando pánicos OOB en barridos posteriores.
+            mps.dl.fill(1);
+            mps.dr.fill(1);
             for t in &mut mps.a {
-                t.fill(cx(f64::NAN, f64::NAN));
+                if t.len() >= 2 {
+                    t.truncate(2);
+                    t.fill(cx(f64::NAN, f64::NAN));
+                } else {
+                    t.clear();
+                    if t.try_reserve_exact(2).is_ok() {
+                        t.resize(2, cx(f64::NAN, f64::NAN));
+                    }
+                }
             }
             for bs in &mut mps.bond_s {
-                bs.fill(f64::NAN);
+                if !bs.is_empty() {
+                    bs.truncate(1);
+                    bs[0] = f64::NAN;
+                } else if bs.try_reserve_exact(1).is_ok() {
+                    bs.push(f64::NAN);
+                }
             }
             mps.right_canonical = false;
         };

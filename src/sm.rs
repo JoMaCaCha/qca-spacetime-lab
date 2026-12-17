@@ -20,7 +20,7 @@ use crate::linalg::{
 };
 use crate::rng::SplitMix64;
 use crate::spinor::{cx, pauli_eigenbasis};
-use crate::sun::{Mat, C};
+use crate::sun::{quat_apply_dag_doublet, quat_apply_doublet, Mat, Quat, C};
 use crate::util::min_image;
 use crate::yangmills::YmField;
 use crate::QuantumSpacetimeUniverse;
@@ -85,10 +85,10 @@ pub struct Sm {
     pub(crate) hop_scratch: SmHopScratch,
 }
 
-/// Enlace de un salto: U₂, U₃ (con color dinámico) y las fases de U(1)_Y de los cinco campos.
+/// Enlace de un salto: U₂ como cuaternión compacto (32 B), U₃ (con color dinámico) y las fases de U(1)_Y.
 #[derive(Clone, Copy)]
 pub(crate) struct HopLink {
-    u2: Mat,
+    u2: Quat,
     u3: Option<Mat>,
     ph: [C; 5],
 }
@@ -212,40 +212,57 @@ fn rot_integrals(mu: f64) -> (f64, f64, f64, f64, f64) {
     (s / mu, 2.0 * sh * sh / mu, 0.5 + s2, 0.5 - s2, s * s / (2.0 * mu))
 }
 
-/// Rotación de Yukawa de un par (D doblete, S singlete) con Φ efectivo (Φ o Φ̃) fijo y el empuje
-/// sobre Π: devuelve (D, S) nuevos y suma −y·∫∂E/∂Φ* a `dpi`.
-fn yukawa_pair(d: [C; 2], s0: C, y: f64, phi: [C; 2], tilde: bool, dpi: &mut [C; 2], push: bool) -> ([C; 2], C) {
-    let phie = if tilde { [phi[1].conj(), -phi[0].conj()] } else { phi };
-    let nrm = (phie[0].norm_sqr() + phie[1].norm_sqr()).sqrt();
-    if nrm < 1e-300 || y == 0.0 {
+/// Parámetros precalculados por generación de una rotación de Yukawa a `|Φ|` fijo en la celda.
+#[derive(Clone, Copy)]
+struct YukawaRot {
+    active: bool,
+    y: f64,
+    sn: f64,
+    cs: f64,
+    f1: f64,
+    f2: f64,
+    ic2: f64,
+    is2: f64,
+    ics: f64,
+}
+
+/// Rotación de Yukawa de un par (D doblete, S singlete) con dirección normalizada `n = Φ_e / |Φ|`
+/// y trigonométricas/integrales precalculadas en `rot`; suma −y·∫∂E/∂Φ* a `dpi`.
+#[inline(always)]
+fn yukawa_pair_precomp(
+    d: [C; 2],
+    s0: C,
+    n: [C; 2],
+    rot: &YukawaRot,
+    tilde: bool,
+    dpi: &mut [C; 2],
+    push: bool,
+) -> ([C; 2], C) {
+    if !rot.active {
         return (d, s0);
     }
-    let n = [phie[0] / nrm, phie[1] / nrm];
     let chi0 = n[0].conj() * d[0] + n[1].conj() * d[1];
     let dperp = [d[0] - n[0] * chi0, d[1] - n[1] * chi0];
-    let mu = y * nrm;
-    let (sn, cs) = mu.sin_cos();
     let i = cx(0.0, 1.0);
-    let chi1 = chi0 * cs - i * sn * s0;
-    let s1 = s0 * cs - i * sn * chi0;
+    let chi1 = chi0 * rot.cs - i * rot.sn * s0;
+    let s1 = s0 * rot.cs - i * rot.sn * chi0;
     let dn = [dperp[0] + n[0] * chi1, dperp[1] + n[1] * chi1];
     if push {
-        let (f1, f2, ic2, is2, ics) = rot_integrals(mu);
         let (a2, b2) = (chi0.norm_sqr(), s0.norm_sqr());
         if !tilde {
             // X_i = ∫ S*·D_i;  ΔΠ_i = −y·X_i
-            let ints = s0.conj() * f1 + i * chi0.conj() * f2;
-            let intx = s0.conj() * chi0 * ic2 + chi0.conj() * s0 * is2 + i * (a2 - b2) * ics;
+            let ints = s0.conj() * rot.f1 + i * chi0.conj() * rot.f2;
+            let intx = s0.conj() * chi0 * rot.ic2 + chi0.conj() * s0 * rot.is2 + i * (a2 - b2) * rot.ics;
             for k in 0..2 {
-                dpi[k] -= (dperp[k] * ints + n[k] * intx) * y;
+                dpi[k] -= (dperp[k] * ints + n[k] * intx) * rot.y;
             }
         } else {
             // Y_i = ∫ D_i*·S;  ΔΠ_1 = +y·Y_2,  ΔΠ_2 = −y·Y_1
-            let ints = s0 * f1 - i * chi0 * f2;
-            let intx = chi0.conj() * s0 * ic2 + s0.conj() * chi0 * is2 - i * (a2 - b2) * ics;
+            let ints = s0 * rot.f1 - i * chi0 * rot.f2;
+            let intx = chi0.conj() * s0 * rot.ic2 + s0.conj() * chi0 * rot.is2 - i * (a2 - b2) * rot.ics;
             let yy = [dperp[0].conj() * ints + n[0].conj() * intx, dperp[1].conj() * ints + n[1].conj() * intx];
-            dpi[0] += yy[1] * y;
-            dpi[1] -= yy[0] * y;
+            dpi[0] += yy[1] * rot.y;
+            dpi[1] -= yy[0] * rot.y;
         }
     }
     (dn, s1)
@@ -274,7 +291,16 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Paso de Yukawa con zancada por generación `ngf` (`NGF` en malla, `6` en espectro solo leptones).
+    /// Precalcula `n = Φ_e / |Φ|` y los ángulos/integrales de rotación una vez por sector y generación,
+    /// y especializa `ng == 1` sin copias ni bucles 3×3 de cambio de base.
     fn sm_yukawa_cell_stride(&self, z: &mut [C], phi: [C; 2], dpi: &mut [C; 2], push: bool, ngf: usize) {
+        let nrm = (phi[0].norm_sqr() + phi[1].norm_sqr()).sqrt();
+        if nrm < 1e-300 {
+            return;
+        }
+        let inv_nrm = 1.0 / nrm;
+        let n_plain = [phi[0] * inv_nrm, phi[1] * inv_nrm];
+        let n_tilde = [phi[1].conj() * inv_nrm, -phi[0].conj() * inv_nrm];
         let ng = self.sm.ng;
         // (sector, campo doblete, campo singlete, tilde)
         let sectors: &[(usize, usize, usize, bool)] = if self.sm.quarks { &[(0, 0, 1, false), (1, 2, 4, false), (2, 2, 3, true)] } else { &[(0, 0, 1, false)] };
@@ -282,6 +308,61 @@ impl QuantumSpacetimeUniverse {
             let (dd, ss) = (FIELDS[fd], FIELDS[fs]);
             let ncol = dd.nc;
             let (w, v, ys) = (&self.sm.wm[sec], &self.sm.vm[sec], &self.sm.ys[sec]);
+            let n_vec = if tilde { n_tilde } else { n_plain };
+            let mut rots = [YukawaRot {
+                active: false,
+                y: 0.0,
+                sn: 0.0,
+                cs: 1.0,
+                f1: 1.0,
+                f2: 0.0,
+                ic2: 1.0,
+                is2: 0.0,
+                ics: 0.0,
+            }; 3];
+            let mut any_active = false;
+            for (k, rot) in rots.iter_mut().enumerate().take(ng) {
+                let y = ys[k];
+                if y != 0.0 {
+                    any_active = true;
+                    let mu = y * nrm;
+                    let (sn, cs) = mu.sin_cos();
+                    let (f1, f2, ic2, is2, ics) = if push { rot_integrals(mu) } else { (1.0, 0.0, 1.0, 0.0, 0.0) };
+                    *rot = YukawaRot { active: true, y, sn, cs, f1, f2, ic2, is2, ics };
+                }
+            }
+            if !any_active {
+                continue;
+            }
+            if ng == 1 {
+                let w0 = w[0];
+                let v0 = v[0];
+                let trivial_phase = w0 == cx(1.0, 0.0) && v0 == cx(1.0, 0.0);
+                let rot0 = &rots[0];
+                for s in 0..2 {
+                    let d_base = dd.off + s * (2 * ncol);
+                    let s_base = ss.off + s * ss.nc;
+                    for c in 0..ncol {
+                        let i0 = d_base + c;
+                        let i1 = d_base + ncol + c;
+                        let is = s_base + c;
+                        if trivial_phase {
+                            let (dn, sn) = yukawa_pair_precomp([z[i0], z[i1]], z[is], n_vec, rot0, tilde, dpi, push);
+                            z[i0] = dn[0];
+                            z[i1] = dn[1];
+                            z[is] = sn;
+                        } else {
+                            let wc = w0.conj();
+                            let vc = v0.conj();
+                            let (dn, sn) = yukawa_pair_precomp([wc * z[i0], wc * z[i1]], vc * z[is], n_vec, rot0, tilde, dpi, push);
+                            z[i0] = w0 * dn[0];
+                            z[i1] = w0 * dn[1];
+                            z[is] = v0 * sn;
+                        }
+                    }
+                }
+                continue;
+            }
             for s in 0..2 {
                 for c in 0..ncol {
                     // D_g (2) y S_g por generación, rotados a la base de masas
@@ -304,7 +385,7 @@ impl QuantumSpacetimeUniverse {
                         }
                     }
                     for k in 0..ng {
-                        let (dn, sn) = yukawa_pair(dp[k], sp[k], ys[k], phi, tilde, dpi, push);
+                        let (dn, sn) = yukawa_pair_precomp(dp[k], sp[k], n_vec, &rots[k], tilde, dpi, push);
                         dp[k] = dn;
                         sp[k] = sn;
                     }
@@ -372,7 +453,7 @@ impl QuantumSpacetimeUniverse {
         let u6 = u3 * u3;                                // Y = +1
         // FIELDS order: 0: L (Y=-1/2), 1: e_R (Y=-1), 2: Q_L (Y=+1/6), 3: u_R (Y=+2/3), 4: d_R (Y=-1/3)
         let ph = [u3.conj(), u6.conj(), u1, u4, u2.conj()];
-        HopLink { u2: self.ym.link(l), u3: if colour { Some(self.sm.ym3.link(l)) } else { None }, ph }
+        HopLink { u2: self.ym.link_quat(l), u3: if colour { Some(self.sm.ym3.link(l)) } else { None }, ph }
     }
 
     /// Salto de un eje con las corrientes, enlace por enlace. Para la celda r: lo que avanza llega de
@@ -432,8 +513,11 @@ impl QuantumSpacetimeUniverse {
                         };
                         if f.ni == 2 {
                             for c in 0..f.nc {
-                                let wv = [v[c], v[f.nc + c], cx(0.0, 0.0)];
-                                let r = if dag { k.u2.apply_dag(&wv) } else { k.u2.apply(&wv) };
+                                let r = if dag {
+                                    quat_apply_dag_doublet(&k.u2, [v[c], v[f.nc + c]])
+                                } else {
+                                    quat_apply_doublet(&k.u2, [v[c], v[f.nc + c]])
+                                };
                                 v[c] = r[0];
                                 v[f.nc + c] = r[1];
                             }
@@ -520,9 +604,10 @@ impl QuantumSpacetimeUniverse {
                 let prev_row = &mut scratch.row_a;
                 let last_row = &mut scratch.row_b;
                 prev_row.clear();
-                prev_row.reserve(w);
                 last_row.clear();
-                last_row.reserve(w);
+                if prev_row.try_reserve(w).is_err() || last_row.try_reserve(w).is_err() {
+                    return;
+                }
                 for z in 0..d {
                     prev_row.clear();
                     let last_y_row = (z * h + (h - 1)) * w;
@@ -558,15 +643,16 @@ impl QuantumSpacetimeUniverse {
                 let prev_plane = &mut scratch.plane;
                 let last_plane = &mut scratch.plane_last;
                 prev_plane.clear();
-                prev_plane.reserve(wh);
+                last_plane.clear();
+                if prev_plane.try_reserve(wh).is_err() || (d > 1 && last_plane.try_reserve(wh).is_err()) {
+                    return;
+                }
                 let last_z_plane = (d - 1) * wh;
                 for px in 0..wh {
                     let l = 2 * n + last_z_plane + px;
                     prev_plane.push(self.sm_hop_link(l, gp * self.em.a[l], 1.0, colour));
                 }
                 if d > 1 {
-                    last_plane.clear();
-                    last_plane.reserve(wh);
                     last_plane.extend_from_slice(prev_plane);
                 }
                 for z in 0..d {
@@ -1059,7 +1145,20 @@ impl QuantumSpacetimeUniverse {
             };
             let higgs = self.estimate_higgs_bytes(4)?;
             let em = links.checked_mul(6)?.checked_add(n.checked_mul(2)?)?.checked_mul(f64_sz)?;
-            ferm.checked_add(ym2)?.checked_add(ym3)?.checked_add(higgs)?.checked_add(em)
+            let hop_sz = std::mem::size_of::<HopLink>();
+            let scratch_elems = 2usize
+                .checked_mul(self.w)?
+                .checked_add(if self.dim == 3 {
+                    self.w.checked_mul(self.h)?.checked_mul(if self.d > 1 { 2 } else { 1 })?
+                } else {
+                    0
+                })?;
+            let hop_scratch = scratch_elems.checked_mul(hop_sz)?;
+            ferm.checked_add(ym2)?
+                .checked_add(ym3)?
+                .checked_add(higgs)?
+                .checked_add(em)?
+                .checked_add(hop_scratch)
         })();
         if !self.check_mode_budget(est_sm, "el Modelo Estándar") {
             return;

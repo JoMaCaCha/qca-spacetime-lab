@@ -192,12 +192,14 @@ fn u1cmps_expect_mpo(mps: &U1Cmps, mpo: &U1Mpo) -> f64 {
     r_cur.first().map_or(f64::NAN, |z| z.re)
 }
 
-/// Evoluciona el vacío |GS(θ = 0)⟩ bajo una rampa lineal θ(t) = θ_f · (t / T) con 2-site U(1)-TDVP
+/// Evoluciona el vacío precalculado `gs0` bajo una rampa lineal θ(t) = θ_f · (t / T) con 2-site U(1)-TDVP
 /// y devuelve el exceso de energía excitada ΔE_exc = ⟨H(θ_f)⟩ − E₀(θ_f) (prueba microscópica de la
 /// condición adiabática Ec. 13 de arXiv:2606.20036).
 #[allow(clippy::too_many_arguments)]
-fn schwinger_1f_tdvp_theta_ramp(
-    l: usize,
+fn schwinger_1f_tdvp_theta_ramp_with_gs(
+    gs0: &U1Mps,
+    mpof: &U1Mpo,
+    e_gs_f: f64,
     w_hop: f64,
     mass: f64,
     j_gauge: f64,
@@ -206,11 +208,8 @@ fn schwinger_1f_tdvp_theta_ramp(
     dt: f64,
     chi: usize,
 ) -> (f64, f64) {
-    let mpo0 = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, 0.0);
-    let mpof = schwinger_1f_theta_exact_mpo(l, w_hop, mass, j_gauge, theta_f);
-    let (_, gs0) = run_u1_dmrg(&mpo0, chi, 5);
-    let (e_gs_f, _) = run_u1_dmrg(&mpof, chi, 5);
-    let mut psi = U1Cmps::from_real(&gs0);
+    let l = gs0.l;
+    let mut psi = U1Cmps::from_real(gs0);
     let mut l_env = vec![Vec::new(); l + 1];
     let mut r_env = vec![Vec::new(); l + 1];
     let mut scratch = U1HeffScratch::<C>::new();
@@ -230,7 +229,7 @@ fn schwinger_1f_tdvp_theta_ramp(
             return (f64::NAN, f64::NAN);
         }
     }
-    let e_fin = u1cmps_expect_mpo(&psi, &mpof);
+    let e_fin = u1cmps_expect_mpo(&psi, mpof);
     let excess = if e_fin.is_finite() && e_gs_f.is_finite() {
         (e_fin - e_gs_f).max(0.0)
     } else {
@@ -317,16 +316,19 @@ pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
     let coleman_jump_m0 = (ef_m0[3] - ef_m0[4]).abs();
     let coleman_jump_mh = (ef_mh[3] - ef_mh[4]).abs();
 
-    // 3. Escalado en volumen finito Δε_vac(L) = ε₀(L) − ε_∞ ~ c₁ / L sobre L ∈ {10, 14, 18, 22}
+    // 3. Escalado en volumen finito Δε_vac(L) = ε₀(L) − ε_∞ ~ c₁ / L sobre L ∈ {10, 14, 18, 22} (LPT: mayores primero)
     let sizes = [10usize, 14, 18, 22];
-    let fss_jobs: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
-    let fss_res: Vec<(f64, f64)> = par_map(&fss_jobs, |&(_, l_sz)| {
+    let mut fss_dispatch: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
+    fss_dispatch.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut fss_idx: Vec<(usize, (f64, f64))> = par_map(&fss_dispatch, |&(idx, l_sz)| {
         let mpo0 = schwinger_1f_theta_exact_mpo(l_sz, w_hop, m_heavy, j_gauge, 0.0);
         let mpo_th = schwinger_1f_theta_exact_mpo(l_sz, w_hop, m_heavy, j_gauge, 0.5 * PI);
         let (e0, _) = run_u1_dmrg(&mpo0, chi, 5);
         let (eth, _) = run_u1_dmrg(&mpo_th, chi, 5);
-        (e0 / l_sz as f64, eth / l_sz as f64)
+        (idx, (e0 / l_sz as f64, eth / l_sz as f64))
     });
+    fss_idx.sort_by_key(|(idx, _)| *idx);
+    let fss_res: Vec<(f64, f64)> = fss_idx.into_iter().map(|(_, v)| v).collect();
     let inv_l: Vec<f64> = sizes.iter().map(|&l_sz| 1.0 / l_sz as f64).collect();
     let eps_l_0: Vec<f64> = fss_res.iter().map(|&(e0, _)| e0).collect();
     let eps_l_th: Vec<f64> = fss_res.iter().map(|&(_, eth)| eth).collect();
@@ -335,11 +337,24 @@ pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
     let delta_eps_bulk = eps_inf_th - eps_inf_0;
     let delta_c1_inv_l = c1_inv_l_th - c1_inv_l_0;
 
-    // 4. Respuesta adiabática vs. quench en tiempo real (2-site U(1)-TDVP, L = 12, θ: 0 → π/2)
+    // 4. Respuesta adiabática vs. quench en tiempo real (2-site U(1)-TDVP, L = 12, θ: 0 → π/2).
+    // Compartir (gs0, e_gs_f) entre rampa lenta y quench elimina 2× DMRG duplicados y los calcula en paralelo.
     let tdvp_chi = chi.min(24);
+    let theta_f = 0.5 * PI;
+    let mpo0 = schwinger_1f_theta_exact_mpo(12, w_hop, m_heavy, j_gauge, 0.0);
+    let mpof = schwinger_1f_theta_exact_mpo(12, w_hop, m_heavy, j_gauge, theta_f);
+    let gs_pair = par_map(&[0usize, 1usize], |&which| {
+        if which == 0 {
+            run_u1_dmrg(&mpo0, tdvp_chi, 5)
+        } else {
+            run_u1_dmrg(&mpof, tdvp_chi, 5)
+        }
+    });
+    let gs0 = &gs_pair[0].1;
+    let e_gs_f = gs_pair[1].0;
     let ramp_jobs = [(24usize, 0.25f64), (4usize, 0.10f64)]; // T_slow = 6,0 (adiabático) vs T_fast = 0,4 (quench)
     let ramp_res: Vec<(f64, f64)> = par_map(&ramp_jobs, |&(nst, dt)| {
-        schwinger_1f_tdvp_theta_ramp(12, w_hop, m_heavy, j_gauge, 0.5 * PI, nst, dt, tdvp_chi)
+        schwinger_1f_tdvp_theta_ramp_with_gs(gs0, &mpof, e_gs_f, w_hop, m_heavy, j_gauge, theta_f, nst, dt, tdvp_chi)
     });
     let exc_adiab = ramp_res[0].0;
     let exc_quench = ramp_res[1].0;
@@ -410,36 +425,53 @@ pub fn run_via_c_schwinger2f_lorentz(n_rungs_ex: usize, chi_u1: usize) -> Vec<f6
 
     let j_rows: Vec<[f64; 6]> = par_map(&js, |&jg| eval_j(jg));
 
-    // 2A. Benchmark de U1-DMRG por bloques en XXZ Δ = 1/2 (L = 24, χ = chi_u1)
+    // 2A–2C. Ejecutar las 6 corridas U(1)-DMRG independientes en paralelo con orden LPT (N_r=16 primero).
     let chi = chi_u1.clamp(20, 64);
-    let mpo_xxz = U1Mpo::xxz(24, 0.5);
-    let (e_xxz_u1, mps_xxz_u1) = run_u1_dmrg(&mpo_xxz, chi, 4);
-    let e_xxz_per_site = e_xxz_u1 / 24.0;
-    let s_xxz_u1 = mps_xxz_u1.entanglement_at(12);
-
-    // 2B. Validación exacta del MPO D = 7 de Schwinger 2 sabores en N_r = 6 (J = 0,60) vs Lanczos exacto
-    let sec6 = Schwinger2fSector::new(6);
-    let (e6_exact, _) = lanczos_ground_2f(&sec6, v_a, v_b, 0.60, 70);
-    let mpo6 = schwinger_2f_exact_mpo(6, v_a, v_b, 0.60);
-    let (e6_dmrg, _) = run_u1_dmrg(&mpo6, chi.max(36), 6);
+    // id: 0 = N_r=16 J=0, 1 = N_r=16 J=1, 2 = XXZ L=24, 3 = N_r=6 J=0.60 (+ exact), 4 = N_r=8 J=0, 5 = N_r=8 J=1
+    let dmrg_ids = [0usize, 1, 2, 3, 4, 5];
+    let dmrg_out: Vec<(f64, f64)> = par_map(&dmrg_ids, |&job| match job {
+        0 => {
+            let m16 = schwinger_2f_exact_mpo(16, v_a, v_b, 0.0);
+            let (_, p16) = run_u1_dmrg(&m16, chi, 5);
+            (p16.entanglement_at(16), 0.0)
+        }
+        1 => {
+            let m16 = schwinger_2f_exact_mpo(16, v_a, v_b, 1.00);
+            let (_, p16) = run_u1_dmrg(&m16, chi, 5);
+            (p16.entanglement_at(16), 0.0)
+        }
+        2 => {
+            let mpo_xxz = U1Mpo::xxz(24, 0.5);
+            let (e_xxz_u1, mps_xxz_u1) = run_u1_dmrg(&mpo_xxz, chi, 4);
+            (e_xxz_u1 / 24.0, mps_xxz_u1.entanglement_at(12))
+        }
+        3 => {
+            let sec6 = Schwinger2fSector::new(6);
+            let (e6_exact, _) = lanczos_ground_2f(&sec6, v_a, v_b, 0.60, 70);
+            let mpo6 = schwinger_2f_exact_mpo(6, v_a, v_b, 0.60);
+            let (e6_dmrg, _) = run_u1_dmrg(&mpo6, chi.max(36), 6);
+            (e6_exact, e6_dmrg)
+        }
+        4 => {
+            let m8 = schwinger_2f_exact_mpo(8, v_a, v_b, 0.0);
+            let (_, p8) = run_u1_dmrg(&m8, chi, 5);
+            (p8.entanglement_at(8), 0.0)
+        }
+        _ => {
+            let m8 = schwinger_2f_exact_mpo(8, v_a, v_b, 1.00);
+            let (_, p8) = run_u1_dmrg(&m8, chi, 5);
+            (p8.entanglement_at(8), 0.0)
+        }
+    });
+    let s16_j0 = dmrg_out[0].0;
+    let s16_j1 = dmrg_out[1].0;
+    let (e_xxz_per_site, s_xxz_u1) = dmrg_out[2];
+    let (e6_exact, e6_dmrg) = dmrg_out[3];
     let mpo_err = (e6_dmrg - e6_exact).abs();
-
-    // 2C. Caída de carga central c_CFT: J = 0 (c = 2) → J = 1,00 (c = 1) vía escalado de entropía
-    // en cortes centrales de la MISMA paridad: N_r = 8 (corte 4, par) → N_r = 16 (corte 8, par)
-    // eliminando por completo la oscilación par–impar de Friedel!
-    let c_scaling = |jg: f64| -> (f64, f64, f64) {
-        let m8 = schwinger_2f_exact_mpo(8, v_a, v_b, jg);
-        let (_, p8) = run_u1_dmrg(&m8, chi, 5);
-        let s8 = p8.entanglement_at(8);
-
-        let m16 = schwinger_2f_exact_mpo(16, v_a, v_b, jg);
-        let (_, p16) = run_u1_dmrg(&m16, chi, 5);
-        let s16 = p16.entanglement_at(16);
-        let c_eff = 6.0 * (s16 - s8) / 2.0f64.ln();
-        (s8, s16, c_eff)
-    };
-    let (s8_j0, s16_j0, c_j0) = c_scaling(0.0);
-    let (s8_j1, s16_j1, c_j1) = c_scaling(1.00);
+    let s8_j0 = dmrg_out[4].0;
+    let s8_j1 = dmrg_out[5].0;
+    let c_j0 = 6.0 * (s16_j0 - s8_j0) / 2.0f64.ln();
+    let c_j1 = 6.0 * (s16_j1 - s8_j1) / 2.0f64.ln();
 
     // Salida:
     // [0..13]: v_geom, nr_ex, e_xxz_per_site, s_xxz_u1, e6_exact, e6_dmrg, mpo_err,
@@ -565,22 +597,26 @@ pub(crate) fn run_via_c_continuum_and_scaling_ex(
     } else {
         vec![8, 12, 16, 24]
     };
-    let mut dmrg_tasks = Vec::with_capacity(nr_dmrg.len() * 3);
+    let mut dmrg_tasks: Vec<(usize, usize, f64, f64, f64)> = Vec::with_capacity(nr_dmrg.len() * 3);
     for &nr in &nr_dmrg {
-        dmrg_tasks.push((nr, v_a, v_b, j_conf));        // confinante intermedio (v_A ≠ v_B, J = 1,0)
-        dmrg_tasks.push((nr, v_geom, v_geom, j_strong)); // control crítico igual velocidad (Δ_ef = 1,000, J = 2,5)
-        dmrg_tasks.push((nr, v_a, v_b, j_strong));       // fuerte asimétrico (Δ_ef = 1,336 > 1, J = 2,5)
+        dmrg_tasks.push((dmrg_tasks.len(), nr, v_a, v_b, j_conf));        // confinante intermedio (v_A ≠ v_B, J = 1,0)
+        dmrg_tasks.push((dmrg_tasks.len(), nr, v_geom, v_geom, j_strong)); // control crítico igual velocidad (Δ_ef = 1,000, J = 2,5)
+        dmrg_tasks.push((dmrg_tasks.len(), nr, v_a, v_b, j_strong));       // fuerte asimétrico (Δ_ef = 1,336 > 1, J = 2,5)
     }
+    // Planificación LPT: despachar los N_r mayores primero y restaurar el orden canónico al final.
+    dmrg_tasks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let run_one = |(nr, va, vb, jg): (usize, f64, f64, f64)| -> (usize, f64, f64, f64) {
+    let run_one = |(idx, nr, va, vb, jg): (usize, usize, f64, f64, f64)| -> (usize, (usize, f64, f64, f64)) {
         let mpo = schwinger_2f_exact_mpo(nr, va, vb, jg);
         let sw = if nr >= 24 { 6 } else { 5 };
         let (e0, mps) = run_u1_dmrg(&mpo, chi, sw);
         let s_mid = mps.entanglement_at(nr);
-        (nr, jg, e0 / (2 * nr) as f64, s_mid)
+        (idx, (nr, jg, e0 / (2 * nr) as f64, s_mid))
     };
 
-    let dmrg_res: Vec<(usize, f64, f64, f64)> = par_map(&dmrg_tasks, |&t| run_one(t));
+    let mut dmrg_idx: Vec<(usize, (usize, f64, f64, f64))> = par_map(&dmrg_tasks, |&t| run_one(t));
+    dmrg_idx.sort_by_key(|(idx, _)| *idx);
+    let dmrg_res: Vec<(usize, f64, f64, f64)> = dmrg_idx.into_iter().map(|(_, v)| v).collect();
 
     let n_sz = nr_dmrg.len();
     let mut ln_l = Vec::with_capacity(n_sz);

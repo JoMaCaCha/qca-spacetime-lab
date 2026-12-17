@@ -19,7 +19,9 @@ impl QuantumSpacetimeUniverse {
         if len <= 1 {
             return;
         }
-        let win = (2 * r + 1) as f32;
+        let inv_win = 1.0 / (2 * r + 1) as f64;
+        let out_start = (-(r as i64)).rem_euclid(len as i64) as usize;
+        let in_start = (r as i64 + 1).rem_euclid(len as i64) as usize;
         for b in 0..count_b {
             for a in 0..count_a {
                 let index = |s: usize| -> usize {
@@ -34,21 +36,33 @@ impl QuantumSpacetimeUniverse {
                     line[2 * s] = field[2 * i];
                     line[2 * s + 1] = field[2 * i + 1];
                 }
-                // suma móvil de la ventana [s − r, s + r] con envoltura
+                // Suma móvil de la ventana [s − r, s + r] con envoltura mediante índices deslizantes (sin rem_euclid)
                 let (mut sr, mut si) = (0.0f64, 0.0f64);
-                for o in 0..(2 * r + 1) {
-                    let s = (o as i64 - r as i64).rem_euclid(len as i64) as usize;
-                    sr += line[2 * s] as f64;
-                    si += line[2 * s + 1] as f64;
+                let mut idx = out_start;
+                for _ in 0..(2 * r + 1) {
+                    sr += line[2 * idx] as f64;
+                    si += line[2 * idx + 1] as f64;
+                    idx += 1;
+                    if idx == len {
+                        idx = 0;
+                    }
                 }
+                let mut out_idx = out_start;
+                let mut in_idx = in_start;
                 for s in 0..len {
                     let i = index(s);
-                    field[2 * i] = (sr / win as f64) as f32;
-                    field[2 * i + 1] = (si / win as f64) as f32;
-                    let out = (s as i64 - r as i64).rem_euclid(len as i64) as usize;
-                    let inn = (s as i64 + r as i64 + 1).rem_euclid(len as i64) as usize;
-                    sr += line[2 * inn] as f64 - line[2 * out] as f64;
-                    si += line[2 * inn + 1] as f64 - line[2 * out + 1] as f64;
+                    field[2 * i] = (sr * inv_win) as f32;
+                    field[2 * i + 1] = (si * inv_win) as f32;
+                    sr += line[2 * in_idx] as f64 - line[2 * out_idx] as f64;
+                    si += line[2 * in_idx + 1] as f64 - line[2 * out_idx + 1] as f64;
+                    out_idx += 1;
+                    if out_idx == len {
+                        out_idx = 0;
+                    }
+                    in_idx += 1;
+                    if in_idx == len {
+                        in_idx = 0;
+                    }
                 }
             }
         }

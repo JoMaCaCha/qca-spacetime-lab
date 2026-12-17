@@ -66,6 +66,35 @@ impl BoundedPlannerF64 {
         self.entries.push(CachedPlans { len, fwd, inv });
         built
     }
+
+    /// Planifica y cachea en una sola instancia de `FftPlanner` el par `(fwd, inv)` para `len`.
+    fn plan_pair(&mut self, len: usize) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>) {
+        if let Some(pos) = self.entries.iter().position(|e| e.len == len) {
+            if pos + 1 < self.entries.len() {
+                self.entries[pos..].rotate_left(1);
+            }
+            let entry = self.entries.last_mut().expect("non-empty LRU entry");
+            if let (Some(f), Some(i)) = (entry.fwd.as_ref(), entry.inv.as_ref()) {
+                return (Arc::clone(f), Arc::clone(i));
+            }
+            let mut planner = FftPlanner::<f64>::new();
+            let f = entry.fwd.get_or_insert_with(|| planner.plan_fft_forward(len)).clone();
+            let i = entry.inv.get_or_insert_with(|| planner.plan_fft_inverse(len)).clone();
+            return (f, i);
+        }
+        if self.entries.len() >= MAX_CACHED_PLANS {
+            self.entries.remove(0);
+        }
+        let mut planner = FftPlanner::<f64>::new();
+        let f = planner.plan_fft_forward(len);
+        let i = planner.plan_fft_inverse(len);
+        self.entries.push(CachedPlans {
+            len,
+            fwd: Some(Arc::clone(&f)),
+            inv: Some(Arc::clone(&i)),
+        });
+        (f, i)
+    }
 }
 
 thread_local! {
@@ -83,6 +112,30 @@ pub(crate) fn plan_fft_forward_f64(len: usize) -> Arc<dyn Fft<f64>> {
 pub(crate) fn plan_fft_inverse_f64(len: usize) -> Arc<dyn Fft<f64>> {
     let n = len.max(1);
     PLANNER_F64.with(|p| p.borrow_mut().plan(n, true))
+}
+
+/// Planifica y cachea en hilo local el par `(fwd, inv)` 1D en `f64` en un solo `FftPlanner`.
+pub(crate) fn plan_fft_pair_f64(len: usize) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>) {
+    let n = len.max(1);
+    PLANNER_F64.with(|p| p.borrow_mut().plan_pair(n))
+}
+
+/// Variante acotada de `plan_fft_forward_f64`: devuelve `None` si `len == 0` o supera `MAX_FFT_AXIS`.
+#[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
+pub(crate) fn try_plan_fft_forward_f64(len: usize) -> Option<Arc<dyn Fft<f64>>> {
+    if len == 0 || len > MAX_FFT_AXIS {
+        return None;
+    }
+    Some(plan_fft_forward_f64(len))
+}
+
+/// Variante acotada de `plan_fft_inverse_f64`: devuelve `None` si `len == 0` o supera `MAX_FFT_AXIS`.
+#[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
+pub(crate) fn try_plan_fft_inverse_f64(len: usize) -> Option<Arc<dyn Fft<f64>>> {
+    if len == 0 || len > MAX_FFT_AXIS {
+        return None;
+    }
+    Some(plan_fft_inverse_f64(len))
 }
 
 /// Libera los planes 1D cacheados en `PLANNER_F64` del hilo actual para evitar retención indefinida.
@@ -160,21 +213,28 @@ impl FftN {
         if total == 0 || total > MAX_FFT_TOTAL {
             return None;
         }
-        // `axis_pass` solo usa `tile_buf` en los ejes Y (`h > 1`) y Z (`d > 1`), nunca en X (`w`).
-        let max_stride = (if h > 1 { padded_tile_stride(h) } else { 0 })
-            .max(if d > 1 { padded_tile_stride(d) } else { 0 });
-        let tile_len = if max_stride > 0 {
-            max_stride.checked_mul(TILE)?
+        // `axis_pass` solo usa `tile_buf` en los ejes Y (`h > 1`, ancho <= TILE.min(w)) y Z (`d > 1`, ancho <= TILE.min(w*h)).
+        let tile_y = if h > 1 {
+            padded_tile_stride(h).checked_mul(TILE.min(w))?
         } else {
             0usize
         };
+        let tile_z = if d > 1 {
+            padded_tile_stride(d).checked_mul(TILE.min(w.saturating_mul(h)))?
+        } else {
+            0usize
+        };
+        let tile_len = tile_y.max(tile_z);
         let zero = Complex::new(0.0f64, 0.0f64);
-        let fx = plan_fft_forward_f64(w);
-        let ix = plan_fft_inverse_f64(w);
-        let fy = plan_fft_forward_f64(h);
-        let iy = plan_fft_inverse_f64(h);
-        let fz = plan_fft_forward_f64(d);
-        let iz = plan_fft_inverse_f64(d);
+        let (fx, ix) = plan_fft_pair_f64(w);
+        let (fy, iy) = if h == w { (Arc::clone(&fx), Arc::clone(&ix)) } else { plan_fft_pair_f64(h) };
+        let (fz, iz) = if d == w {
+            (Arc::clone(&fx), Arc::clone(&ix))
+        } else if d == h {
+            (Arc::clone(&fy), Arc::clone(&iy))
+        } else {
+            plan_fft_pair_f64(d)
+        };
         let mut s = 0usize;
         for f in [&fx, &ix, &fy, &iy, &fz, &iz] {
             s = s.max(f.get_inplace_scratch_len());

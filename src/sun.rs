@@ -146,6 +146,26 @@ pub fn quat_mul_hamilton(a: &Quat, b: &Quat) -> Quat {
     ]
 }
 
+/// Aplica un enlace SU(2) en forma de cuaternión `U = q₀·1 + i·(q₁σ₁ + q₂σ₂ + q₃σ₃)` sobre un doblete `[v₀, v₁]`.
+#[inline(always)]
+pub fn quat_apply_doublet(q: &Quat, v: [C; 2]) -> [C; 2] {
+    let u00 = c(q[0], q[3]);
+    let u01 = c(q[2], q[1]);
+    let u10 = c(-q[2], q[1]);
+    let u11 = c(q[0], -q[3]);
+    [u00 * v[0] + u01 * v[1], u10 * v[0] + u11 * v[1]]
+}
+
+/// Aplica el adjunto `U†` de un enlace SU(2) (`q* = [q₀, −q₁, −q₂, −q₃]`) sobre un doblete `[v₀, v₁]`.
+#[inline(always)]
+pub fn quat_apply_dag_doublet(q: &Quat, v: [C; 2]) -> [C; 2] {
+    let u00 = c(q[0], -q[3]);
+    let u01 = c(-q[2], -q[1]);
+    let u10 = c(q[2], -q[1]);
+    let u11 = c(q[0], q[3]);
+    [u00 * v[0] + u01 * v[1], u10 * v[0] + u11 * v[1]]
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
     pub n: usize,

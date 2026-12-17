@@ -184,7 +184,7 @@ addExperiment({
   id: 85, title: 'Tres generaciones', desc: 'Escenario 6 con tres generaciones en 4³ (<code>set_yukawa_matrices_sm</code>): matrices de Yukawa aleatorias Y = W·diag(y)·V† con W y V unitarias y los valores singulares de §3.20 (e: 0,05, 0,21, 0,43; d: 0,08, 0,17, 0,37; u: 0,11, 0,26, 0,52). Las masas del operador de dos pasos en k = 0, |V_CKM| de sus autovectores frente a |W_u†·W_d|, y J frente a det[Y_u·Y_u†, Y_d·Y_d†]/(2i·Π(Δm²_u)·Π(Δm²_d)). Después, las mismas W y V reales (fase nula).',
   async run(ctx) {
     const rows = [];
-    const seed = (Math.random() * 2 ** 31) >>> 0, sv = [0.05, 0.08, 0.11, 0.17, 0.21, 0.26, 0.37, 0.43, 0.52];
+    const seed = 852026, sv = [0.05, 0.08, 0.11, 0.17, 0.21, 0.26, 0.37, 0.43, 0.52];
     await withAuxAsync(auxScenario(4, 4, 4, 6, 0), async (u) => {
       u.set_scenario_sm(3, true, true, 0.6, 0.4, 0.8);
       const setY = (real) => { const m = u.random_yukawa_matrices(seed, real); u.set_yukawa_matrices_sm(m.slice(0, 18), m.slice(18, 36), m.slice(36, 54)); };

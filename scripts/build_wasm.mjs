@@ -124,8 +124,103 @@ export function validateWasmOptFlags(flags) {
   return flags;
 }
 
-function readWasmOptFlags() {
-  const lines = fs.readFileSync(CARGO_TOML, 'utf8').split(/\r?\n/);
+function parseTomlStringArray(src) {
+  const s = src.trim();
+  if (!s.startsWith('[')) {
+    throw new Error('Expected TOML array starting with "["');
+  }
+  const items = [];
+  let i = 1;
+  const n = s.length;
+  const skipWs = () => {
+    while (i < n && /\s/.test(s[i])) i++;
+  };
+  let expectItemOrEnd = true;
+  while (i < n) {
+    skipWs();
+    if (i >= n) {
+      throw new Error('Unterminated TOML array in Cargo.toml');
+    }
+    const ch = s[i];
+    if (ch === ']') {
+      i++;
+      skipWs();
+      if (i !== n) {
+        throw new Error(`Unexpected trailing tokens after TOML array: ${JSON.stringify(s.slice(i))}`);
+      }
+      return items;
+    }
+    if (!expectItemOrEnd) {
+      if (ch !== ',') {
+        throw new Error(`Expected "," or "]" in TOML array at offset ${i}`);
+      }
+      i++;
+      expectItemOrEnd = true;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let val = '';
+      let closed = false;
+      while (i < n) {
+        const c = s[i++];
+        if (c === '\\') {
+          if (i >= n) throw new Error('Unterminated escape in TOML string');
+          val += s[i++];
+        } else if (c === '"') {
+          closed = true;
+          break;
+        } else {
+          val += c;
+        }
+      }
+      if (!closed) throw new Error('Unterminated double-quoted string in TOML array');
+      items.push(val);
+      expectItemOrEnd = false;
+    } else if (ch === "'") {
+      i++;
+      let val = '';
+      let closed = false;
+      while (i < n) {
+        const c = s[i++];
+        if (c === "'") {
+          closed = true;
+          break;
+        }
+        val += c;
+      }
+      if (!closed) throw new Error('Unterminated single-quoted string in TOML array');
+      items.push(val);
+      expectItemOrEnd = false;
+    } else {
+      throw new Error(`Expected quoted string in TOML wasm-opt array at offset ${i}: ${JSON.stringify(s.slice(i, i + 16))}`);
+    }
+  }
+  throw new Error('Unterminated TOML array in Cargo.toml');
+}
+
+function hasUnquotedClosingBracket(src) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ']') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseTomlWasmOptFlags(tomlText) {
+  const lines = String(tomlText).split(/\r?\n/);
   let inSection = false;
   let collecting = false;
   let arraySrc = '';
@@ -142,24 +237,21 @@ function readWasmOptFlags() {
       if (m) {
         collecting = true;
         arraySrc = m[1];
-        if (arraySrc.includes(']')) break;
+        if (hasUnquotedClosingBracket(arraySrc)) break;
       }
     } else {
       arraySrc += ` ${line}`;
-      if (line.includes(']')) break;
+      if (hasUnquotedClosingBracket(arraySrc)) break;
     }
   }
-  const inner = arraySrc.match(/^\[([\s\S]*?)\]/);
-  if (!inner) {
+  if (!collecting) {
     throw new Error('Could not find wasm-opt flags in [package.metadata.wasm-pack.profile.release] of Cargo.toml');
   }
-  const flags = [];
-  const itemRe = /"((?:\\.|[^"\\])+)"|'([^']+)'/g;
-  let hit;
-  while ((hit = itemRe.exec(inner[1])) !== null) {
-    flags.push(hit[1] !== undefined ? hit[1].replace(/\\(.)/g, '$1') : hit[2]);
-  }
-  return validateWasmOptFlags(flags);
+  return validateWasmOptFlags(parseTomlStringArray(arraySrc));
+}
+
+function readWasmOptFlags() {
+  return parseTomlWasmOptFlags(fs.readFileSync(CARGO_TOML, 'utf8'));
 }
 
 function probeWasmOptVersion(bin) {
@@ -206,17 +298,29 @@ function isRegularNonSymlink(targetPath, expectDir = false) {
 }
 
 function findWasmOpt() {
-  const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
   const candidates = [];
-  const pathVer = probeWasmOptVersion(exe);
-  if (pathVer !== null) {
-    const pathCand = { cand: exe, ver: pathVer, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true };
-    if (pathVer >= MIN_WASM_OPT_VERSION) {
-      // Honor explicit PATH binary (e.g. SHA-256-verified Binaryen in CI) without probing cache dirs.
-      return pathCand;
+  const envBin = process.env.WASM_OPT ? String(process.env.WASM_OPT).trim() : '';
+  if (envBin && isRegularNonSymlink(envBin, false)) {
+    const envVer = probeWasmOptVersion(envBin);
+    if (envVer !== null) {
+      const envCand = { cand: envBin, ver: envVer, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true };
+      if (envVer >= MIN_WASM_OPT_VERSION) return envCand;
+      candidates.push(envCand);
     }
-    candidates.push(pathCand);
   }
+  const pathExes = process.platform === 'win32' ? ['wasm-opt.exe', 'wasm-opt.cmd'] : ['wasm-opt'];
+  for (const exe of pathExes) {
+    const pathVer = probeWasmOptVersion(exe);
+    if (pathVer !== null) {
+      const pathCand = { cand: exe, ver: pathVer, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true };
+      if (pathVer >= MIN_WASM_OPT_VERSION) {
+        // Honor explicit PATH binary (e.g. SHA-256-verified Binaryen in CI) without probing cache dirs.
+        return pathCand;
+      }
+      candidates.push(pathCand);
+    }
+  }
+  const exe = process.platform === 'win32' ? 'wasm-opt.exe' : 'wasm-opt';
 
   const cacheRoots = [];
   if (process.env.LOCALAPPDATA) cacheRoots.push(path.join(process.env.LOCALAPPDATA, '.wasm-pack'));
@@ -351,6 +455,7 @@ function runStep(cmd, args) {
 
 function main() {
   let stageDir = null;
+  let backupDir = null;
   try {
     const { mode, requireWasmOpt } = parseArgs(process.argv.slice(2));
     // Validate Cargo.toml flags and resolve wasm-opt BEFORE compiling so bad configs fail fast
@@ -422,16 +527,22 @@ function main() {
       throw err;
     }
 
-    // Promote validated staged artifacts into pkg/ only after all checks pass.
-    fs.mkdirSync(pkgDir, { recursive: true });
+    // Promote the entire validated staging directory atomically into pkg/ so consumers never observe
+    // a mixed old .wasm + new .js pair.
     assertNotSymlink(pkgDir);
-    const stagedEntries = fs.readdirSync(stageDir);
-    for (const entry of stagedEntries) {
-      const srcPath = path.join(stageDir, entry);
-      if (!isRegularNonSymlink(srcPath, false)) continue;
-      const dstPath = path.join(pkgDir, entry);
-      assertNotSymlink(dstPath);
-      renameWithRetry(srcPath, dstPath);
+    const hadExistingPkg = fs.existsSync(pkgDir);
+    if (hadExistingPkg) {
+      backupDir = path.join(ROOT, `.pkg-backup-${process.pid}-${Date.now()}`);
+      renameWithRetry(pkgDir, backupDir);
+    }
+    try {
+      renameWithRetry(stageDir, pkgDir);
+      stageDir = null;
+    } catch (swapErr) {
+      if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(pkgDir)) {
+        try { renameWithRetry(backupDir, pkgDir); backupDir = null; } catch (_) { /* ignore */ }
+      }
+      throw swapErr;
     }
 
     console.log(
@@ -441,14 +552,26 @@ function main() {
     if (!err || !err.quiet) {
       console.error(err && err.message ? err.message : err);
     }
-    process.exit(err && Number.isInteger(err.exitCode) ? err.exitCode : 1);
+    process.exitCode = err && Number.isInteger(err.exitCode) ? err.exitCode : 1;
   } finally {
     if (stageDir) {
       try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     }
+    if (backupDir) {
+      try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+    }
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]));
+  } catch (_) {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+
+if (isDirectEntry()) {
   main();
 }

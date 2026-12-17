@@ -396,6 +396,14 @@ impl QuantumSpacetimeUniverse {
         p
     }
 
+    /// Presupuesto de iteraciones para `imaginary_time_relax` en `wasm32`, proporcional a `n`
+    /// para evitar decenas de miles de FFTs 3D síncronas en una sola llamada.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn wasm_imaginary_time_cap(n: usize) -> u32 {
+        (40_000_000u64 / (n.max(1) as u64)).clamp(1, 2_000) as u32
+    }
+
     /// Estado fundamental del límite continuo por evolución en tiempo imaginario (paso partido
     /// espectral): H = k²/(2m\*) + V − g·f(ρ) − γ·Φ, con Φ de Poisson (si la gravedad está activa).
     /// Parte del campo actual (proyectado sobre el espinor simétrico) y conserva su norma.
@@ -404,6 +412,9 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let dtau = crate::util::clamp_finite(dtau, 1e-5, 2.0, 0.05);
+        #[cfg(target_arch = "wasm32")]
+        let iterations = iterations.min(Self::wasm_imaginary_time_cap(self.n));
+        #[cfg(not(target_arch = "wasm32"))]
         let iterations = iterations.min(10_000);
         let n = self.n;
         let namp = self.namp();

@@ -440,11 +440,24 @@ impl QuantumSpacetimeUniverse {
 fn weyl_max_n2() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
-        512
+        320
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         1024
+    }
+}
+
+/// Presupuesto de iteraciones para `weyl_adiabatic_branch` proporcional al coste cúbico `n2^3`
+/// de cada diagonalización densa `eig(n2 × n2)`.
+#[inline]
+pub(crate) fn weyl_adiabatic_max_iters(n2: usize, is_wasm: bool) -> usize {
+    if is_wasm {
+        let n2_u64 = (n2 as u64).max(1);
+        let n2_cubed = n2_u64.saturating_mul(n2_u64).saturating_mul(n2_u64).max(1);
+        (4_000_000_000u64 / n2_cubed).clamp(8, 2_000) as usize
+    } else {
+        20_000
     }
 }
 
@@ -555,10 +568,7 @@ impl QuantumSpacetimeUniverse {
         let mut kz = k0;
         let mut h = dk;
         let mut iters = 0usize;
-        #[cfg(target_arch = "wasm32")]
-        let max_iters = 2_000usize;
-        #[cfg(not(target_arch = "wasm32"))]
-        let max_iters = 20_000usize;
+        let max_iters = weyl_adiabatic_max_iters(n2, cfg!(target_arch = "wasm32"));
         while (k1 - kz) * dir > 1e-9 && iters < max_iters {
             iters += 1;
             let step = h.min((k1 - kz).abs());
@@ -630,9 +640,15 @@ impl QuantumSpacetimeUniverse {
             return Vec::new();
         }
         self.sw.kz = kz0 as f64;
-        let mut tmp = vec![0.0f64; 2 * n2];
-        let mut v = vec![0.0f64; 2 * n2];
-        let mut a = vec![cx(0.0, 0.0); n2 * n2];
+        let (Some(mut tmp), Some(mut v), Some(mut a)) = (
+            crate::util::try_alloc_vec(2 * n2, 0.0f64),
+            crate::util::try_alloc_vec(2 * n2, 0.0f64),
+            crate::util::try_alloc_vec(n2 * n2, cx(0.0, 0.0)),
+        ) else {
+            self.sw.kz = saved_kz;
+            self.sw.track_flux = saved_track;
+            return Vec::new();
+        };
         for col in 0..n2 {
             v.fill(0.0);
             v[2 * col] = 1.0;

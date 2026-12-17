@@ -101,18 +101,19 @@ self.addEventListener('message', (ev) => {
       isStatelessFree = Boolean(
         spec && spec.freeFn && typeof wasmExports[spec.freeFn] === 'function' && (!opts || opts.setup === undefined),
       );
+      keepBuffers = Boolean(spec && spec.keepBuffers) || isStatelessFree;
       const u = isStatelessFree ? null : ensureLabU();
       const { out, transfer, keepBuffers: keep } = executeAllowedTask(u, wasmMod.memory, method, args, opts, wasmExports);
       keepBuffers = Boolean(keep) || isStatelessFree;
-      safePostMessage({ id, ok: true, result: out, preservedBuffers: isStatelessFree }, transfer);
+      safePostMessage({ id, ok: true, result: out, preservedBuffers: keepBuffers }, transfer);
     } catch (err) {
-      fatal = err instanceof WebAssembly.RuntimeError;
+      fatal = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
       safePostMessage({
         id,
         ok: false,
         fatal,
         bootError,
-        preservedBuffers: isStatelessFree,
+        preservedBuffers: keepBuffers,
         error: String(err && err.message ? err.message : err),
       });
       if (fatal) {

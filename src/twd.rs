@@ -78,6 +78,7 @@ impl TwdBox {
     pub fn n(&self) -> usize {
         self.dims[0] * self.dims[1] * self.dims[2]
     }
+    #[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
     #[inline(always)]
     pub fn idx(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.dims[1] + y) * self.dims[0] + x
@@ -1042,13 +1043,15 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let nzz = (nz as usize).clamp(1, (1024 / (l * l)).clamp(1, 32));
         #[cfg(target_arch = "wasm32")]
-        let max_steps = (200_000usize / (l * l * nzz).max(1)).clamp(4, 600);
+        let max_steps = (120_000usize / (l * l * nzz).max(1)).clamp(4, 300);
         #[cfg(not(target_arch = "wasm32"))]
         let max_steps = (2_000_000usize / (l * l * nzz).max(1)).clamp(4, 5_000);
         let steps = ((t_phys as f64 / dt).round() as usize).clamp(4, max_steps);
         let mut sectors: Vec<(TwdBox, Vec<Vec<C>>)> = Vec::new();
         let n_box = l * l * 2;
-        let mut ph = vec![cx(1.0, 0.0); 3 * n_box];
+        let Some(mut ph) = crate::util::try_alloc_vec(3 * n_box, cx(1.0, 0.0)) else {
+            return f64::NAN;
+        };
         let bx0 = TwdBox { dims: [l, l, 2], twist: [cx(1.0, 0.0); 3] };
         for i in 0..n_box {
             let c = bx0.coords(i);

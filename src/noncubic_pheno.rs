@@ -755,6 +755,7 @@ impl QuantumSpacetimeUniverse {
     /// Prioridad 1 (Lee et al., ApJ 2026 / arXiv:2606.20036): fondo cosmológico QCD-DE vs ΛCDM/CPL,
     /// cruce fantasma efectivo, condición adiabática, cocientes BAO, sistemática cosmológica LIV
     /// en integrales de Jacob–Piran y evidencia bayesiana marginalizada en SO(3) (ln B y ΔDIC).
+    #[cfg(feature = "research-batch")]
     pub fn cosmo_qcd_de_and_liv_systematics(&self, norients: u32) -> Vec<f64> {
         run_cosmo_qcd_de_and_liv_systematics(norients as usize)
     }
@@ -767,6 +768,7 @@ impl QuantumSpacetimeUniverse {
 ///    Jacob–Piran K_n(z) de la Vía A (GRB 090510 y GRB 221009A).
 /// 3) Calcula la evidencia bayesiana marginalizada con medida de Haar en SO(3) (ln B), el ΔDIC
 ///    y la cota bayesiana al 95 % sobre Δx/ℓ_P para Mlodinow–Brun frente a invariancia de Lorentz.
+#[cfg(feature = "research-batch")]
 pub fn run_cosmo_qcd_de_and_liv_systematics(norients: usize) -> Vec<f64> {
     let n_or = norients.clamp(200, 3000);
     let lcdm = FlrwModel::desi_lcdm();

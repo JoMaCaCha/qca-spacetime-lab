@@ -386,9 +386,9 @@ input[type=range] {
 }
 
 #lab {
-  max-width: 1460px;
-  margin: 0 auto;
-  padding: 0 16px 28px;
+  grid-column: 1 / -1;
+  width: 100%;
+  padding: 0 0 14px;
 }
 
 .exp-toolbar {
@@ -679,13 +679,15 @@ canvas.plot {
 
 #canvas-wrap.ar-7-4 {
   aspect-ratio: 7 / 4;
+  max-width: min(100%, 133vh);
+  max-height: 76vh;
 }
 
 #canvas-wrap.ar-1-2 {
   aspect-ratio: 1 / 2;
-  max-height: min(72vh, 640px);
-  width: auto;
+  width: min(100%, 36vh, 320px);
   max-width: 100%;
+  max-height: min(72vh, 640px);
 }
 
 @media (max-width: 480px) {
@@ -694,28 +696,39 @@ canvas.plot {
   }
 
   #canvas-wrap.ar-1-2 {
+    width: min(100%, 32.5vh, 260px);
     max-height: min(65vh, 520px);
   }
 }
 
 #canvas-wrap.ar-2-1 {
   aspect-ratio: 2 / 1;
+  max-width: min(100%, 152vh);
+  max-height: 76vh;
 }
 
 #canvas-wrap.ar-4-1 {
   aspect-ratio: 4 / 1;
+  max-width: 100%;
+  max-height: 76vh;
 }
 
 #canvas-wrap.ar-8-1 {
   aspect-ratio: 8 / 1;
+  max-width: 100%;
+  max-height: 76vh;
 }
 
 #canvas-wrap.ar-16-1 {
   aspect-ratio: 16 / 1;
+  max-width: 100%;
+  max-height: 76vh;
 }
 
 #canvas-wrap.ar-strip {
   aspect-ratio: 16 / 1;
+  max-width: 100%;
+  max-height: 76vh;
 }
 
 /* Boot error screen */

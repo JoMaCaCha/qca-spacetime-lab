@@ -172,13 +172,13 @@ pub struct RealMps {
     pub dl: Vec<usize>,
     pub dr: Vec<usize>,
     pub bond_s: Vec<Vec<f64>>,
-    right_canonical: bool,
+    pub(crate) right_canonical: bool,
 }
 
 impl RealMps {
     /// Estado inicial aleatorio con dimensión de enlace χ₀ = 8 (evita quedar atrapado en el
     /// mínimo local clásico de Néel con S = 0 en cadenas críticas sin hueco).
-    fn initial_neel_perturbed(l: usize, seed: u64) -> Self {
+    pub(crate) fn initial_neel_perturbed(l: usize, seed: u64) -> Self {
         if l == 0 {
             return RealMps {
                 l: 0,
@@ -224,11 +224,26 @@ impl RealMps {
         mps
     }
 
-    fn right_canonicalize(&mut self) {
+    pub(crate) fn right_canonicalize(&mut self) {
         if self.l == 0 {
             return;
         }
         // Usa LQ delgada de Householder (`A = L·Q`, `Q·Q^T = I_k`) en lugar de SVD Jacobi (~10-20× más rápido, B-5).
+        let poison_all = |mps: &mut RealMps| {
+            mps.dl.fill(1);
+            mps.dr.fill(1);
+            for site in &mut mps.a {
+                site.truncate(2);
+                site.resize(2, f64::NAN);
+                site.fill(f64::NAN);
+            }
+            for bs in &mut mps.bond_s {
+                bs.truncate(1);
+                bs.resize(1, f64::NAN);
+                bs.fill(f64::NAN);
+            }
+            mps.right_canonical = false;
+        };
         let mut na_buf: Vec<f64> = Vec::new();
         for i in (1..self.l).rev() {
             let dl = self.dl[i];
@@ -238,12 +253,30 @@ impl RealMps {
                 continue;
             }
             let (l_mat, q_mat) = lq_real_thin(&self.a[i], dl, cols);
-            let lnorm = l_mat.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let inv_lnorm = if lnorm.is_finite() && lnorm > 1e-30 { 1.0 / lnorm } else { 1.0 };
-            self.a[i] = q_mat;
+            if l_mat.len() != dl * k
+                || q_mat.len() != k * cols
+                || !l_mat.iter().all(|v| v.is_finite())
+                || !q_mat.iter().all(|v| v.is_finite())
+            {
+                poison_all(self);
+                return;
+            }
+            let lnorm = crate::util::scaled_norm_f64(&l_mat);
+            if !(lnorm.is_finite() && lnorm > 0.0) {
+                poison_all(self);
+                return;
+            }
+            let inv_lnorm = 1.0 / lnorm;
             let dlp = self.dl[i - 1];
+            let need_na = dlp.saturating_mul(2).saturating_mul(k);
             na_buf.clear();
-            na_buf.resize(dlp * 2 * k, 0.0);
+            if !crate::util::try_resize_vec(&mut na_buf, need_na, 0.0)
+                || self.a[i - 1].len() < dlp.saturating_mul(2).saturating_mul(dl)
+            {
+                poison_all(self);
+                return;
+            }
+            self.a[i] = q_mat;
             for l in 0..dlp {
                 for sp in 0..2 {
                     let src = (l * 2 + sp) * dl;
@@ -261,7 +294,11 @@ impl RealMps {
             self.dl[i] = k;
             self.dr[i - 1] = k;
         }
-        let n0 = self.a[0].iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+        let n0 = crate::util::scaled_norm_f64(&self.a[0]);
+        if !(n0.is_finite() && n0 > 0.0) {
+            poison_all(self);
+            return;
+        }
         for v in &mut self.a[0] {
             *v /= n0;
         }
@@ -1037,23 +1074,72 @@ pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
 ///    m_e = 5,11·10⁻⁴ GeV para QED débil (α = 1/137) frente a un sector fuertemente acoplado con
 ///    dimensión anómala γ_* = 0,90, calculando el γ_* mínimo requerido para bajar δc de 0,02 a < 10⁻²⁰.
 pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64, chi_max: usize) -> Vec<f64> {
+    run_two_species_lorentz_rg_typed(n_rungs, v_a, v_b, g_ab, chi_max).to_vec()
+}
+
+/// Resultado tipado del flujo RG de dos especies acopladas (`run_two_species_lorentz_rg`).
+#[derive(Clone, Debug)]
+pub struct TwoSpeciesRgResult {
+    pub de_bind: f64,
+    pub zz_free: f64,
+    pub zz_coup: f64,
+    pub s_free: f64,
+    pub s_coup: f64,
+    pub ratio_qed: f64,
+    pub ratio_qed_analytic: f64,
+    pub dc_strong_ir: f64,
+    pub gamma_min_required: f64,
+    pub curve: Vec<(f64, f64, f64)>,
+}
+
+impl TwoSpeciesRgResult {
+    /// Serialización plana `[cabecera(10), (log10_mu, log10_dc_qed, log10_dc_strong)*]` para la frontera WASM/JS.
+    pub fn to_vec(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(10 + 3 * self.curve.len());
+        out.extend_from_slice(&[
+            self.de_bind,
+            self.zz_free,
+            self.zz_coup,
+            self.s_free,
+            self.s_coup,
+            self.ratio_qed,
+            self.ratio_qed_analytic,
+            self.dc_strong_ir,
+            self.gamma_min_required,
+            self.curve.len() as f64,
+        ]);
+        for &(lmu, lq, ls) in &self.curve {
+            out.push(lmu);
+            out.push(lq);
+            out.push(ls);
+        }
+        out
+    }
+}
+
+/// Variante tipada de `run_two_species_lorentz_rg` sin índices mágicos en consumidores Rust.
+pub fn run_two_species_lorentz_rg_typed(
+    n_rungs: usize,
+    v_a: f64,
+    v_b: f64,
+    g_ab: f64,
+    chi_max: usize,
+) -> TwoSpeciesRgResult {
     let nr = n_rungs.clamp(6, 16);
     let chi = chi_max.clamp(12, 48);
     let v_a = clamp_finite(v_a, 0.05, 5.0, 1.0);
     let v_b = clamp_finite(v_b, 0.05, 5.0, 0.5);
     let g_ab = clamp_finite(g_ab, 0.0, 10.0, 0.5);
-    // 1. DMRG desacoplado (g_AB = 0) frente a acoplado (g_AB > 0)
+    // 1. DMRG desacoplado (g_AB = 0) frente a acoplado (g_AB > 0) ejecutados en paralelo en nativo.
     // Corte entre peldaños (enlace impar 2*(nr/2)-1) para evitar partir un peldaño cuando nr es impar
     let mid_cut = (2 * (nr / 2)).saturating_sub(1);
-    let mpo_free = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, 0.0);
-    let (e_free, mps_free) = run_dmrg(&mpo_free, chi, 4, 1602);
-    let zz_free = measure_rung_zz_mean(&mps_free);
-    let s_free = mps_free.entanglement_entropy(mid_cut);
-
-    let mpo_coup = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, g_ab);
-    let (e_coup, mps_coup) = run_dmrg(&mpo_coup, chi, 4, 1603);
-    let zz_coup = measure_rung_zz_mean(&mps_coup);
-    let s_coup = mps_coup.entanglement_entropy(mid_cut);
+    let dmrg_pair: Vec<(f64, f64, f64)> = crate::util::par_map(&[(0.0f64, 1602u64), (g_ab, 1603u64)], |&(g_c, seed)| {
+        let mpo = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, g_c);
+        let (e0, mps) = run_dmrg(&mpo, chi, 4, seed);
+        (e0, measure_rung_zz_mean(&mps), mps.entanglement_entropy(mid_cut))
+    });
+    let (e_free, zz_free, s_free) = dmrg_pair[0];
+    let (e_coup, zz_coup, s_coup) = dmrg_pair[1];
 
     // Energía de ligadura / hibridación por peldaño (e_coup < e_free cuando g_AB > 0 forma singletes entre especies)
     let de_bind = (e_free - e_coup) / nr as f64;
@@ -1075,7 +1161,7 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
     let mut dc_qed = dc_uv;
     let mut dc_strong = dc_uv;
     let gamma_strong = 0.90f64;
-    let mut curve = Vec::with_capacity(n_steps + 1);
+    let mut curve = Vec::with_capacity(n_steps / 4 + 2);
     for step in 0..=n_steps {
         let frac = step as f64 / n_steps as f64; // 0 = UV (M_P), 1 = IR (m_e)
         let log10_mu = mu_uv.log10() * (1.0 - frac) + mu_ir.log10() * frac;
@@ -1094,8 +1180,7 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
     let ratio_qed_analytic = (alpha_ir / alpha_uv).powi(4);
     let gamma_min_required = (dc_uv / 1e-20).ln() / dt_tot; // ≈ 0,819
 
-    // Cabecera (10): [de_bind, zz_free, zz_coup, s_free, s_coup, ratio_qed, ratio_qed_analytic, dc_strong_ir, gamma_min_required, n_pts, ...]
-    let mut out = vec![
+    TwoSpeciesRgResult {
         de_bind,
         zz_free,
         zz_coup,
@@ -1103,16 +1188,10 @@ pub fn run_two_species_lorentz_rg(n_rungs: usize, v_a: f64, v_b: f64, g_ab: f64,
         s_coup,
         ratio_qed,
         ratio_qed_analytic,
-        dc_strong,
+        dc_strong_ir: dc_strong,
         gamma_min_required,
-        curve.len() as f64,
-    ];
-    for (lmu, lq, ls) in curve {
-        out.push(lmu);
-        out.push(lq);
-        out.push(ls);
+        curve,
     }
-    out
 }
 
 #[wasm_bindgen]

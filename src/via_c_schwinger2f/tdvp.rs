@@ -731,6 +731,20 @@ pub(crate) fn tdvp_2site_step_ws(
             }
         }
     }
+    // Refrescar `r_w[0]` desde `r_w[1]` y el tensor final en el sitio 0 para que `r_env[0]`
+    // contenga la energía variacional actualizada ⟨ψ(t+dt)|H|ψ(t+dt)⟩ en lugar del valor en t = 0.
+    {
+        let (left_part, right_part) = r_w.split_at_mut(1);
+        u1_update_right_into(
+            &right_part[0],
+            &mps_w.tensors[0],
+            1,
+            mps_w.q_bonds[1].len(),
+            &mpo.sites[0],
+            scratch,
+            &mut left_part[0],
+        );
+    }
     // Solo el enlace 1 (último corte del barrido RL sin `evolve_1site_back` posterior) conserva
     // el espectro de Schmidt exacto del estado final; los enlaces >= 2 (y `center_s` si l/2 >= 2)
     // se limpian para no exponer espectros obsoletos de mitad de barrido (llamar `right_canonicalize()`).
@@ -955,6 +969,15 @@ pub fn run_via_c_chi_convergence() -> Vec<[f64; 7]> {
         let neel = p24.rung_neel_correlator_right_canonical(10, 4);
         [vb, jg, chi as f64, e24, s16, c_eff, neel]
     };
-    par_map(&tasks, |&t| eval_one(t))
+    let mut dispatch: Vec<(usize, f64, f64, usize)> = tasks
+        .iter()
+        .enumerate()
+        .map(|(idx, &(vb, jg, chi))| (idx, vb, jg, chi))
+        .collect();
+    // Planificación LPT: encolar χ = 56 (O(χ³)) primero para minimizar la cola paralela.
+    dispatch.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    let mut out_idx: Vec<(usize, [f64; 7])> = par_map(&dispatch, |&(idx, vb, jg, chi)| (idx, eval_one((vb, jg, chi))));
+    out_idx.sort_by_key(|(idx, _)| *idx);
+    out_idx.into_iter().map(|(_, r)| r).collect()
 }
 

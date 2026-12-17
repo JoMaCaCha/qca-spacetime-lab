@@ -65,9 +65,83 @@ export function bindPointerAndResizeControls(setPlacement) {
       try { viewCanvas.releasePointerCapture(pointerId); } catch (_) { /* ignore */ }
     }
   };
+  let windowDragBound = false;
+  const unbindWindowDrag = () => {
+    if (!windowDragBound) return;
+    windowDragBound = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+    }
+  };
+  const bindWindowDrag = () => {
+    if (windowDragBound) return;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('blur', onWindowBlur);
+      windowDragBound = true;
+    }
+  };
+  const onPointerCancel = (e) => {
+    if (S.pointerId !== null && e && e.pointerId !== undefined && e.pointerId !== S.pointerId) return;
+    unbindWindowDrag();
+    releaseCapture(e && e.pointerId !== undefined ? e.pointerId : S.pointerId);
+    resetPointerState();
+  };
+  const onWindowBlur = () => {
+    if (S.pointerId === null && !S.shiftDrag && !S.rightDown && !S.pointer) {
+      unbindWindowDrag();
+      return;
+    }
+    const hadLiveDraw = Boolean(S.pointer || S.rightDown);
+    const pid = S.pointerId;
+    unbindWindowDrag();
+    releaseCapture(pid);
+    resetPointerState();
+    if (hadLiveDraw && S.u && !S.crashed && !isBusy()) markDirty();
+  };
+  const onPointerUp = (e) => {
+    if (S.pointerId !== null && e && e.pointerId !== undefined && e.pointerId !== S.pointerId) return;
+    if (S.pointerId === null && !S.shiftDrag && !S.rightDown && !S.pointer) {
+      unbindWindowDrag();
+      return;
+    }
+    unbindWindowDrag();
+    releaseCapture(e && e.pointerId !== undefined ? e.pointerId : S.pointerId);
+    if (!S.u || S.crashed || isBusy()) {
+      resetPointerState();
+      return;
+    }
+    if (S.shiftDrag) {
+      const d = S.shiftDrag;
+      S.shiftDrag = null;
+      let kx = (d.x1 - d.x0) * 0.02;
+      let ky = (d.y1 - d.y0) * 0.02;
+      const k = Math.hypot(kx, ky);
+      if (k > 0.6) { kx *= 0.6 / k; ky *= 0.6 / k; }
+      const x = Math.floor(d.x0);
+      const y = Math.floor(d.y0);
+      if (phase8Drag(d, kx, ky) || phase7Drag(d, kx, ky)) {
+        resetPointerState();
+        markDirty();
+        return;
+      }
+      if (S.scenario === 2 && S.u.gauge_group() > 1) S.u.inject_dirac_colour_packet(d.x0, d.y0, readFinite('s-dsig', 12, 3, 60), kx, ky, readInt('inj-colour', 0, 0, 2));
+      else if (S.scenario === 2) S.u.inject_dirac_packet(d.x0, d.y0, readFinite('s-dsig', 12, 3, 60), kx, ky, readInt('dirac-band', 1, -1, 1));
+      else if (S.scenario === 0 && S.u.gauge_group() > 1) S.u.inject_colour_wavepacket(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200) * 10, kx, ky, 0, readInt('inj-colour', 0, 0, 2));
+      else if (S.scenario === 0) S.u.inject_wavepacket(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200) * 10, kx, ky, 0, 0);
+      markDirty();
+    }
+    const hadLiveDraw = Boolean(S.pointer || S.rightDown);
+    resetPointerState();
+    if (hadLiveDraw) markDirty();
+  };
   const captureIfDragging = (pointerId) => {
     if (S.rightDown || S.shiftDrag || S.pointer) {
       S.pointerId = pointerId;
+      bindWindowDrag();
       try { viewCanvas.setPointerCapture(pointerId); } catch (_) { /* ignore */ }
     } else {
       S.pointerId = null;
@@ -76,13 +150,10 @@ export function bindPointerAndResizeControls(setPlacement) {
 
   // Canvas pointer events
   viewCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  viewCanvas.addEventListener('pointercancel', (e) => {
-    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
-    releaseCapture(e.pointerId);
-    resetPointerState();
-  });
+  viewCanvas.addEventListener('pointercancel', onPointerCancel);
   viewCanvas.addEventListener('lostpointercapture', (e) => {
     if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
+    unbindWindowDrag();
     const hadLiveDraw = Boolean(S.pointer || S.rightDown);
     resetPointerState();
     if (hadLiveDraw && S.u && !S.crashed && !isBusy()) markDirty();
@@ -134,8 +205,9 @@ export function bindPointerAndResizeControls(setPlacement) {
       const z = depthAt(c.x, c.y);
       if (S.solCount === 0) refreshAnalysis(true);
       const idx = S.u.soliton_at(c.x, c.y, z);
-      if (idx >= 0) {
-        S.inspectId = S.sol[idx] ? S.sol[idx].id : null;
+      const nextId = idx >= 0 && S.sol[idx] ? S.sol[idx].id : null;
+      if (nextId !== S.inspectId) {
+        S.inspectId = nextId;
         updateInspector();
         markOverlayDirty();
       }
@@ -200,37 +272,7 @@ export function bindPointerAndResizeControls(setPlacement) {
     if (S.rightDown) { paintBarrier(c); markLiveDirty(); return; }
     if (S.pointer) { S.pointer = c; markLiveDirty(); }
   });
-  viewCanvas.addEventListener('pointerup', (e) => {
-    if (S.pointerId !== null && e.pointerId !== S.pointerId) return;
-    releaseCapture(e.pointerId);
-    if (!S.u || S.crashed || isBusy()) {
-      resetPointerState();
-      return;
-    }
-    if (S.shiftDrag) {
-      const d = S.shiftDrag;
-      S.shiftDrag = null;
-      let kx = (d.x1 - d.x0) * 0.02;
-      let ky = (d.y1 - d.y0) * 0.02;
-      const k = Math.hypot(kx, ky);
-      if (k > 0.6) { kx *= 0.6 / k; ky *= 0.6 / k; }
-      const x = Math.floor(d.x0);
-      const y = Math.floor(d.y0);
-      if (phase8Drag(d, kx, ky) || phase7Drag(d, kx, ky)) {
-        resetPointerState();
-        markDirty();
-        return;
-      }
-      if (S.scenario === 2 && S.u.gauge_group() > 1) S.u.inject_dirac_colour_packet(d.x0, d.y0, readFinite('s-dsig', 12, 3, 60), kx, ky, readInt('inj-colour', 0, 0, 2));
-      else if (S.scenario === 2) S.u.inject_dirac_packet(d.x0, d.y0, readFinite('s-dsig', 12, 3, 60), kx, ky, readInt('dirac-band', 1, -1, 1));
-      else if (S.scenario === 0 && S.u.gauge_group() > 1) S.u.inject_colour_wavepacket(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200) * 10, kx, ky, 0, readInt('inj-colour', 0, 0, 2));
-      else if (S.scenario === 0) S.u.inject_wavepacket(x, y, depthAt(x, y), readFinite('s-br', 6, 2, 20), readFinite('s-ba', 20, 1, 200) * 10, kx, ky, 0, 0);
-      markDirty();
-    }
-    const hadLiveDraw = Boolean(S.pointer || S.rightDown);
-    resetPointerState();
-    if (hadLiveDraw) markDirty();
-  });
+  viewCanvas.addEventListener('pointerup', onPointerUp);
 
   // ResizeObserver for canvas container and diagnostics canvas coalesced into a single rAF (M-6)
   if (typeof ResizeObserver !== 'undefined') {

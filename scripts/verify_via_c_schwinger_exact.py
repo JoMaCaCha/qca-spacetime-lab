@@ -263,6 +263,11 @@ def verify_via_c_primary_artifacts(data_dir: pathlib.Path, v_a: float = 1.0, v_b
         seen_j.add(j_key)
         check(jg >= 0.0 and va > 0.0 and vb > 0.0 and om > 0.0 and e0 < 0.0,
               f"Invalid physical bounds at J={jg} in {csv_primary}: {row}")
+        expected_mis = 2.0 * abs(va - vb) / (va + vb)
+        check(
+            abs(mis - expected_mis) < 1e-4,
+            f"Inconsistent mismatch formula at J={jg} in {csv_primary}: {mis} vs 2|vA-vB|/(vA+vB)={expected_mis:.6f}",
+        )
         if abs(jg) < 1e-9:
             check(abs(va - v_a) < 1e-5 and abs(vb - v_b) < 1e-5,
                   f"Free-limit mismatch in {csv_primary}: vA={va}, vB={vb}")
@@ -293,8 +298,10 @@ def verify_via_c_primary_artifacts(data_dir: pathlib.Path, v_a: float = 1.0, v_b
     c_j10 = require_finite(doc["c_eff_j10"], "via_c_resumen.c_eff_j10")
     check(abs(va_j - v_a) < 1e-6 and abs(vb_j - v_b) < 1e-6, f"Bare velocities mismatch in {json_primary}: ({va_j}, {vb_j})")
     check(abs(vg_j - v_geom) < 1e-5, f"v_geom_pred mismatch in {json_primary}: {vg_j} vs {v_geom}")
-    check(xxz_e < 0.0 and 0.0 <= mpo_err < 1e-12, f"Invalid DMRG/MPO metrics in {json_primary}: xxz={xxz_e}, mpo_err={mpo_err}")
-    check(c_j0 > c_j10 > 0.0, f"Expected central-charge drop c_eff(J=0) > c_eff(J=1) > 0 in {json_primary}: {c_j0} vs {c_j10}")
+    check(-0.45 < xxz_e < -0.30 and 0.0 <= mpo_err < 1e-12,
+          f"Invalid DMRG/MPO metrics in {json_primary}: xxz={xxz_e}, mpo_err={mpo_err}")
+    check(1.8 < c_j0 < 2.6 and 0.8 < c_j10 < 1.8 and (c_j0 - c_j10) > 0.5,
+          f"Expected central-charge drop c_eff(J=0) ~ 2 -> c_eff(J=1) ~ 1 in {json_primary}: {c_j0} vs {c_j10}")
 
 
 def main() -> int:

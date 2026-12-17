@@ -255,11 +255,14 @@ def main() -> int:
         U6, om_p, om_m = mlodinow_brun_matrix_and_omega(k)
         # Check exact unitarity U^dag U = I
         check(bool(np.max(np.abs(U6.T @ U6 - np.eye(6))) < 1e-14), f"Unitarity error at |k|={kmag}")
-        # Check exact closed-form trace formula for upper block R_x R_y R_z (- sin kx sin ky sin kz)
-        tr_p = (math.cos(k[0]) * math.cos(k[1]) + math.cos(k[0]) * math.cos(k[2])
-                + math.cos(k[1]) * math.cos(k[2]) - math.sin(k[0]) * math.sin(k[1]) * math.sin(k[2]))
-        om_p_closed = math.acos(max(-1.0, min(1.0, 0.5 * (tr_p - 1.0))))
-        check(abs(om_p - om_p_closed) < 1e-13, f"Closed-form dispersion mismatch: {om_p} vs {om_p_closed}")
+        # Check exact closed-form trace formulas for both helicity blocks (± sin kx sin ky sin kz)
+        c_sum = (math.cos(k[0]) * math.cos(k[1]) + math.cos(k[0]) * math.cos(k[2])
+                 + math.cos(k[1]) * math.cos(k[2]))
+        s_prod = math.sin(k[0]) * math.sin(k[1]) * math.sin(k[2])
+        om_p_closed = math.acos(max(-1.0, min(1.0, 0.5 * (c_sum - s_prod - 1.0))))
+        om_m_closed = math.acos(max(-1.0, min(1.0, 0.5 * (c_sum + s_prod - 1.0))))
+        check(abs(om_p - om_p_closed) < 1e-13, f"Closed-form om_+ mismatch: {om_p} vs {om_p_closed}")
+        check(abs(om_m - om_m_closed) < 1e-13, f"Closed-form om_- mismatch: {om_m} vs {om_m_closed}")
         # Check asymptotic coefficient (om_p - om_m) / k^2 -> + n_x n_y n_z (exact!)
         coeff_num = (om_p - om_m) / (kmag ** 2)
         print(f"  |k|={kmag:.4f}: om_+={om_p:.8f}, om_-={om_m:.8f}, (om_+ - om_-)/|k|^2 = {coeff_num:+.6f} (exact +n_x n_y n_z = {+nxyz:+.6f})")
@@ -403,9 +406,25 @@ def main() -> int:
 
     y4_json = load_json(json_yee4)
     for k_num in ("norm_drift", "gauss_residual", "gauge_dens_err", "gauge_e_err", "pol_rot_mlodinow_brun",
-                  "pol_leak_yee4_45deg", "biref_suppression_ratio", "aniso_improvement_yee2_over_yee4", "max_energy_drift_yee4"):
+                  "pol_leak_yee4_45deg", "biref_suppression_ratio", "aniso_improvement_yee2_over_yee4", "max_energy_drift_yee4",
+                  "c_ax_yee2", "c_dg_yee2", "c_ax_yee4", "c_dg_yee4", "c_obl_yee4"):
         check(k_num in y4_json, f"Missing {k_num} in {json_yee4}")
         require_finite(y4_json[k_num], f"via_a_coupled_yee4.{k_num}")
+    c_ax_y2 = require_finite(y4_json["c_ax_yee2"], "c_ax_yee2")
+    c_dg_y2 = require_finite(y4_json["c_dg_yee2"], "c_dg_yee2")
+    c_ax_y4 = require_finite(y4_json["c_ax_yee4"], "c_ax_yee4")
+    c_dg_y4 = require_finite(y4_json["c_dg_yee4"], "c_dg_yee4")
+    c_obl_y4 = require_finite(y4_json["c_obl_yee4"], "c_obl_yee4")
+    for lbl, cval in (("c_ax_yee2", c_ax_y2), ("c_dg_yee2", c_dg_y2), ("c_ax_yee4", c_ax_y4),
+                      ("c_dg_yee4", c_dg_y4), ("c_obl_yee4", c_obl_y4)):
+        check(0.95 < cval < 1.005, f"Out-of-range 3D photon speed {lbl}={cval}")
+    aniso_y2 = abs(c_dg_y2 - c_ax_y2)
+    aniso_y4 = abs(c_dg_y4 - c_ax_y4)
+    aniso_imp = require_finite(y4_json["aniso_improvement_yee2_over_yee4"], "aniso_improvement")
+    check(aniso_y4 > 0.0 and aniso_y2 > 30.0 * aniso_y4,
+          f"Expected Yee-4 anisotropy << Yee-2: y2={aniso_y2:.3e}, y4={aniso_y4:.3e}")
+    check(abs((aniso_y2 / aniso_y4) - aniso_imp) / aniso_imp < 0.05,
+          f"Inconsistent aniso_improvement_yee2_over_yee4: {aniso_imp} vs {aniso_y2 / aniso_y4:.3f}")
     mb_rot_rust = require_finite(y4_json["pol_rot_mlodinow_brun"], "pol_rot_mlodinow_brun")
     check(abs(mb_rot_rust - rot_T10) < 1e-4, f"MB T=10 oblique rotation mismatch: Rust={mb_rot_rust} vs Py={rot_T10}")
     y4_norm = require_finite(y4_json["norm_drift"], "norm_drift")

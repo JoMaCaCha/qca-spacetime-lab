@@ -458,11 +458,11 @@ impl QuantumSpacetimeUniverse {
         self.sw.weyl = weyl;
         self.sw.slice = self.dim == 2;
         self.sw.rebuild();
-        self.sw_alloc();
+        let _ = self.sw_alloc();
         self.sync_engine();
     }
 
-    pub(crate) fn sw_alloc(&mut self) {
+    pub(crate) fn sw_alloc(&mut self) -> bool {
         let len = self
             .n
             .checked_mul(2)
@@ -481,9 +481,11 @@ impl QuantumSpacetimeUniverse {
             if self.scenario == 3 || (self.scenario == 2 && self.dim == 3) {
                 self.scenario = 0;
                 self.nc = self.nc_max;
+            } else if self.scenario == 2 && self.dim == 2 {
+                self.nc = 2;
             }
             self.sync_engine();
-            return;
+            return false;
         }
         let len = len.unwrap_or(0);
         // Liberar primero los búferes previos para no duplicar el pico de RAM al cambiar color/malla.
@@ -492,6 +494,8 @@ impl QuantumSpacetimeUniverse {
         self.sw.energy_buf.clear();
         self.sw.parts.clear();
         self.sw.part_centers.clear();
+        self.sw.part_flux.clear();
+        self.sw.flux = [0.0; 3];
         self.sw.mass_kind = 0;
         self.sw.mass_cell.clear();
         self.sw.string_winding = 0;
@@ -503,10 +507,12 @@ impl QuantumSpacetimeUniverse {
             if self.scenario == 3 || (self.scenario == 2 && self.dim == 3) {
                 self.scenario = 0;
                 self.nc = self.nc_max;
+            } else if self.scenario == 2 && self.dim == 2 {
+                self.nc = 2;
             }
             self.set_message("Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.");
             self.sync_engine();
-            return;
+            return false;
         };
         self.sw.psi = psi;
         self.sw.tmp = tmp;
@@ -521,6 +527,7 @@ impl QuantumSpacetimeUniverse {
             }
             self.sw.ph_valid = false;
         }
+        true
     }
 
     pub(crate) fn sw_clear(&mut self) {

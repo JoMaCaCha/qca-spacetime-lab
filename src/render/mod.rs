@@ -263,7 +263,10 @@ impl QuantumSpacetimeUniverse {
                     | crate::ActiveEngine::Higgs
             );
         let need_img = self.w.saturating_mul(self.h).saturating_mul(4);
-        if !is_volumetric_3d && self.image.len() < need_img {
+        if !is_volumetric_3d
+            && self.image.len() < need_img
+            && (need_img == 0 || !crate::util::try_resize_vec(&mut self.image, need_img, 0u8))
+        {
             return;
         }
         match self.engine {
@@ -296,12 +299,8 @@ impl QuantumSpacetimeUniverse {
                 }
                 // e_eff al día solo para la vista volumétrica 3D (`dim == 3 && view == 2`): no recalcular MIP 2D redundante
                 if self.dim == 3 && self.view == 2 {
-                    if self.e_eff.len() != self.n {
-                        let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
-                            self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
-                            return;
-                        };
-                        self.e_eff = v;
+                    if !self.ensure_render_e_eff() {
+                        return;
                     }
                     for i in 0..self.n {
                         let e = self.density(i);
@@ -312,6 +311,18 @@ impl QuantumSpacetimeUniverse {
                 self.render_matter();
             }
         }
+    }
+
+    /// Garantiza que `self.e_eff` tiene longitud `self.n` para la vista volumétrica 3D (`view == 2`).
+    pub(super) fn ensure_render_e_eff(&mut self) -> bool {
+        if self.e_eff.len() != self.n {
+            let Some(v) = crate::util::try_alloc_vec(self.n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para el renderizado volumétrico 3D.");
+                return false;
+            };
+            self.e_eff = v;
+        }
+        true
     }
 }
 

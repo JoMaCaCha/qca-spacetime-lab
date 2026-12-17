@@ -241,10 +241,10 @@ pub(crate) fn discover_cfg(m: f64, g: f64, emax: f64, alpha: f64, rho_bar: f64, 
                 changed = true;
             }
         }
-        xn = lstsq_subset(&gn, &hn, &active);
         if !changed {
             break;
         }
+        xn = lstsq_subset(&gn, &hn, &active);
     }
     let x: [f64; N_TERMS] = std::array::from_fn(|k| if active[k] { xn[k] / nrm[k] } else { 0.0 });
     // Residuo relativo directo ||Ax − b||₂ / ||b||₂ recalculando solo los términos activos tras STRidge

@@ -356,7 +356,12 @@ fn brickwall_exact_omega(circ: &IsoCircuit<'_>, use_s4: bool, dt: f64, k: [f64; 
     for col_idx in 0..dim {
         let v = &res.vectors[col_idx];
         let lam = res.values[col_idx];
-        let theta = (-lam.im).atan2(lam.re);
+        // Mapear el modo Floquet π exacto (−1 ± 0i) de forma determinista a +π sin descartarlo por ruido de signo.
+        let theta = if lam.re < 0.0 && lam.im.abs() <= 1e-15 * lam.re.abs().max(1.0) {
+            std::f64::consts::PI
+        } else {
+            (-lam.im).atan2(lam.re)
+        };
         if !theta.is_finite() || theta <= 0.0 {
             continue;
         }
@@ -934,36 +939,60 @@ pub fn run_via_a_chiral_kaplan_sen_n4(l_slab: usize, m_bulk: f64) -> Vec<f64> {
     let k_eval = 0.08f64;
 
     // 3 modelos × 7 campos: [chi_left, chi_right, net_chiral, a2_spread, a2_mean, corner_gap, tier_flag]
+    // Paralelizar las 3 × (1 + 10 + 7) = 54 diagonalizaciones 56×56 independientes manteniendo orden determinista.
+    #[derive(Clone, Copy)]
+    enum ChiralJob {
+        Edge(usize),
+        Dir(usize, [f64; 3]),
+        Corner(usize, [f64; 3]),
+    }
+    let mut jobs = Vec::with_capacity(3 * (1 + dirs.len() + corners.len()));
+    for model in 0..3usize {
+        jobs.push(ChiralJob::Edge(model));
+        for &d in &dirs {
+            jobs.push(ChiralJob::Dir(model, d));
+        }
+        for c in corners {
+            jobs.push(ChiralJob::Corner(model, c));
+        }
+    }
+    let results: Vec<(f64, f64)> = crate::util::par_map(&jobs, |&job| match job {
+        ChiralJob::Edge(model) => {
+            let (ev0, vec0) = build_and_diag(model, [k_eval, 0.0, 0.0]);
+            let edge = crate::noncubic_pheno::kaplan_sen_edge_modes(&ev0, &vec0, l);
+            (edge.chi_left, edge.chi_right)
+        }
+        ChiralJob::Dir(model, d) => {
+            let (ev, _) = build_and_diag(model, [k_eval * d[0], k_eval * d[1], k_eval * d[2]]);
+            let om = ev.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
+            ((om / k_eval - 1.0) / (k_eval * k_eval), 0.0)
+        }
+        ChiralJob::Corner(model, c) => {
+            let (evc, _) = build_and_diag(model, c);
+            let gmin = evc.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
+            (gmin, 0.0)
+        }
+    });
+    let stride = 1 + dirs.len() + corners.len();
     let mut out = Vec::with_capacity(21);
     for model in 0..3usize {
-        // 1. Quiralidad de las dos fronteras en k = (k_eval, 0, 0) vía selector compartido con proyección P_L
-        let (ev0, vec0) = build_and_diag(model, [k_eval, 0.0, 0.0]);
-        let edge = crate::noncubic_pheno::kaplan_sen_edge_modes(&ev0, &vec0, l);
-        let chi_l = edge.chi_left;
-        let chi_r = edge.chi_right;
+        let base = model * stride;
+        let (chi_l, chi_r) = results[base];
         let net_chi = chi_l + chi_r;
-
-        // 2. Dispersión direccional del modo Weyl de frontera en 10 direcciones
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         let mut sum = 0.0;
-        for &d in &dirs {
-            let (ev, _) = build_and_diag(model, [k_eval * d[0], k_eval * d[1], k_eval * d[2]]);
-            let om = ev.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
-            let a2 = (om / k_eval - 1.0) / (k_eval * k_eval);
+        for j in 0..dirs.len() {
+            let a2 = results[base + 1 + j].0;
             mn = crate::util::min_propagating_nan(mn, a2);
             mx = crate::util::max_propagating_nan_ord(mx, a2);
             sum += a2;
         }
         let a2_spr = mx - mn;
         let a2_mean = sum / dirs.len() as f64;
-
-        // 3. Hueco mínimo en los 7 vértices BZ (cero dobladores!)
         let mut corner_gap = f64::INFINITY;
-        for c in corners {
-            let (evc, _) = build_and_diag(model, c);
-            let gmin = evc.iter().map(|v| v.abs()).fold(f64::INFINITY, crate::util::min_propagating_nan);
-            corner_gap = crate::util::min_propagating_nan(corner_gap, gmin);
+        for j in 0..corners.len() {
+            corner_gap = crate::util::min_propagating_nan(corner_gap, results[base + 1 + dirs.len() + j].0);
         }
         let tier = if chi_l > 0.99 && net_chi.abs() < 1e-3 && corner_gap > 1.2 && a2_spr < 1e-3 && a2_mean.abs() < 1e-3 {
             2.0 // n = 4 completo (isotropía + cancelación de ⟨A₂⟩)
@@ -1463,16 +1492,34 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         (c_meas, max_pol_leak, e_drift)
     };
 
-    // Comparación rigurosa a IGUAL |k| = π/8 (= 3·2π/48):
+    // Comparación rigurosa a IGUAL |k| = π/8 (= 3·2π/48) en paralelo con orden LPT (24×24×48 primero):
     // - Dirección axial k_ax = (π/8, 0, 0) en caja periódica 16³ (equivalente a [3,0,0] en 48³);
-    // - Dirección oblicua k_dg = (2π/24, 2π/24, 2π/48) en caja periódica 24×24×48 (exactamente igual a [2,2,1] en 48³).
-    let (c_ax_y2, _, _) = measure_mode_speed([16, 16, 16], [1, 0, 0], false, false);
-    let (c_dg_y2, _, _) = measure_mode_speed([24, 24, 48], [1, 1, 1], false, false);
-    let (c_ax_y4, _, e_dr_ax) = measure_mode_speed([16, 16, 16], [1, 0, 0], true, false);
-    let (c_dg_y4, _, e_dr_dg) = measure_mode_speed([24, 24, 48], [1, 1, 1], true, false);
-    // Superposición lineal a 45° entre las 2 polarizaciones transversas en dirección oblicua k = (2π/16)(2,1,1) durante T = 10:
-    // mide la birrefringencia FÍSICA real sin aprovechar ninguna simetría de ejes!
-    let (c_obl_y4, pol_leak_y4, e_dr_obl) = measure_mode_speed([16, 16, 16], [2, 1, 1], true, true);
+    // - Dirección oblicua k_dg = (2π/24, 2π/24, 2π/48) en caja periódica 24×24×48 (exactamente igual a [2,2,1] en 48³);
+    // - Superposición lineal a 45° en dirección oblicua k = (2π/16)(2,1,1) durante T = 10.
+    struct ModeJob {
+        slot: usize,
+        dims: [usize; 3],
+        modes: [isize; 3],
+        use_y4: bool,
+        mix45: bool,
+    }
+    let mode_jobs = [
+        ModeJob { slot: 3, dims: [24, 24, 48], modes: [1, 1, 1], use_y4: true, mix45: false },  // c_dg_y4 (más pesado: 24×24×48 Yee-4)
+        ModeJob { slot: 1, dims: [24, 24, 48], modes: [1, 1, 1], use_y4: false, mix45: false }, // c_dg_y2
+        ModeJob { slot: 4, dims: [16, 16, 16], modes: [2, 1, 1], use_y4: true, mix45: true },   // c_obl_y4
+        ModeJob { slot: 2, dims: [16, 16, 16], modes: [1, 0, 0], use_y4: true, mix45: false },  // c_ax_y4
+        ModeJob { slot: 0, dims: [16, 16, 16], modes: [1, 0, 0], use_y4: false, mix45: false }, // c_ax_y2
+    ];
+    let mut mode_res: Vec<(usize, (f64, f64, f64))> =
+        crate::util::par_map(&mode_jobs, |job| {
+            (job.slot, measure_mode_speed(job.dims, job.modes, job.use_y4, job.mix45))
+        });
+    mode_res.sort_by_key(|(slot, _)| *slot);
+    let (c_ax_y2, _, _) = mode_res[0].1;
+    let (c_dg_y2, _, _) = mode_res[1].1;
+    let (c_ax_y4, _, e_dr_ax) = mode_res[2].1;
+    let (c_dg_y4, _, e_dr_dg) = mode_res[3].1;
+    let (c_obl_y4, pol_leak_y4, e_dr_obl) = mode_res[4].1;
 
     // Rotación exacta de polarización en Mlodinow–Brun (2025) al MISMO vector de onda oblicuo k = (2π/16)(2,1,1)
     // tras 16 pasos de paso efectivo 1 (o 40 pasos a dt = 0,25 ⇒ T = 10): Δθ = T · (ω(k) − ω(−k))/2!
@@ -1507,6 +1554,65 @@ pub fn run_via_a_coupled_yee4_3d(dt: f64) -> Vec<f64> {
         max_e_drift,
         aniso_ratio,
     ]
+}
+
+/// Resultado tipado de la Vía A Fase 20 (acoplamiento 3D Iso-SC+FCC S₄ + Yee-4 S₄ en espacio real).
+#[derive(Clone, Debug)]
+pub struct CoupledYee4Result {
+    pub norm_drift: f64,
+    pub gauss_res: f64,
+    pub gauge_dens_err: f64,
+    pub gauge_e_err: f64,
+    pub c_ax_y2: f64,
+    pub c_dg_y2: f64,
+    pub c_ax_y4: f64,
+    pub c_dg_y4: f64,
+    pub c_obl_y4: f64,
+    pub pol_leak_y4: f64,
+    pub pol_rot_mb: f64,
+    pub max_e_drift_y4: f64,
+    pub aniso_ratio_y2_over_y4: f64,
+}
+
+impl CoupledYee4Result {
+    /// Serialización plana de 13 floats compatible con la frontera WASM/JS.
+    pub fn to_vec(&self) -> Vec<f64> {
+        vec![
+            self.norm_drift,
+            self.gauss_res,
+            self.gauge_dens_err,
+            self.gauge_e_err,
+            self.c_ax_y2,
+            self.c_dg_y2,
+            self.c_ax_y4,
+            self.c_dg_y4,
+            self.c_obl_y4,
+            self.pol_leak_y4,
+            self.pol_rot_mb,
+            self.max_e_drift_y4,
+            self.aniso_ratio_y2_over_y4,
+        ]
+    }
+}
+
+/// Variante tipada interna de `run_via_a_coupled_yee4_3d` (sin índices mágicos en consumidores Rust).
+pub fn run_via_a_coupled_yee4_3d_typed(dt: f64) -> CoupledYee4Result {
+    let v = run_via_a_coupled_yee4_3d(dt);
+    CoupledYee4Result {
+        norm_drift: v[0],
+        gauss_res: v[1],
+        gauge_dens_err: v[2],
+        gauge_e_err: v[3],
+        c_ax_y2: v[4],
+        c_dg_y2: v[5],
+        c_ax_y4: v[6],
+        c_dg_y4: v[7],
+        c_obl_y4: v[8],
+        pol_leak_y4: v[9],
+        pol_rot_mb: v[10],
+        max_e_drift_y4: v[11],
+        aniso_ratio_y2_over_y4: v[12],
+    }
 }
 
 /// Exportación WASM libre (sin estado) de Vía A Fase 18 (`via_a_realspace_n4_qca`).

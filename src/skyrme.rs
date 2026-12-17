@@ -195,7 +195,12 @@ impl Skyrme {
             return 0.0;
         }
         let np = n * n * n;
-        let phi: Vec<[f64; 4]> = (0..np).map(|i| self.phi_at(i)).collect();
+        let Some(mut phi) = crate::util::try_alloc_vec(np, [0.0f64; 4]) else {
+            return f64::NAN;
+        };
+        for (i, slot) in phi.iter_mut().enumerate().take(np) {
+            *slot = self.phi_at(i);
+        }
         let h = self.h;
         let inv_12h = 1.0 / (12.0 * h);
         let h3 = h * h * h;

@@ -19,6 +19,7 @@ import {
   octx,
   markDirty,
   f32view,
+  clearSolitons,
   U,
   depthAt,
 } from '../state.js';
@@ -111,11 +112,7 @@ export function phase7Analysis(stepChanged) {
   if (sc >= 3 || (sc === 2 && S.dim === 3)) {
     if (stepChanged) {
       pushCapped(S.hist, { t: u.time_step(), ipr: sc === 2 || sc === 3 ? u.ipr() : 0, n: 0 }, 600);
-      if (S.sol.length !== 0 || S.solCount !== 0) {
-        S.sol = [];
-        S.solCount = 0;
-        S.solVersion++;
-      }
+      clearSolitons();
     }
     return true;
   }
@@ -218,7 +215,7 @@ export function phase7HUD(lines) {
     );
   }
   if (sc === 2 && S.dim === 2 && S.nordKind !== 0 && S.nordHist.length > 10) {
-    const h = S.nordHist;
+    const h = S.nordHist.slice(-60);
     const f = quad3(h.map((p) => p[0] - h[0][0]), h.map((p) => p[1]));
     const x = h[h.length - 1][1];
     const om = (x0) => u.conformal_omega_at(x0, S.H / 2);

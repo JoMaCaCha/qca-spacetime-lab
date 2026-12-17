@@ -649,7 +649,8 @@ impl QuantumSpacetimeUniverse {
             } else {
                 4
             };
-            self.em.substeps = s0.max(s_req).clamp(1, 4);
+            // Nunca reducir `self.em.substeps` por debajo de `s0` (protege límites CFL más estrictos).
+            self.em.substeps = s0.max(s_req);
         }
         let sf = self.em.substeps.max(1) as f64;
         let budget = (CFL_LIMIT * sf * sf - w2_em).max(0.0);
@@ -1064,8 +1065,14 @@ impl QuantumSpacetimeUniverse {
                 self.ym_store_gauss_ref();
             } else {
                 let dq = self.em.q - q_old;
-                let src: Vec<f64> = (0..self.n).map(|i| dq * self.matter_density_f64(i)).collect();
-                self.em_add_gradient_field(&src);
+                if let Some(mut src) = crate::util::try_alloc_vec(self.n, 0.0f64) {
+                    for (i, slot) in src.iter_mut().enumerate().take(self.n) {
+                        *slot = dq * self.matter_density_f64(i);
+                    }
+                    self.em_add_gradient_field(&src);
+                } else {
+                    self.set_message("Memoria insuficiente para resolver la ley de Gauss.");
+                }
                 self.em.invalidate_phases();
             }
         }
@@ -1651,7 +1658,10 @@ impl QuantumSpacetimeUniverse {
         if (other.w, other.h, other.d) != (self.w, self.h, self.d)
             || self.sm.active
             || other.sm.active
+            || self.higgs.mode == 3
+            || other.higgs.mode == 3
             || (self.higgs.mode >= 1 && other.em.mode != 2)
+            || (other.em.dp_active && (self.higgs.mode != 0 || self.ncol > 1))
         {
             return;
         }
@@ -1767,6 +1777,12 @@ impl QuantumSpacetimeUniverse {
         let mass_v = if mass.is_finite() { (mass as f64).max(0.0) } else { 0.0 };
         let links = self.dim * self.n;
         if on {
+            if self.sm.active || self.higgs.mode != 0 || self.ncol > 1 {
+                self.set_message(
+                    "El fotón oscuro U(1)_D solo está disponible con electromagnetismo U(1) puro (sin SM, Higgs ni SU(N)).",
+                );
+                return;
+            }
             let est = links.checked_mul(
                 2 * std::mem::size_of::<u32>()
                     + 7 * std::mem::size_of::<f64>()

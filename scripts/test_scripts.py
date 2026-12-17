@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import tomllib
+from typing import Any, cast
 import unittest
 
 import numpy as np
@@ -226,9 +227,9 @@ class TestPhysicsVerifiersAndDeps(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp_dir = pathlib.Path(td)
-            # Provide a valid CSV so verify_fss_datasets actually reaches and rejects the empty fits list (A-14)
-            csv_header = "matter_mode,N,swap_acc,beta_c_main,chi_peak_main,binder_min_main,dmm_b0\n"
-            csv_rows = "".join(f"Puro,{n},0.5,0.06,5.0,-0.1,2.0\n" for n in (20, 28, 36, 48, 64))
+            # Provide a valid 12-column CSV so verify_fss_datasets actually reaches and rejects the empty fits list (A-14)
+            csv_header = "N,matter_mode,swap_acc,min_pair_swap,beta_c_main,chi_peak_main,binder_min_main,dmm_b0,dmm_b0_err,tau_b0,s_bhi,s_bneg\n"
+            csv_rows = "".join(f"{n},Puro,0.5,0.1,0.06,5.0,-0.1,2.0,0.006,0.55,15.0,-8.0\n" for n in (20, 28, 36, 48, 64))
             (tmp_dir / "via_b_fss_20rep_summary.csv").write_text(csv_header + csv_rows, encoding="utf-8")
             (tmp_dir / "via_b_fss_fits.json").write_text(
                 json.dumps({"via": "B-FSS", "sizes": [20, 28, 36, 48, 64], "fits": []}),
@@ -862,6 +863,64 @@ class TestOla4AuditWave4(unittest.TestCase):
                     [0.0],
                     2.0,
                 )
+
+    def test_ola1_sec03_common_dotdot_and_temp_symlink_guards(self) -> None:
+        """SEC-03: _reject_symlink_target_and_parent must reject '..' traversal and intermediate symlinks outside ROOT, and unlink errors must not mask original write failures."""
+        import os
+        import unittest.mock as mock
+
+        # 1. '..' component inside ROOT must be rejected before abspath() collapses it
+        dotdot_path = ROOT / "figuras_publicacion" / "symdir" / ".." / "out.tex"
+        with self.assertRaisesRegex(ValueError, r"\.\."):
+            common._reject_symlink_target_and_parent(dotdot_path)
+
+        # 2. Intermediate symlink/junction under tempdir (outside ROOT) must be rejected
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            sym_dir = td_p / "symdir"
+            nested = sym_dir / "sub" / "file.txt"
+            orig_check = common._is_symlink_or_junction
+
+            def fake_symlink(p: pathlib.Path) -> bool:
+                return pathlib.Path(os.path.abspath(str(p))) == pathlib.Path(os.path.abspath(str(sym_dir))) or orig_check(p)
+
+            with mock.patch.object(common, "_is_symlink_or_junction", side_effect=fake_symlink):
+                with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                    common._reject_symlink_target_and_parent(nested)
+
+            # 3. atomic_write_text must preserve original exception if cleanup unlink raises PermissionError
+            target = td_p / "fail.txt"
+            with mock.patch.object(common, "_replace_with_retry", side_effect=RuntimeError("original replace failure")):
+                with mock.patch.object(pathlib.Path, "unlink", side_effect=PermissionError("locked tmp")):
+                    with self.assertRaisesRegex(RuntimeError, "original replace failure"):
+                        common.atomic_write_text(target, "hello\n")
+
+    def test_ola2_common_int_bool_dup_json_guards(self) -> None:
+        """Ola 2 (BUG-12): require_finite rejects np.bool_, parse_int preserves >2^53 ints & rejects 16.0000005, load_json rejects duplicate keys."""
+        with self.assertRaises(ValueError):
+            common.require_finite(cast(Any, np.bool_(True)), "flag")
+        with self.assertRaises(ValueError):
+            common.parse_int(cast(Any, np.bool_(False)), "flag_i")
+
+        big_int = (1 << 53) + 1
+        self.assertEqual(common.parse_int(str(big_int), "big"), big_int)
+        self.assertEqual(common.parse_int(big_int, "big_raw"), big_int)
+        self.assertEqual(common.parse_int("16.0", "exact_float_str"), 16)
+        with self.assertRaises(ValueError):
+            common.parse_int("16.0000005", "near_int")
+        with self.assertRaises(ValueError):
+            common.parse_int(16.0000005, "near_int_f")
+
+        with tempfile.TemporaryDirectory() as td:
+            p_dup = pathlib.Path(td) / "dup.json"
+            p_dup.write_text('{"a": 1, "a": 2}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                common.load_json(p_dup)
+
+            p_nested = pathlib.Path(td) / "nested_dup.json"
+            p_nested.write_text('{"outer": {"k": 1, "k": 2}}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                common.load_json(p_nested)
 
 
 if __name__ == "__main__":

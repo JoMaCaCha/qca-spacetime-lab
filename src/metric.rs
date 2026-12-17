@@ -266,6 +266,7 @@ impl QuantumSpacetimeUniverse {
     /// Prioridad 2 (Sección 6.1 y Sección 10 de Aharonov y Elitzur, arXiv:2611.12971):
     /// interferometría de relojes de Zych + testigo de gravedad cuántica (potencial conforme
     /// superpuesto Ω₁, Ω₂) frente a gravedad semiclásica de campo medio (Ω̄ = (Ω₁+Ω₂)/2).
+    #[cfg(feature = "research-batch")]
     pub fn clock_interferometry_witness(&self, phi_diff: f32, tau_0: f32, t_run: f32) -> Vec<f64> {
         let pd = crate::util::clamp_finite(phi_diff as f64, 1e-4, 0.25, 0.04);
         let t0 = crate::util::clamp_finite(tau_0 as f64, 0.02, 2.0, 0.25);
@@ -289,6 +290,7 @@ impl QuantumSpacetimeUniverse {
 /// `[omega_1, omega_2, delta_clock, vis_quantum, vis_mean_field, dirac_phase_diff_sim,
 ///   dirac_phase_diff_pred, p_exc_inserted, p_exc_quantum_post, p_exc_mean_field,
 ///   pf_shell_opt, shell_table_delta_ton_1m]`.
+#[cfg(feature = "research-batch")]
 pub fn run_clock_interferometry_witness(phi_diff: f64, tau_0: f64, t_run: f64) -> Vec<f64> {
     let pd = crate::util::clamp_finite(phi_diff, 1e-4, 0.25, 0.04);
     let t0 = crate::util::clamp_finite(tau_0, 0.02, 2.0, 0.25);

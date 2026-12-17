@@ -223,13 +223,32 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
     by_mode: dict[str, list[dict[str, float]]] = {}
     for row in load_csv(summary_path):
         mode = row["matter_mode"]
+        swap_acc = require_finite(row["swap_acc"], f"{mode}.swap_acc")
+        min_pair = require_finite(row["min_pair_swap"], f"{mode}.min_pair_swap")
+        dmm_err = require_finite(row["dmm_b0_err"], f"{mode}.dmm_b0_err")
+        tau_b0 = require_finite(row["tau_b0"], f"{mode}.tau_b0")
+        s_bhi = require_finite(row["s_bhi"], f"{mode}.s_bhi")
+        s_bneg = require_finite(row["s_bneg"], f"{mode}.s_bneg")
+        check(
+            0.0 <= min_pair <= swap_acc + 1e-4 and 0.0 < swap_acc <= 1.0,
+            f"{mode}: invalid swap bounds swap_acc={swap_acc}, min_pair_swap={min_pair}",
+        )
+        check(0.0 < dmm_err < 0.25 and tau_b0 >= 0.5 - 1e-6,
+              f"{mode}: invalid uncertainty/tau bounds dmm_b0_err={dmm_err}, tau_b0={tau_b0}")
+        check(s_bhi > 0.0 and s_bneg < 0.0,
+              f"{mode}: unexpected action sign at extremal betas s_bhi={s_bhi}, s_bneg={s_bneg}")
         by_mode.setdefault(mode, []).append({
             "N": float(parse_int(row["N"], f"{mode}.N")),
-            "swap_acc": require_finite(row["swap_acc"], f"{mode}.swap_acc"),
+            "swap_acc": swap_acc,
+            "min_pair_swap": min_pair,
             "beta_c_main": require_finite(row["beta_c_main"], f"{mode}.beta_c_main"),
             "chi_peak_main": require_finite(row["chi_peak_main"], f"{mode}.chi_peak_main"),
             "binder_min_main": require_finite(row["binder_min_main"], f"{mode}.binder_min_main"),
             "dmm_b0": require_finite(row["dmm_b0"], f"{mode}.dmm_b0"),
+            "dmm_b0_err": dmm_err,
+            "tau_b0": tau_b0,
+            "s_bhi": s_bhi,
+            "s_bneg": s_bneg,
         })
 
     expected_sizes = [20, 28, 36, 48, 64]

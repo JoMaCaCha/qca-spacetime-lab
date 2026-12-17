@@ -155,12 +155,19 @@ fn naive_d_sparse(l: usize, mask: &[bool], flux: u32, jitter: f64, seed: u64) ->
 /// autovalores de D†D por debajo de eps² y n₋ los de DD†: los pares ±E se compensan y la diferencia es
 /// el índice. Aprovecha la dispersión de D (≤ 4 entradas no nulas por fila/columna) en O(N).
 pub fn chiral_counts(lattice: u32, size_or_level: u32, flux: u32, jitter: f64, eps: f64) -> [f64; 4] {
+    #[cfg(target_arch = "wasm32")]
+    const MAX_CHIRAL_SITES: usize = 729;
+    #[cfg(not(target_arch = "wasm32"))]
     const MAX_CHIRAL_SITES: usize = 1024;
+    #[cfg(target_arch = "wasm32")]
+    const MAX_SQUARE_SIDE: u32 = 27;
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_SQUARE_SIDE: u32 = 32;
     if !jitter.is_finite() || !eps.is_finite() || eps <= 0.0 {
         return [f64::NAN; 4];
     }
     // Rechazar antes de construir máscaras gigantes (512² o 729²) para evitar OOM en matrices densas O(n²).
-    if (lattice == 0 && size_or_level > 32) || (lattice != 0 && size_or_level > 3) {
+    if (lattice == 0 && size_or_level > MAX_SQUARE_SIDE) || (lattice != 0 && size_or_level > 3) {
         return [f64::NAN; 4];
     }
     let (l, mask) = lattice_mask(lattice, size_or_level);

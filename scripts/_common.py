@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -95,9 +96,17 @@ def escape_latex(text: str) -> str:
     return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_ESCAPES[m.group(0)], text)
 
 
-def require_finite(val: float | str, label: str = "value") -> float:
-    """Parse a float and fail fast on bool/NaN/Inf before plotting or emitting LaTeX."""
+def _is_bool_like(val: Any) -> bool:
+    """Return True for Python `bool` or NumPy boolean scalars (`np.bool_`) without importing numpy."""
     if isinstance(val, bool):
+        return True
+    t = type(val)
+    return t.__module__ == "numpy" and t.__name__ in ("bool", "bool_", "bool8")
+
+
+def require_finite(val: float | str, label: str = "value") -> float:
+    """Parse a float and fail fast on bool/np.bool_/NaN/Inf before plotting or emitting LaTeX."""
+    if _is_bool_like(val):
         raise ValueError(f"Boolean is not a valid numeric value for {label}: {val!r}")
     num = float(val)
     if not math.isfinite(num):
@@ -105,13 +114,33 @@ def require_finite(val: float | str, label: str = "value") -> float:
     return num
 
 
-def parse_int(val: float | str, label: str = "int") -> int:
-    """Parse an integer consistently from CSV/JSON fields (e.g. '16' or '16.0')."""
+def parse_int(val: int | float | str, label: str = "int") -> int:
+    """Parse an exact integer from CSV/JSON fields (e.g. '16', '16.0', or > 2^53 ints without float loss)."""
+    if _is_bool_like(val):
+        raise ValueError(f"Boolean is not a valid integer for {label}: {val!r}")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"Empty integer value for {label}: {val!r}")
+        try:
+            return int(s, 10)
+        except ValueError:
+            pass
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid integer value for {label}: {val!r}") from exc
+        if not dec.is_finite():
+            raise ValueError(f"Non-finite integer value for {label}: {val!r}")
+        if dec != dec.to_integral_value():
+            raise ValueError(f"Non-integer value for {label}: {val!r}")
+        return int(dec)
     num = require_finite(val, label)
-    rounded = round(num)
-    if abs(num - rounded) > 1e-6:
+    if not num.is_integer():
         raise ValueError(f"Non-integer value for {label}: {val!r}")
-    return rounded
+    return int(num)
 
 
 def fmt_latex_sci(val: float, prec: int = 2, signed: bool = False) -> str:
@@ -154,12 +183,25 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r} is not allowed")
+        obj[k] = v
+    return obj
+
+
 def load_json(path: pathlib.Path) -> dict[str, Any]:
-    """Read a UTF-8 RFC 8259 JSON object from disk, rejecting NaN/Infinity tokens and non-objects."""
+    """Read a UTF-8 RFC 8259 JSON object from disk, rejecting NaN/Infinity tokens, duplicate keys, and non-objects."""
     if not path.exists():
         raise FileNotFoundError(f"Missing dataset {path}.")
     with path.open("r", encoding="utf-8") as f:
-        data = json.load(f, parse_constant=_reject_json_constant)
+        data = json.load(
+            f,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}.")
     return data
@@ -231,7 +273,9 @@ def _is_symlink_or_junction(path: pathlib.Path) -> bool:
 
 
 def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
-    """Refuse symlink/junction destinations on the leaf, direct parent, relative ancestors, and any component inside ROOT."""
+    """Refuse '..' traversal and symlink/junction components on the raw path, inside ROOT, or temp subtrees."""
+    if ".." in path.parts:
+        raise ValueError(f"Refusing '..' component in destination path: {path}")
     abs_path = pathlib.Path(os.path.abspath(str(path)))
     if _is_symlink_or_junction(abs_path):
         raise ValueError(f"Refusing to overwrite symlink or junction destination: {path}")
@@ -242,6 +286,8 @@ def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
     if not path.is_absolute():
         cur_rel = pathlib.Path(os.getcwd())
         for part in path.parts:
+            if part == ".":
+                continue
             cur_rel = cur_rel / part
             if _is_symlink_or_junction(cur_rel):
                 raise ValueError(f"Refusing symlink or junction component in destination path: {cur_rel}")
@@ -249,14 +295,34 @@ def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
     try:
         rel = abs_path.relative_to(root_abs)
     except ValueError:
+        rel = None
+    if rel is not None:
+        if _is_symlink_or_junction(root_abs):
+            raise ValueError(f"Refusing symlink or junction root directory: {root_abs}")
+        cur = root_abs
+        for part in rel.parts:
+            cur = cur / part
+            if _is_symlink_or_junction(cur):
+                raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
         return
-    if _is_symlink_or_junction(root_abs):
-        raise ValueError(f"Refusing symlink or junction root directory: {root_abs}")
-    cur = root_abs
-    for part in rel.parts:
-        cur = cur / part
-        if _is_symlink_or_junction(cur):
-            raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
+    # For absolute paths outside ROOT, still check every intermediate component below tempdir (or anchor).
+    tmp_abs = pathlib.Path(os.path.abspath(tempfile.gettempdir()))
+    try:
+        rel_tmp = abs_path.relative_to(tmp_abs)
+    except ValueError:
+        rel_tmp = None
+    if rel_tmp is not None:
+        cur = tmp_abs
+        for part in rel_tmp.parts:
+            cur = cur / part
+            if _is_symlink_or_junction(cur):
+                raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
+    elif path.is_absolute():
+        cur = pathlib.Path(path.anchor)
+        for part in path.parts[1:]:
+            cur = cur / part
+            if _is_symlink_or_junction(cur):
+                raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
 
 
 def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
@@ -296,7 +362,10 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
                 os.close(fd)
             except OSError:
                 pass
-        tmp_path.unlink(missing_ok=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
 
@@ -337,5 +406,8 @@ def atomic_save_fig(fig: Any, target: pathlib.Path, fmt: str | None = None) -> N
                 os.close(fd)
             except OSError:
                 pass
-        tmp_path.unlink(missing_ok=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise

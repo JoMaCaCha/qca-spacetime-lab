@@ -217,6 +217,7 @@ export function renderResult(container, out) {
   const htr = document.createElement('tr');
   for (const hKey of ['th_qty', 'th_pred', 'th_meas', 'th_verdict']) {
     const th = document.createElement('th');
+    th.scope = 'col';
     th.textContent = tr(hKey);
     htr.append(th);
   }
@@ -383,6 +384,11 @@ export async function runExperiment(id) {
           if (typeof S.u.set_current_oscillation === 'function') S.u.set_current_oscillation(0);
           if (typeof S.u.set_harmonic_potential === 'function') S.u.set_harmonic_potential(0, 0, 0, 0);
           if (typeof S.u.stop_w_condensate_record === 'function') S.u.stop_w_condensate_record();
+          if (typeof S.u.set_packet_norm === 'function') S.u.set_packet_norm(1);
+          if (typeof S.u.set_packet_parts === 'function') S.u.set_packet_parts(false);
+          if (typeof S.u.set_flux_tracking === 'function') S.u.set_flux_tracking(false);
+          if (typeof S.u.set_packet_gauge_compensation === 'function') S.u.set_packet_gauge_compensation(false);
+          if (typeof S.u.set_sm_bosons_dynamic === 'function') S.u.set_sm_bosons_dynamic(true);
         }
         S.relaxLeft = 0;
         resetUiCaches();

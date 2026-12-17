@@ -864,6 +864,20 @@ struct PtSummaryInput<'a> {
     seed: u64,
 }
 
+/// Longitud de bloque adaptativa para *moving-block bootstrap* basada en `2·τ_int`,
+/// acotada dinámicamente a `(series_len / 5).max(2)` (al menos ~5 bloques independientes).
+/// Devuelve `None` si `tau` no es finito para propagar `NaN` explícitamente en lugar de caer en `blk = 2`.
+#[inline]
+pub(crate) fn adaptive_bootstrap_block_len(series_len: usize, tau: f64) -> Option<usize> {
+    if !tau.is_finite() {
+        return None;
+    }
+    let max_blk = (series_len / 5).max(2);
+    let raw = (2.0 * tau.max(0.5)).ceil();
+    let blk = if raw >= max_blk as f64 { max_blk } else { (raw as usize).max(2) };
+    Some(blk)
+}
+
 fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let m_rep = inp.betas.len();
     let inv_n = 1.0 / inp.n.max(1) as f64;
@@ -874,11 +888,18 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let mut beta_zero_idx = inp.fixed_zero_idx.unwrap_or(0);
     let mut best_zero_dist = f64::INFINITY;
     for r in 0..m_rep {
-        let tau = integrated_autocorr_time(&inp.s_hist[r]);
-        let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
-        let (sm_raw, se_raw) = block_bootstrap_mean_err(&inp.s_hist[r], blk, 160, inp.seed ^ (r as u64 * 131));
+        let tau_s = integrated_autocorr_time(&inp.s_hist[r]);
+        let (sm_raw, se_raw) = match adaptive_bootstrap_block_len(inp.s_hist[r].len(), tau_s) {
+            Some(blk_s) => block_bootstrap_mean_err(&inp.s_hist[r], blk_s, 160, inp.seed ^ (r as u64 * 131)),
+            None => (f64::NAN, f64::NAN),
+        };
         let (sm, se) = (sm_raw * inv_n, se_raw * inv_n);
-        let (dm, de) = block_bootstrap_mean_err(&inp.d_hist[r], blk, 160, inp.seed ^ (r as u64 * 997));
+        let tau_d = integrated_autocorr_time(&inp.d_hist[r]);
+        let (dm, de) = match adaptive_bootstrap_block_len(inp.d_hist[r].len(), tau_d) {
+            Some(blk_d) => block_bootstrap_mean_err(&inp.d_hist[r], blk_d, 160, inp.seed ^ (r as u64 * 997)),
+            None => (f64::NAN, f64::NAN),
+        };
+        let tau = tau_s;
         let (chi, cv, binder) = susceptibility_cv_binder(&inp.s_hist[r], inp.betas[r], inp.n);
         let mm = inp.m_sum[r] / inp.s_hist[r].len().max(1) as f64;
         if inp.fixed_zero_idx.is_none() && inp.betas[r].abs() < best_zero_dist {
@@ -959,6 +980,10 @@ fn init_random_replicas(m_rep: usize, n: usize, rng: &mut SplitMix64) -> (Vec<Ve
 /// Versión extendida de `run_parallel_tempering_adaptive` con reanudación explícita (`resume: bool`)
 /// desde `datos_investigacion/checkpoints/<tag>.json`.
 pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunResult {
+    run_parallel_tempering_adaptive_impl(cfg, cfg.ckpt_tag.is_some())
+}
+
+fn run_parallel_tempering_adaptive_impl(cfg: PtAdaptiveConfig<'_>, save_ckpt: bool) -> PtRunResult {
     let PtAdaptiveConfig { n_elem, base_betas, zero_idx: zero_idx_hint, sweeps, matter_mode, seed, ckpt_tag, resume } = cfg;
     let n = n_elem.clamp(12, 96);
     #[cfg(target_arch = "wasm32")]
@@ -971,8 +996,15 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         VIA_B_BETAS_20.to_vec()
     };
     sanitized_base.sort_by(f64::total_cmp);
-    let m_rep = sanitized_base.len();
-    let mut betas = sanitized_base;
+    // Garantizar separación estricta `w[1] - w[0] > 1e-12` alineada con `parse_pt_checkpoint_json`.
+    let mut dedup_betas: Vec<f64> = Vec::with_capacity(sanitized_base.len());
+    for b in sanitized_base {
+        if dedup_betas.last().is_none_or(|&prev| b - prev > 1e-12) {
+            dedup_betas.push(b);
+        }
+    }
+    let mut betas = if dedup_betas.len() >= 2 { dedup_betas } else { VIA_B_BETAS_20.to_vec() };
+    let m_rep = betas.len();
     let m_scalar = 0.8f64;
     let nf = if matter_mode > 0 { matter_mode as f64 } else { 0.0 };
     let is_ising = matter_mode < 0;
@@ -1192,7 +1224,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     });
 
     #[cfg(not(target_arch = "wasm32"))]
-    if !preserve_corrupt_ckpt {
+    if save_ckpt && !preserve_corrupt_ckpt {
         if let Some(tag) = ckpt_tag {
             if !save_pt_checkpoint(
                 PtCheckpointMeta { tag, n_elem: n, matter_mode, sweeps, rng_seed: rng.state() },
@@ -1210,7 +1242,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
         res.checkpoint_io_errors = ckpt_io_errors;
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = ckpt_tag;
+    let _ = (ckpt_tag, save_ckpt);
 
     res
 }
@@ -1306,14 +1338,19 @@ pub fn run_via_b_fss_suite_ex(
         }
     }
 
-    // Regla LPT (Longest Processing Time first): encolar primero los N mayores (O(N^3))
-    // para minimizar latencia de cola en `par_map`, preservando semilla `idx` y orden canónico final.
+    // Regla LPT (Longest Processing Time first): encolar primero los N mayores y, a igual N, los
+    // modos Sorkin–Johnston O(N³) (`m > 0`) antes que gravedad pura/Ising O(N²), preservando el orden final.
     let mut dispatch = tasks;
-    dispatch.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    dispatch.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| (b.2 > 0).cmp(&(a.2 > 0)))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut runs_with_idx: Vec<(usize, PtRunResult)> = par_map(&dispatch, |&(idx, n, m, sw)| {
         #[cfg(not(target_arch = "wasm32"))]
-        let tag = if save_ckpt {
+        let tag = if save_ckpt || resume {
             Some(format!("via_b_N{}_m{}", n, if m < 0 { "ising".to_string() } else { m.to_string() }))
         } else {
             None
@@ -1325,16 +1362,19 @@ pub fn run_via_b_fss_suite_ex(
         };
         (
             idx,
-            run_parallel_tempering_adaptive_ex(PtAdaptiveConfig {
-                n_elem: n,
-                base_betas: &VIA_B_BETAS_20,
-                zero_idx: 4,
-                sweeps: sw,
-                matter_mode: m,
-                seed: 0x19B0_2026 ^ (idx as u64).wrapping_mul(104729),
-                ckpt_tag: tag.as_deref(),
-                resume,
-            }),
+            run_parallel_tempering_adaptive_impl(
+                PtAdaptiveConfig {
+                    n_elem: n,
+                    base_betas: &VIA_B_BETAS_20,
+                    zero_idx: 4,
+                    sweeps: sw,
+                    matter_mode: m,
+                    seed: 0x19B0_2026 ^ (idx as u64).wrapping_mul(104729),
+                    ckpt_tag: tag.as_deref(),
+                    resume,
+                },
+                save_ckpt,
+            ),
         )
     });
     runs_with_idx.sort_by_key(|(idx, _)| *idx);
@@ -1959,8 +1999,10 @@ pub fn run_via_b_matter_mass_nf_sweep(n_elem: usize, sweeps: usize, seed: u64) -
             return [nf as f64, ms, f64::NAN, f64::NAN, f64::NAN];
         };
         let tau = integrated_autocorr_time(&d_hist);
-        let blk = ((2.0 * tau).ceil() as usize).clamp(2, 20);
-        let (dm, de) = block_bootstrap_mean_err(&d_hist, blk, 140, seed ^ (idx as u64).wrapping_mul(733));
+        let (dm, de) = match adaptive_bootstrap_block_len(d_hist.len(), tau) {
+            Some(blk) => block_bootstrap_mean_err(&d_hist, blk, 140, seed ^ (idx as u64).wrapping_mul(733)),
+            None => (f64::NAN, f64::NAN),
+        };
         [nf as f64, ms, dm, de, tau]
     };
 
@@ -1993,8 +2035,10 @@ pub fn run_via_b_large_nf_point(
         return [n as f64, nf as f64, f64::NAN, f64::NAN, f64::NAN];
     };
     let tau = integrated_autocorr_time(&d_hist);
-    let blk = ((2.0 * tau).ceil() as usize).clamp(2, 24);
-    let (dm, de) = block_bootstrap_mean_err(&d_hist, blk, 160, seed ^ 0xBEEF);
+    let (dm, de) = match adaptive_bootstrap_block_len(d_hist.len(), tau) {
+        Some(blk) => block_bootstrap_mean_err(&d_hist, blk, 160, seed ^ 0xBEEF),
+        None => (f64::NAN, f64::NAN),
+    };
     [n as f64, nf as f64, dm, de, tau]
 }
 

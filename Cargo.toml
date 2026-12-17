@@ -11,6 +11,18 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["research-batch"]
+# Incluye los motores de investigación offline (DMRG, TDVP, MPS, Vías A–C, open_quantum, qgravity,
+# frontier, studies y research_io). Desactivarlo con `--no-default-features` genera un binario WASM
+# estrictamente interactivo de menor tamaño.
+research-batch = []
+
+[[bin]]
+name = "qsu_cli"
+path = "src/bin/qsu_cli/main.rs"
+required-features = ["research-batch"]
+
 [dependencies]
 wasm-bindgen = "0.2"
 rustfft = { version = "6", features = ["wasm_simd"] }

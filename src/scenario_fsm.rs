@@ -146,8 +146,25 @@ impl QuantumSpacetimeUniverse {
         {
             return false;
         }
+        // Exclusiones mutuas entre motores planos (SM, Flavour, Higgs independiente, Analog).
+        if self.sm.active && (self.scenario != 6 || self.dim != 3 || self.fl.active || self.sw.active) {
+            return false;
+        }
+        if self.fl.active && (self.scenario != 2 || self.dim != 2 || self.sw.active || self.higgs.mode != 0 || self.sm.active) {
+            return false;
+        }
+        if self.higgs.mode != 0 && !self.sm.active && (self.scenario != 0 || self.sw.active || self.fl.active) {
+            return false;
+        }
+        if matches!(self.engine, ActiveEngine::AnalogStrip | ActiveEngine::AnalogBatch) && self.scenario != 10 {
+            return false;
+        }
         // El potencial conforme solo es válido en Dirac 2D sin mezcla de sabores ni espinores 3D.
         if self.conf.kind != 0 && (self.scenario != 2 || self.dim != 2 || self.sw.active || self.fl.active) {
+            return false;
+        }
+        // Dirac 2D nativo opera estrictamente sobre 2 componentes de espinor (stride = 4·ncol).
+        if self.engine == ActiveEngine::Dirac2d && self.nc != 2 {
             return false;
         }
         true

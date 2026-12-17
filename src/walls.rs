@@ -220,6 +220,8 @@ impl QuantumSpacetimeUniverse {
         if self.dmass.phi.len() != n || self.dmass.pi.len() != n || self.nc < 2 || self.buffer_read.len() < n * stride {
             return;
         }
+        // Garantiza tablas planas de vecinos O(1) aunque `em.mode == 0`, evitando 8 div/mod por celda y subpaso.
+        let _ = self.ensure_nb_tables();
         let (v, mh, y) = (self.dmass.v, self.dmass.mh, self.dmass.y);
         let lam = if v > 0.0 { mh * mh / (2.0 * v * v) } else { 0.0 };
         // Si `dmass.eta == 0`, se respeta el amortiguamiento global fijado con `set_relaxation` (`em.eta`),
@@ -560,12 +562,16 @@ impl QuantumSpacetimeUniverse {
     /// tira (perfil de masa de la fila y, con k_y) con |ω| mínimo y centroide más cercano a x,
     /// por una gaussiana de anchura σ en y.
     pub fn inject_wall_packet(&mut self, x: i32, y: f32, sigma: f32, ky: f32) {
+        #[cfg(target_arch = "wasm32")]
+        const MAX_WALL_WIDTH: usize = 128;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_WALL_WIDTH: usize = 256;
         if self.scenario != 2
             || self.dim != 2
             || self.sw.active
             || self.fl.active
             || self.ncol > 1
-            || self.w > 256
+            || self.w > MAX_WALL_WIDTH
             || self.h == 0
             || !self.has_matter_read()
         {
@@ -731,7 +737,11 @@ impl QuantumSpacetimeUniverse {
         if !(m_out.is_finite() && m_in.is_finite() && inner.is_finite() && ky.is_finite()) {
             return Vec::new();
         }
-        let masses = synthetic_profile(width.clamp(4, 256) as usize, m_out as f64, m_in as f64, inner as f64);
+        #[cfg(target_arch = "wasm32")]
+        let max_w = 128u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_w = 256u32;
+        let masses = synthetic_profile(width.clamp(4, max_w) as usize, m_out as f64, m_in as f64, inner as f64);
         let ky_eff = if (ky as f64).abs() < 1e-4 { 1e-4 } else { ky as f64 };
         let vals = eigvals(strip_matrix(&masses, ky_eff), 2 * masses.len());
         let mut w: Vec<f64> = vals.iter().map(|l| omega_of(*l)).collect();
@@ -746,13 +756,21 @@ impl QuantumSpacetimeUniverse {
         if ![m_out, m_in, inner, ky, omega_max, near].iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        let masses = synthetic_profile(width.clamp(4, 256) as usize, m_out as f64, m_in as f64, inner as f64);
+        #[cfg(target_arch = "wasm32")]
+        let max_w = 128u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_w = 256u32;
+        let masses = synthetic_profile(width.clamp(4, max_w) as usize, m_out as f64, m_in as f64, inner as f64);
         strip_modes(&masses, ky as f64, omega_max as f64, near as f64)
     }
 
     /// Estados con |ω| < omega_max del perfil de masa real de la fila `row` (paredes pintadas o Yukawa).
     pub fn dirac_row_modes(&self, row: u32, ky: f32, omega_max: f32, near: f32) -> Vec<f64> {
-        if self.w > 256 || !(ky.is_finite() && omega_max.is_finite() && near.is_finite()) {
+        #[cfg(target_arch = "wasm32")]
+        const MAX_WALL_WIDTH: usize = 128;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_WALL_WIDTH: usize = 256;
+        if self.w > MAX_WALL_WIDTH || !(ky.is_finite() && omega_max.is_finite() && near.is_finite()) {
             return Vec::new();
         }
         let masses = self.mass_row(row as usize);

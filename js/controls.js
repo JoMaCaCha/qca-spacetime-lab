@@ -32,6 +32,7 @@ import {
   readHiggsVortices,
   showToast,
   consumeWasmMessage,
+  takeTranslatedWasmMessage,
   runInWorker,
   cancelActiveWork,
   U,
@@ -114,10 +115,10 @@ export { togglePause };
 // ---------------------------------------------------------------- sliders
 export const SLIDER_SPECS = [
   ['s-g', (v) => S.u && S.u.set_g(v), 3, true],
-  ['s-emax', (v) => { if (!S.u) return; S.u.set_e_max(v); applyCap(); }, 3, true],
+  ['s-emax', (v, live) => { if (!S.u) return; S.u.set_e_max(v); applyCap(live); }, 3, true],
   ['s-m', (v) => S.u && S.u.set_mass(v), 3, true],
   ['s-alpha', (v) => S.u && S.u.set_neighbor_coupling(v), 2, true],
-  ['s-cap', () => applyCap(), 0, true],
+  ['s-cap', (_v, live) => applyCap(live), 0, true],
   ['s-spf', (v) => { S.spf = v; }, 0, true],
   ['s-br', () => {}, 0, false],
   ['s-ba', () => {}, 0, false],
@@ -125,9 +126,9 @@ export const SLIDER_SPECS = [
   ['s-gamma', (v) => S.u && S.u.set_brightness_gamma(v), 2, false, 'render'],
   ['s-phi', () => {}, 2, false],
   ['s-qe', () => {}, 4, false],
-  ['s-q', () => applyEM(), 4, true],
-  ['s-cgam', () => applyEM(), 2, true],
-  ['s-subs', () => applyEM(), 0, true],
+  ['s-q', (_v, live) => applyEM(live), 4, true],
+  ['s-cgam', (_v, live) => applyEM(live), 2, true],
+  ['s-subs', (_v, live) => applyEM(live), 0, true],
   ['s-ctheta', () => {}, 2, false],
   ['s-hv', () => {}, 2, false],
   ['s-hl', () => {}, 5, false],
@@ -135,9 +136,9 @@ export const SLIDER_SPECS = [
   ['s-hg', () => {}, 2, false],
   ['s-hgp', () => {}, 2, false],
   ['s-wm', () => {}, 2, false],
-  ['s-yy', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
-  ['s-yv', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
-  ['s-ymh', () => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(); }, 2, true],
+  ['s-yy', (_v, live) => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(live); }, 2, true],
+  ['s-yv', (_v, live) => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(live); }, 2, true],
+  ['s-ymh', (_v, live) => { if (S.u && readInt('mass-mode', 0, 0, 2) !== 0) applyYukawa(live); }, 2, true],
   ['s-kv', () => {}, 2, false],
   ['s-cg', (v) => S.u && S.u.set_gravity_speed(v, 0.02), 2, true],
   ['s-vd', () => {}, 0, false],
@@ -196,10 +197,11 @@ export function bindSlider(id, fn, digits = 3, mutates = true, dirtyKind = null)
     if (e && e.isTrusted && (S.crashed || (mutates && isBusy()))) return;
     const v = parseClamped();
     if (!Number.isFinite(v)) return;
+    const live = Boolean(e && e.isTrusted);
     out.textContent = digits === 0 ? v.toFixed(0) : v.toFixed(digits);
-    fn(v);
+    fn(v, live);
     if (mode === 'full') {
-      if (e && e.isTrusted) markLiveDirty();
+      if (live) markLiveDirty();
       else markDirty();
     } else if (mode === 'render') {
       markRenderDirty();
@@ -219,7 +221,13 @@ export function bindSlider(id, fn, digits = 3, mutates = true, dirtyKind = null)
 }
 
 // ---------------------------------------------------------------- pre-boot UI bindings (safe before WASM init, H-6)
+let preBootBoundDoc = null;
+
 export function bindPreBootUI() {
+  if (typeof document !== 'undefined') {
+    if (preBootBoundDoc === document) return;
+    preBootBoundDoc = document;
+  }
   initSliderDisplays();
 
   // Populate Pair Lab node selector
@@ -695,9 +703,13 @@ function bindGravityAndSimControls() {
     markRenderDirty();
   });
   $('units').addEventListener('change', (e) => {
+    if (S.crashed || isBusy()) {
+      e.target.value = S.units;
+      return;
+    }
     S.units = e.target.value;
     unitsHint();
-    if (S.u && !S.crashed && !isBusy()) {
+    if (S.u) {
       S.lastHudText = '';
       updateHUD();
       updateInspector();
@@ -707,6 +719,7 @@ function bindGravityAndSimControls() {
   const toolBtns = $('tool-seg').querySelectorAll('button');
   for (const b of toolBtns) {
     b.addEventListener('click', () => {
+      if (S.crashed || isBusy()) return;
       S.tool = b.dataset.tool;
       setSegActive(toolBtns, (x) => x === b);
     });
@@ -1082,7 +1095,7 @@ function bindPhase9To11Controls() {
     },
     fn: async (statusEl, { u, eng, t, ramp, stride }) => {
       if (!u.hawking_begin(eng, ramp, t, stride)) {
-        const msg = u.take_message() || bi('Error al iniciar el mapa de Hawking.', 'Failed to start Hawking map computation.');
+        const msg = takeTranslatedWasmMessage(u) || bi('Error al iniciar el mapa de Hawking.', 'Failed to start Hawking map computation.');
         showToast(msg, 'w-warn');
         statusEl.textContent = msg;
         return;
@@ -1109,7 +1122,7 @@ function bindPhase9To11Controls() {
         await nextFrame();
       }
       if (S.u !== u || S.cancelRequested || !S.an) return;
-      const hawkingMsg = typeof u.take_message === 'function' ? u.take_message() : '';
+      const hawkingMsg = takeTranslatedWasmMessage(u);
       const mapN = typeof u.hawking_map_size === 'function' ? u.hawking_map_size() : 0;
       if (hawkingMsg || !(mapN > 0)) {
         const errMsg = hawkingMsg || bi(
@@ -1203,11 +1216,18 @@ export function bindSimulationControls() {
 
   const gravSlider = $('s-gamma-g');
   const gravOut = $('o-gamma-g');
-  gravSlider.addEventListener('input', (e) => {
-    if (e.isTrusted && (isBusy() || S.crashed)) return;
-    gravOut.textContent = gravGamma().toExponential(1);
-    applyGravity();
-  });
+  if (gravSlider) {
+    gravSlider.addEventListener('input', (e) => {
+      const live = Boolean(e && e.isTrusted);
+      if (live && (isBusy() || S.crashed)) return;
+      if (gravOut) gravOut.textContent = gravGamma().toExponential(1);
+      applyGravity(live);
+    });
+    gravSlider.addEventListener('change', (e) => {
+      if (e && e.isTrusted && (isBusy() || S.crashed)) return;
+      if (S.diagPending || S.spectrumPending) markDirty();
+    });
+  }
 
   setPlacement(S.place);
   window.addEventListener('keydown', (ev) => {

@@ -1470,3 +1470,199 @@ fn t284_ola1_audit_p0_regressions() {
         "fit_schive no debe colapsar por ventana móvil: r0={r0_h}, rc={rc_h}, pred={rc_h_pred}"
     );
 }
+
+#[test]
+fn t285_ola1_p0_mps_svd_lanczos_io_fsm_higgs_em_regressions() {
+    use crate::linalg::{
+        lanczos_complex_tridiag, lanczos_real_ground_into, lanczos_real_tridiag, svd_complex_tall,
+        svd_real_tall, LanczosWorkspace, C,
+    };
+    use crate::mps::Mps;
+    use crate::research_io::{escape_csv_field, read_research_file_in_dir, write_research_file_in_dir};
+    use crate::ActiveEngine;
+
+    // 1. BUG-01: poison_mps a mitad de barrido restaura invariantes dl/dr y evita pánico OOB posterior
+    let mut mps = Mps::neel_vacuum(4);
+    let u_ent: [C; 16] = {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut u = [C::new(0.0, 0.0); 16];
+        u[0] = C::new(1.0, 0.0);
+        u[5] = C::new(s, 0.0);
+        u[6] = C::new(s, 0.0);
+        u[9] = C::new(s, 0.0);
+        u[10] = C::new(-s, 0.0);
+        u[15] = C::new(1.0, 0.0);
+        u
+    };
+    mps.apply_two_site_dir(0, &u_ent, 8, 1e-12, true, false);
+    assert!(mps.dr[0] >= 2 && mps.dl[1] == mps.dr[0], "se requiere enlace 0 entrelazado");
+    // Inyectar NaN en el sitio 2 para disparar poison_mps después de que el sitio 0 haya mutado dr[0]
+    mps.a[2][0] = C::new(f64::NAN, 0.0);
+    mps.apply_schwinger_electric_mpo_theta(C::new(0.0, 0.2), &[0, 0, 0, 0], 0.0, 4, 8, 1e-12);
+    assert!(mps.dl.iter().all(|&d| d == 1) && mps.dr.iter().all(|&d| d == 1));
+    assert!(mps.a.iter().all(|t| t.len() == 2 && t.iter().all(|z| z.re.is_nan() && z.im.is_nan())));
+    // Llamadas subsecuentes no deben entrar en pánico OOB
+    let nrm_after = mps.canonicalize_and_normalize();
+    assert!(!nrm_after.is_finite() || nrm_after == 0.0);
+
+    // 2. BUG-02: SVD propaga NaN/Inf y conserva columnas muy pequeñas sin subdesbordar a 0.0
+    let (u_n, s_n, vt_n) = svd_real_tall(&[1.0, f64::INFINITY, 0.0, 2.0], 2, 2);
+    assert!(u_n.iter().all(|v| v.is_nan()) && s_n.iter().all(|v| v.is_nan()) && vt_n.iter().all(|v| v.is_nan()));
+    let (uw, sw, vtw) = svd_real_tall(&[1.0, 0.0, f64::NAN, 0.0, 2.0, 0.0], 2, 3);
+    assert_eq!((uw.len(), sw.len(), vtw.len()), (4, 2, 6));
+    assert!(sw.iter().all(|v| v.is_nan()));
+    let tiny = 1e-200_f64;
+    let (_, s_tiny_r, _) = svd_real_tall(&[1.0, 0.0, 0.0, tiny], 2, 2);
+    assert!(
+        (s_tiny_r[0] - 1.0).abs() < 1e-14 && (s_tiny_r[1] / tiny - 1.0).abs() < 1e-12,
+        "BUG-02: svd_real_tall subdesbordó columna 1e-200: {s_tiny_r:?}"
+    );
+    let (_, s_tiny_c, _) = svd_complex_tall(
+        &[C::new(1.0, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(0.0, tiny)],
+        2,
+        2,
+    );
+    assert!(
+        (s_tiny_c[0] - 1.0).abs() < 1e-14 && (s_tiny_c[1] / tiny - 1.0).abs() < 1e-12,
+        "BUG-02: svd_complex_tall subdesbordó columna 1e-200: {s_tiny_c:?}"
+    );
+
+    // Lanczos tridiag no debe truncar silenciosamente si matvec produce NaN en j >= 1
+    let mut step_r = 0usize;
+    let (al_fail_r, be_fail_r, vs_fail_r) = lanczos_real_tridiag(&[1.0, 0.0, 0.0], 3, |x, y| {
+        step_r += 1;
+        if step_r == 1 {
+            y[0] = x[0];
+            y[1] = x[0];
+            y[2] = 0.0;
+        } else {
+            y.fill(f64::NAN);
+        }
+    });
+    assert!(al_fail_r.is_empty() && be_fail_r.is_empty() && vs_fail_r.is_empty());
+    let mut step_c = 0usize;
+    let (al_fail_c, be_fail_c, vs_fail_c) =
+        lanczos_complex_tridiag(&[C::new(1.0, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)], 3, |x, y| {
+            step_c += 1;
+            if step_c == 1 {
+                y[0] = x[0];
+                y[1] = x[0];
+                y[2] = C::new(0.0, 0.0);
+            } else {
+                y.fill(C::new(f64::NAN, 0.0));
+            }
+        });
+    assert!(al_fail_c.is_empty() && be_fail_c.is_empty() && vs_fail_c.is_empty());
+    let mut ws = LanczosWorkspace::new();
+    let mut out_l = Vec::new();
+    let e_nan_init = lanczos_real_ground_into(2, &[f64::NAN, 1.0], 4, &mut ws, &mut out_l, |x, y| {
+        y.copy_from_slice(x);
+    });
+    assert!(e_nan_init.is_nan() && out_l.is_empty());
+
+    // 3. SEC-01 & SEC-02: BOM/control CSV neutralization, Windows superscript reserved names & safe read
+    assert_eq!(escape_csv_field("\u{FEFF}=SUM(A1:A2)"), "'\u{FEFF}=SUM(A1:A2)");
+    assert_eq!(escape_csv_field(" \u{FEFF}=1+1"), "' \u{FEFF}=1+1");
+    assert_eq!(escape_csv_field("\x00=1+1"), "'\x00=1+1");
+    assert_eq!(escape_csv_field(" \x01=cmd|x"), "' \x01=cmd|x");
+    assert_eq!(escape_csv_field("-1.25"), "-1.25");
+
+    let tmp_root = std::env::temp_dir().join(format!("qca_ola1_sec02_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).expect("create temp test dir");
+    assert!(write_research_file_in_dir(&tmp_root, "COM\u{00B9}.csv", "x").is_err());
+    assert!(write_research_file_in_dir(&tmp_root, "LPT\u{00B2}.json", "{}").is_err());
+    assert!(write_research_file_in_dir(&tmp_root, "ok/data.csv", "a,b\n1,2\n").is_ok());
+    assert_eq!(
+        read_research_file_in_dir(&tmp_root, "ok/data.csv").expect("read back"),
+        "a,b\n1,2\n"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_root);
+
+    // 4. BUG-03: Dirac2d fallback desde sw_alloc restaura nc = 2 y mantiene invariantes FSM
+    let mut u_d2 = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    u_d2.set_scenario(2);
+    u_d2.set_dirac_slice(true);
+    assert_eq!(u_d2.nc, 4);
+    assert!(u_d2.sw.active);
+    u_d2.sw.ns = usize::MAX / 4; // fuerza fallo de presupuesto en sw_alloc
+    assert!(!u_d2.sw_alloc());
+    assert!(!u_d2.sw.active);
+    assert_eq!(u_d2.nc, 2, "BUG-03: sw_alloc fallido en Dirac 2D debe restaurar nc = 2");
+    assert_eq!(u_d2.engine, ActiveEngine::Dirac2d);
+    assert!(u_d2.check_engine_invariants());
+    assert_eq!(u_d2.step_n(2), 2);
+    u_d2.render_rgba();
+
+    // 5. BUG-04: copy_gauge_from copia todos los campos y parámetros de Higgs (modos 1 y 2)
+    let mut u_h1_src = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h1_src.set_higgs(1, 1.2, 0.04);
+    u_h1_src.seed_higgs_random(0.25, 0.1, 11);
+    u_h1_src.step_n(3);
+    let mut u_h1_dst = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h1_dst.set_higgs(1, 0.8, 0.02);
+    u_h1_dst.copy_gauge_from(&u_h1_src);
+    assert_eq!(u_h1_dst.higgs.phi, u_h1_src.higgs.phi);
+    assert_eq!(u_h1_dst.higgs.pi, u_h1_src.higgs.pi);
+    assert!((u_h1_dst.higgs.v - u_h1_src.higgs.v).abs() < 1e-12);
+    assert!(u_h1_dst.higgs_gauss_residual_parts()[0] < 1e-11);
+    u_h1_dst.step_n(2);
+    assert!(u_h1_dst.higgs_gauss_residual_parts()[0] < 1e-11);
+
+    let mut u_h2_src = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h2_src.set_higgs(2, 1.1, 0.05);
+    u_h2_src.higgs.gp = 0.24;
+    u_h2_src.em.q = 0.5 * u_h2_src.higgs.gp;
+    u_h2_src.seed_higgs_random(0.2, 0.08, 19);
+    u_h2_src.step_n(2);
+    let mut u_h2_dst = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_h2_dst.set_higgs(2, 0.9, 0.03);
+    u_h2_dst.copy_gauge_from(&u_h2_src);
+    assert_eq!(u_h2_dst.higgs.phi, u_h2_src.higgs.phi);
+    assert!((u_h2_dst.higgs.gp - 0.24).abs() < 1e-12 && (u_h2_dst.em.q - 0.12).abs() < 1e-12);
+    let g2 = u_h2_dst.higgs_gauss_residual_parts();
+    assert!(g2[0] < 1e-11 && g2[1] < 1e-11, "BUG-04: residual Gauss modo 2 tras copia: {g2:?}");
+
+    // 6. BUG-05: higgs_abelian_substep y higgs_doublet_substep no mutan pi antes de validar búferes
+    let pi_before_1 = u_h1_dst.higgs.pi.clone();
+    let saved_e1 = std::mem::take(&mut u_h1_dst.em.e);
+    u_h1_dst.higgs_step();
+    assert_eq!(u_h1_dst.higgs.pi, pi_before_1, "BUG-05: higgs_abelian_substep no debe mutar pi si falta em.e");
+    u_h1_dst.em.e = saved_e1;
+
+    let pi_before_2 = u_h2_dst.higgs.pi.clone();
+    let saved_e2 = std::mem::take(&mut u_h2_dst.em.e);
+    u_h2_dst.higgs_step();
+    assert_eq!(u_h2_dst.higgs.pi, pi_before_2, "BUG-05: higgs_doublet_substep no debe mutar pi si falta em.e");
+    u_h2_dst.em.e = saved_e2;
+
+    // 7. BUG-06: set_dark_photon rechaza modos incompatibles y enforce_dark_photon_cfl no reduce substeps
+    let mut u_sm = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_sm.set_scenario(6);
+    u_sm.em.substeps = 8;
+    u_sm.set_dark_photon(true, 0.3, 1.5);
+    assert!(!u_sm.em.dp_active, "BUG-06: set_dark_photon debe rechazarse con SM activo");
+    assert_eq!(u_sm.em.substeps, 8, "BUG-06: set_dark_photon no debe degradar em.substeps");
+    assert!(!u_sm.take_message().is_empty());
+
+    let mut u_dp = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_dp.set_em(2, 0.5, 0.25);
+    u_dp.em.substeps = 8;
+    u_dp.set_dark_photon(true, 0.5, 2.0);
+    assert!(u_dp.em.dp_active);
+    assert_eq!(u_dp.em.substeps, 8, "BUG-06: enforce_dark_photon_cfl no debe recortar substeps de 8 a 4");
+
+    // copy_em_from no copia dark photon sobre Higgs
+    u_h1_dst.copy_em_from(&u_dp);
+    assert!(!u_h1_dst.em.dp_active, "BUG-06: copy_em_from no debe copiar dark photon sobre Higgs");
+
+    // 8. Exportaciones libres sin estado para sondas en Web Worker coinciden con métodos de instancia
+    let u_ref = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let pr_m = u_ref.parametric_resonance(1.4, -0.01, 0.5, 1, 256, 0.0);
+    let pr_b = crate::batch::batch_parametric_resonance(1.4, -0.01, 0.5, 1, 256, 0.0);
+    assert_eq!(pr_m, pr_b);
+    let mut u_ref_m = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    let _ = u_ref_m.vortex_radial_bdg(2, 9.5, 2);
+    let vb_b = crate::batch::batch_vortex_radial_bdg(2, 9.5, 2);
+    assert_eq!(u_ref_m.batch.vortex_bdg, vb_b);
+}

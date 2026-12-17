@@ -8,6 +8,7 @@ import {
   sinFit,
   minImage,
   wrapAngle,
+  uniformRng,
   fmt,
   e3,
 } from '../utils.js';
@@ -168,13 +169,14 @@ addExperiment({
       const om = (lv[0] + lv[1]) / 2; errMax = Math.max(errMax, Math.abs(om / Math.hypot(0.1, k) - 1)); tab.push(`${lab} ${k}: ${fmt(om, 4)}`);
     }
     let vmax = 0; const h = 1e-5, om = (k) => u0.spinor_dispersion(k[0], k[1], k[2]);
-    for (let i = 0; i < 4000; i++) { const k = [0, 1, 2].map(() => Math.PI * (2 * Math.random() - 1)); const g = [0, 1, 2].map(a => { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; return (om(kp) - om(km)) / (2 * h); }); vmax = Math.max(vmax, Math.hypot(...g)); if (i % 500 === 0) { ctx.progress(0.05 * i / 4000); await nextFrame(); } }
+    const rand53 = uniformRng(53);
+    for (let i = 0; i < 4000; i++) { const k = [0, 1, 2].map(() => Math.PI * (2 * rand53() - 1)); const g = [0, 1, 2].map(a => { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; return (om(kp) - om(km)) / (2 * h); }); vmax = Math.max(vmax, Math.hypot(...g)); if (i % 500 === 0) { ctx.progress(0.05 * i / 4000); await nextFrame(); } }
     u0.set_dirac_order(true); const lf = u0.spinor_band_levels(0.1 * s3, 0.1 * s3, 0.1 * s3), split = (lf[1] - lf[0]) / ((lf[0] + lf[1]) / 2);
     // con el orden fijo los dos niveles de espín son distintos: velocidad de cada uno
     let vfix = 0; const lvl = (k) => u0.spinor_band_levels(k[0], k[1], k[2]);
     for (let i = 0; i < 2000; i++) {
       if (i > 0 && i % 250 === 0) { ctx.progress(0.05 + 0.03 * i / 2000); await nextFrame(); }
-      const k = [0, 1, 2].map(() => Math.PI * (2 * Math.random() - 1)); const base = lvl(k); if (base.length !== 2 || Math.abs(base[0] - base[1]) < 1e-3) continue; const g = [[0, 0, 0], [0, 0, 0]]; let ok = true; for (let a = 0; a < 3; a++) { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; const p = lvl(kp), m = lvl(km); if (p.length !== 2 || m.length !== 2) { ok = false; break; } for (let b = 0; b < 2; b++) g[b][a] = (p[b] - m[b]) / (2 * h); } if (ok) vfix = Math.max(vfix, Math.hypot(...g[0]), Math.hypot(...g[1]));
+      const k = [0, 1, 2].map(() => Math.PI * (2 * rand53() - 1)); const base = lvl(k); if (base.length !== 2 || Math.abs(base[0] - base[1]) < 1e-3) continue; const g = [[0, 0, 0], [0, 0, 0]]; let ok = true; for (let a = 0; a < 3; a++) { const kp = k.slice(), km = k.slice(); kp[a] += h; km[a] -= h; const p = lvl(kp), m = lvl(km); if (p.length !== 2 || m.length !== 2) { ok = false; break; } for (let b = 0; b < 2; b++) g[b][a] = (p[b] - m[b]) / (2 * h); } if (ok) vfix = Math.max(vfix, Math.hypot(...g[0]), Math.hypot(...g[1]));
     }
     // niveles de Landau
     const u = scenarioUniverse('3d-32x32x4', 2); sliderSet('s-m', 0.1); u.set_em(1, 1, 0.3); u.set_uniform_magnetic_field(8);

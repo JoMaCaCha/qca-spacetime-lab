@@ -97,7 +97,7 @@ jobs:
           FULL_RUST=false
           MSRV=false
 
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|datos_investigacion/checkpoints/|datos_investigacion/via_a_coupled_yee4\.json$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | PAT='^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|datos_investigacion/checkpoints/|datos_investigacion/via_a_coupled_yee4\.json$|\.github/workflows/ci\.yml$)' awk '$0 ~ ENVIRON["PAT"] { found=1 } END { exit(found ? 0 : 1) }'; then
             RUST=true
             # Run full Rust test suite on push to main, toolchain/engine changes, or PRs touching
             # src/tests/common.rs, src/tests/mod.rs, or phase1..17 tests; only PRs limited to
@@ -130,7 +130,7 @@ jobs:
             PAGES=true
           fi
 
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'; then
+          if printf '%s\n' "$CHANGED" | PAT='^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|\.github/workflows/ci\.yml$)' awk '$0 ~ ENVIRON["PAT"] { found=1 } END { exit(found ? 0 : 1) }'; then
             MSRV=true
           fi
 
@@ -253,7 +253,7 @@ jobs:
             echo "Expected rustc ${MSRV}.x (overriding rust-toolchain.toml), got: $ACTUAL" >&2
             exit 1
           fi
-          cargo check --locked --lib --bin qsu_cli
+          cargo check --locked --all-targets
           cargo check --target wasm32-unknown-unknown --locked --lib
 
   python-independent-verification:
@@ -360,7 +360,7 @@ jobs:
           REQUIRE_WASM: "1"
         run: node --test scripts/test_frontend.mjs
       - name: Assemble GitHub Pages site
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.detect-changes.outputs.full_rust == 'true'))
         run: |
           mkdir -p _site/pkg
           cp index.html favicon.svg _site/
@@ -368,7 +368,7 @@ jobs:
           cp -r js _site/
           cp pkg/qca_spacetime_lab.js pkg/qca_spacetime_lab_bg.wasm _site/pkg/
       - name: Upload Pages artifact
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.detect-changes.outputs.full_rust == 'true'))
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: _site
@@ -381,10 +381,11 @@ jobs:
       needs.detect-changes.result == 'success' &&
       needs.wasm-build-and-pages.result == 'success' &&
       (needs.rust-tests.result == 'success' || needs.rust-tests.result == 'skipped') &&
+      (needs.msrv-check.result == 'success' || needs.msrv-check.result == 'skipped') &&
       (needs.python-independent-verification.result == 'success' || needs.python-independent-verification.result == 'skipped') &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [ detect-changes, rust-tests, python-independent-verification, wasm-build-and-pages ]
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.detect-changes.outputs.full_rust == 'true'))
+    needs: [ detect-changes, rust-tests, msrv-check, python-independent-verification, wasm-build-and-pages ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
