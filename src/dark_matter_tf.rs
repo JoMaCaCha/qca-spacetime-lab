@@ -434,6 +434,9 @@ impl QuantumSpacetimeUniverse {
                 continue;
             }
             let cur_val = sum[b] / cnt[b];
+            if !cur_val.is_finite() {
+                return vec![f64::NAN, rho0];
+            }
             if cur_val <= 0.5 * rho0 {
                 let (r0, r1) = (prev_b as f64 + 0.5, b as f64 + 0.5);
                 let d = prev_val - cur_val;

@@ -21,7 +21,12 @@ impl QuantumSpacetimeUniverse {
         let (wf, hf) = (w as f64, h as f64);
         let m = 8i32;
         let n = winding as f64;
-        let mut th = vec![0.0f64; w * h];
+        let Some(plane) = w.checked_mul(h) else {
+            return Vec::new();
+        };
+        let Some(mut th) = crate::util::try_alloc_vec(plane, 0.0f64) else {
+            return Vec::new();
+        };
         for y in 0..h {
             let yf = y as f64;
             for x in 0..w {
@@ -98,8 +103,7 @@ impl QuantumSpacetimeUniverse {
                 self.clear_dirac_mass();
             }
             self.nc = 4;
-            self.sw_activate(4, false);
-            if self.sw.active {
+            if self.sw_activate(4, false) {
                 self.sw.kz = kz;
             } else {
                 self.nc = 2;
@@ -137,6 +141,10 @@ impl QuantumSpacetimeUniverse {
         let th = self.string_phase_plane(winding, cores);
         let (w, h) = (self.w, self.h);
         let plane = w * h;
+        if th.len() != plane {
+            self.set_message("Memoria insuficiente para asignar la cuerda de Higgs.");
+            return;
+        }
         let Some(mut mc) = crate::util::try_alloc_vec(3 * self.n, 0.0f64) else {
             self.set_message("Memoria insuficiente para asignar la cuerda de Higgs.");
             return;
@@ -203,18 +211,8 @@ impl QuantumSpacetimeUniverse {
         let p1 = [cx0, cy0, cz0 + 0.5 * d_val];
         let p2 = [cx0, cy0, cz0 - 0.5 * d_val];
         let sig2 = 2.0 * (0.5 * d_val).powi(2).max(1.0);
-        let hat = |p: [f64; 3]| -> ([f64; 3], f64) {
-            let r1 = [p[0] - p1[0], p[1] - p1[1], p[2] - p1[2]];
-            let r2 = [p[0] - p2[0], p[1] - p2[1], p[2] - p2[2]];
-            let n1 = (r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]).sqrt().max(1e-9);
-            let n2 = (r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]).sqrt().max(1e-9);
-            let th1 = (r1[2] / n1).clamp(-1.0, 1.0).acos();
-            let th2 = (r2[2] / n2).clamp(-1.0, 1.0).acos();
-            let rho2 = r1[0] * r1[0] + r1[1] * r1[1];
-            let big = (th1 - th2) * (-rho2 / sig2).exp();
-            let ph = r1[1].atan2(r1[0]);
-            ([big.sin() * ph.cos(), big.sin() * ph.sin(), big.cos()], (n1 / xi).tanh() * (n2 / xi).tanh())
-        };
+        let inv_xi = 1.0 / xi;
+        let hat = |p: [f64; 3]| crate::higgs::nambu_monopole_pair_ansatz(p, p1, p2, sig2, inv_xi);
         let n = self.n;
         let est = n.checked_mul(4 * std::mem::size_of::<f64>() + std::mem::size_of::<[f64; 3]>());
         if !self.check_mode_budget(est, "el fondo de monopolos") {

@@ -447,22 +447,37 @@ def main() -> int:
     res_json = load_json(json_resumen)
     check(res_json.get("via") == "A", f"Unexpected via tag in {json_resumen}: {res_json.get('via')}")
     for k_num in ("dt", "r_wilson", "norm_drift", "gauss_residual", "gauge_density_err", "gauge_e_err",
-                  "s2_a2_spread", "s2_a2_mean", "s4_a2_spread", "s4_a2_mean", "s4_corner_gap"):
+                  "s2_a2_spread", "s2_a2_mean", "s4_a2_spread", "s4_a2_mean", "s4_corner_gap", "s4_pass_n4"):
         check(k_num in res_json, f"Missing {k_num} in {json_resumen}")
         require_finite(res_json[k_num], f"via_a_resumen.{k_num}")
     res_norm = require_finite(res_json["norm_drift"], "via_a_resumen.norm_drift")
     res_gauss = require_finite(res_json["gauss_residual"], "via_a_resumen.gauss_residual")
     res_gd = require_finite(res_json["gauge_density_err"], "via_a_resumen.gauge_density_err")
     res_ge = require_finite(res_json["gauge_e_err"], "via_a_resumen.gauge_e_err")
+    res_s2_spr = require_finite(res_json["s2_a2_spread"], "via_a_resumen.s2_a2_spread")
+    res_s2_mean = require_finite(res_json["s2_a2_mean"], "via_a_resumen.s2_a2_mean")
     res_s4_spr = require_finite(res_json["s4_a2_spread"], "via_a_resumen.s4_a2_spread")
     res_s4_mean = require_finite(res_json["s4_a2_mean"], "via_a_resumen.s4_a2_mean")
     res_s4_gap = require_finite(res_json["s4_corner_gap"], "via_a_resumen.s4_corner_gap")
+    res_s4_pass = parse_int(res_json["s4_pass_n4"], "via_a_resumen.s4_pass_n4")
     check(0.0 <= res_norm < 1e-11 and 0.0 <= res_gauss < 1e-12
           and 0.0 <= res_gd < 1e-12 and 0.0 <= res_ge < 1e-12,
           f"Unit/gauge conservation failed in {json_resumen}: {res_json}")
-    check(0.0 <= res_s4_spr < 1e-3 and abs(res_s4_mean) < 1e-2 and res_s4_gap > 2.0,
-          f"S4 isotropy/gap bounds failed in {json_resumen}: {res_json}")
-    print(f"  via_a_resumen.json: gauss={res_gauss:.2e}, s4_spread={res_s4_spr:.2e}, s4_gap={res_s4_gap:.4f}")
+    check(0.0 <= res_s4_spr < 1e-3 and abs(res_s4_mean) < 1e-2 and res_s4_gap > 2.0 and res_s4_pass == 1,
+          f"S4 isotropy/gap/pass bounds failed in {json_resumen}: {res_json}")
+    # Cross-check CSV <-> JSON parity for Fermion-IsoSCFCC-S2 and Fermion-IsoSCFCC-S4 (P2-8)
+    s2_csv = qca_rows["Fermion-IsoSCFCC-S2"]
+    s4_csv = qca_rows["Fermion-IsoSCFCC-S4"]
+    check(
+        abs(res_s2_spr - require_finite(s2_csv["a2_spread"], "s2_csv.a2_spread")) <= 1e-9 * max(1.0, abs(res_s2_spr))
+        and abs(res_s2_mean - require_finite(s2_csv["a2_mean"], "s2_csv.a2_mean")) <= 1e-9 * max(1.0, abs(res_s2_mean))
+        and abs(res_s4_spr - require_finite(s4_csv["a2_spread"], "s4_csv.a2_spread")) <= 1e-9 * max(1.0, abs(res_s4_spr))
+        and abs(res_s4_mean - require_finite(s4_csv["a2_mean"], "s4_csv.a2_mean")) <= 1e-9 * max(1.0, abs(res_s4_mean))
+        and abs(res_s4_gap - require_finite(s4_csv["corner_gap"], "s4_csv.corner_gap")) <= 1e-6
+        and res_s4_pass == parse_int(s4_csv["pass_n4"], "s4_csv.pass_n4"),
+        f"CSV <-> JSON parity mismatch between {csv_qca} and {json_resumen}",
+    )
+    print(f"  via_a_resumen.json: gauss={res_gauss:.2e}, s4_spread={res_s4_spr:.2e}, s4_gap={res_s4_gap:.4f}, s4_pass_n4={res_s4_pass}")
 
     chiral_rows: dict[str, dict[str, str]] = {}
     for row in load_csv(csv_chiral):

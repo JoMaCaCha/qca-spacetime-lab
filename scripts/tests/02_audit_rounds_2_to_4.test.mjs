@@ -364,7 +364,8 @@ test('P1 audit regressions (round 2): worker cancelEpoch, restoreFallback, bindS
   }
 });
 
-test('P2 audit regressions (round 2): on-demand rAF loop, worker argMulPtr/bigint tasks, and deterministic Exp 109', { skip: SKIP_WASM }, async () => {
+test('P2 audit regressions (round 2): on-demand rAF loop, worker argMulPtr/bigint tasks, and deterministic Exp 109', async (t) => {
+  if (!hasWasmOrFail(t)) return;
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
   const mod = await import('../../pkg/qca_spacetime_lab.js');
   const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
@@ -1049,7 +1050,8 @@ test('P2 audit regressions (round 3): DPR cap, pagehide Worker cleanup, utils do
   }
 });
 
-test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-lab, twd-skyrme-floquet, app boot, controls-pointer & real experiments', { skip: SKIP_WASM }, async () => {
+test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-lab, twd-skyrme-floquet, app boot, controls-pointer & real experiments', async (t) => {
+  if (!hasWasmOrFail(t)) return;
   const pkgMod = await import('../../pkg/qca_spacetime_lab.js');
   const wasmBytes = fs.readFileSync(WASM_PATH);
   const wasm = pkgMod.initSync({ module: wasmBytes });
@@ -1355,7 +1357,8 @@ test('P3 audit regressions (round 3): worker.js protocol, prefixPtr/setup, pair-
   }
 });
 
-test('Phase 26 (Papers 2026): WASM execution of Exps 141-143, allowlisted tasks, and FLRW expansion selector', { skip: SKIP_WASM }, async () => {
+test('Phase 26 (Papers 2026): WASM execution of Exps 141-143, allowlisted tasks, and FLRW expansion selector', async (t) => {
+  if (!hasWasmOrFail(t)) return;
   const { ALLOWED_TASKS, executeAllowedTask } = await import('../../js/worker-tasks.js');
   const { registerExperiments } = await import('../../js/experiments.js');
   const { EXP_EN } = await import('../../js/i18n.js');

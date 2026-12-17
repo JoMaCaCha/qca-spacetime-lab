@@ -224,25 +224,29 @@ impl RealMps {
         mps
     }
 
+    pub(crate) fn poison_nan(&mut self) {
+        self.dl.fill(1);
+        self.dr.fill(1);
+        for site in &mut self.a {
+            site.truncate(2);
+            site.resize(2, f64::NAN);
+            site.fill(f64::NAN);
+        }
+        for bs in &mut self.bond_s {
+            bs.truncate(1);
+            bs.resize(1, f64::NAN);
+            bs.fill(f64::NAN);
+        }
+        self.right_canonical = false;
+    }
+
     pub(crate) fn right_canonicalize(&mut self) {
         if self.l == 0 {
             return;
         }
         // Usa LQ delgada de Householder (`A = L·Q`, `Q·Q^T = I_k`) en lugar de SVD Jacobi (~10-20× más rápido, B-5).
         let poison_all = |mps: &mut RealMps| {
-            mps.dl.fill(1);
-            mps.dr.fill(1);
-            for site in &mut mps.a {
-                site.truncate(2);
-                site.resize(2, f64::NAN);
-                site.fill(f64::NAN);
-            }
-            for bs in &mut mps.bond_s {
-                bs.truncate(1);
-                bs.resize(1, f64::NAN);
-                bs.fill(f64::NAN);
-            }
-            mps.right_canonical = false;
+            mps.poison_nan();
         };
         let mut na_buf: Vec<f64> = Vec::new();
         for i in (1..self.l).rev() {
@@ -555,7 +559,12 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     #[cfg(not(target_arch = "wasm32"))]
     let (max_l, max_dw, max_chi) = (512usize, 64usize, 256usize);
     if l < 2 || l > max_l || dw == 0 || dw > max_dw || mpo.entries.len() < l || chi_max == 0 {
-        return (if l < 2 || dw == 0 || chi_max == 0 { 0.0 } else { f64::NAN }, RealMps::initial_neel_perturbed(l.min(max_l), seed));
+        let mut mps = RealMps::initial_neel_perturbed(l.min(max_l), seed);
+        if l < 2 || dw == 0 || chi_max == 0 {
+            return (0.0, mps);
+        }
+        mps.poison_nan();
+        return (f64::NAN, mps);
     }
     let chi_max = chi_max.clamp(1, max_chi);
     let max_env_ok = dw
@@ -575,7 +584,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
         .is_some_and(|b| b <= max_total_env_bytes);
     if !max_env_ok || !total_env_ok {
-        return (f64::NAN, RealMps::initial_neel_perturbed(l, seed));
+        let mut mps = RealMps::initial_neel_perturbed(l, seed);
+        mps.poison_nan();
+        return (f64::NAN, mps);
     }
     let dw_at = |bond: usize| if bond == 0 || bond == l { 1 } else { dw };
     for (site, entries) in mpo.entries.iter().enumerate().take(l) {
@@ -583,7 +594,9 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         let dw_r = dw_at(site + 1);
         for &(wl, wr, sp, s, val) in entries {
             if wl >= dw_l || wr >= dw_r || sp >= 2 || s >= 2 || !val.is_finite() {
-                return (f64::NAN, RealMps::initial_neel_perturbed(l, seed));
+                let mut mps = RealMps::initial_neel_perturbed(l, seed);
+                mps.poison_nan();
+                return (f64::NAN, mps);
             }
         }
     }
@@ -752,6 +765,7 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
                 chi_cap,
             );
             if !e.is_finite() {
+                mps.poison_nan();
                 return (f64::NAN, mps);
             }
             if e < e_best {
@@ -771,6 +785,7 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
                 chi_cap,
             );
             if !e.is_finite() {
+                mps.poison_nan();
                 return (f64::NAN, mps);
             }
             if e < e_best {
@@ -783,9 +798,12 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     let mut e_var_buf = Vec::with_capacity(1);
     update_right_env_into(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1, &mut heff_scratch, &mut e_var_buf);
     let e_var = e_var_buf[0];
-    let e_out = if e_var.is_finite() { e_var } else { f64::NAN };
     let _ = e_best;
-    (e_out, mps)
+    if !e_var.is_finite() {
+        mps.poison_nan();
+        return (f64::NAN, mps);
+    }
+    (e_var, mps)
 }
 
 /// Calcula la correlación de peldaño ⟨S^z_{2r} S^z_{2r+1}⟩ en el estado fundamental DMRG de la
@@ -967,6 +985,9 @@ pub fn run_dmrg_xxz_cft_scaling(chi_max: usize, sweeps: usize) -> Vec<f64> {
         let mpo = SparseMpo::xxz(l, 1.0, 0.5);
         let sw_l = if l >= 32 { sweeps.max(6) } else { sweeps.max(5) };
         let (e0, mps) = run_dmrg(&mpo, chi_max, sw_l, 1601 + idx as u64 * 17);
+        if !e0.is_finite() {
+            return (f64::NAN, vec![f64::NAN; l.saturating_sub(1)]);
+        }
         let prof: Vec<f64> = (0..(l - 1)).map(|cut| mps.entanglement_entropy(cut)).collect();
         (e0 / l as f64, prof)
     };
@@ -1136,6 +1157,9 @@ pub fn run_two_species_lorentz_rg_typed(
     let dmrg_pair: Vec<(f64, f64, f64)> = crate::util::par_map(&[(0.0f64, 1602u64), (g_ab, 1603u64)], |&(g_c, seed)| {
         let mpo = SparseMpo::two_species_ladder(nr, v_a, v_b, 0.5 * v_a, 0.5 * v_b, g_c);
         let (e0, mps) = run_dmrg(&mpo, chi, 4, seed);
+        if !e0.is_finite() {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
         (e0, measure_rung_zz_mean(&mps), mps.entanglement_entropy(mid_cut))
     });
     let (e_free, zz_free, s_free) = dmrg_pair[0];

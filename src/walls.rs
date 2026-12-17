@@ -667,7 +667,9 @@ impl QuantumSpacetimeUniverse {
     /// signo opuesto); u32::MAX si no hay paredes.
     fn wall_distance(&self) -> Vec<u32> {
         let n = self.n;
-        let mut dist = vec![u32::MAX; n];
+        let Some(mut dist) = crate::util::try_alloc_vec(n, u32::MAX) else {
+            return Vec::new();
+        };
         let mut queue = std::collections::VecDeque::new();
         if !self.dmass.active || self.dmass.m.len() != n {
             return dist;
@@ -681,6 +683,9 @@ impl QuantumSpacetimeUniverse {
             });
             if wall {
                 *d = 0;
+                if queue.try_reserve(1).is_err() {
+                    return Vec::new();
+                }
                 queue.push_back(i);
             }
         }
@@ -690,6 +695,9 @@ impl QuantumSpacetimeUniverse {
                     let j = self.nb(i, a, dir);
                     if dist[j] == u32::MAX {
                         dist[j] = dist[i] + 1;
+                        if queue.try_reserve(1).is_err() {
+                            return Vec::new();
+                        }
                         queue.push_back(j);
                     }
                 }
@@ -705,6 +713,9 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let dist = self.wall_distance();
+        if dist.len() != self.n {
+            return;
+        }
         let stride = self.stride();
         for (i, &d) in dist.iter().enumerate() {
             if d > half_width {
@@ -716,6 +727,9 @@ impl QuantumSpacetimeUniverse {
     /// Fracción de la norma a menos de `half_width` saltos de cualquier pared.
     pub fn near_wall_fraction(&self, half_width: u32) -> f64 {
         let dist = self.wall_distance();
+        if dist.len() != self.n {
+            return f64::NAN;
+        }
         let (mut near, mut tot) = (0.0f64, 0.0f64);
         for (i, &d) in dist.iter().enumerate() {
             let e = self.density(i) as f64;

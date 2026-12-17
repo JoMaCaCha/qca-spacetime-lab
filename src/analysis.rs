@@ -172,7 +172,7 @@ impl SolitonAnalyzer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "research-batch"))]
     pub(crate) fn inject_prev_outlier(&mut self, center: [f64; 3], rg: f64, id: u32) {
         let p = self.prev_count;
         if p < MAX_SOLITONS && p < self.prev_center.len() {
@@ -1263,27 +1263,34 @@ impl QuantumSpacetimeUniverse {
         let Some(mut visited) = crate::util::try_alloc_vec(n, false) else {
             return vec![f64::NAN; 7];
         };
-        let mut stack: Vec<usize> = Vec::with_capacity(256);
-        let mut comp_cells: Vec<usize> = Vec::with_capacity(256);
-        let mut comp_radial: Vec<(f64, f64)> = Vec::with_capacity(256);
+        let mut stack: Vec<usize> = Vec::new();
+        let mut comp_cells: Vec<usize> = Vec::new();
+        let mut comp_radial: Vec<(f64, f64)> = Vec::new();
         let mut multi_count = 0usize;
         let mut small_count = 0usize;
         let mut sum_ai = 0.0f64;
         // Clases estructurales: (tamaño_bin, rg_bin, perfil_radial_cuantizado) -> (n_copias, suma_ai)
         let mut classes: std::collections::BTreeMap<(u8, u8, [u8; 4]), (usize, f64)> = std::collections::BTreeMap::new();
+        let has_walls = self.has_walls && self.wall.len() >= n;
 
         for start in 0..n {
-            if visited[start] || self.density(start) <= thr || (self.has_walls && self.wall[start] != 0) {
+            if visited[start] || self.density(start) <= thr || (has_walls && self.wall[start] != 0) {
                 continue;
             }
             visited[start] = true;
             stack.clear();
             comp_cells.clear();
+            if stack.try_reserve(1).is_err() {
+                return vec![f64::NAN; 7];
+            }
             stack.push(start);
             let mut peak_val = 0.0f32;
             let mut peak_idx = start;
             let mut norm = 0.0f64;
             while let Some(ci) = stack.pop() {
+                if comp_cells.try_reserve(1).is_err() {
+                    return vec![f64::NAN; 7];
+                }
                 comp_cells.push(ci);
                 let e = self.density(ci);
                 norm += e as f64;
@@ -1292,8 +1299,11 @@ impl QuantumSpacetimeUniverse {
                     peak_idx = ci;
                 }
                 for nb in self.neighbors6(ci) {
-                    if nb != usize::MAX && !visited[nb] && self.density(nb) > thr && !(self.has_walls && self.wall[nb] != 0) {
+                    if nb != usize::MAX && !visited[nb] && self.density(nb) > thr && !(has_walls && self.wall[nb] != 0) {
                         visited[nb] = true;
+                        if stack.try_reserve(1).is_err() {
+                            return vec![f64::NAN; 7];
+                        }
                         stack.push(nb);
                     }
                 }
@@ -1324,6 +1334,9 @@ impl QuantumSpacetimeUniverse {
                 if self.dim == 3 { (pc[2] + oz * inv_norm).rem_euclid(dims[2]) } else { 0.0 },
             ];
             comp_radial.clear();
+            if comp_radial.try_reserve(comp_cells.len()).is_err() {
+                return vec![f64::NAN; 7];
+            }
             for &ci in &comp_cells {
                 let e = self.density(ci) as f64;
                 let (cx, cy, cz) = self.coords(ci);

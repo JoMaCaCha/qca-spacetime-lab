@@ -87,6 +87,7 @@ fn lanczos_restart_flat(
     if !crate::util::try_resize_vec(cand, dim, 0.0) {
         return false;
     }
+    cand.truncate(dim);
     for attempt in 0..(2 + dim) {
         if attempt < 2 {
             for (i, x) in cand.iter_mut().enumerate() {
@@ -230,7 +231,11 @@ where
         }
     }
 
-    out.resize(dim, 0.0);
+    if !crate::util::try_resize_vec(out, dim, 0.0) {
+        out.clear();
+        return f64::NAN;
+    }
+    out.truncate(dim);
     if failed || ws.alphas.is_empty() {
         out.fill(f64::NAN);
         return f64::NAN;
@@ -291,16 +296,29 @@ where
     if !nrm0.is_finite() || nrm0 <= 0.0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let v0_unit: Vec<f64> = v0.iter().map(|&x| x / nrm0).collect();
+    let Some(mut v0_unit) = crate::util::try_alloc_vec(dim, 0.0f64) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    for (dst, &x) in v0_unit.iter_mut().zip(v0) {
+        *dst = x / nrm0;
+    }
     if !v0_unit.iter().all(|x| x.is_finite()) {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let kmax = max_iter.min(dim).max(1);
-    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
+    let mut vs: Vec<Vec<f64>> = Vec::new();
+    let mut alphas: Vec<f64> = Vec::new();
+    let mut betas: Vec<f64> = Vec::new();
+    if vs.try_reserve_exact(kmax).is_err()
+        || alphas.try_reserve_exact(kmax).is_err()
+        || betas.try_reserve_exact(kmax).is_err()
+    {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let Some(mut w) = crate::util::try_alloc_vec(dim, 0.0f64) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
     vs.push(v0_unit);
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![0.0; dim];
     let mut op_scale = 0.0f64;
     for j in 0..kmax {
         w.fill(0.0);
@@ -330,7 +348,13 @@ where
             break;
         }
         betas.push(b);
-        vs.push(w.iter().map(|x| x / b).collect());
+        let Some(mut next_v) = crate::util::try_alloc_vec(dim, 0.0f64) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        for (dst, &x) in next_v.iter_mut().zip(&w) {
+            *dst = x / b;
+        }
+        vs.push(next_v);
     }
     (alphas, betas, vs)
 }
@@ -348,16 +372,29 @@ where
     if !nrm0.is_finite() || nrm0 <= 0.0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let v0_unit: Vec<C> = v0.iter().map(|&z| z / nrm0).collect();
+    let Some(mut v0_unit) = crate::util::try_alloc_vec(dim, cz()) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    for (dst, &z) in v0_unit.iter_mut().zip(v0) {
+        *dst = z / nrm0;
+    }
     if !v0_unit.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let kmax = max_iter.min(dim).max(1);
-    let mut vs: Vec<Vec<C>> = Vec::with_capacity(kmax);
+    let mut vs: Vec<Vec<C>> = Vec::new();
+    let mut alphas: Vec<f64> = Vec::new();
+    let mut betas: Vec<f64> = Vec::new();
+    if vs.try_reserve_exact(kmax).is_err()
+        || alphas.try_reserve_exact(kmax).is_err()
+        || betas.try_reserve_exact(kmax).is_err()
+    {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let Some(mut w) = crate::util::try_alloc_vec(dim, cz()) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
     vs.push(v0_unit);
-    let mut alphas = Vec::with_capacity(kmax);
-    let mut betas = Vec::with_capacity(kmax);
-    let mut w = vec![cz(); dim];
     let mut op_scale = 0.0f64;
     for j in 0..kmax {
         w.fill(cz());
@@ -387,7 +424,13 @@ where
             break;
         }
         betas.push(b);
-        vs.push(w.iter().map(|&z| z / b).collect());
+        let Some(mut next_v) = crate::util::try_alloc_vec(dim, cz()) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        for (dst, &z) in next_v.iter_mut().zip(&w) {
+            *dst = z / b;
+        }
+        vs.push(next_v);
     }
     (alphas, betas, vs)
 }

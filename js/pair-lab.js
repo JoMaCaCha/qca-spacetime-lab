@@ -18,7 +18,7 @@ import {
 } from './i18n.js';
 import {
   drawAxes,
-  drawPlot,
+  drawLocalizedPlot,
   unruhPlot,
 } from './plots.js';
 import {
@@ -121,14 +121,14 @@ export async function plCompute() {
       `q·E = ${qe}: ${e3(meas[i])} pares por celda y paso frente a ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (cociente ${fmt(ratioSch, 4)}; c_ef = ${fmt(c, 4)}; ocupación máxima ${fmt(maxOccs[i], 3)} ≤ 1)`,
       `q·E = ${qe}: ${e3(meas[i])} pairs per cell·step vs ${mult === 2 ? '2·' : ''}(qE/2π)·e^(−πm²/(c·qE)) = ${e3(pred[i])} (ratio ${fmt(ratioSch, 4)}; c_eff = ${fmt(c, 4)}; max occupation ${fmt(maxOccs[i], 3)} ≤ 1)`,
     );
-    drawPlot(cv, {
+    drawLocalizedPlot(cv, () => ({
       xlabel: 'q·E',
       ylabel: bi('log₁₀ tasa', 'log₁₀ rate'),
       series: [
         { x: qs, y: pred.map(safeLog10), label: mult === 2 ? bi('2 × continuo', '2 × continuum') : bi('continuo (c_ef)', 'continuum (c_eff)'), color: '#8b95a7', dash: true },
         { x: qs, y: meas.map(safeLog10), label: bi('mar lleno', 'filled sea'), points: true },
       ],
-    });
+    }));
   } else if (p === 'col') {
     const thCol = readFinite('s-plth', 0.3, 0.05, 1);
     const c = u.lazy_walk_c_eff(m, thCol);
@@ -150,14 +150,14 @@ export async function plCompute() {
       `${dirLabel(o.d)}: λ = ${o.lam.map((x) => fmt(x, 3)).join(', ')}, Tr(n·T)³ = ${fmt(cubicInv(o.lam), 3)}, rate ${e3(o.r)} vs ${e3(o.pr)}`,
     )).join('; ');
     const xs = out.map((_, idx) => idx);
-    drawPlot(cv, {
+    drawLocalizedPlot(cv, () => ({
       xlabel: dirs.length === 1 ? bi(`dirección (${dirLabel(dirs[0])})`, `direction (${dirLabel(dirs[0])})`) : bi('dirección (T³, T⁸, aleatoria)', 'direction (T³, T⁸, random)'),
       ylabel: bi('tasa', 'rate'),
       series: [
         { x: xs, y: out.map((o) => o.pr), label: bi('Σ por autovalores', 'Σ by eigenvalues'), color: '#8b95a7', points: true },
         { x: xs, y: out.map((o) => o.r), label: bi('SU(3) completo', 'full SU(3)'), points: true },
       ],
-    });
+    }));
   } else if (p === 'hig' || p === 'w' || p === 'z') {
     checkStop();
     const node = readInt('pl-node', 0, 0, 63);
@@ -185,14 +185,14 @@ export async function plCompute() {
       );
     }
     st.textContent = txt;
-    drawPlot(cv, {
+    drawLocalizedPlot(cv, () => ({
       xlabel: bi('Γ·n del continuo (gris) y el nodo (azul)', 'continuum Γ·n (gray) and node (blue)'),
       ylabel: bi('pares por celda y paso', 'pairs per cell·step'),
       series: [
         { x: [0, 1], y: [pr, pr], color: '#8b95a7', dash: true, label: 'Γ·n' },
         { x: [0.5], y: [r], points: true, label: bi('nodo', 'node') },
       ],
-    });
+    }));
   } else if (p === 'str') {
     const q = readFinite('pl-q', 0.4, 0.01, 2);
     const d = readInt('pl-d', 48, 2, 100);
@@ -220,14 +220,14 @@ export async function plCompute() {
         const eArr = Array.from(pr.subarray(0, half));
         const nArr = Array.from(pr.subarray(half, 2 * half), (v) => 5 * v);
         const xs = eArr.map((_, idx) => idx);
-        drawPlot(cv, {
+        drawLocalizedPlot(cv, () => ({
           xlabel: bi(`x (anillo de ${half} celdas)`, `x (${half}-cell ring)`),
           ylabel: bi('E(x) y 5·(n − 1)', 'E(x) and 5·(n − 1)'),
           series: [
             { x: xs, y: eArr, label: 'E(x)' },
             { x: xs, y: nArr, label: '5·(n(x) − 1)', color: '#f0883e' },
           ],
-        });
+        }));
         st.textContent = bi(
           `paso ${doneSteps}: E dentro = ${fmt(o[0], 4)} (E₀ = ${q}), carga junto a +q = ${fmt(o[1], 4)}, junto a −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, energía del campo ${fmt(o[4], 3)}`,
           `step ${doneSteps}: inner E = ${fmt(o[0], 4)} (E₀ = ${q}), charge near +q = ${fmt(o[1], 4)}, near −q = ${fmt(o[2], 4)}, Gauss ${e3(o[3])}, field energy ${fmt(o[4], 3)}`,
@@ -325,7 +325,8 @@ export function phase9Diag(x1, y0, w, h) {
   const d = S.diagSeries;
   if (!d || d.t.length < 2) return false;
   const dpr = safeDpr();
-  drawAxes(dctx, x1, y0, w, h, d.title);
+  const title = typeof d.title === 'function' ? d.title() : d.title;
+  drawAxes(dctx, x1, y0, w, h, title);
   const ser = d.kind === 'hosc'
     ? [['#6cb6ff', d.w, 'W±'], ['#f0883e', d.z, 'Z'], ['#f2cc60', d.g, bi('fotón (todas las capas)', 'photon (all shells)')]]
     : [['#6cb6ff', d.y, d.kind === 'emb' ? bi('W cargados', 'charged W') : bi('gluones cargados', 'charged gluons')]];

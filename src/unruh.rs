@@ -9,6 +9,7 @@
 //!   frente al estado fundamental de Gross–Pitaevskii–Poisson radial con la misma N (tiempo
 //!   imaginario con la cinética implícita), los dos en el espacio infinito y sin restar ⟨ρ⟩.
 
+use crate::fftn::{fft_1d_with_scratch, try_plan_fft_inverse_f64};
 use crate::linalg::{self, expm_c64, C};
 use crate::util::clamp_finite;
 use crate::QuantumSpacetimeUniverse;
@@ -57,31 +58,65 @@ fn sea_correlation(ell: usize, m: f64, r: f64, dt: f64, nk: usize) -> Vec<C> {
     let dt = clamp_finite(dt, 0.0, 1.5, 0.0);
     let inv_nk = 1.0 / nk as f64;
     if dt <= 0.0 {
-        // Por hermiticidad P(−d) = P(d)†: solo acumulamos d ∈ [0, ℓ] con recurrencia de fase.
+        // Por hermiticidad P(−d) = P(d)†: solo acumulamos d ∈ [0, ℓ].
+        // Con k_j = 2π(j + ½)/N_k, P(d) = (e^{iπd/N_k}/N_k)·IFFT[P_-(k)](d); además pk0 y pk1 son reales
+        // y pk3 = 1 − pk0, así que una única IFFT 1D compleja O(N_k log N_k) calcula todo el correlador (P2-10).
         let mut p = vec![[cz(); 4]; ell + 1];
-        for j in 0..nk {
-            let k = 2.0 * PI * (j as f64 + 0.5) / nk as f64;
-            let (sk, ck) = k.sin_cos();
-            let ek = C::new(ck, sk);
-            let (hx, hz) = (sk, m + r * (1.0 - ck));
-            let e = hx.hypot(hz).max(1e-300);
-            // P₋ = (1 − (hx σx + hz σz)/e)/2
-            let pk = [
-                C::new(0.5 * (1.0 - hz / e), 0.0),
-                C::new(-0.5 * hx / e, 0.0),
-                C::new(-0.5 * hx / e, 0.0),
-                C::new(0.5 * (1.0 + hz / e), 0.0),
-            ];
-            let mut ph = C::new(inv_nk, 0.0);
-            for (d, slot) in p.iter_mut().enumerate() {
-                if d > 0 && d.is_multiple_of(64) {
-                    let (sn, cs) = (k * d as f64).sin_cos();
-                    ph = C::new(cs * inv_nk, sn * inv_nk);
+        let mut used_fft = false;
+        if ell < nk {
+            if let (Some(inv), Some(mut buf)) = (try_plan_fft_inverse_f64(nk), crate::util::try_alloc_vec(nk, cz())) {
+                for (j, slot) in buf.iter_mut().enumerate() {
+                    let k = 2.0 * PI * (j as f64 + 0.5) / nk as f64;
+                    let (sk, ck) = k.sin_cos();
+                    let (hx, hz) = (sk, m + r * (1.0 - ck));
+                    let e = hx.hypot(hz).max(1e-300);
+                    *slot = C::new(0.5 * (1.0 - hz / e), -0.5 * hx / e);
                 }
-                for (dst, &src) in slot.iter_mut().zip(&pk) {
-                    *dst += src * ph;
+                let mut scratch = Vec::new();
+                if fft_1d_with_scratch(&inv, &mut buf, &mut scratch) {
+                    let half_step = PI / nk as f64;
+                    for (d, slot) in p.iter_mut().enumerate() {
+                        let zd = buf[d];
+                        let zn = buf[(nk - d) % nk].conj();
+                        // a_d = ½(Z_d + Z_{N-d}*), b_d = (−i/2)(Z_d − Z_{N-d}*)
+                        let a_d = (zd + zn) * 0.5;
+                        let b_d = C::new(0.0, -0.5) * (zd - zn);
+                        let (sn, cs) = (half_step * d as f64).sin_cos();
+                        let shift = C::new(cs * inv_nk, sn * inv_nk);
+                        let p0 = a_d * shift;
+                        let p1 = b_d * shift;
+                        let p3 = if d == 0 { C::new(1.0, 0.0) - p0 } else { -p0 };
+                        *slot = [p0, p1, p1, p3];
+                    }
+                    used_fft = true;
                 }
-                ph *= ek;
+            }
+        }
+        if !used_fft {
+            for j in 0..nk {
+                let k = 2.0 * PI * (j as f64 + 0.5) / nk as f64;
+                let (sk, ck) = k.sin_cos();
+                let ek = C::new(ck, sk);
+                let (hx, hz) = (sk, m + r * (1.0 - ck));
+                let e = hx.hypot(hz).max(1e-300);
+                // P₋ = (1 − (hx σx + hz σz)/e)/2
+                let pk = [
+                    C::new(0.5 * (1.0 - hz / e), 0.0),
+                    C::new(-0.5 * hx / e, 0.0),
+                    C::new(-0.5 * hx / e, 0.0),
+                    C::new(0.5 * (1.0 + hz / e), 0.0),
+                ];
+                let mut ph = C::new(inv_nk, 0.0);
+                for (d, slot) in p.iter_mut().enumerate() {
+                    if d > 0 && d.is_multiple_of(64) {
+                        let (sn, cs) = (k * d as f64).sin_cos();
+                        ph = C::new(cs * inv_nk, sn * inv_nk);
+                    }
+                    for (dst, &src) in slot.iter_mut().zip(&pk) {
+                        *dst += src * ph;
+                    }
+                    ph *= ek;
+                }
             }
         }
         for x in 0..ell {
@@ -131,6 +166,20 @@ fn sea_correlation(ell: usize, m: f64, r: f64, dt: f64, nk: usize) -> Vec<C> {
     for (i, sgn) in [1.0, -1.0, 1.0, -1.0].iter().enumerate() {
         ul[i * 4 + i] = C::new(cw, -sgn * sw);
     }
+    // Para `ncell < nk` y `nk` planificable, empaquetamos las 4 diagonales reales (2 FFTs) y las 6 entradas
+    // triangulares superiores (6 FFTs) en 8 canales de longitud `nk`, reservando el `scratch` por adelantado
+    // para garantizar un respaldo directo limpio si fallara cualquier asignación (P2-10).
+    let mut fft_pack = if ncell < nk {
+        try_plan_fft_inverse_f64(nk).and_then(|inv| {
+            let need = 8usize.checked_mul(nk)?;
+            let buf = crate::util::try_alloc_vec(need, cz())?;
+            let scratch = crate::util::try_alloc_vec(inv.get_inplace_scratch_len(), cz())?;
+            Some((inv, buf, scratch))
+        })
+    } else {
+        None
+    };
+    const UPPER_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
     for j in 0..nk {
         let kk = 2.0 * PI * (j as f64 + 0.5) / nk as f64;
         let (sk, ck) = kk.sin_cos();
@@ -268,16 +317,49 @@ fn sea_correlation(ell: usize, m: f64, r: f64, dt: f64, nk: usize) -> Vec<C> {
                 }
             }
         }
-        let mut ph = C::new(inv_nk, 0.0);
+        if let Some((_, ref mut fbuf, _)) = fft_pack {
+            fbuf[j] = C::new(pk[0].re, pk[5].re);
+            fbuf[nk + j] = C::new(pk[10].re, pk[15].re);
+            for (idx, &(rr, cc)) in UPPER_PAIRS.iter().enumerate() {
+                fbuf[(2 + idx) * nk + j] = pk[rr * 4 + cc];
+            }
+        } else {
+            let mut ph = C::new(inv_nk, 0.0);
+            for (d, slot) in p.iter_mut().enumerate() {
+                if d > 0 && d.is_multiple_of(64) {
+                    let (sn, cs) = (kk * d as f64).sin_cos();
+                    ph = C::new(cs * inv_nk, sn * inv_nk);
+                }
+                for (dst, &src) in slot.iter_mut().zip(&pk) {
+                    *dst += src * ph;
+                }
+                ph *= ep;
+            }
+        }
+    }
+    if let Some((inv, mut fbuf, mut scratch)) = fft_pack {
+        for ch in 0..8 {
+            inv.process_with_scratch(&mut fbuf[ch * nk..(ch + 1) * nk], &mut scratch);
+        }
+        let half_step = PI / nk as f64;
         for (d, slot) in p.iter_mut().enumerate() {
-            if d > 0 && d.is_multiple_of(64) {
-                let (sn, cs) = (kk * d as f64).sin_cos();
-                ph = C::new(cs * inv_nk, sn * inv_nk);
+            let dn = (nk - d) % nk;
+            let (sn, cs) = (half_step * d as f64).sin_cos();
+            let shift = C::new(cs * inv_nk, sn * inv_nk);
+            let z0 = fbuf[d];
+            let z0n = fbuf[dn].conj();
+            slot[0] = (z0 + z0n) * (0.5 * shift);
+            slot[5] = C::new(0.0, -0.5) * (z0 - z0n) * shift;
+            let z1 = fbuf[nk + d];
+            let z1n = fbuf[nk + dn].conj();
+            slot[10] = (z1 + z1n) * (0.5 * shift);
+            slot[15] = C::new(0.0, -0.5) * (z1 - z1n) * shift;
+            for (idx, &(rr, cc)) in UPPER_PAIRS.iter().enumerate() {
+                let base = (2 + idx) * nk;
+                slot[rr * 4 + cc] = fbuf[base + d] * shift;
+                // pk[cc, rr](k) = pk[rr, cc](k)* ⇒ IFFT[pk[cc, rr]](d) = IFFT[pk[rr, cc]]((nk − d) % nk)*
+                slot[cc * 4 + rr] = fbuf[base + dn].conj() * shift;
             }
-            for (dst, &src) in slot.iter_mut().zip(&pk) {
-                *dst += src * ph;
-            }
-            ph *= ep;
         }
     }
     for x in 0..ell {

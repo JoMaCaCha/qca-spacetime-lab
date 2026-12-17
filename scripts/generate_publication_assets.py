@@ -169,13 +169,28 @@ def make_fig_via_a() -> dict:
     return {"qca": qca_rows, "chiral": chiral_rows, "yee4": yee4}
 
 
+def index_unique_fits_by_mode(fits_list: object) -> dict[str, dict]:
+    """Index FSS fit entries by unique `mode`, rejecting duplicate or malformed keys."""
+    if not isinstance(fits_list, list):
+        raise ValueError(f"Expected list for via_b_fss_fits.json 'fits', got {type(fits_list).__name__}")
+    out: dict[str, dict] = {}
+    for idx, entry in enumerate(fits_list):
+        if not isinstance(entry, dict) or not isinstance(entry.get("mode"), str) or not entry["mode"].strip():
+            raise ValueError(f"Invalid FSS fit entry at index {idx}: {entry!r}")
+        mode = entry["mode"]
+        if mode in out:
+            raise ValueError(f"Duplicate FSS fit mode {mode!r} in via_b_fss_fits.json")
+        out[mode] = entry
+    return out
+
+
 def make_fig_via_b() -> dict:
     fss_sum = load_csv("via_b_fss_20rep_summary.csv")
     fss_fits = load_json("via_b_fss_fits.json")
     wl_rows = load_csv("via_b_wl_multicanonical.csv")
     sw_rows = load_csv("via_b_matter_mass_nf.csv")
 
-    fits_by_mode = {f["mode"]: f for f in fss_fits.get("fits", [])}
+    fits_by_mode = index_unique_fits_by_mode(fss_fits.get("fits", []))
 
     fig, axes = plt.subplots(1, 3, figsize=(13.8, 4.2), constrained_layout=True)
     try:

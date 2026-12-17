@@ -19,7 +19,10 @@
 //!    - Medida proyectiva no selectiva (regla de Lüders con degeneración) como equilibración de
 //!      Lindblad frente al control unitario reversible de entropía constante.
 
-use crate::linalg::expm_c64;
+use crate::linalg::{
+    expm_c64, mat_dag, mat_mul, mat_mul_cx_real_into, mat_mul_dag_hermitian_into, mat_mul_into,
+    mat_mul_real_cx_into,
+};
 use crate::util::{clamp_finite, cx};
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -45,154 +48,6 @@ impl OpenQuantum {
     }
 }
 
-/// Producto de matrices cuadradas complejas m × m (fila mayor) escribiendo en `out`.
-fn mat_mul_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
-    let Some(n2) = m.checked_mul(m) else {
-        return;
-    };
-    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
-        return;
-    }
-    out[..n2].fill(cx(0.0, 0.0));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use crate::sun::simd_c64;
-        use core::arch::wasm32::*;
-        for i in 0..m {
-            let out_row = &mut out[i * m..(i + 1) * m];
-            for k in 0..m {
-                let aik = a[i * m + k];
-                if aik.re == 0.0 && aik.im == 0.0 {
-                    continue;
-                }
-                let a_re = f64x2_splat(aik.re);
-                let a_im = f64x2(-aik.im, aik.im);
-                let b_row = &b[k * m..(k + 1) * m];
-                for (dst, bj_ref) in out_row.iter_mut().zip(b_row.iter()) {
-                    let bj = simd_c64::load(bj_ref);
-                    let bj_sw = i64x2_shuffle::<1, 0>(bj, bj);
-                    let acc = simd_c64::load(dst);
-                    let prod = f64x2_add(f64x2_mul(a_re, bj), f64x2_mul(a_im, bj_sw));
-                    simd_c64::store(dst, f64x2_add(acc, prod));
-                }
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for i in 0..m {
-            for k in 0..m {
-                let aik = a[i * m + k];
-                if aik.re == 0.0 && aik.im == 0.0 {
-                    continue;
-                }
-                for j in 0..m {
-                    out[i * m + j] += aik * b[k * m + j];
-                }
-            }
-        }
-    }
-}
-
-/// Producto de matriz real `a` (`m × m`) por matriz compleja `b` (`m × m`) escribiendo en `out`.
-/// Orden `i-k-j` contiguo por filas; reduce a la mitad multiplicaciones y ancho de banda frente a `mat_mul_into`.
-fn mat_mul_real_cx_into(a: &[f64], b: &[C], m: usize, out: &mut [C]) {
-    let Some(n2) = m.checked_mul(m) else {
-        return;
-    };
-    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
-        return;
-    }
-    out[..n2].fill(cx(0.0, 0.0));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use crate::sun::simd_c64;
-        use core::arch::wasm32::*;
-        for i in 0..m {
-            let out_row = &mut out[i * m..(i + 1) * m];
-            let a_row = &a[i * m..(i + 1) * m];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik == 0.0 {
-                    continue;
-                }
-                let a_v = f64x2_splat(aik);
-                let b_row = &b[k * m..(k + 1) * m];
-                for (dst, bj_ref) in out_row.iter_mut().zip(b_row.iter()) {
-                    let acc = simd_c64::load(dst);
-                    let bj = simd_c64::load(bj_ref);
-                    simd_c64::store(dst, f64x2_add(acc, f64x2_mul(a_v, bj)));
-                }
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for i in 0..m {
-            let out_row = &mut out[i * m..(i + 1) * m];
-            let a_row = &a[i * m..(i + 1) * m];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik == 0.0 {
-                    continue;
-                }
-                let b_row = &b[k * m..(k + 1) * m];
-                for (dst, &bj) in out_row.iter_mut().zip(b_row.iter()) {
-                    dst.re += aik * bj.re;
-                    dst.im += aik * bj.im;
-                }
-            }
-        }
-    }
-}
-
-/// Producto de matriz compleja `a` (`m × m`) por matriz real `b` (`m × m`) escribiendo en `out`.
-/// Orden `i-k-j` contiguo por filas en `b` y `out`.
-fn mat_mul_cx_real_into(a: &[C], b: &[f64], m: usize, out: &mut [C]) {
-    let Some(n2) = m.checked_mul(m) else {
-        return;
-    };
-    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
-        return;
-    }
-    out[..n2].fill(cx(0.0, 0.0));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use crate::sun::simd_c64;
-        use core::arch::wasm32::*;
-        for i in 0..m {
-            let out_row = &mut out[i * m..(i + 1) * m];
-            let a_row = &a[i * m..(i + 1) * m];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik.re == 0.0 && aik.im == 0.0 {
-                    continue;
-                }
-                let a_v = simd_c64::load(&aik);
-                let b_row = &b[k * m..(k + 1) * m];
-                for (dst, &bkj) in out_row.iter_mut().zip(b_row.iter()) {
-                    let acc = simd_c64::load(dst);
-                    simd_c64::store(dst, f64x2_add(acc, f64x2_mul(a_v, f64x2_splat(bkj))));
-                }
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        for i in 0..m {
-            let out_row = &mut out[i * m..(i + 1) * m];
-            let a_row = &a[i * m..(i + 1) * m];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik.re == 0.0 && aik.im == 0.0 {
-                    continue;
-                }
-                let b_row = &b[k * m..(k + 1) * m];
-                for (dst, &bkj) in out_row.iter_mut().zip(b_row.iter()) {
-                    dst.re += aik.re * bkj;
-                    dst.im += aik.im * bkj;
-                }
-            }
-        }
-    }
-}
-
 /// Cota superior rigurosa de la norma espectral `‖A‖₂ ≤ ‖A‖_∞ = máx_i Σ_j |A_{ij}|`
 /// para una matriz compleja hermítica `m × m` (teorema de los círculos de Gershgorin).
 fn hermitian_op_norm_bound(a: &[C], m: usize) -> f64 {
@@ -209,52 +64,6 @@ fn hermitian_op_norm_bound(a: &[C], m: usize) -> f64 {
         max_row = max_row.max(row_sum);
     }
     max_row
-}
-
-/// Producto de matrices cuadradas complejas m × m (fila mayor).
-fn mat_mul(a: &[C], b: &[C], m: usize) -> Vec<C> {
-    let mut out = vec![cx(0.0, 0.0); m * m];
-    mat_mul_into(a, b, m, &mut out);
-    out
-}
-
-/// Adjunta A† de una matriz compleja m × m.
-fn mat_dag(a: &[C], m: usize) -> Vec<C> {
-    let mut out = vec![cx(0.0, 0.0); m * m];
-    for i in 0..m {
-        for j in 0..m {
-            out[j * m + i] = a[i * m + j].conj();
-        }
-    }
-    out
-}
-
-/// Producto `A · B†` de matrices cuadradas `m × m` sabiendo que el resultado es hermítico
-/// (p. ej. `K ρ K†` o `K† M K`). Recorre filas contiguas de `A` y `B` y solo evalúa el triángulo
-/// superior `j ≥ i`, reduciendo los flops a la mitad y garantizando hermiticidad exacta.
-fn mat_mul_dag_hermitian_into(a: &[C], b: &[C], m: usize, out: &mut [C]) {
-    let Some(n2) = m.checked_mul(m) else {
-        return;
-    };
-    if a.len() < n2 || b.len() < n2 || out.len() < n2 {
-        return;
-    }
-    for i in 0..m {
-        let a_row = &a[i * m..(i + 1) * m];
-        for j in i..m {
-            let b_row = &b[j * m..(j + 1) * m];
-            let mut acc = cx(0.0, 0.0);
-            for (&ai, &bj) in a_row.iter().zip(b_row.iter()) {
-                acc += ai * bj.conj();
-            }
-            if i == j {
-                out[i * m + i] = cx(acc.re, 0.0);
-            } else {
-                out[i * m + j] = acc;
-                out[j * m + i] = acc.conj();
-            }
-        }
-    }
 }
 
 /// Buffers temporales y tablas `√n` / `√((n+1)/2)` reutilizables para evitar asignaciones de heap
@@ -310,7 +119,11 @@ fn add_jump_action(
     m: usize,
     sc: &mut LindbladScratch,
 ) {
-    if !rate.is_finite() || rate <= 0.0 || m == 0 {
+    if !rate.is_finite() {
+        dst.fill(cx(f64::NAN, f64::NAN));
+        return;
+    }
+    if rate <= 0.0 || m == 0 {
         return;
     }
     match (kind, dual) {
@@ -413,8 +226,28 @@ fn add_lindblad_term(rho: &[C], jump: LindbladJump<'_>, m: usize, drho: &mut [C]
             }
         }
         JumpKind::PositionQ => {
-            // L†L = q² hermítica real: {q², ρ}_{ij} = (q² ρ)_{ij} + (q² ρ)_{ji}^*
-            mat_mul_into(ldag_l, rho, m, &mut sc.t1);
+            // L†L = q² hermítica real y 3-diagonal en base de Fock (k = i - 2, i, i + 2):
+            // (q² ρ)_{ij} en O(N²) en vez de `mat_mul_into` denso O(N³) (P2-10).
+            for i in 0..m {
+                let row_i = i * m;
+                let d0 = ldag_l[row_i + i].re;
+                let has_m2 = i >= 2;
+                let has_p2 = i + 2 < m;
+                let dm2 = if has_m2 { ldag_l[row_i + (i - 2)].re } else { 0.0 };
+                let dp2 = if has_p2 { ldag_l[row_i + (i + 2)].re } else { 0.0 };
+                let row_m2 = if has_m2 { (i - 2) * m } else { 0 };
+                let row_p2 = if has_p2 { (i + 2) * m } else { 0 };
+                for j in 0..m {
+                    let mut v = rho[row_i + j] * d0;
+                    if has_m2 {
+                        v += rho[row_m2 + j] * dm2;
+                    }
+                    if has_p2 {
+                        v += rho[row_p2 + j] * dp2;
+                    }
+                    sc.t1[row_i + j] = v;
+                }
+            }
             for i in 0..m {
                 for j in 0..m {
                     let anti = sc.t1[i * m + j] + sc.t1[j * m + i].conj();
@@ -520,9 +353,59 @@ fn inv_sqrt_hermitian_near_id(r: &[C], m: usize, sc: &mut LindbladScratch) -> Op
     }
 }
 
-/// Entrada cacheada de operadores de Kraus `(K₀, K_in)` para un tamaño de paso `h` concreto.
+/// Huella FNV-1a 64-bit del Hamiltoniano `H` y de los operadores/tasas de salto de Lindblad,
+/// canonizando `-0.0` a `+0.0` para evitar reutilizaciones de Kraus obsoletos al cambiar `H` o `jumps`.
+fn cptp_op_signature(h_op: Option<&[C]>, jumps: &[LindbladJump<'_>]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    #[inline(always)]
+    fn mix_u64(mut h: u64, x: u64) -> u64 {
+        for b in x.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h
+    }
+    #[inline(always)]
+    fn canon_f64(v: f64) -> u64 {
+        if v == 0.0 { 0u64 } else { v.to_bits() }
+    }
+    let mut h = FNV_OFFSET;
+    match h_op {
+        Some(mat) => {
+            h = mix_u64(h, 1);
+            h = mix_u64(h, mat.len() as u64);
+            for z in mat {
+                h = mix_u64(h, canon_f64(z.re));
+                h = mix_u64(h, canon_f64(z.im));
+            }
+        }
+        None => {
+            h = mix_u64(h, 0);
+        }
+    }
+    h = mix_u64(h, jumps.len() as u64);
+    for jp in jumps {
+        let kind_tag = match jp.kind {
+            JumpKind::Annihilate => 1u64,
+            JumpKind::Create => 2u64,
+            JumpKind::PositionQ => 3u64,
+        };
+        h = mix_u64(h, kind_tag);
+        h = mix_u64(h, canon_f64(jp.rate));
+        h = mix_u64(h, jp.ldag_l.len() as u64);
+        for z in jp.ldag_l {
+            h = mix_u64(h, canon_f64(z.re));
+            h = mix_u64(h, canon_f64(z.im));
+        }
+    }
+    h
+}
+
+/// Entrada cacheada de operadores de Kraus `(K₀, K_in)` para un tamaño de paso `h` y operadores `(H, jumps)`.
 struct CptpStepSlot {
     cached_h: f64,
+    cached_sig: u64,
     is_diag: bool,
     k0_diag: Vec<C>,
     k_in_diag: Vec<C>,
@@ -535,6 +418,7 @@ impl CptpStepSlot {
         let nf2 = nf * nf;
         Self {
             cached_h: -1.0,
+            cached_sig: 0,
             is_diag: false,
             k0_diag: vec![cx(0.0, 0.0); nf],
             k_in_diag: vec![cx(0.0, 0.0); nf],
@@ -544,8 +428,10 @@ impl CptpStepSlot {
     }
 
     #[inline]
-    fn matches(&self, step_h: f64) -> bool {
-        self.cached_h > 0.0 && (step_h - self.cached_h).abs() <= 1e-15 * step_h.max(1.0)
+    fn matches(&self, step_h: f64, sig: u64) -> bool {
+        self.cached_h > 0.0
+            && self.cached_sig == sig
+            && (step_h - self.cached_h).abs() <= 1e-15 * step_h.max(1.0)
     }
 }
 
@@ -593,11 +479,15 @@ impl CptpLindbladStepper {
         jumps: &[LindbladJump<'_>],
         sc: &mut LindbladScratch,
     ) -> bool {
-        if self.slots[self.active].matches(step_h) {
+        if !step_h.is_finite() || step_h <= 0.0 || jumps.iter().any(|jp| !jp.rate.is_finite()) {
+            return false;
+        }
+        let sig = cptp_op_signature(h_op, jumps);
+        if self.slots[self.active].matches(step_h, sig) {
             return true;
         }
         let other = 1 - self.active;
-        if self.slots[other].matches(step_h) {
+        if self.slots[other].matches(step_h, sig) {
             self.active = other;
             return true;
         }
@@ -609,6 +499,7 @@ impl CptpLindbladStepper {
         // Invalidar la ranura destino antes de sobrescribir sus búferes para impedir falsos
         // *cache hits* con operadores de Kraus híbridos si el paso falla a mitad de `prepare`.
         self.slots[dst].cached_h = -1.0;
+        self.slots[dst].cached_sig = 0;
         self.slots[dst].is_diag = false;
         #[cfg(test)]
         {
@@ -623,7 +514,7 @@ impl CptpLindbladStepper {
             }
         }
         for jump in jumps {
-            if !jump.rate.is_finite() || jump.rate <= 0.0 {
+            if jump.rate <= 0.0 {
                 continue;
             }
             let c = -0.25 * step_h * jump.rate;
@@ -636,7 +527,7 @@ impl CptpLindbladStepper {
         // (conservan la diagonalidad de R(h) = Φ†(h)(I) y evitan expm_c64 y Newton–Schulz densos).
         let jumps_preserve_diag = jumps
             .iter()
-            .all(|jp| !jp.rate.is_finite() || jp.rate <= 0.0 || !matches!(jp.kind, JumpKind::PositionQ));
+            .all(|jp| jp.rate <= 0.0 || !matches!(jp.kind, JumpKind::PositionQ));
         let gen_is_diag = jumps_preserve_diag && (0..nf).all(|i| {
             (0..nf).all(|j| i == j || (self.gen[i * nf + j].re == 0.0 && self.gen[i * nf + j].im == 0.0))
         });
@@ -644,7 +535,7 @@ impl CptpLindbladStepper {
             let mut rate_down = 0.0f64;
             let mut rate_up = 0.0f64;
             for jp in jumps {
-                if !jp.rate.is_finite() || jp.rate <= 0.0 {
+                if jp.rate <= 0.0 {
                     continue;
                 }
                 match jp.kind {
@@ -693,6 +584,7 @@ impl CptpLindbladStepper {
             }
             slot.is_diag = true;
             slot.cached_h = step_h;
+            slot.cached_sig = sig;
             self.active = dst;
             return true;
         }
@@ -729,6 +621,7 @@ impl CptpLindbladStepper {
         slot.k0 = k0;
         slot.is_diag = false;
         slot.cached_h = step_h;
+        slot.cached_sig = sig;
         self.active = dst;
         true
     }
@@ -807,6 +700,20 @@ pub(crate) fn test_cptp_two_slot_cache_recomputes() -> usize {
 }
 
 
+#[cfg(all(test, feature = "research-batch"))]
+pub(crate) fn test_cptp_rejects_nonfinite_rate() -> (bool, bool) {
+    let nf = 6usize;
+    let fock = FockBasisOps::new(nf);
+    let jumps = [LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: f64::NAN }];
+    let mut sc = LindbladScratch::new(nf);
+    let mut stepper = CptpLindbladStepper::new(nf);
+    let prep_ok = stepper.prepare(0.01, Some(&fock.n_op), &jumps, &mut sc);
+    let src = vec![cx(1.0, 0.0); nf * nf];
+    let mut dst = vec![cx(0.0, 0.0); nf * nf];
+    add_jump_action(&src, &mut dst, JumpKind::Annihilate, f64::NAN, false, nf, &mut sc);
+    (prep_ok, dst.iter().all(|z| z.re.is_nan() && z.im.is_nan()))
+}
+
 mod reverse_physics;
 mod vacuum;
 mod wigner;
@@ -824,6 +731,8 @@ pub use vacuum::{run_false_vacuum_lockdown, run_false_vacuum_lockdown_typed, Dou
 pub use wigner::{run_wigner_open_oscillator, WignerOscConfig};
 #[allow(unused_imports)]
 pub(crate) use wigner::{eval_wigner_grid, von_neumann_entropy_hermitian};
+#[cfg(all(test, feature = "research-batch"))]
+pub(crate) use wigner::{wigner_initial_substeps, wigner_max_substeps_wasm};
 #[cfg(test)]
 use wigner::FockBasisOps;
 
@@ -947,5 +856,72 @@ impl QuantumSpacetimeUniverse {
         let lr = clamp_finite(lambda_ratio as f64, 100.0, 1.0e6, 1.0e4);
         let nm = (n_multi as usize).clamp(6, 12);
         run_proper_time_superoscillation(lr, nm)
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+    use wigner::{build_fock_pure_density, FockBasisOps};
+
+    #[test]
+    fn cptp_stepper_cache_invalidates_when_hamiltonian_or_jumps_change_at_same_h() {
+        let nf = 5usize;
+        let fock = FockBasisOps::new(nf);
+        let (_, rho0) = build_fock_pure_density(nf, 1, 0.8);
+        let h_step = 0.02;
+
+        let h1 = fock.n_op.clone();
+        let mut h2 = fock.n_op.clone();
+        for (dst, &qv) in h2.iter_mut().zip(&fock.q_op) {
+            *dst += qv * 0.45;
+        }
+        let jumps_a = [LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: 0.15 }];
+        let jumps_b = [LindbladJump { kind: JumpKind::Annihilate, ldag_l: &fock.n_op, rate: 0.65 }];
+
+        let mut sc = LindbladScratch::new(nf);
+        let mut stepper = CptpLindbladStepper::new(nf);
+        let mut out_reused = vec![cx(0.0, 0.0); nf * nf];
+        let mut out_fresh = vec![cx(0.0, 0.0); nf * nf];
+
+        assert!(stepper.prepare(h_step, Some(&h1), &jumps_a, &mut sc));
+        assert_eq!(stepper.prepare_recomputes, 1);
+        // Same (h, H1, jumps_a) hits cache
+        assert!(stepper.prepare(h_step, Some(&h1), &jumps_a, &mut sc));
+        assert_eq!(stepper.prepare_recomputes, 1);
+
+        // Changing H at the EXACT SAME step_h MUST miss cache and match a fresh stepper
+        assert!(stepper.prepare(h_step, Some(&h2), &jumps_a, &mut sc));
+        assert_eq!(stepper.prepare_recomputes, 2);
+        stepper.step(&rho0, &mut out_reused, h_step, &jumps_a, &mut sc);
+
+        let mut fresh_h2 = CptpLindbladStepper::new(nf);
+        assert!(fresh_h2.prepare(h_step, Some(&h2), &jumps_a, &mut sc));
+        fresh_h2.step(&rho0, &mut out_fresh, h_step, &jumps_a, &mut sc);
+        for (a, b) in out_reused.iter().zip(&out_fresh) {
+            assert!((*a - *b).norm() < 1e-13, "stale H cache reuse: {a:?} vs {b:?}");
+        }
+
+        // Changing jump rate at the EXACT SAME step_h and H2 MUST miss cache and match a fresh stepper
+        assert!(stepper.prepare(h_step, Some(&h2), &jumps_b, &mut sc));
+        assert_eq!(stepper.prepare_recomputes, 3);
+        stepper.step(&rho0, &mut out_reused, h_step, &jumps_b, &mut sc);
+
+        let mut fresh_jb = CptpLindbladStepper::new(nf);
+        assert!(fresh_jb.prepare(h_step, Some(&h2), &jumps_b, &mut sc));
+        fresh_jb.step(&rho0, &mut out_fresh, h_step, &jumps_b, &mut sc);
+        for (a, b) in out_reused.iter().zip(&out_fresh) {
+            assert!((*a - *b).norm() < 1e-13, "stale jump-rate cache reuse: {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn fock_basis_and_pure_density_handle_zero_levels_without_panic() {
+        let ops = FockBasisOps::new(0);
+        assert!(ops.q_op.is_empty() && ops.p_op.is_empty() && ops.n_op.is_empty());
+        for kind in 0..=2 {
+            let (psi, rho) = build_fock_pure_density(0, kind, 1.25);
+            assert!(psi.is_empty() && rho.is_empty());
+        }
     }
 }

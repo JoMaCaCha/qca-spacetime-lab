@@ -4,9 +4,29 @@ import { fmt, safeDpr } from './utils.js';
 import { tr } from './i18n.js';
 
 const HIST_RECT_CACHE = new WeakMap();
+const PLOT_SPEC_CACHE = new WeakMap();
+const pendingPlotRedraws = new Set();
+let plotRedrawRaf = null;
 let histObserved = new WeakSet();
 let histResizeObserver = null;
 let histResizeObserverCtor = null;
+
+function scheduleCachedPlotRedraw(target) {
+  if (!target || !PLOT_SPEC_CACHE.has(target)) return;
+  pendingPlotRedraws.add(target);
+  if (plotRedrawRaf !== null) return;
+  const flush = () => {
+    plotRedrawRaf = null;
+    const targets = Array.from(pendingPlotRedraws);
+    pendingPlotRedraws.clear();
+    for (const c of targets) {
+      redrawCachedCanvas(c);
+    }
+  };
+  plotRedrawRaf = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame(flush)
+    : setTimeout(flush, 16);
+}
 
 function getCanvasCssRect(c) {
   if (typeof ResizeObserver !== 'undefined') {
@@ -15,8 +35,11 @@ function getCanvasCssRect(c) {
         for (const entry of entries) {
           const cr = entry && entry.contentRect;
           if (!entry || !entry.target) continue;
+          const prev = HIST_RECT_CACHE.get(entry.target);
           if (cr && cr.width > 0 && cr.height > 0) {
+            const changed = !prev || Math.abs(prev.width - cr.width) > 0.5 || Math.abs(prev.height - cr.height) > 0.5;
             HIST_RECT_CACHE.set(entry.target, { width: cr.width, height: cr.height });
+            if (changed) scheduleCachedPlotRedraw(entry.target);
           } else {
             HIST_RECT_CACHE.delete(entry.target);
           }
@@ -70,8 +93,36 @@ function heatmapRgb(raw, vmax) {
   ];
 }
 
-export function drawPlot(c, plot) {
+export function drawLocalizedPlot(c, makePlot) {
+  if (!c || typeof makePlot !== 'function') return;
+  PLOT_SPEC_CACHE.set(c, { kind: 'plotFactory', makePlot });
+  drawPlot(c, makePlot(), true);
+}
+
+export function redrawCachedCanvas(c) {
+  if (!c) return false;
+  const cached = PLOT_SPEC_CACHE.get(c);
+  if (!cached) return false;
+  if (cached.kind === 'plotFactory') {
+    drawPlot(c, cached.makePlot(), true);
+    return true;
+  }
+  if (cached.kind === 'plot') {
+    drawPlot(c, cached.spec, true);
+    return true;
+  }
+  if (cached.kind === 'hist') {
+    drawHistogram(c, cached.sol);
+    return true;
+  }
+  return false;
+}
+
+export function drawPlot(c, plot, keepCached = false) {
   if (!c || !plot) return;
+  if (!keepCached) {
+    PLOT_SPEC_CACHE.set(c, { kind: 'plot', spec: plot });
+  }
   const r = getCanvasCssRect(c);
   if (!(r.width > 0 && r.height > 0)) return;
   const dpr = safeDpr();
@@ -277,6 +328,7 @@ export function drawPlot(c, plot) {
 
 export function drawHistogram(c, sol) {
   if (!c) return;
+  PLOT_SPEC_CACHE.set(c, { kind: 'hist', sol });
   const r = getCanvasCssRect(c);
   if (!(r.width > 0 && r.height > 0)) return;
   const dpr = safeDpr();
@@ -378,22 +430,26 @@ export function drawAutoSpec(dctx, x1, y0, w, h, sp) {
   dctx.fillText(tr('diag_autospec_foot'), x1 + 6 * dpr, y0 + h - 4 * dpr);
 }
 
-/** n vs ω/T with Fermi–Dirac curve at T = 1/(2π). */
-export function unruhPlot(cv, sets) {
-  const xs = [];
-  for (let x = -8; x <= 8; x += 0.1) xs.push(x);
-  const series = [
-    { x: xs, y: xs.map((x) => 1 / (Math.exp(x) + 1)), label: 'Fermi–Dirac, T = 1/2π', color: '#8b95a7', dash: true },
-  ];
-  const cols = ['#6cb6ff', '#f0883e', '#c3e88d'];
-  sets.forEach((s, j) => {
-    series.push({
-      x: s.pts.map((p) => p.x),
-      y: s.pts.map((p) => p.n),
-      points: true,
-      label: s.label,
-      color: cols[j % 3],
+/** n vs ω/T with Fermi–Dirac curve at T = 1/(2π). Accepts an array of sets or a localized factory () => sets. */
+export function unruhPlot(cv, setsOrFactory) {
+  const makePlot = () => {
+    const sets = typeof setsOrFactory === 'function' ? setsOrFactory() : setsOrFactory;
+    const xs = [];
+    for (let x = -8; x <= 8; x += 0.1) xs.push(x);
+    const series = [
+      { x: xs, y: xs.map((x) => 1 / (Math.exp(x) + 1)), label: 'Fermi–Dirac, T = 1/2π', color: '#8b95a7', dash: true },
+    ];
+    const cols = ['#6cb6ff', '#f0883e', '#c3e88d'];
+    (sets || []).forEach((s, j) => {
+      series.push({
+        x: s.pts.map((p) => p.x),
+        y: s.pts.map((p) => p.n),
+        points: true,
+        label: s.label,
+        color: cols[j % 3],
+      });
     });
-  });
-  drawPlot(cv, { xlabel: tr('unruh_xlabel'), ylabel: tr('unruh_ylabel'), series });
+    return { xlabel: tr('unruh_xlabel'), ylabel: tr('unruh_ylabel'), series };
+  };
+  drawLocalizedPlot(cv, makePlot);
 }

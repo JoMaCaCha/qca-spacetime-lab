@@ -38,7 +38,6 @@ const SAFE_WHEN_BUSY_IDS = new Set([
   'btn-aside-cancel',
   'btn-pl-stop',
   'color-mode',
-  'units',
   's-gamma',
 ]);
 
@@ -564,8 +563,9 @@ export function colourOptions(n) {
 /** Pure UI synchronization for gauge group state (does not mutate S.u). */
 export function syncGroupUI() {
   if (!S.u) return;
-  const n = S.u.gauge_group();
+  const n = typeof S.u.gauge_group === 'function' ? S.u.gauge_group() : (S.ncol || 1);
   S.ncol = n;
+  if ($('gauge-group') && S.scenario === 0) $('gauge-group').value = String(n);
   if ($('sun-tools')) $('sun-tools').hidden = n === 1 || S.scenario !== 0;
   if ($('row-inj-colour')) {
     $('row-inj-colour').hidden = !(n > 1 && (S.scenario === 0 || S.scenario === 2));
@@ -621,7 +621,7 @@ export function applyHiggs(mode) {
     if ($('higgs-mode')) $('higgs-mode').value = String(actual);
     if (actual !== 0) {
       higgsUI(actual);
-      syncEmControlsFromUniverse();
+      syncGroupUI();
       markDirty();
       return;
     }
@@ -633,7 +633,8 @@ export function applyHiggs(mode) {
       ? Math.min(0.01, Math.max(0, S.u.em_q()))
       : 0.004;
     S.u.set_em(0, qReset, 0.25);
-    syncEmControlsFromUniverse();
+    syncGroupUI();
+    applyCap();
     seedSoup();
     $('color-mode').value = '0';
     S.u.set_render_mode(0);
@@ -666,7 +667,7 @@ export function applyHiggs(mode) {
   const actual = typeof S.u.higgs_mode === 'function' ? S.u.higgs_mode() : mode;
   if ($('higgs-mode')) $('higgs-mode').value = String(actual);
   higgsUI(actual);
-  syncEmControlsFromUniverse();
+  syncGroupUI();
   if (actual !== mode) {
     markDirty();
     return;

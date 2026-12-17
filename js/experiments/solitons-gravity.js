@@ -18,7 +18,6 @@ export function registerSolitonsGravity(api, helpers) {
     S,
     addExperiment,
     sliderSet,
-    f64view,
     setGravUI,
     yieldFrame: nextFrame,
   } = api;

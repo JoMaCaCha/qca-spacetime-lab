@@ -224,129 +224,12 @@ fn cov_from_coords(c0: f64, c2: f64, c3: f64) -> [f64; 16] {
     ]
 }
 
-#[inline]
-fn mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
-    let mut out = [0.0f64; 16];
-    for i in 0..4 {
-        for k in 0..4 {
-            let aik = a[i * 4 + k];
-            for j in 0..4 {
-                out[i * 4 + j] += aik * b[k * 4 + j];
-            }
-        }
-    }
-    out
-}
-
-/// Resuelve `D · X = N` para matrices reales 4 × 4 con pivoteo parcial.
-fn solve_4x4_mat(mut d: [f64; 16], mut n: [f64; 16]) -> Option<[f64; 16]> {
-    for col in 0..4 {
-        let mut piv = col;
-        let mut best = d[col * 4 + col].abs();
-        for r in (col + 1)..4 {
-            let a = d[r * 4 + col].abs();
-            if a > best {
-                best = a;
-                piv = r;
-            }
-        }
-        if !best.is_finite() || best <= 1e-300 {
-            return None;
-        }
-        if piv != col {
-            for j in 0..4 {
-                d.swap(col * 4 + j, piv * 4 + j);
-                n.swap(col * 4 + j, piv * 4 + j);
-            }
-        }
-        let diag = d[col * 4 + col];
-        for r in (col + 1)..4 {
-            let fac = d[r * 4 + col] / diag;
-            d[r * 4 + col] = 0.0;
-            for j in (col + 1)..4 {
-                d[r * 4 + j] -= fac * d[col * 4 + j];
-            }
-            for j in 0..4 {
-                n[r * 4 + j] -= fac * n[col * 4 + j];
-            }
-        }
-    }
-    let mut x = [0.0f64; 16];
-    for col in 0..4 {
-        for r in (0..4).rev() {
-            let mut s = n[r * 4 + col];
-            for j in (r + 1)..4 {
-                s -= d[r * 4 + j] * x[j * 4 + col];
-            }
-            let val = s / d[r * 4 + r];
-            if !val.is_finite() {
-                return None;
-            }
-            x[r * 4 + col] = val;
-        }
-    }
-    Some(x)
-}
-
-/// Exponencial matricial 4 × 4 exacta (Padé diagonal [6/6] con escalado y cuadratura).
-/// Preserva la unitariedad / estructura simpléctica incluso para ω ≫ 1 con γ = 0.
-fn expm4(m: &[f64; 16]) -> [f64; 16] {
-    let mut norm_inf = 0.0f64;
-    for i in 0..4 {
-        let row: f64 = (0..4).map(|j| m[i * 4 + j].abs()).sum();
-        if !row.is_finite() {
-            return [f64::NAN; 16];
-        }
-        if row > norm_inf {
-            norm_inf = row;
-        }
-    }
-    let s: u32 = if norm_inf > 0.25 {
-        ((norm_inf / 0.25).log2().ceil().max(0.0) as u32).min(40)
-    } else {
-        0
-    };
-    let scale = 2.0_f64.powi(-(s as i32));
-    let mut a = [0.0f64; 16];
-    for i in 0..16 {
-        a[i] = m[i] * scale;
-    }
-    let a2 = mat4_mul(&a, &a);
-    let a4 = mat4_mul(&a2, &a2);
-    let a6 = mat4_mul(&a4, &a2);
-    const B: [f64; 7] = [665_280.0, 332_640.0, 75_600.0, 10_080.0, 840.0, 42.0, 1.0];
-    let mut u_inner = [0.0f64; 16];
-    let mut v = [0.0f64; 16];
-    for i in 0..16 {
-        let id = if i % 5 == 0 { 1.0 } else { 0.0 };
-        u_inner[i] = B[1] * id + B[3] * a2[i] + B[5] * a4[i];
-        v[i] = B[0] * id + B[2] * a2[i] + B[4] * a4[i] + B[6] * a6[i];
-    }
-    let u = mat4_mul(&a, &u_inner);
-    let mut num = [0.0f64; 16];
-    let mut den = [0.0f64; 16];
-    for i in 0..16 {
-        num[i] = v[i] + u[i];
-        den[i] = v[i] - u[i];
-    }
-    let Some(mut e) = solve_4x4_mat(den, num) else {
-        return [f64::NAN; 16];
-    };
-    for _ in 0..s {
-        e = mat4_mul(&e, &e);
-        if e.iter().any(|x| !x.is_finite()) {
-            return [f64::NAN; 16];
-        }
-    }
-    e
-}
-
 /// Estado exacto `Σ(t)` de la ecuación de Lyapunov `dΣ/dt = A Σ + Σ Aᵀ + D` con `Σ(0) = ½ I₄`.
 ///
 /// En el subespacio cerrado `{I₄, σ_x ⊗ σ_z, -(σ_x ⊗ σ_x)}`, la dinámica se reduce exactamente a
 ///   c0' = -γ c0 + 2λ c2 + d_th,   c2' = 2λ c0 - γ c2 - 2ω c3,   c3' = 2ω c2 - γ c3.
-/// Para ω = 0 se evalúa en forma cerrada analítica O(1); para ω ≠ 0 mediante `expm4` exacto
-/// del sistema lineal aumentado 4 × 4 (unitario/simpléctico sin amortiguamiento artificial RK4).
+/// Para ω = 0 se evalúa en forma cerrada analítica O(1); para ω ≠ 0 mediante `linalg::expm4_real`
+/// exacto del sistema lineal aumentado 4 × 4 (unitario/simpléctico sin amortiguamiento artificial RK4).
 fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f64, gamma_diff: f64, t: f64) -> [f64; 16] {
     if t <= 0.0 {
         return cov_from_coords(0.5, 0.0, 0.0);
@@ -360,7 +243,7 @@ fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f6
         return cov_from_coords(0.5 * (sp + sm), 0.5 * (sp - sm), 0.0);
     }
     // Semejanza diagonal exacta D = diag(1, 1, 1, d_scale): acota |d_th * t / d_scale| <= 1
-    // evitando docenas de elevaciones al cuadrado extra en `expm4` para baños térmicos intensos.
+    // evitando docenas de elevaciones al cuadrado extra en `expm4_real` para baños térmicos intensos.
     let d_t = d_th * t;
     let d_scale = d_t.abs().max(1.0);
     let m = [
@@ -369,7 +252,7 @@ fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f6
         0.0, 2.0 * omega * t, -gamma_damp * t, 0.0,
         0.0, 0.0, 0.0, 0.0,
     ];
-    let e = expm4(&m);
+    let e = linalg::expm4_real(&m);
     let c0 = 0.5 * e[0] + e[3] * d_scale;
     let c2 = 0.5 * e[4] + e[7] * d_scale;
     let c3 = 0.5 * e[8] + e[11] * d_scale;

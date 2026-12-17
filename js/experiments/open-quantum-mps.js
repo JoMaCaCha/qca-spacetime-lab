@@ -10,7 +10,6 @@ import {
 
 export function registerOpenQuantumMps(api, helpers) {
   const {
-    Universe,
     addExperiment,
     runInWorker,
     yieldFrame: nextFrame,

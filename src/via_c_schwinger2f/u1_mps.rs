@@ -3,7 +3,7 @@
 
 use crate::linalg::{
     lanczos_real_ground_into, lq_complex_thin, lq_real_thin, qr_complex_thin, qr_real_thin,
-    svd_complex_tall, svd_real_tall, LanczosWorkspace,
+    svd_complex_tall_into, svd_real_tall_into, LanczosWorkspace, SvdWorkspace,
 };
 use crate::rng::SplitMix64;
 use crate::spinor::cx;
@@ -196,6 +196,7 @@ pub fn schwinger_2f_exact_mpo(n_rungs: usize, v_a: f64, v_b: f64, j_gauge: f64) 
 pub trait MpsScalar: Copy + PartialEq + Add<Output = Self> + AddAssign + Sub<Output = Self> + Mul<Output = Self> {
     fn zero() -> Self;
     fn one() -> Self;
+    fn nan() -> Self;
     fn is_zero(self) -> bool;
     fn conj(self) -> Self;
     fn scale_real(self, s: f64) -> Self;
@@ -204,7 +205,15 @@ pub trait MpsScalar: Copy + PartialEq + Add<Output = Self> + AddAssign + Sub<Out
     fn is_finite(self) -> bool;
     fn abs_max(self) -> f64;
     fn norm_sqr(self) -> f64;
-    fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>);
+    fn svd_tall_into(
+        mat: &[Self],
+        m: usize,
+        n: usize,
+        ws: &mut SvdWorkspace<Self>,
+        u: &mut Vec<Self>,
+        s: &mut Vec<f64>,
+        vh: &mut Vec<Self>,
+    );
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>);
     fn qr_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>);
     fn slice_norm(v: &[Self]) -> f64;
@@ -218,6 +227,10 @@ impl MpsScalar for f64 {
     #[inline(always)]
     fn one() -> Self {
         1.0
+    }
+    #[inline(always)]
+    fn nan() -> Self {
+        f64::NAN
     }
     #[inline(always)]
     fn is_zero(self) -> bool {
@@ -251,8 +264,16 @@ impl MpsScalar for f64 {
     fn norm_sqr(self) -> f64 {
         self * self
     }
-    fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>) {
-        svd_real_tall(mat, m, n)
+    fn svd_tall_into(
+        mat: &[Self],
+        m: usize,
+        n: usize,
+        ws: &mut SvdWorkspace<Self>,
+        u: &mut Vec<Self>,
+        s: &mut Vec<f64>,
+        vh: &mut Vec<Self>,
+    ) {
+        svd_real_tall_into(mat, m, n, ws, u, s, vh);
     }
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
         lq_real_thin(mat, m, n)
@@ -273,6 +294,10 @@ impl MpsScalar for C {
     #[inline(always)]
     fn one() -> Self {
         cx(1.0, 0.0)
+    }
+    #[inline(always)]
+    fn nan() -> Self {
+        cx(f64::NAN, f64::NAN)
     }
     #[inline(always)]
     fn is_zero(self) -> bool {
@@ -306,8 +331,16 @@ impl MpsScalar for C {
     fn norm_sqr(self) -> f64 {
         C::norm_sqr(&self)
     }
-    fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>) {
-        svd_complex_tall(mat, m, n)
+    fn svd_tall_into(
+        mat: &[Self],
+        m: usize,
+        n: usize,
+        ws: &mut SvdWorkspace<Self>,
+        u: &mut Vec<Self>,
+        s: &mut Vec<f64>,
+        vh: &mut Vec<Self>,
+    ) {
+        svd_complex_tall_into(mat, m, n, ws, u, s, vh);
     }
     fn lq_thin(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<Self>) {
         lq_complex_thin(mat, m, n)
@@ -337,7 +370,30 @@ pub type U1Cmps = U1MpsGen<C>;
 
 pub(super) const PHYS_Q: [i32; 2] = [1, -1];
 
-/// Workspace reutilizable para contracciones factorizadas O(D·χ³) de H_eff y entornos MPO.
+/// Metadatos de un sector U(1) dentro de los pools contiguos de `U1HeffScratch`.
+#[derive(Clone, Copy)]
+struct SectorSvdMeta {
+    q_mid: i32,
+    l0: usize,
+    l1: usize,
+    r0: usize,
+    r1: usize,
+    u_off: usize,
+    s_off: usize,
+    s_len: usize,
+    vh_off: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SvdPick {
+    sig: f64,
+    q: i32,
+    sec_idx: usize,
+    col_idx: usize,
+}
+
+/// Workspace reutilizable para contracciones factorizadas O(D·χ³) de H_eff, entornos MPO y SVD por
+/// bloques U(1) (`u1_svd_split_two_site`) sin asignaciones temporales por enlace ni por sector (P2-10).
 /// Invariante: `lt`, `t_l` y `t_r` se limpian únicamente en sus índices activos al finalizar
 /// `u1_apply_two_site_heff`, manteniéndose en cero en todos los sectores de carga prohibidos.
 pub(super) struct U1HeffScratch<T> {
@@ -349,6 +405,18 @@ pub(super) struct U1HeffScratch<T> {
     env_b: Vec<T>,
     used_l: Vec<bool>,
     used_r: Vec<bool>,
+    svd_left: Vec<(i32, usize, usize)>,
+    svd_right: Vec<(i32, usize, usize)>,
+    svd_mat: Vec<T>,
+    svd_u_blk: Vec<T>,
+    svd_s_blk: Vec<f64>,
+    svd_vh_blk: Vec<T>,
+    svd_u_pool: Vec<T>,
+    svd_s_pool: Vec<f64>,
+    svd_vh_pool: Vec<T>,
+    svd_sectors: Vec<SectorSvdMeta>,
+    svd_picks: Vec<SvdPick>,
+    svd_ws: SvdWorkspace<T>,
 }
 
 impl<T: MpsScalar> U1HeffScratch<T> {
@@ -362,6 +430,18 @@ impl<T: MpsScalar> U1HeffScratch<T> {
             env_b: Vec::new(),
             used_l: Vec::new(),
             used_r: Vec::new(),
+            svd_left: Vec::new(),
+            svd_right: Vec::new(),
+            svd_mat: Vec::new(),
+            svd_u_blk: Vec::new(),
+            svd_s_blk: Vec::new(),
+            svd_vh_blk: Vec::new(),
+            svd_u_pool: Vec::new(),
+            svd_s_pool: Vec::new(),
+            svd_vh_pool: Vec::new(),
+            svd_sectors: Vec::new(),
+            svd_picks: Vec::new(),
+            svd_ws: SvdWorkspace::new(),
         }
     }
 }
@@ -943,18 +1023,28 @@ pub(super) fn u1_apply_two_site_heff<T: MpsScalar>(
     sc: &mut U1HeffScratch<T>,
 ) {
     let (dl, dr) = (ctx.dl, ctx.dr);
-    let stride = dl * dr;
-    let lt_len = ctx.wl_dl * 4 * stride;
-    if sc.lt.len() < lt_len {
-        sc.lt.resize(lt_len, T::zero());
-    }
-    let tl_len = ctx.w_mid * 4 * stride;
-    if sc.t_l.len() < tl_len {
-        sc.t_l.resize(tl_len, T::zero());
-    }
-    let tr_len = ctx.wr_dr * 4 * stride;
-    if sc.t_r.len() < tr_len {
-        sc.t_r.resize(tr_len, T::zero());
+    let Some(stride) = dl.checked_mul(dr) else {
+        y_sub.fill(T::nan());
+        return;
+    };
+    let Some(lt_len) = ctx.wl_dl.checked_mul(4).and_then(|v| v.checked_mul(stride)) else {
+        y_sub.fill(T::nan());
+        return;
+    };
+    let Some(tl_len) = ctx.w_mid.checked_mul(4).and_then(|v| v.checked_mul(stride)) else {
+        y_sub.fill(T::nan());
+        return;
+    };
+    let Some(tr_len) = ctx.wr_dr.checked_mul(4).and_then(|v| v.checked_mul(stride)) else {
+        y_sub.fill(T::nan());
+        return;
+    };
+    if !crate::util::try_resize_vec(&mut sc.lt, lt_len, T::zero())
+        || !crate::util::try_resize_vec(&mut sc.t_l, tl_len, T::zero())
+        || !crate::util::try_resize_vec(&mut sc.t_r, tr_len, T::zero())
+    {
+        y_sub.fill(T::nan());
+        return;
     }
 
     // 1. Contracción directa L · θ_sub solo sobre entradas válidas U(1) y entradas no nulas de L.
@@ -1045,7 +1135,8 @@ pub(super) fn u1_apply_two_site_heff<T: MpsScalar>(
     }
 }
 
-/// SVD por bloques de carga `q_mid = q_L[a] + q(s1) = q_R[b] − q(s2)` de un tensor de dos sitios.
+/// SVD por bloques de carga `q_mid = q_L[a] + q(s1) = q_R[b] − q(s2)` de un tensor de dos sitios,
+/// reutilizando todos los búferes temporales y el `SvdWorkspace` dentro de `sc` (P2-10).
 /// Devuelve `(new_q, new_a, new_b, s_vec)`.
 #[allow(clippy::type_complexity)]
 pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
@@ -1055,157 +1146,170 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     psi_sub: &[T],
     chi_max: usize,
     going_right: bool,
-    theta_full: &mut Vec<T>,
+    sc: &mut U1HeffScratch<T>,
 ) -> Option<(Vec<i32>, Vec<T>, Vec<T>, Vec<f64>)> {
     if psi_sub.len() < valid.len() || psi_sub[..valid.len()].iter().any(|z| !z.is_finite()) {
         return None;
     }
     let dl = ql.len();
     let dr = qr.len();
-    let mut left_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dl);
+    sc.svd_left.clear();
+    sc.svd_left.reserve(2 * dl);
     for (s1, &q1) in PHYS_Q.iter().enumerate() {
         for (a, &qla) in ql.iter().enumerate() {
             let q = qla.checked_add(q1)?;
-            left_entries.push((q, s1, a));
+            sc.svd_left.push((q, s1, a));
         }
     }
-    left_entries.sort_by_key(|&(q, _, _)| q);
+    sc.svd_left.sort_by_key(|&(q, _, _)| q);
 
-    let mut right_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dr);
+    sc.svd_right.clear();
+    sc.svd_right.reserve(2 * dr);
     for (s2, &q2) in PHYS_Q.iter().enumerate() {
         for (b, &qrb) in qr.iter().enumerate() {
             let q = qrb.checked_sub(q2)?;
-            right_entries.push((q, s2, b));
+            sc.svd_right.push((q, s2, b));
         }
     }
-    right_entries.sort_by_key(|&(q, _, _)| q);
+    sc.svd_right.sort_by_key(|&(q, _, _)| q);
 
-    theta_full.resize(4 * dl * dr, T::zero());
-    theta_full[..4 * dl * dr].fill(T::zero());
+    sc.theta_full.resize(4 * dl * dr, T::zero());
+    sc.theta_full[..4 * dl * dr].fill(T::zero());
     for (k, &(_, _, _, _, idx)) in valid.iter().enumerate() {
-        theta_full[idx] = psi_sub[k];
+        sc.theta_full[idx] = psi_sub[k];
     }
 
-    #[derive(Clone, Copy)]
-    struct SvdPick {
-        sig: f64,
-        q: i32,
-        sec_idx: usize,
-        col_idx: usize,
-    }
-    struct SectorSvd<'a, T> {
-        q_mid: i32,
-        l_list: &'a [(i32, usize, usize)],
-        r_list: &'a [(i32, usize, usize)],
-        u: Vec<T>,
-        s: Vec<f64>,
-        vh: Vec<T>,
-    }
-
-    let mut sector_svds: Vec<SectorSvd<'_, T>> = Vec::new();
-    let mut mat: Vec<T> = Vec::new();
+    sc.svd_sectors.clear();
+    sc.svd_u_pool.clear();
+    sc.svd_s_pool.clear();
+    sc.svd_vh_pool.clear();
     let mut s_max_global = 0.0f64;
     let mut li = 0usize;
     let mut ri = 0usize;
-    while li < left_entries.len() && ri < right_entries.len() {
-        let ql_cur = left_entries[li].0;
-        let qr_cur = right_entries[ri].0;
+    while li < sc.svd_left.len() && ri < sc.svd_right.len() {
+        let ql_cur = sc.svd_left[li].0;
+        let qr_cur = sc.svd_right[ri].0;
         if ql_cur < qr_cur {
-            while li < left_entries.len() && left_entries[li].0 == ql_cur {
+            while li < sc.svd_left.len() && sc.svd_left[li].0 == ql_cur {
                 li += 1;
             }
             continue;
         }
         if qr_cur < ql_cur {
-            while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
+            while ri < sc.svd_right.len() && sc.svd_right[ri].0 == qr_cur {
                 ri += 1;
             }
             continue;
         }
         let l0 = li;
-        while li < left_entries.len() && left_entries[li].0 == ql_cur {
+        while li < sc.svd_left.len() && sc.svd_left[li].0 == ql_cur {
             li += 1;
         }
         let r0 = ri;
-        while ri < right_entries.len() && right_entries[ri].0 == qr_cur {
+        while ri < sc.svd_right.len() && sc.svd_right[ri].0 == qr_cur {
             ri += 1;
         }
-        let l_list = &left_entries[l0..li];
-        let r_list = &right_entries[r0..ri];
-        let bm = l_list.len();
-        let bn = r_list.len();
-        mat.clear();
-        mat.resize(bm * bn, T::zero());
-        for (ii, &(_, s1, a)) in l_list.iter().enumerate() {
-            for (jj, &(_, s2, b)) in r_list.iter().enumerate() {
-                mat[ii * bn + jj] = theta_full[((s1 * 2 + s2) * dl + a) * dr + b];
+        let bm = li - l0;
+        let bn = ri - r0;
+        sc.svd_mat.clear();
+        sc.svd_mat.resize(bm * bn, T::zero());
+        for (ii, &(_, s1, a)) in sc.svd_left[l0..li].iter().enumerate() {
+            for (jj, &(_, s2, b)) in sc.svd_right[r0..ri].iter().enumerate() {
+                sc.svd_mat[ii * bn + jj] = sc.theta_full[((s1 * 2 + s2) * dl + a) * dr + b];
             }
         }
-        let (u, s, vh) = T::svd_tall(&mat, bm, bn);
-        if !s.iter().all(|v| v.is_finite())
-            || !u.iter().all(|z| z.is_finite())
-            || !vh.iter().all(|z| z.is_finite())
+        T::svd_tall_into(
+            &sc.svd_mat,
+            bm,
+            bn,
+            &mut sc.svd_ws,
+            &mut sc.svd_u_blk,
+            &mut sc.svd_s_blk,
+            &mut sc.svd_vh_blk,
+        );
+        if !sc.svd_s_blk.iter().all(|v| v.is_finite())
+            || !sc.svd_u_blk.iter().all(|z| z.is_finite())
+            || !sc.svd_vh_blk.iter().all(|z| z.is_finite())
         {
             return None;
         }
-        if let Some(&s0) = s.first() {
+        if let Some(&s0) = sc.svd_s_blk.first() {
             if s0 > s_max_global {
                 s_max_global = s0;
             }
         }
-        sector_svds.push(SectorSvd { q_mid: ql_cur, l_list, r_list, u, s, vh });
+        let u_off = sc.svd_u_pool.len();
+        let s_off = sc.svd_s_pool.len();
+        let s_len = sc.svd_s_blk.len();
+        let vh_off = sc.svd_vh_pool.len();
+        sc.svd_u_pool.extend_from_slice(&sc.svd_u_blk);
+        sc.svd_s_pool.extend_from_slice(&sc.svd_s_blk);
+        sc.svd_vh_pool.extend_from_slice(&sc.svd_vh_blk);
+        sc.svd_sectors.push(SectorSvdMeta {
+            q_mid: ql_cur,
+            l0,
+            l1: li,
+            r0,
+            r1: ri,
+            u_off,
+            s_off,
+            s_len,
+            vh_off,
+        });
     }
 
     // Truncado relativo al máximo global `s_max_global` en todos los sectores U(1) sin clonar columnas.
     let tol_abs = if s_max_global > 0.0 { 1e-13 * s_max_global } else { f64::INFINITY };
-    let mut entries: Vec<SvdPick> = Vec::new();
+    sc.svd_picks.clear();
     let mut fallback: Option<SvdPick> = None;
-    for (sec_idx, sec) in sector_svds.iter().enumerate() {
-        for (col_idx, &sc) in sec.s.iter().enumerate() {
-            if sc < tol_abs {
-                if col_idx == 0 && fallback.is_none_or(|fb| sc > fb.sig) {
-                    fallback = Some(SvdPick { sig: sc, q: sec.q_mid, sec_idx, col_idx: 0 });
+    for (sec_idx, sec) in sc.svd_sectors.iter().enumerate() {
+        for (col_idx, &sig) in sc.svd_s_pool[sec.s_off..sec.s_off + sec.s_len].iter().enumerate() {
+            if sig < tol_abs {
+                if col_idx == 0 && fallback.is_none_or(|fb| sig > fb.sig) {
+                    fallback = Some(SvdPick { sig, q: sec.q_mid, sec_idx, col_idx: 0 });
                 }
                 continue;
             }
-            entries.push(SvdPick { sig: sc, q: sec.q_mid, sec_idx, col_idx });
+            sc.svd_picks.push(SvdPick { sig, q: sec.q_mid, sec_idx, col_idx });
         }
     }
-    if entries.is_empty() {
+    if sc.svd_picks.is_empty() {
         let fb = fallback?;
-        entries.push(fb);
+        sc.svd_picks.push(fb);
     }
-    entries.sort_by(|a, b| b.sig.total_cmp(&a.sig));
-    if entries.len() > chi_max {
-        entries.truncate(chi_max);
+    sc.svd_picks.sort_by(|a, b| b.sig.total_cmp(&a.sig));
+    if sc.svd_picks.len() > chi_max {
+        sc.svd_picks.truncate(chi_max);
     }
-    let k_new = entries.len();
-    let s_top = entries.first().map_or(0.0, |e| e.sig);
+    let k_new = sc.svd_picks.len();
+    let s_top = sc.svd_picks.first().map_or(0.0, |e| e.sig);
     let s_norm = if s_top > 0.0 && s_top.is_finite() {
-        s_top * entries.iter().map(|e| (e.sig / s_top).powi(2)).sum::<f64>().sqrt()
+        s_top * sc.svd_picks.iter().map(|e| (e.sig / s_top).powi(2)).sum::<f64>().sqrt()
     } else {
         0.0
     };
     if !(s_norm > 0.0 && s_norm.is_finite()) {
         return None;
     }
-    let s_vec: Vec<f64> = entries.iter().map(|e| e.sig / s_norm).collect();
+    let s_vec: Vec<f64> = sc.svd_picks.iter().map(|e| e.sig / s_norm).collect();
     let mut new_q = Vec::with_capacity(k_new);
     let mut new_a = vec![T::zero(); 2 * dl * k_new];
     let mut new_b = vec![T::zero(); 2 * k_new * dr];
-    for (c, e) in entries.iter().enumerate() {
+    for (c, e) in sc.svd_picks.iter().enumerate() {
         new_q.push(e.q);
         let sn = e.sig / s_norm;
-        let sec = &sector_svds[e.sec_idx];
-        let kk = sec.s.len();
-        let bn = sec.r_list.len();
+        let sec = sc.svd_sectors[e.sec_idx];
+        let kk = sec.s_len;
+        let bn = sec.r1 - sec.r0;
         let col = e.col_idx;
-        for (ii, &(_, s1, a)) in sec.l_list.iter().enumerate() {
-            let uval = sec.u[ii * kk + col];
+        let u_slice = &sc.svd_u_pool[sec.u_off..];
+        let vh_slice = &sc.svd_vh_pool[sec.vh_off..];
+        for (ii, &(_, s1, a)) in sc.svd_left[sec.l0..sec.l1].iter().enumerate() {
+            let uval = u_slice[ii * kk + col];
             new_a[s1 * dl * k_new + a * k_new + c] = if going_right { uval } else { uval.scale_real(sn) };
         }
-        for (jj, &(_, s2, b)) in sec.r_list.iter().enumerate() {
-            let vval = sec.vh[col * bn + jj];
+        for (jj, &(_, s2, b)) in sc.svd_right[sec.r0..sec.r1].iter().enumerate() {
+            let vval = vh_slice[col * bn + jj];
             new_b[s2 * k_new * dr + c * dr + b] = if going_right { vval.scale_real(sn) } else { vval };
         }
     }
@@ -1423,6 +1527,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
         }
         let mut sector_svds: Vec<BondSectorSvd<'_, T>> = Vec::new();
         let mut s_max_global = 0.0f64;
+        let mut svd_ws = SvdWorkspace::new();
         let ok_svd = for_each_matching_u1_sector(
             &left_entries,
             &right_entries,
@@ -1438,7 +1543,8 @@ impl<T: MpsScalar> U1MpsGen<T> {
                         mat[ii * bn + jj] = self.tensors[i][s * dl * dr + a * dr + b];
                     }
                 }
-                let (u, svals, vh) = T::svd_tall(&mat, bm, bn);
+                let (mut u, mut svals, mut vh) = (Vec::new(), Vec::new(), Vec::new());
+                T::svd_tall_into(&mat, bm, bn, &mut svd_ws, &mut u, &mut svals, &mut vh);
                 if !svals.iter().all(|v| v.is_finite())
                     || !u.iter().all(|z| z.is_finite())
                     || !vh.iter().all(|z| z.is_finite())
@@ -1716,6 +1822,22 @@ impl<T: MpsScalar> U1MpsGen<T> {
         true
     }
 
+    /// Marca tensores y espectros de Schmidt (`bond_s`, `center_s`) con `NaN` tras un aborto
+    /// de canonización o DMRG para impedir que lectores `right_canonical` lean datos obsoletos (P1-2).
+    pub(crate) fn poison_nan(&mut self) {
+        for t in &mut self.tensors {
+            t.fill(T::nan());
+        }
+        for bs in &mut self.bond_s {
+            bs.truncate(1);
+            bs.resize(1, f64::NAN);
+            bs.fill(f64::NAN);
+        }
+        self.center_s.truncate(1);
+        self.center_s.resize(1, f64::NAN);
+        self.center_s.fill(f64::NAN);
+    }
+
     /// Canoniza mediante barrido completo izquierda→derecha (QR U(1)) seguido de derecha→izquierda
     /// (SVD U(1)), dejando el estado en forma canónica derecha normalizada con centro en el sitio 0,
     /// refrescando exactamente todos los espectros de Schmidt (`bond_s` y `center_s`), y devolviendo
@@ -1725,9 +1847,11 @@ impl<T: MpsScalar> U1MpsGen<T> {
             return 0.0;
         }
         if !self.validate_shapes() {
+            self.poison_nan();
             return f64::NAN;
         }
         if self.tensors.iter().any(|t| t.iter().any(|z| !z.is_finite())) {
+            self.poison_nan();
             return f64::NAN;
         }
         let clear_zero = |mps: &mut Self| {
@@ -1746,6 +1870,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
         for t in &mut self.tensors {
             let s = slice_norm_scaled(t);
             if !s.is_finite() {
+                self.poison_nan();
                 return f64::NAN;
             }
             if s == 0.0 {
@@ -1761,10 +1886,12 @@ impl<T: MpsScalar> U1MpsGen<T> {
         // 1. Barrido izquierda -> derecha (QR delgada por sector U(1)): deja `0..l-1` isométricos a la izquierda.
         for i in 0..self.l.saturating_sub(1) {
             if !self.left_canonicalize_bond(i) {
+                self.poison_nan();
                 return f64::NAN;
             }
             let step_nrm = slice_norm_scaled(&self.tensors[i + 1]);
             if !step_nrm.is_finite() {
+                self.poison_nan();
                 return f64::NAN;
             }
             if step_nrm == 0.0 {
@@ -1781,10 +1908,12 @@ impl<T: MpsScalar> U1MpsGen<T> {
         //    los valores singulares en cada enlace `i` son exactamente el espectro de Schmidt del corte.
         for i in (1..self.l).rev() {
             if !self.right_canonicalize_bond(i, false, true) {
+                self.poison_nan();
                 return f64::NAN;
             }
             let step_nrm = slice_norm_scaled(&self.tensors[i - 1]);
             if !step_nrm.is_finite() {
+                self.poison_nan();
                 return f64::NAN;
             }
             if step_nrm == 0.0 {
@@ -1799,6 +1928,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
 
         let nrm = slice_norm_scaled(&self.tensors[0]);
         if !nrm.is_finite() {
+            self.poison_nan();
             return f64::NAN;
         }
         if nrm == 0.0 {
@@ -2208,7 +2338,7 @@ impl U1Mps {
     /// Inicializa un MPS válido en el sector de carga total exacta `Q = 0` si `l` es par (medio llenado)
     /// o `Q = +1` si `l` es impar (donde `Q = 0` es imposible con `phys_q = [+1, -1]`).
     pub fn seed_u1(l: usize, seed: u64) -> Self {
-        if l == 0 {
+        if l == 0 || l > 1024 {
             return U1Mps {
                 l: 0,
                 q_bonds: vec![vec![0]],
@@ -2281,15 +2411,45 @@ impl U1Mps {
     }
 }
 
+/// Estima la huella total de memoria (bytes) de `run_u1_dmrg`: entornos L/R (`2·L·D_w·χ²`),
+/// `U1HeffScratch` (`(3·D_w + 1)·4·χ²`), tablas de `U1TwoSiteCtx` (`D_w·4·χ²·u32`) y `LanczosWorkspace` (`19·4·χ²`).
+pub(crate) fn estimate_u1_dmrg_bytes(l: usize, max_dw: usize, chi_max: usize) -> Option<usize> {
+    let chi2 = chi_max.checked_mul(chi_max)?;
+    let f64_sz = std::mem::size_of::<f64>();
+    let env_bytes = l
+        .checked_mul(2)?
+        .checked_mul(max_dw)?
+        .checked_mul(chi2)?
+        .checked_mul(f64_sz)?;
+    let scratch_bytes = max_dw
+        .checked_mul(3)?
+        .checked_add(1)?
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(f64_sz)?;
+    let ctx_bytes = max_dw
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(std::mem::size_of::<u32>())?;
+    let lanczos_bytes = 19usize
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(f64_sz)?;
+    env_bytes
+        .checked_add(scratch_bytes)?
+        .checked_add(ctx_bytes)?
+        .checked_add(lanczos_bytes)
+}
+
 /// DMRG variacional de dos sitios con conservación estricta de simetría U(1) por bloques de carga
 /// (Lanczos DGKS restringido al subespacio de carga exacta + SVD independiente por bloque q_mid).
 pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
-    let l = mpo.sites.len();
-    if l < 2 || chi_max == 0 {
-        return (0.0, U1Mps::seed_u1(l, 0x18C0_4242 ^ (l as u64 * 131)));
-    }
     if !validate_u1_mpo(mpo) {
         return (f64::NAN, U1Mps::seed_u1(0, 0));
+    }
+    let l = mpo.sites.len();
+    if chi_max == 0 {
+        return (0.0, U1Mps::seed_u1(l, 0x18C0_4242 ^ (l as u64 * 131)));
     }
     let chi_max = chi_max.clamp(1, 256);
     let max_dw = mpo.sites.iter().map(|s| s.dl.max(s.dr)).max().unwrap_or(1);
@@ -2297,13 +2457,8 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
     let max_total_env_bytes: usize = 128 * 1024 * 1024;
     #[cfg(not(target_arch = "wasm32"))]
     let max_total_env_bytes: usize = 1024 * 1024 * 1024;
-    let env_budget_ok = l
-        .checked_mul(2)
-        .and_then(|v| v.checked_mul(max_dw))
-        .and_then(|v| v.checked_mul(chi_max))
-        .and_then(|v| v.checked_mul(chi_max))
-        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
-        .is_some_and(|b| b <= max_total_env_bytes);
+    let env_budget_ok =
+        estimate_u1_dmrg_bytes(l, max_dw, chi_max).is_some_and(|b| b <= max_total_env_bytes);
     if !env_budget_ok {
         return (f64::NAN, U1Mps::seed_u1(0, 0));
     }
@@ -2346,6 +2501,7 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
             );
             if n_val == 0 {
                 // Evita dejar l_env[i + 1] o r_env[i + 1] vacío y provocar panic OOB en el enlace siguiente.
+                mps.poison_nan();
                 return (f64::NAN, mps);
             }
             u1_contract_two_site_into(&mps.tensors[i], &mps.tensors[i + 1], dl, dm, dr, &ctx.valid, &mut v0_buf);
@@ -2360,6 +2516,7 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
                 },
             );
             if !e_bond.is_finite() {
+                mps.poison_nan();
                 return (f64::NAN, mps);
             }
             if e_bond < e_best {
@@ -2372,8 +2529,9 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
                 &psi_opt[..n_val],
                 chi_max,
                 going_right,
-                &mut scratch.theta_full,
+                &mut scratch,
             ) else {
+                mps.poison_nan();
                 return (f64::NAN, mps);
             };
             let k_new = new_q.len();
@@ -2401,6 +2559,9 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
     u1_update_right_into(&r_env[1], &mps.tensors[0], 1, mps.q_bonds[1].len(), &mpo.sites[0], &mut scratch, &mut e_var_buf);
     let e_var = e_var_buf[0];
     let _ = e_best;
-    let e_out = if e_var.is_finite() { e_var } else { f64::NAN };
-    (e_out, mps)
+    if !e_var.is_finite() {
+        mps.poison_nan();
+        return (f64::NAN, mps);
+    }
+    (e_var, mps)
 }

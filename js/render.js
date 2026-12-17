@@ -360,9 +360,10 @@ export function frame(now) {
     S.frame++;
     if (!isBusy()) {
       if (advanced || S.diagDirty || S.diagPending || S.spectrumPending) {
-        // When paused and no longer receiving live input (`!wasDirty && !S.pointer`), flush pending
-        // diagnostics immediately on the idle frame instead of spinning up to 29 empty rAF frames.
-        const flushPausedIdle = Boolean(S.paused && !wasDirty && !S.pointer && (S.diagPending || S.spectrumPending));
+        // When paused or on a static batch engine and no longer receiving live input
+        // (`!wasDirty && !S.pointer`), flush pending diagnostics immediately on the idle frame
+        // instead of spinning up to 29 empty rAF frames.
+        const flushPausedIdle = Boolean((S.paused || isStaticBatchEngine()) && !wasDirty && !S.pointer && (S.diagPending || S.spectrumPending));
         if (S.diagDirty || flushPausedIdle || S.frame % 10 === 0) {
           const changed = refreshAnalysis();
           updateHUD();

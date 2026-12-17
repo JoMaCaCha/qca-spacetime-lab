@@ -421,8 +421,13 @@ impl QuantumSpacetimeUniverse {
         let mut maxima: Vec<f64> = Vec::new();
         let mut t = 0.0;
         let mut iters = 0usize;
+        let mut diverged = false;
         while maxima.len() < 12 && t < 1e5 && iters < 500_000 {
-            if !phi.is_finite() || !pi.is_finite() || (pi == 0.0 && (phi * phi - v * v).abs() * phi.abs() < 1e-15) {
+            if !phi.is_finite() || !pi.is_finite() {
+                diverged = true;
+                break;
+            }
+            if pi == 0.0 && (phi * phi - v * v).abs() * phi.abs() < 1e-15 {
                 break;
             }
             iters += 1;
@@ -431,11 +436,15 @@ impl QuantumSpacetimeUniverse {
             phi += dt * pi;
             t += dt;
             if !phi.is_finite() || !pi.is_finite() {
+                diverged = true;
                 break;
             }
             if pold > 0.0 && pi <= 0.0 {
                 maxima.push(t - dt * pi / (pi - pold));
             }
+        }
+        if diverged {
+            return f64::NAN;
         }
         if maxima.len() < 3 {
             return 0.0;
@@ -576,7 +585,15 @@ impl QuantumSpacetimeUniverse {
             c += ex * cs;
             s += ex * sn;
         }
-        2.0 * c.hypot(s) / n as f64
+        // Factor 1 para los modos reales no duplicados (DC k ≡ 0 y Nyquist 2k ≡ W con W par);
+        // factor 2 para pares conjugados (k, W − k).
+        let k_mod = (k_index as usize) % w;
+        let scale = if k_mod == 0 || (w.is_multiple_of(2) && 2 * k_mod == w) {
+            1.0
+        } else {
+            2.0
+        };
+        scale * c.hypot(s) / n as f64
     }
 }
 

@@ -304,6 +304,63 @@ def verify_via_c_primary_artifacts(data_dir: pathlib.Path, v_a: float = 1.0, v_b
           f"Expected central-charge drop c_eff(J=0) ~ 2 -> c_eff(J=1) ~ 1 in {json_primary}: {c_j0} vs {c_j10}")
 
 
+def exact_qed_1loop_photon_rg_factor() -> float:
+    """Exact 1-loop N_f = 1 QED RG suppression factor (alpha_IR / alpha_UV)^4 from m_e to E_Planck."""
+    alpha_ir = 1.0 / 137.035999
+    e_planck_gev = 1.22089e19
+    m_e_gev = 5.1099895e-4
+    ln_ratio = math.log(e_planck_gev / m_e_gev)
+    alpha_uv_qed1 = alpha_ir / (1.0 - (2.0 * alpha_ir / (3.0 * math.pi)) * ln_ratio)
+    return (alpha_ir / alpha_uv_qed1) ** 4
+
+
+def verify_via_c_tdvp_summary(json_tdvp: pathlib.Path) -> tuple[int, int, float, float, float]:
+    """Validate via_c_tdvp_resumen.json including algebraic consistency of mismatch_LC_*."""
+    check(json_tdvp.exists(), f"Missing TDVP summary JSON: {json_tdvp}")
+    tdvp_doc = load_json(json_tdvp)
+    check(tdvp_doc.get("via") == "C-TDVP-BKT", f"Unexpected via tag in {json_tdvp}: {tdvp_doc.get('via')}")
+    for key in (
+        "nr_tdvp",
+        "l_sites",
+        "chi_tdvp",
+        "vA_LC_J0",
+        "vB_LC_J0",
+        "mismatch_LC_J0",
+        "vA_LC_J050",
+        "vB_LC_J050",
+        "mismatch_LC_J050",
+        "max_energy_drift",
+    ):
+        check(key in tdvp_doc, f"Missing {key} in {json_tdvp}")
+    nr_tdvp = parse_int(tdvp_doc["nr_tdvp"], "tdvp.nr_tdvp")
+    l_sites = parse_int(tdvp_doc["l_sites"], "tdvp.l_sites")
+    chi_tdvp = parse_int(tdvp_doc["chi_tdvp"], "tdvp.chi_tdvp")
+    check(nr_tdvp >= 8 and l_sites == 2 * nr_tdvp and chi_tdvp >= 16, f"Invalid TDVP geometry in {json_tdvp}: {tdvp_doc}")
+    va0 = require_finite(tdvp_doc["vA_LC_J0"], "tdvp.vA_LC_J0")
+    vb0 = require_finite(tdvp_doc["vB_LC_J0"], "tdvp.vB_LC_J0")
+    mis0 = require_finite(tdvp_doc["mismatch_LC_J0"], "tdvp.mismatch_LC_J0")
+    va5 = require_finite(tdvp_doc["vA_LC_J050"], "tdvp.vA_LC_J050")
+    vb5 = require_finite(tdvp_doc["vB_LC_J050"], "tdvp.vB_LC_J050")
+    mis5 = require_finite(tdvp_doc["mismatch_LC_J050"], "tdvp.mismatch_LC_J050")
+    drift = require_finite(tdvp_doc["max_energy_drift"], "tdvp.max_energy_drift")
+    check(
+        va0 > 0.0 and vb0 > 0.0 and va5 > 0.0 and vb5 > 0.0
+        and 0.0 <= mis5 < mis0 and 0.0 <= drift < 1e-3,
+        f"Invalid TDVP lightcone/energy metrics in {json_tdvp}: {tdvp_doc}",
+    )
+    exp_mis0 = 2.0 * abs(va0 - vb0) / (va0 + vb0)
+    exp_mis5 = 2.0 * abs(va5 - vb5) / (va5 + vb5)
+    check(
+        abs(mis0 - exp_mis0) < 1e-4,
+        f"Inconsistent mismatch_LC_J0 in {json_tdvp}: {mis0} vs 2|vA-vB|/(vA+vB)={exp_mis0:.6f}",
+    )
+    check(
+        abs(mis5 - exp_mis5) < 1e-4,
+        f"Inconsistent mismatch_LC_J050 in {json_tdvp}: {mis5} vs 2|vA-vB|/(vA+vB)={exp_mis5:.6f}",
+    )
+    return l_sites, chi_tdvp, mis0, mis5, drift
+
+
 def main() -> int:
     data_dir = DATA_DIR
     v_a, v_b = 1.0, 0.45
@@ -412,9 +469,10 @@ def main() -> int:
     sc_mis_3d = require_finite(sc_meta["mis_3d_coulomb_ir"], "via_c_scaling.mis_3d_coulomb_ir")
     sc_mis_1d = require_finite(sc_meta["mis_1d_schwinger_ir"], "via_c_scaling.mis_1d_schwinger_ir")
     check(abs(sc_v_geom - v_geom) < 1e-5, f"v_geom mismatch in {json_sc}: {sc_v_geom}")
+    rg_exact = exact_qed_1loop_photon_rg_factor()
     check(
-        abs(sc_rg - 0.7171) < 0.01,
-        f"Stale rg_factor_3d_phot in {json_sc}: expected ~0.7171 (N_f=1 QED RG), got {sc_rg}",
+        abs(sc_rg - rg_exact) < 1e-4,
+        f"Stale rg_factor_3d_phot in {json_sc}: expected analytical 1-loop QED RG {rg_exact:.6f}, got {sc_rg}",
     )
     check(
         sc_mis_uv > 0.0 and sc_mis_3d > 0.65 * sc_mis_uv and 0.0 <= sc_mis_1d < 1e-3,
@@ -482,38 +540,7 @@ def main() -> int:
 
     # 6. Cross-check TDVP summary JSON (via_c_tdvp_resumen.json)
     json_tdvp = data_dir / "via_c_tdvp_resumen.json"
-    check(json_tdvp.exists(), f"Missing TDVP summary JSON: {json_tdvp}")
-    tdvp_doc = load_json(json_tdvp)
-    check(tdvp_doc.get("via") == "C-TDVP-BKT", f"Unexpected via tag in {json_tdvp}: {tdvp_doc.get('via')}")
-    for key in (
-        "nr_tdvp",
-        "l_sites",
-        "chi_tdvp",
-        "vA_LC_J0",
-        "vB_LC_J0",
-        "mismatch_LC_J0",
-        "vA_LC_J050",
-        "vB_LC_J050",
-        "mismatch_LC_J050",
-        "max_energy_drift",
-    ):
-        check(key in tdvp_doc, f"Missing {key} in {json_tdvp}")
-    nr_tdvp = parse_int(tdvp_doc["nr_tdvp"], "tdvp.nr_tdvp")
-    l_sites = parse_int(tdvp_doc["l_sites"], "tdvp.l_sites")
-    chi_tdvp = parse_int(tdvp_doc["chi_tdvp"], "tdvp.chi_tdvp")
-    check(nr_tdvp >= 8 and l_sites == 2 * nr_tdvp and chi_tdvp >= 16, f"Invalid TDVP geometry in {json_tdvp}: {tdvp_doc}")
-    va0 = require_finite(tdvp_doc["vA_LC_J0"], "tdvp.vA_LC_J0")
-    vb0 = require_finite(tdvp_doc["vB_LC_J0"], "tdvp.vB_LC_J0")
-    mis0 = require_finite(tdvp_doc["mismatch_LC_J0"], "tdvp.mismatch_LC_J0")
-    va5 = require_finite(tdvp_doc["vA_LC_J050"], "tdvp.vA_LC_J050")
-    vb5 = require_finite(tdvp_doc["vB_LC_J050"], "tdvp.vB_LC_J050")
-    mis5 = require_finite(tdvp_doc["mismatch_LC_J050"], "tdvp.mismatch_LC_J050")
-    drift = require_finite(tdvp_doc["max_energy_drift"], "tdvp.max_energy_drift")
-    check(
-        va0 > 0.0 and vb0 > 0.0 and va5 > 0.0 and vb5 > 0.0
-        and 0.0 <= mis5 < mis0 and 0.0 <= drift < 1e-3,
-        f"Invalid TDVP lightcone/energy metrics in {json_tdvp}: {tdvp_doc}",
-    )
+    l_sites, chi_tdvp, mis0, mis5, drift = verify_via_c_tdvp_summary(json_tdvp)
     print(f"  via_c_tdvp_resumen.json: L={l_sites}, chi={chi_tdvp}, mis(J=0)={mis0:.4f} -> mis(J=0.5)={mis5:.4f}, drift={drift:.2e} [OK]")
 
     check(math.isfinite(max_abs_err) and max_abs_err < 1e-6, f"Rust vs Python/SciPy mismatch exceeded 1e-6: {max_abs_err}")

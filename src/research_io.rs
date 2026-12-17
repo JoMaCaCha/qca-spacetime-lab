@@ -174,52 +174,48 @@ pub fn integrated_autocorr_time(xs: &[f64]) -> f64 {
     }
     let max_lag = n / 3;
     let mut tau = 0.5;
+    let mut used_fft = false;
     if n >= 256 {
-        let Some(n_fft) = n.checked_mul(2).and_then(usize::checked_next_power_of_two) else {
-            return f64::NAN;
-        };
-        let Some(mut buf) =
-            crate::util::try_alloc_vec(n_fft, rustfft::num_complex::Complex::new(0.0f64, 0.0))
-        else {
-            return f64::NAN;
-        };
-        for (i, &x) in xs.iter().enumerate() {
-            buf[i].re = ((x / scale) - mu_s) / dev_s;
-        }
-        let (Some(fwd), Some(inv)) = (
-            crate::fftn::try_plan_fft_forward_f64(n_fft),
-            crate::fftn::try_plan_fft_inverse_f64(n_fft),
-        ) else {
-            return f64::NAN;
-        };
-        let sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
-        let Some(mut scratch) =
-            crate::util::try_alloc_vec(sc_len, rustfft::num_complex::Complex::new(0.0f64, 0.0))
-        else {
-            return f64::NAN;
-        };
-        fwd.process_with_scratch(&mut buf, &mut scratch);
-        for v in &mut buf {
-            *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
-        }
-        inv.process_with_scratch(&mut buf, &mut scratch);
-        let inv_nfft = 1.0 / n_fft as f64;
-        for (lag, bin) in buf.iter().enumerate().take(max_lag + 1).skip(1) {
-            let cnt = n - lag;
-            let num = bin.re * inv_nfft;
-            let rho = (num / cnt as f64) / c0;
-            if !rho.is_finite() {
-                return f64::NAN;
-            }
-            if rho <= 0.0 {
-                break;
-            }
-            tau += rho;
-            if (lag as f64) >= 6.0 * tau {
-                break;
+        if let Some(n_fft) = n.checked_mul(2).and_then(usize::checked_next_power_of_two) {
+            if let (Some(fwd), Some(inv)) = (
+                crate::fftn::try_plan_fft_forward_f64(n_fft),
+                crate::fftn::try_plan_fft_inverse_f64(n_fft),
+            ) {
+                let sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+                if let (Some(mut buf), Some(mut scratch)) = (
+                    crate::util::try_alloc_vec(n_fft, rustfft::num_complex::Complex::new(0.0f64, 0.0)),
+                    crate::util::try_alloc_vec(sc_len, rustfft::num_complex::Complex::new(0.0f64, 0.0)),
+                ) {
+                    for (i, &x) in xs.iter().enumerate() {
+                        buf[i].re = ((x / scale) - mu_s) / dev_s;
+                    }
+                    fwd.process_with_scratch(&mut buf, &mut scratch);
+                    for v in &mut buf {
+                        *v = rustfft::num_complex::Complex::new(v.norm_sqr(), 0.0);
+                    }
+                    inv.process_with_scratch(&mut buf, &mut scratch);
+                    let inv_nfft = 1.0 / n_fft as f64;
+                    for (lag, bin) in buf.iter().enumerate().take(max_lag + 1).skip(1) {
+                        let cnt = n - lag;
+                        let num = bin.re * inv_nfft;
+                        let rho = (num / cnt as f64) / c0;
+                        if !rho.is_finite() {
+                            return f64::NAN;
+                        }
+                        if rho <= 0.0 {
+                            break;
+                        }
+                        tau += rho;
+                        if (lag as f64) >= 6.0 * tau {
+                            break;
+                        }
+                    }
+                    used_fft = true;
+                }
             }
         }
-    } else {
+    }
+    if !used_fft {
         for lag in 1..=max_lag {
             let mut num = 0.0;
             let cnt = n - lag;

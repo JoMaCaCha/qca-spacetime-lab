@@ -29,18 +29,24 @@ export { Universe };
 const SELF_ALIAS_GUARDED = Symbol('qcaSelfAliasGuarded');
 
 /**
- * Runtime defense-in-depth self-alias guard on `QuantumSpacetimeUniverse.prototype`.
- * Complements the build-time guard in `scripts/build_wasm.mjs` so even a raw `wasm-pack`
- * build cannot brick a handle via `u.copy_field_from(u)` / `u.add_field_from(u, ...)`.
+ * Runtime defense-in-depth use-after-free (`__wbg_ptr === 0`) and self-alias guards on
+ * `QuantumSpacetimeUniverse.prototype`. Complements the build-time guard in `scripts/build_wasm.mjs`
+ * so even a raw `wasm-pack` build cannot brick the module via freed handles or self-aliasing.
  */
 export function hardenUniversePrototype(Ctor = Universe) {
   const proto = Ctor && Ctor.prototype;
   if (!proto || proto[SELF_ALIAS_GUARDED]) return;
+  const assertLivePair = (selfObj, otherObj) => {
+    if (!selfObj || selfObj.__wbg_ptr === 0 || !otherObj || otherObj.__wbg_ptr === 0) {
+      throw new Error('Use-after-free on QuantumSpacetimeUniverse handle');
+    }
+  };
   for (const name of ['copy_field_from', 'copy_em_from', 'copy_gauge_from']) {
     const orig = proto[name];
     if (typeof orig !== 'function') continue;
     proto[name] = function guardedCopyFrom(other) {
-      if (this && other && this.__wbg_ptr !== 0 && (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr))) {
+      assertLivePair(this, other);
+      if (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr)) {
         return;
       }
       return orig.call(this, other);
@@ -49,7 +55,8 @@ export function hardenUniversePrototype(Ctor = Universe) {
   if (typeof proto.add_field_from === 'function') {
     const origAdd = proto.add_field_from;
     proto.add_field_from = function guardedAddFieldFrom(other, dx, dy, dz, phase) {
-      if (this && other && this.__wbg_ptr !== 0 && (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr))) {
+      assertLivePair(this, other);
+      if (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr)) {
         if (typeof this.add_self_shifted === 'function') {
           this.add_self_shifted(dx, dy, dz, phase);
           return;
@@ -57,6 +64,14 @@ export function hardenUniversePrototype(Ctor = Universe) {
         throw new Error('Self-aliasing add_field_from requires add_self_shifted export');
       }
       return origAdd.call(this, other, dx, dy, dz, phase);
+    };
+  }
+  for (const name of ['plaquette_distance', 'sm_density_distance', 'spinor_density_distance']) {
+    const orig = proto[name];
+    if (typeof orig !== 'function') continue;
+    proto[name] = function guardedCrossRead(other) {
+      assertLivePair(this, other);
+      return orig.call(this, other);
     };
   }
   proto[SELF_ALIAS_GUARDED] = true;
@@ -381,9 +396,8 @@ function lockUiAfterCrash() {
     if (el) el.disabled = true;
   }
   const viewEl = $('view');
-  if (viewEl) {
-    if (viewEl.style) viewEl.style.pointerEvents = 'none';
-    if (typeof viewEl.setAttribute === 'function') viewEl.setAttribute('aria-disabled', 'true');
+  if (viewEl && typeof viewEl.setAttribute === 'function') {
+    viewEl.setAttribute('aria-disabled', 'true');
   }
   if (typeof document.querySelector === 'function') {
     const aside = document.querySelector('aside');

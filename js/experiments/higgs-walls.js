@@ -13,16 +13,13 @@ import {
   besselK0,
   forgacsF,
   leapOmega,
-  unpackVortices,
 } from '../utils.js';
 
 export function registerHiggsWalls(api, helpers) {
   const {
-    S,
     addExperiment,
     sliderSet,
     scenarioUniverse,
-    f32view,
     readHiggsVortices,
     runInWorker,
     yieldFrame: nextFrame,
@@ -31,12 +28,6 @@ export function registerHiggsWalls(api, helpers) {
 
 /** Universo del laboratorio con el U(1) dinámico (q, κ = 0,25, s), listo para set_higgs. */
 function gaugeUniverse(ctx, grid, q, s = 1) { const u = ctx.universe(grid); u.set_field_substeps(s); u.set_em(2, q, 0.25); return u; }
-function higgsVortices(u) {
-  if (typeof readHiggsVortices === 'function') return readHiggsVortices(u);
-  let n = Math.min(u.higgs_vortex_count(), 4096);
-  if (typeof u.higgs_vortices_len === 'function') n = Math.min(n, Math.floor(u.higgs_vortices_len() / 3));
-  return n > 0 ? unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n) : [];
-}
 const BPS_UNIT = 2 * Math.PI * 0.25;
 /** n cuantos de flujo uniforme relajados (q, energía compacta, η = 0,02). */
 async function relaxedFlux(ctx, grid, q, lam, nflux, steps, p0, p1, label, noise = 0.01, free = 0) {
@@ -130,7 +121,7 @@ addExperiment({
   id: 39, title: 'Meissner y cuantización del flujo', desc: 'Un cuanto de flujo repartido uniformemente en 128² (q = 0,1, energía compacta, punto de Bogomolny) y relajación (η = 0,02, 6000 pasos). El condensado lo concentra en un vórtice con flujo 2π/q, y B decae fuera como K₀(r/λ_L) (el ajuste usa r > 2λ_L, fuera del núcleo). Después, 4 cuantos en tipo II.',
   async run(ctx) {
     const u = await relaxedFlux(ctx, '2d-128', 0.1, 0.00125, 1, 6000, 0, 0.5, '1 cuanto');
-    const vs = higgsVortices(u); const [vx, vy] = vs.length ? vs[0] : [64, 64];
+    const vs = readHiggsVortices(u); const [vx, vy] = vs.length ? vs[0] : [64, 64];
     let fl = 0;
     const sumR = new Float64Array(41), cntR = new Uint32Array(41);
     for (let y = 0; y < 128; y++) {
@@ -174,7 +165,7 @@ addExperiment({
     }
     const lamL = u.higgs_masses()[2];
     const u4 = await relaxedFlux(ctx, '2d-128', 0.1, 0.005, 4, 12000, 0.5, 1, '4 cuantos (tipo II)');
-    const v4 = higgsVortices(u4);
+    const v4 = readHiggsVortices(u4);
     return {
       id: 39, rows: [
         { label: 'vórtices con 1 cuanto', pred: 'exactamente 1, de devanado 1', meas: vs.map(v => v[2]).join(', ') || 'ninguno', ok: vs.length === 1 && vs[0][2] === 1 },
@@ -484,7 +475,7 @@ addExperiment({
     const out = {};
     for (const [j, lam, lab] of [[0, 0.01125, 'tipo II'], [1, 0.0007, 'tipo I']]) {
       const u = await relaxedFlux(ctx, '2d-96', 0.15, lam, 24, 20000, j / 2, (j + 1) / 2, lab, 0.3, 2000);
-      const vs = higgsVortices(u); out[lab] = { vs, p: psi6(vs.filter(v => v[2] > 0)) };
+      const vs = readHiggsVortices(u); out[lab] = { vs, p: psi6(vs.filter(v => v[2] > 0)) };
     }
     const t2 = out['tipo II'], t1 = out['tipo I'];
     return {
@@ -512,7 +503,7 @@ addExperiment({
       $('color-mode').value = '6'; u.set_render_mode(6); u.set_relaxation(0.05);
       await ctx.run(3000, 200, s => ctx.progress((k + s / 3000) / total)); k++;
       if (release) { u.clear_higgs_pins(); await ctx.run(200, 50); }
-      return { e: u.higgs_energy() / BPS_UNIT, xs: higgsVortices(u).filter(v => v[2] > 0).map(v => v[0]) };
+      return { e: u.higgs_energy() / BPS_UNIT, xs: readHiggsVortices(u).filter(v => v[2] > 0).map(v => v[0]) };
     };
     const res = {}, rows = [];
     for (const [r, lab] of cases) {
@@ -607,7 +598,7 @@ addExperiment({
       await ctx.run(1500, 100, d => ctx.progress((j + 0.4 * d / 1500) / runs.length, `${lab}: relajando`));
       u.set_relaxation(0); u.clear_higgs_pins(); u.boost_higgs_region(49, 57, 97, 137, v, 0); u.boost_higgs_region(97, 57, 145, 137, -v, 0);
       const steps = Math.round(48 / v) + 50, rel = []; let last = null;
-      await ctx.run(steps, 4, t => { if (t % 2 === 0) { const p = higgsVortices(u).filter(q => q[2] > 0); if (p.length === 2) { let pair = [p[0], p[1]]; if (last) { if (Math.hypot(minImage(p[1][0] - last[0][0], 192), minImage(p[1][1] - last[0][1], 192)) < Math.hypot(minImage(p[0][0] - last[0][0], 192), minImage(p[0][1] - last[0][1], 192))) pair = [p[1], p[0]]; } else if (p[0][0] > p[1][0]) pair = [p[1], p[0]]; rel.push([t, minImage(pair[1][0] - pair[0][0], 192), minImage(pair[1][1] - pair[0][1], 192)]); last = pair; } } ctx.progress((j + 0.4 + 0.6 * t / steps) / runs.length, lab); });
+      await ctx.run(steps, 4, t => { if (t % 2 === 0) { const p = readHiggsVortices(u).filter(q => q[2] > 0); if (p.length === 2) { let pair = [p[0], p[1]]; if (last) { if (Math.hypot(minImage(p[1][0] - last[0][0], 192), minImage(p[1][1] - last[0][1], 192)) < Math.hypot(minImage(p[0][0] - last[0][0], 192), minImage(p[0][1] - last[0][1], 192))) pair = [p[1], p[0]]; } else if (p[0][0] > p[1][0]) pair = [p[1], p[0]]; rel.push([t, minImage(pair[1][0] - pair[0][0], 192), minImage(pair[1][1] - pair[0][1], 192)]); last = pair; } } ctx.progress((j + 0.4 + 0.6 * t / steps) / runs.length, lab); });
       let angle = NaN;
       if (rel.length > 0) {
         const tc = rel.reduce((a, r) => Math.hypot(r[1], r[2]) < Math.hypot(a[1], a[2]) ? r : a, rel[0])[0];

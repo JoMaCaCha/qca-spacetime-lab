@@ -24,14 +24,37 @@ fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+/// Verifica si `CARGO_MANIFEST_DIR` contiene directamente un `.git` propio (directorio o archivo
+/// `gitdir:` de *worktree*) sin ascender a directorios padres, evitando heredar repos ajenos cuando
+/// el binario `git` no está disponible en el entorno.
+fn resolve_local_dot_git(manifest: &Path) -> Option<PathBuf> {
+    let dot_git = manifest.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let resolved = if p.is_absolute() { p } else { manifest.join(p) };
+            if resolved.exists() {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
 /// Verifica que `CARGO_MANIFEST_DIR` coincida con la raíz del repositorio Git (`--show-toplevel`)
 /// para que un tarball empaquetado (p. ej. Zenodo) dentro de otro repo nunca herede un SHA ajeno.
+/// Si el binario `git` no está disponible, solo acepta un `.git` presente en `CARGO_MANIFEST_DIR`.
 fn is_own_git_repo() -> bool {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
         return false;
     };
     let Some(top) = run_trimmed("git", &["rev-parse", "--show-toplevel"]) else {
-        return false;
+        return resolve_local_dot_git(Path::new(&manifest)).is_some();
     };
     match (std::fs::canonicalize(&manifest), std::fs::canonicalize(&top)) {
         (Ok(m), Ok(t)) => m == t,
@@ -61,18 +84,8 @@ fn resolve_git_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let dot_git = Path::new(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.to_path_buf());
-    }
-    if dot_git.is_file() {
-        let text = std::fs::read_to_string(dot_git).ok()?;
-        let rel = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
-        if !rel.is_empty() {
-            return Some(PathBuf::from(rel));
-        }
-    }
-    None
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+    resolve_local_dot_git(Path::new(&manifest))
 }
 
 /// Emite `cargo:rerun-if-changed` solo si la ruta es UTF-8 válida y no contiene saltos de línea

@@ -2215,3 +2215,257 @@ fn t288_ola3_p2_perf_eigen_sm_openq_seed_analysis_and_analog_batch() {
     assert_eq!(ks1, ks2, "PERF-04: run_via_a_chiral_kaplan_sen_n4 debe ser determinista bajo par_map");
     assert!(!ks1.is_empty() && ks1.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn t284_wave3_p2_flrw_tdvp_autocorr_wall_and_perf() {
+    use crate::flrw::FlrwModel;
+    use crate::linalg::{svd_complex_tall_into, svd_real_tall_into, SvdWorkspace, C};
+    use crate::research_io::integrated_autocorr_time;
+    use crate::rng::SplitMix64;
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step_ws, TdvpWorkspace, U1Cmps,
+    };
+
+    // 1. P2-1 / P2-12: FlrwModel con h0 <= 0 o no finito devuelve NaN (sin división por cero)
+    for bad_h0 in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        let m = FlrwModel::Lcdm { h0: bad_h0, omega_m: 0.3, omega_r: 0.0 };
+        assert!(m.hubble_km_s_mpc(1.0).is_nan(), "hubble_km_s_mpc con h0={bad_h0} debe ser NaN");
+        assert!(m.e_of_z(1.0).is_nan(), "e_of_z con h0={bad_h0} debe ser NaN");
+        assert!(m.h_dot_km_s_mpc2(1.0).is_nan(), "h_dot_km_s_mpc2 con h0={bad_h0} debe ser NaN");
+        assert!(m.h_bar_km_s_mpc().is_nan(), "h_bar_km_s_mpc con h0={bad_h0} debe ser NaN");
+    }
+
+    // 2. P2-4: tdvp_2site_step_ws con dt == 0.0 es no-op exacto y preserva center_s / bond_s / entrelazamiento
+    let mpo = schwinger_2f_exact_mpo(3, 1.0, 0.7, 0.4);
+    let (_, gs) = run_u1_dmrg(&mpo, 12, 3);
+    let mut cmps = U1Cmps::from_real(&gs);
+    let l_sites = cmps.l;
+    let mut l_env = vec![Vec::new(); l_sites + 1];
+    let mut r_env = vec![Vec::new(); l_sites + 1];
+    l_env[0] = vec![C::new(1.0, 0.0)];
+    r_env[l_sites] = vec![C::new(1.0, 0.0)];
+    for i in (0..l_sites).rev() {
+        let dli = cmps.q_bonds[i].len();
+        let dri = cmps.q_bonds[i + 1].len();
+        let w = &mpo.sites[i];
+        let mut nxt = vec![C::new(0.0, 0.0); dli * w.dl * dli];
+        for t in &w.terms {
+            for s1 in 0..2 {
+                for s2 in 0..2 {
+                    let v = t.c * t.op[s2][s1];
+                    if v == 0.0 {
+                        continue;
+                    }
+                    for al in 0..dli {
+                        for ar in 0..dri {
+                            let a1 = cmps.tensors[i][s1 * dli * dri + al * dri + ar];
+                            for bl in 0..dli {
+                                for br in 0..dri {
+                                    let a2 = cmps.tensors[i][s2 * dli * dri + bl * dri + br].conj();
+                                    nxt[(al * w.dl + t.l) * dli + bl] +=
+                                        a1 * a2 * r_env[i + 1][(ar * w.dr + t.r) * dri + br] * v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r_env[i] = nxt;
+    }
+    let s_mid_before = cmps.entanglement_at(3);
+    let center_before = cmps.center_s.clone();
+    let bond_before = cmps.bond_s.clone();
+    let mut tws = TdvpWorkspace::new();
+    assert!(tdvp_2site_step_ws(&mut cmps, &mpo, &mut l_env, &mut r_env, 0.0, 12, &mut tws));
+    assert_eq!(cmps.center_s, center_before, "P2-4: dt==0.0 debe preservar center_s");
+    assert_eq!(cmps.bond_s, bond_before, "P2-4: dt==0.0 debe preservar bond_s");
+    assert_eq!(cmps.entanglement_at(3), s_mid_before, "P2-4: dt==0.0 debe preservar entrelazamiento");
+
+    // 3. P2-5: integrated_autocorr_time para n > MAX_FFT_AXIS/2 cae limpiamente al bucle directo (finito, no NaN)
+    let n_big = 524_290usize;
+    let series: Vec<f64> = (0..n_big).map(|i| if (i & 1) == 0 { 1.0 } else { -1.0 }).collect();
+    let tau_big = integrated_autocorr_time(&series);
+    assert!(tau_big.is_finite() && tau_big >= 0.5, "P2-5: autocorr con n={n_big} debe ser finita, obtenido {tau_big}");
+
+    // 4. P2-6: add_wall limpia fl.psi; reset_derived_state conserva phi_min/phi_max; reset_after_field_replace reinicia expansión
+    let mut uf = QuantumSpacetimeUniverse::new(16, 16, 1, 0.2, 0.0, 1.0);
+    uf.set_scenario(2);
+    uf.set_flavour_mixing(&[0.15, 0.35], &[0.6], 0.0);
+    uf.inject_flavour_packet(8.0, 2.0, 0.3, 0);
+    uf.add_wall(6, 6, 0, 4, 4, 1);
+    let fl_st = 2 * uf.fl.nf;
+    let wall_cell = 7 * 16 + 7;
+    assert!(
+        uf.fl.psi[wall_cell * fl_st..(wall_cell + 1) * fl_st].iter().all(|z| z.norm_sqr() == 0.0),
+        "P2-6: add_wall debe anular self.fl.psi dentro del muro"
+    );
+
+    let mut ug = QuantumSpacetimeUniverse::new(16, 16, 1, 0.3, 0.0, 1.0);
+    ug.add_frozen_source(8.0, 8.0, 0.0, 2.5, 1.5);
+    ug.set_expansion(true, 5.0);
+    ug.grav.exp_tau = 4.2;
+    ug.grav.exp_a = 1.75;
+    ug.grav.exp_stopped = true;
+    ug.seed_random_soup(1.0, 99);
+    assert!(
+        ug.grav.phi_min < ug.grav.phi_max,
+        "P2-6: reset_derived_state debe refrescar phi_min/phi_max con phi_ext activo ({}..{})",
+        ug.grav.phi_min,
+        ug.grav.phi_max
+    );
+    assert_eq!(ug.grav.exp_tau, 0.0, "P2-6: reset_after_field_replace debe reiniciar exp_tau");
+    assert_eq!(ug.grav.exp_a, 1.0, "P2-6: reset_after_field_replace debe reiniciar exp_a");
+    assert!(!ug.grav.exp_stopped, "P2-6: reset_after_field_replace debe limpiar exp_stopped");
+
+    // 5. P2-10: Householder bidiag + Golub-Kahan QR SVD (n >= 24) real y complejo (rango completo, mal condicionado, rango deficiente, escala extrema)
+    let mut rng = SplitMix64::new(0x5BD1_E995);
+    let mut ws_r = SvdWorkspace::<f64>::new();
+    let (mut u_r, mut s_r, mut vt_r) = (Vec::new(), Vec::new(), Vec::new());
+    for &(m, n, scale, rank_cap) in &[
+        (28usize, 28usize, 1.0f64, 28usize),
+        (32, 26, 1e150, 26),
+        (26, 30, 1e-150, 26),
+        (28, 28, 1.0, 10),
+    ] {
+        let mut a = vec![0.0f64; m * n];
+        if rank_cap < m.min(n) {
+            let mut l = vec![0.0; m * rank_cap];
+            let mut r = vec![0.0; rank_cap * n];
+            for v in &mut l { *v = rng.gauss(); }
+            for v in &mut r { *v = rng.gauss(); }
+            for i in 0..m {
+                for k in 0..rank_cap {
+                    let s_k = 10.0f64.powf(-(k as f64));
+                    for j in 0..n {
+                        a[i * n + j] += l[i * rank_cap + k] * s_k * r[k * n + j] * scale;
+                    }
+                }
+            }
+        } else {
+            for v in &mut a {
+                *v = rng.gauss() * scale;
+            }
+        }
+        svd_real_tall_into(&a, m, n, &mut ws_r, &mut u_r, &mut s_r, &mut vt_r);
+        let k = m.min(n);
+        assert_eq!(s_r.len(), k);
+        assert!(s_r.windows(2).all(|w| w[0] >= w[1] && w[0].is_finite() && w[1] >= 0.0));
+        let a_norm = crate::util::scaled_norm_f64(&a).max(1e-300);
+        let mut err2 = 0.0f64;
+        for i in 0..m {
+            for j in 0..n {
+                let mut rec = 0.0;
+                for c in 0..k {
+                    rec += u_r[i * k + c] * s_r[c] * vt_r[c * n + j];
+                }
+                let d = (rec - a[i * n + j]) / a_norm;
+                err2 += d * d;
+            }
+        }
+        assert!(err2.sqrt() < 1e-11, "P2-10 real SVD ({m}x{n}, scale={scale:e}, r={rank_cap}) err={:e}", err2.sqrt());
+        // Ortonormalidad de U^T U = I_k y V V^T = I_k
+        let mut u_orth = 0.0f64;
+        for p in 0..k {
+            for q in 0..k {
+                let dot: f64 = (0..m).map(|i| u_r[i * k + p] * u_r[i * k + q]).sum();
+                let tgt = if p == q { 1.0 } else { 0.0 };
+                u_orth = u_orth.max((dot - tgt).abs());
+            }
+        }
+        assert!(u_orth < 1e-11, "P2-10 real SVD U orth err={u_orth:e}");
+    }
+
+    let mut ws_c = SvdWorkspace::<C>::new();
+    let (mut u_c, mut s_c, mut vh_c) = (Vec::new(), Vec::new(), Vec::new());
+    for &(m, n, rank_cap) in &[(28usize, 28usize, 28usize), (30, 26, 12)] {
+        let mut a = vec![C::new(0.0, 0.0); m * n];
+        if rank_cap < m.min(n) {
+            let mut l = vec![C::new(0.0, 0.0); m * rank_cap];
+            let mut r = vec![C::new(0.0, 0.0); rank_cap * n];
+            for v in &mut l { *v = C::new(rng.gauss(), rng.gauss()); }
+            for v in &mut r { *v = C::new(rng.gauss(), rng.gauss()); }
+            for i in 0..m {
+                for k in 0..rank_cap {
+                    let s_k = 10.0f64.powf(-(k as f64) * 0.5);
+                    for j in 0..n {
+                        a[i * n + j] += l[i * rank_cap + k] * s_k * r[k * n + j];
+                    }
+                }
+            }
+        } else {
+            for v in &mut a {
+                *v = C::new(rng.gauss(), rng.gauss());
+            }
+        }
+        svd_complex_tall_into(&a, m, n, &mut ws_c, &mut u_c, &mut s_c, &mut vh_c);
+        let k = m.min(n);
+        assert_eq!(s_c.len(), k);
+        let a_norm = crate::util::scaled_norm_c64(&a).max(1e-300);
+        let mut err2 = 0.0f64;
+        for i in 0..m {
+            for j in 0..n {
+                let mut rec = C::new(0.0, 0.0);
+                for c in 0..k {
+                    rec += u_c[i * k + c] * s_c[c] * vh_c[c * n + j];
+                }
+                let d = (rec - a[i * n + j]) / a_norm;
+                err2 += d.norm_sqr();
+            }
+        }
+        assert!(err2.sqrt() < 1e-11, "P2-10 complex SVD ({m}x{n}, r={rank_cap}) err={:e}", err2.sqrt());
+        let mut u_orth = 0.0f64;
+        for p in 0..k {
+            for q in 0..k {
+                let dot: C = (0..m).map(|i| u_c[i * k + p].conj() * u_c[i * k + q]).sum();
+                let tgt = if p == q { C::new(1.0, 0.0) } else { C::new(0.0, 0.0) };
+                u_orth = u_orth.max((dot - tgt).norm());
+            }
+        }
+        assert!(u_orth < 1e-11, "P2-10 complex SVD U orth err={u_orth:e}");
+    }
+
+    // 6. P2-10 / P2-12: set_view libera e_eff en motor autónomo, render 3D Grover view==2 SIMD, vortex 3D tabla 2D,
+    //    seed_higgs_wave modo 3 no asigna em.a, ym_soliton_colours limpia cola cuando count==0
+    let mut uh = QuantumSpacetimeUniverse::new(8, 8, 8, 0.4, 0.0, 1.0);
+    uh.set_higgs(1, 1.0, 0.2);
+    uh.imprint_higgs_vortex(3.5, 4.5, 1, 1.2);
+    let wh = 64;
+    for z in 1..8 {
+        for xy in 0..wh {
+            let i0 = 2 * xy;
+            let iz = 2 * (z * wh + xy);
+            assert!((uh.higgs.phi[iz] - uh.higgs.phi[i0]).abs() < 1e-14);
+            assert!((uh.higgs.phi[iz + 1] - uh.higgs.phi[i0 + 1]).abs() < 1e-14);
+        }
+    }
+    uh.set_view(2, 0);
+    uh.render_rgba();
+    assert_eq!(uh.e_eff_len(), 512);
+    uh.set_view(0, 0);
+    assert_eq!(uh.e_eff_len(), 0, "P2-10: set_view(0) debe liberar e_eff en motor autónomo Higgs");
+
+    let mut uh3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.4, 0.0, 1.0);
+    uh3.set_higgs(3, 1.0, 0.2);
+    let prev_em_a = uh3.em.a.len();
+    uh3.seed_higgs_wave(0, 1, 0.1);
+    assert_eq!(uh3.em.a.len(), prev_em_a, "P2-12: seed_higgs_wave en modo 3 no debe asignar búferes U(1)");
+
+    let mut ug3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.4, 0.0, 1.0);
+    ug3.inject_energy_blob(4, 4, 4, 1.5, 5.0);
+    ug3.set_view(2, 0);
+    ug3.render_rgba();
+    for i in 0..ug3.n {
+        let exp = crate::util::e_eff_sat(ug3.density(i), ug3.e_max);
+        assert!((ug3.e_eff[i] - exp).abs() < 1e-6, "P2-10 3D Grover view==2 SIMD mismatch en {i}");
+    }
+
+    let mut uym = QuantumSpacetimeUniverse::new(16, 16, 1, 0.4, 0.0, 1.0);
+    uym.set_gauge_group(2);
+    uym.inject_energy_blob(8, 8, 0, 1.5, 8.0);
+    assert!(uym.analyze_solitons() >= 1);
+    assert!(uym.ym.sol_colour.iter().any(|&v| v != 0.0));
+    uym.clear();
+    assert_eq!(uym.analyze_solitons(), 0);
+    assert!(uym.ym.sol_colour.iter().all(|&v| v == 0.0), "P2-12: ym_soliton_colours debe limpiar cola cuando count==0");
+}

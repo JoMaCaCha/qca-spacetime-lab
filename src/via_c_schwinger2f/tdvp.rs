@@ -168,6 +168,14 @@ where
         }
     }
 
+    #[inline]
+    fn fill_nan_or_clear(out: &mut Vec<C>, n: usize) {
+        out.clear();
+        if crate::util::try_resize_vec(out, n, cx(f64::NAN, f64::NAN)) {
+            out.truncate(n);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_step<F: FnMut(&[C], &mut [C])>(
         v0: &[C],
@@ -186,32 +194,39 @@ where
             return;
         }
         if !tau.is_finite() {
-            out.resize(n, cx(f64::NAN, f64::NAN));
+            fill_nan_or_clear(out, n);
             return;
         }
         if tau == 0.0 {
-            out.extend_from_slice(v0);
+            if out.try_reserve_exact(n).is_ok() {
+                out.extend_from_slice(v0);
+            }
             return;
         }
         let norm0 = crate::util::scaled_norm_c64(v0);
         if !norm0.is_finite() {
-            out.resize(n, cx(f64::NAN, f64::NAN));
+            fill_nan_or_clear(out, n);
             return;
         }
         if norm0 == 0.0 {
-            out.resize(n, cx(0.0, 0.0));
+            if crate::util::try_resize_vec(out, n, cx(0.0, 0.0)) {
+                out.truncate(n);
+            }
             return;
         }
         let k_limit = k_max.min(n).max(1);
         let k_check0 = k_min.min(k_limit).max(1);
         let Some(vs_cap) = k_limit.checked_mul(n) else {
-            out.resize(n, cx(f64::NAN, f64::NAN));
+            fill_nan_or_clear(out, n);
             return;
         };
-        if ws.vs.len() < vs_cap {
-            ws.vs.resize(vs_cap, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(&mut ws.vs, vs_cap, cx(0.0, 0.0))
+            || !crate::util::try_resize_vec(&mut ws.w, n, cx(0.0, 0.0))
+        {
+            fill_nan_or_clear(out, n);
+            return;
         }
-        ws.w.resize(n, cx(0.0, 0.0));
+        ws.w.truncate(n);
         ws.alphas.clear();
         ws.betas.clear();
 
@@ -228,7 +243,7 @@ where
             let vj_off = j * n;
             matvec(&ws.vs[vj_off..vj_off + n], &mut ws.w);
             if !ws.w.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
-                out.resize(n, cx(f64::NAN, f64::NAN));
+                fill_nan_or_clear(out, n);
                 return;
             }
             let a: f64 = ws.vs[vj_off..vj_off + n]
@@ -237,7 +252,7 @@ where
                 .map(|(x, y)| x.re * y.re + x.im * y.im)
                 .sum();
             if !a.is_finite() {
-                out.resize(n, cx(f64::NAN, f64::NAN));
+                fill_nan_or_clear(out, n);
                 return;
             }
             ws.alphas.push(a);
@@ -253,7 +268,7 @@ where
             }
             let b = reorth_complex_dgks_flat(&mut ws.w, &ws.vs, n, n_basis);
             if !b.is_finite() {
-                out.resize(n, cx(f64::NAN, f64::NAN));
+                fill_nan_or_clear(out, n);
                 return;
             }
             op_scale = op_scale.max(a.abs()).max(b);
@@ -262,7 +277,7 @@ where
             let at_check = invariant || m == k_limit || (m >= k_check0 && (m - k_check0).is_multiple_of(4));
             if at_check {
                 let Some(coeffs) = eval_tridiag_expm(&ws.alphas, &ws.betas, tau) else {
-                    out.resize(n, cx(f64::NAN, f64::NAN));
+                    fill_nan_or_clear(out, n);
                     return;
                 };
                 if invariant {
@@ -291,21 +306,33 @@ where
 
         // Si el error a posteriori en `k_limit` sigue superando `tol`, subdividimos τ → τ/2
         if last_err > tol && depth < 6 {
-            let mut mid = Vec::with_capacity(n);
+            let mut mid = Vec::new();
+            if mid.try_reserve_exact(n).is_err() {
+                fill_nan_or_clear(out, n);
+                return;
+            }
             run_step(v0, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, &mut mid, matvec);
+            if mid.len() != n {
+                fill_nan_or_clear(out, n);
+                return;
+            }
             run_step(&mid, 0.5 * tau, k_min, k_max, 0.5 * tol, depth + 1, ws, out, matvec);
             return;
         }
         if !last_err.is_finite() || last_err > tol {
-            out.resize(n, cx(f64::NAN, f64::NAN));
+            fill_nan_or_clear(out, n);
             return;
         }
 
         let Some(coeffs) = converged_coeffs else {
-            out.resize(n, cx(f64::NAN, f64::NAN));
+            fill_nan_or_clear(out, n);
             return;
         };
-        out.resize(n, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(out, n, cx(0.0, 0.0)) {
+            out.clear();
+            return;
+        }
+        out.truncate(n);
         for (k, &ck) in coeffs.iter().enumerate().take(n_basis) {
             let scale = ck * norm0;
             let vk = &ws.vs[k * n..(k + 1) * n];
@@ -345,6 +372,43 @@ pub fn tdvp_2site_step(
 ) -> bool {
     let mut ws = TdvpWorkspace::new();
     tdvp_2site_step_ws(mps, mpo, l_env, r_env, dt, chi_max, &mut ws)
+}
+
+/// Estima la huella total de memoria (bytes) de `tdvp_2site_step_ws` usando `eff_chi = max(chi_max, max_input_bond)`:
+/// entornos doblemente bufereados (`4·L·D_w·χ²`), `U1HeffScratch` (`(3·D_w + 1)·4·χ²`), `OneSiteScratch`
+/// (`4·D_w·χ²·(C+u32)`), marcas de `U1TwoSiteCtx` (`12·D_w·χ²·u32`) y `KrylovComplexWorkspace` (`29·4·χ²`).
+pub(crate) fn estimate_u1_tdvp_bytes(l: usize, max_dw: usize, eff_chi: usize) -> Option<usize> {
+    let chi2 = eff_chi.checked_mul(eff_chi)?;
+    let c_sz = std::mem::size_of::<C>();
+    let u32_sz = std::mem::size_of::<u32>();
+    let env_bytes = l
+        .checked_mul(4)?
+        .checked_mul(max_dw)?
+        .checked_mul(chi2)?
+        .checked_mul(c_sz)?;
+    let scratch_bytes = max_dw
+        .checked_mul(3)?
+        .checked_add(1)?
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(c_sz)?;
+    let s1_bytes = max_dw
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(c_sz.checked_add(u32_sz)?)?;
+    let ctx_bytes = max_dw
+        .checked_mul(12)?
+        .checked_mul(chi2)?
+        .checked_mul(u32_sz)?;
+    let krylov_bytes = 29usize
+        .checked_mul(4)?
+        .checked_mul(chi2)?
+        .checked_mul(c_sz)?;
+    env_bytes
+        .checked_add(scratch_bytes)?
+        .checked_add(s1_bytes)?
+        .checked_add(ctx_bytes)?
+        .checked_add(krylov_bytes)
 }
 
 /// Variante reutilizable de `tdvp_2site_step` con `TdvpWorkspace` persistente (cero clonaciones
@@ -397,19 +461,19 @@ pub(crate) fn tdvp_2site_step_ws(
     if dt.abs() > 10.0 {
         return false;
     }
+    if dt == 0.0 {
+        return true;
+    }
     let chi_max = chi_max.clamp(1, 256);
+    let max_in_chi = mps.q_bonds.iter().map(Vec::len).max().unwrap_or(1);
+    let eff_chi = chi_max.max(max_in_chi);
     let max_dw = mpo.sites.iter().map(|s| s.dl.max(s.dr)).max().unwrap_or(1);
     #[cfg(target_arch = "wasm32")]
     let max_total_env_bytes: usize = 128 * 1024 * 1024;
     #[cfg(not(target_arch = "wasm32"))]
     let max_total_env_bytes: usize = 1024 * 1024 * 1024;
-    let env_budget_ok = l
-        .checked_mul(4)
-        .and_then(|v| v.checked_mul(max_dw))
-        .and_then(|v| v.checked_mul(chi_max))
-        .and_then(|v| v.checked_mul(chi_max))
-        .and_then(|v| v.checked_mul(std::mem::size_of::<C>()))
-        .is_some_and(|b| b <= max_total_env_bytes);
+    let env_budget_ok =
+        estimate_u1_tdvp_bytes(l, max_dw, eff_chi).is_some_and(|b| b <= max_total_env_bytes);
     if !env_budget_ok {
         return false;
     }
@@ -506,23 +570,24 @@ pub(crate) fn tdvp_2site_step_ws(
                 }
             }
         }
-        let stride = dl * dr;
-        let lt_len = w.dl * 2 * stride;
-        let wt_len = w.dr * 2 * stride;
-        if sc1.lt.len() < lt_len {
-            sc1.lt.resize(lt_len, cx(0.0, 0.0));
-        }
-        if sc1.wt.len() < wt_len {
-            sc1.wt.resize(wt_len, cx(0.0, 0.0));
+        let Some(stride) = dl.checked_mul(dr) else {
+            return false;
+        };
+        let Some(lt_len) = w.dl.checked_mul(2).and_then(|v| v.checked_mul(stride)) else {
+            return false;
+        };
+        let Some(wt_len) = w.dr.checked_mul(2).and_then(|v| v.checked_mul(stride)) else {
+            return false;
+        };
+        if !crate::util::try_resize_vec(&mut sc1.lt, lt_len, cx(0.0, 0.0))
+            || !crate::util::try_resize_vec(&mut sc1.wt, wt_len, cx(0.0, 0.0))
+            || !crate::util::try_resize_vec(&mut sc1.lt_mark, lt_len, 0)
+            || !crate::util::try_resize_vec(&mut sc1.wt_mark, wt_len, 0)
+        {
+            return false;
         }
         sc1.lt[..lt_len].fill(cx(0.0, 0.0));
         sc1.wt[..wt_len].fill(cx(0.0, 0.0));
-        if sc1.lt_mark.len() < lt_len {
-            sc1.lt_mark.resize(lt_len, 0);
-        }
-        if sc1.wt_mark.len() < wt_len {
-            sc1.wt_mark.resize(wt_len, 0);
-        }
         if sc1.mark_gen == u32::MAX {
             sc1.lt_mark.fill(0);
             sc1.wt_mark.fill(0);
@@ -628,7 +693,7 @@ pub(crate) fn tdvp_2site_step_ws(
                 }
             }
         });
-        if !sc1.res.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        if sc1.res.len() != sc1.v0.len() || !sc1.res.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             return false;
         }
         site_t.fill(cx(0.0, 0.0));
@@ -662,7 +727,7 @@ pub(crate) fn tdvp_2site_step_ws(
             krylov_expm_complex_into(v0_two, half_dt, 10, krylov_ws, psi_next, |x, y| {
                 u1_apply_two_site_heff(ctx, x, y, scratch);
             });
-            if !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            if psi_next.len() != v0_two.len() || !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
                 return false;
             }
             let Some((new_q, new_a, new_b, s_vec)) = u1_svd_split_two_site(
@@ -672,7 +737,7 @@ pub(crate) fn tdvp_2site_step_ws(
                 psi_next,
                 chi_max,
                 going_right,
-                &mut scratch.theta_full,
+                scratch,
             ) else {
                 return false;
             };
@@ -799,8 +864,11 @@ fn measure_tdvp_front_speed(
             gs_c.tensors[target_site][dl * dr + a * dr + b] = cx(0.0, 0.0);
         }
     }
-    gs_c.right_canonicalize();
-    if gs_c.tensors.iter().any(|t| t.iter().any(|z| !z.re.is_finite() || !z.im.is_finite())) {
+    let norm0 = gs_c.right_canonicalize();
+    if !norm0.is_finite()
+        || norm0 <= 0.0
+        || gs_c.tensors.iter().any(|t| t.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()))
+    {
         return (f64::NAN, f64::NAN);
     }
 
@@ -918,11 +986,14 @@ pub fn run_via_c_tdvp_and_bkt_diagram(nr_tdvp: usize, chi_tdvp: usize) -> Vec<f6
         let delta_eff = (1.0 + vb * vb) / (2.0 * vb);
         let mut m16 = schwinger_2f_exact_mpo(16, 1.0, vb, jg);
         pin_bkt_edges(&mut m16, 0.05);
-        let (_, p16) = run_u1_dmrg(&m16, chi.max(32), 6);
-        let s16 = p16.entanglement_at(16);
+        let (e16, p16) = run_u1_dmrg(&m16, chi.max(32), 6);
+        let s16 = if e16.is_finite() { p16.entanglement_at(16) } else { f64::NAN };
         let mut m24 = schwinger_2f_exact_mpo(24, 1.0, vb, jg);
         pin_bkt_edges(&mut m24, 0.05);
-        let (_, p24) = run_u1_dmrg(&m24, chi.max(32), 6);
+        let (e24, p24) = run_u1_dmrg(&m24, chi.max(32), 6);
+        if !e16.is_finite() || !e24.is_finite() {
+            return [vb, jg, delta_eff, s16, f64::NAN, f64::NAN];
+        }
         let s24 = p24.entanglement_at(24);
         let c_eff = 6.0 * (s24 - s16) / (24.0f64 / 16.0).ln();
         let neel_d4 = p24.rung_neel_correlator_right_canonical(10, 4);
@@ -959,11 +1030,14 @@ pub fn run_via_c_chi_convergence() -> Vec<[f64; 7]> {
     let eval_one = |(vb, jg, chi): (f64, f64, usize)| -> [f64; 7] {
         let mut m16 = schwinger_2f_exact_mpo(16, 1.0, vb, jg);
         pin_bkt_edges(&mut m16, 0.05);
-        let (_, p16) = run_u1_dmrg(&m16, chi, 6);
-        let s16 = p16.entanglement_at(16);
+        let (e16, p16) = run_u1_dmrg(&m16, chi, 6);
+        let s16 = if e16.is_finite() { p16.entanglement_at(16) } else { f64::NAN };
         let mut m24 = schwinger_2f_exact_mpo(24, 1.0, vb, jg);
         pin_bkt_edges(&mut m24, 0.05);
         let (e24, p24) = run_u1_dmrg(&m24, chi, 6);
+        if !e16.is_finite() || !e24.is_finite() {
+            return [vb, jg, chi as f64, e24, s16, f64::NAN, f64::NAN];
+        }
         let s24 = p24.entanglement_at(24);
         let c_eff = 6.0 * (s24 - s16) / (24.0f64 / 16.0).ln();
         let neel = p24.rung_neel_correlator_right_canonical(10, 4);

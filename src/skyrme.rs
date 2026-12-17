@@ -656,6 +656,12 @@ impl QuantumSpacetimeUniverse {
     /// alrededor de z (el canal atractivo, B = 2), perfil inicial tosco f = π·e^{−r/1,2}, en una malla
     /// cúbica de ±half_box con paso h. El vacío queda fijo en las dos capas del borde.
     pub fn skyrme_init(&mut self, baryons: u32, h: f32, half_box: f32) {
+        let _ = self.skyrme_init_inner(baryons, h, half_box);
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    pub(crate) fn skyrme_init_inner(&mut self, baryons: u32, h: f32, half_box: f32) -> bool {
         let mut h = clamp_finite(h as f64, 0.05, 5.0, 0.15);
         let half = clamp_finite(half_box as f64, 1.0, 20.0, 5.0);
         let n_raw = (2.0 * half / h).round() as usize + 1;
@@ -668,7 +674,7 @@ impl QuantumSpacetimeUniverse {
             .and_then(|n2| n2.checked_mul(n))
             .and_then(|np| np.checked_mul(72 * std::mem::size_of::<f64>() + std::mem::size_of::<f32>() + 1));
         if !self.check_mode_budget(est_sky, "el modelo de Skyrme") {
-            return;
+            return false;
         }
         let np = n * n * n;
         let (Some(psi), Some(free), Some(mut g), Some(mut phi_buf), Some(mut gphi_buf), Some(dens)) = (
@@ -680,17 +686,8 @@ impl QuantumSpacetimeUniverse {
             crate::util::try_alloc_vec(np, 0.0f32),
         ) else {
             self.set_message("Memoria insuficiente para asignar el modelo de Skyrme.");
-            return;
+            return false;
         };
-        if self.scenario != 8
-            || self.sm.active
-            || self.higgs.mode != 0
-            || self.fl.active
-            || self.sw.active
-            || self.ncol > 1
-        {
-            self.set_scenario_core(8, false);
-        }
         let mut sky = Skyrme::new();
         sky.n = n;
         sky.h = h;
@@ -736,17 +733,32 @@ impl QuantumSpacetimeUniverse {
         sky.gphi_buf = gphi_buf;
         sky.energy = f;
         let m_hist = if n > 45 { 5 } else { 10 };
+        // Reservar L-BFGS ANTES de mutar el escenario activo para atomicidad ante OOM (P1-4).
         let Some(opt) = Lbfgs::try_new(f, g, m_hist) else {
             self.set_message("Memoria insuficiente para asignar el modelo de Skyrme.");
-            return;
+            return false;
         };
         sky.lbfgs = Some(opt);
         sky.refresh_density();
+        if self.scenario != 8
+            || self.sm.active
+            || self.higgs.mode != 0
+            || self.fl.active
+            || self.sw.active
+            || self.ncol > 1
+        {
+            self.set_scenario_core(8, false);
+        }
         self.scenario = 8;
         self.t = 0;
         self.scenario_state = crate::ScenarioState::Skyrme(Box::new(sky));
         self.sync_engine();
+        true
     }
+}
+
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
 
     /// L-BFGS con la energía de diferencias hacia delante y hacia atrás (o centrada, para ver el
     /// desenrollado); devuelve `(E/(12π²·B), iteraciones_ejecutadas)`.

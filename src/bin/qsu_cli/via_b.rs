@@ -22,6 +22,18 @@ fn find_replica_near(
         .min_by(|a, b| (a.beta - target_beta).abs().total_cmp(&(b.beta - target_beta).abs()))
 }
 
+fn select_beta_zero_replica(
+    replicas: &[qca_spacetime_lab::via_b_causal_pt::PtReplicaResult],
+    beta_zero_idx: usize,
+) -> Option<&qca_spacetime_lab::via_b_causal_pt::PtReplicaResult> {
+    let r = replicas.get(beta_zero_idx)?;
+    if r.beta.is_finite() && r.beta.abs() < 1e-9 {
+        Some(r)
+    } else {
+        None
+    }
+}
+
 fn matter_mode_label(m: i32) -> &'static str {
     match m {
         0 => "Puro(Nf=0)",
@@ -133,6 +145,24 @@ pub fn run_via_b(ctx: &mut CliCtx) {
     }
 }
 
+fn check_resume_precheck<F>(ctx: &mut CliCtx, resume: bool, validate_fn: F) -> bool
+where
+    F: FnOnce() -> Vec<String>,
+{
+    if !resume {
+        return true;
+    }
+    let pre_errs = validate_fn();
+    if !pre_errs.is_empty() {
+        for e in &pre_errs {
+            eprintln!("Error [via-b-fss --resume]: {e}");
+        }
+        ctx.had_err = true;
+        return false;
+    }
+    true
+}
+
 pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
     let t0 = Instant::now();
     println!(
@@ -141,15 +171,8 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
     );
     let sizes = [20usize, 28, 36, 48, 64];
     let sweeps = [1600usize, 1400, 1200, 950, 650];
-    if resume {
-        let pre_errs = validate_via_b_fss_checkpoints(&sizes);
-        if !pre_errs.is_empty() {
-            for e in &pre_errs {
-                eprintln!("Error [via-b-fss --resume]: {e}");
-            }
-            ctx.had_err = true;
-            return;
-        }
+    if !check_resume_precheck(ctx, resume, || validate_via_b_fss_checkpoints(&sizes)) {
+        return;
     }
     let ckpt_errs_before = pt_checkpoint_io_error_count();
     let (runs, fits) = run_via_b_fss_suite_ex(&sizes, &sweeps, true, resume);
@@ -181,7 +204,15 @@ pub fn run_via_b_fss(ctx: &mut CliCtx, resume: bool) {
             continue;
         }
         let lbl = matter_mode_label(run.matter_mode);
-        let r0 = &run.replicas[run.beta_zero_idx.min(run.replicas.len() - 1)];
+        let Some(r0) = select_beta_zero_replica(&run.replicas, run.beta_zero_idx) else {
+            eprintln!(
+                "Error [via-b-fss]: beta_zero_idx={} inválido o no corresponde a β=0 para N={}, modo={}.",
+                run.beta_zero_idx, run.n_elem, run.matter_mode
+            );
+            ctx.had_err = true;
+            ok = false;
+            continue;
+        };
         let rhi = &run.replicas[run.replicas.len() - 1];
         let rneg = &run.replicas[0];
         let sum_vals = [
@@ -448,10 +479,15 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
         let (d0_m, d0_e) = mean_and_sem(&sub.iter().map(|w| w.dmm_b0).collect::<Vec<_>>());
         let (vs_m, _) = mean_and_sem(&sub.iter().map(|w| w.visited_frac).collect::<Vec<_>>());
         let rhat_d0 = rhat_by_group.get(gi).copied().unwrap_or(f64::NAN);
-        let ms_vals = [bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m, rhat_d0];
+        let ms_vals = [bc_m, bc_e, ch_m, ch_e, ds_m, ds_e, df_m, df_e, d0_m, d0_e, vs_m];
         if !ctx.check_all_finite(&format!("via-b-multiseed(N={n},Nf={nf})"), &ms_vals) {
             wl_ok = false;
             continue;
+        }
+        if !rhat_d0.is_finite() {
+            eprintln!(
+                "Aviso [via-b-multiseed]: R̂(β=0) diagnóstico no finito para N={n}, Nf={nf} (no afecta a las columnas exportadas)."
+            );
         }
         println!(
             "  WL {}-seed N={:2}, Nf={}: β_c={:.4}±{:.4}, χ={:6.1}±{:4.1}, Δs={:.2}±{:.2}, ΔF={:.2}±{:.2}, d_MM(0)={:.3}±{:.3}, vis={:.0}%, R̂(β=0)={:.4}",
@@ -517,5 +553,79 @@ pub fn run_via_b_multiseed(ctx: &mut CliCtx) {
             "  Exportado datos_investigacion/via_b_wl_multiseed.csv + via_b_large_nf_fss.csv ({:.2} s)",
             t0.elapsed().as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_resume_precheck, select_beta_zero_replica};
+    use crate::common::CliCtx;
+    use qca_spacetime_lab::via_b_causal_pt::{validate_via_b_fss_checkpoints, PtReplicaResult};
+
+    fn make_rep(beta: f64, dmm: f64) -> PtReplicaResult {
+        PtReplicaResult {
+            beta,
+            s_mean: 0.0,
+            s_err: 0.0,
+            dmm_mean: dmm,
+            dmm_err: 0.01,
+            chi_s: 1.0,
+            cv: 1.0,
+            binder: 0.5,
+            tau_int: 1.0,
+            mat_mean: 0.0,
+        }
+    }
+
+    #[test]
+    fn select_beta_zero_replica_validates_bounds_and_zero_beta() {
+        let reps = vec![make_rep(-0.1, 1.9), make_rep(0.0, 2.01), make_rep(1.35, 1.1)];
+        let rep = select_beta_zero_replica(&reps, 1).expect("exact beta==0.0 replica must be selected");
+        assert!((rep.dmm_mean - 2.01).abs() < 1e-12);
+
+        // P2-8: índice fuera de rango nunca debe clampar silenciosamente a la última réplica cristalina (beta=1.35)
+        assert!(select_beta_zero_replica(&reps, 99).is_none());
+
+        // P2-8: índice que apunta a beta != 0 debe rechazarse
+        assert!(select_beta_zero_replica(&reps, 2).is_none());
+
+        // P2-8: beta no finito debe rechazarse
+        let nan_reps = vec![make_rep(f64::NAN, 2.0)];
+        assert!(select_beta_zero_replica(&nan_reps, 0).is_none());
+
+        // P3-3: slice vacío debe rechazarse
+        assert!(select_beta_zero_replica(&[], 0).is_none());
+    }
+
+    #[test]
+    fn resume_precheck_aborts_on_errors_and_skips_when_disabled() {
+        // P3-3: con resume=true y errores de checkpoint, aborta y marca ctx.had_err = true
+        let mut ctx = CliCtx::new();
+        let ok = check_resume_precheck(&mut ctx, true, || {
+            vec!["checkpoint 'via_b_N20_m0' corrupto: JSON inválido".to_string()]
+        });
+        assert!(!ok, "resume=true con errores debe abortar");
+        assert!(ctx.had_err, "resume=true con errores debe activar ctx.had_err");
+
+        // Con resume=true y sin errores, permite continuar
+        let mut ctx_ok = CliCtx::new();
+        assert!(check_resume_precheck(&mut ctx_ok, true, Vec::new));
+        assert!(!ctx_ok.had_err);
+
+        // Con resume=false, ni siquiera invoca el validador
+        let mut ctx_fresh = CliCtx::new();
+        let mut called = false;
+        let fresh_ok = check_resume_precheck(&mut ctx_fresh, false, || {
+            called = true;
+            vec!["should not be called".to_string()]
+        });
+        assert!(fresh_ok && !called && !ctx_fresh.had_err);
+    }
+
+    #[test]
+    fn validate_repo_via_b_fss_checkpoints_has_no_corruption() {
+        // Verifica los checkpoints publicados en datos_investigacion/checkpoints/ (o NotFound si ausentes)
+        let errs = validate_via_b_fss_checkpoints(&[20, 28, 36, 48, 64]);
+        assert!(errs.is_empty(), "Checkpoints publicados corruptos: {errs:?}");
     }
 }

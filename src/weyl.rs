@@ -802,7 +802,7 @@ impl QuantumSpacetimeUniverse {
         }
         let ww = w.clamp(4, 64) as usize;
         let hh = h.clamp(4, 64) as usize;
-        let st = steps.clamp(1, 16_384);
+        let st = steps.clamp(1, (crate::spectral::AUTOCORR_MAX - 1) as u32);
         let mut u = QuantumSpacetimeUniverse::new(ww, hh, 1, 0.0, 0.0, 1.0);
         u.set_scenario(3);
         u.set_weyl_variant(variant);

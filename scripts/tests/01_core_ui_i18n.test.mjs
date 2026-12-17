@@ -172,7 +172,8 @@ test('plots.drawPlot uses DPR scaling, clipping, constant high-magnitude range, 
   }
 });
 
-test('WASM SIMD128 runtime smoke & physics/render/memory regression test', { skip: SKIP_WASM }, async () => {
+test('WASM SIMD128 runtime smoke & physics/render/memory regression test', async (t) => {
+  if (!hasWasmOrFail(t)) return;
   const mod = await import('../../pkg/qca_spacetime_lab.js');
   const wasm = mod.initSync({ module: fs.readFileSync(WASM_PATH) });
   const mem = wasm.memory;

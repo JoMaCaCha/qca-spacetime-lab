@@ -2133,3 +2133,389 @@ fn t286_ola2_p1_dos_oom_numerics_physics_and_checkpoints() {
     u_ipr.buffer_read[0] = 1e19_f32; // densidad 1e38 en una sola celda => IPR exacto = N = 16
     assert!((u_ipr.ipr() - 16.0).abs() < 1e-9, "BUG-12: ipr() escalado debe dar 16.0, obtenido {}", u_ipr.ipr());
 }
+
+#[test]
+fn t292_audit_2026_12_wave2_p1_fixes() {
+    use crate::dmrg::{run_dmrg, RealMps, SparseMpo};
+    use crate::linalg::eig;
+    use crate::mps::Mps;
+    use crate::open_quantum::{
+        eval_wigner_grid, test_cptp_rejects_nonfinite_rate, wigner_initial_substeps, wigner_max_substeps_wasm,
+    };
+    use crate::util::cx;
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo, U1Cmps, U1Mpo, U1MpoSite};
+
+    // 1. P1-1: schur_eig con matriz unitaria 6x6 degenerada debe devolver autovectores ortonormales (V†V = I)
+    //    y entradas no finitas deben devolver vectores NaN (no vectores nulos finitos).
+    {
+        let n = 6usize;
+        // Matriz unitaria no trivial Q = I - 2 u u† / ‖u‖² (Householder compleja)
+        let u_vec = [
+            cx(1.0, 0.5),
+            cx(-0.7, 0.3),
+            cx(0.4, -0.8),
+            cx(0.9, 0.1),
+            cx(-0.2, 0.6),
+            cx(0.5, -0.4),
+        ];
+        let u_n2: f64 = u_vec.iter().map(|z| z.norm_sqr()).sum();
+        let mut q = vec![cx(0.0, 0.0); n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let d = if i == j { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+                q[i * n + j] = d - (u_vec[i] * u_vec[j].conj()) * (2.0 / u_n2);
+            }
+        }
+        // Autovalores con multiplicidades 3, 2, 1 en el círculo unitario
+        let evals_diag = [
+            cx(1.0, 0.0),
+            cx(1.0, 0.0),
+            cx(1.0, 0.0),
+            cx(-1.0, 0.0),
+            cx(-1.0, 0.0),
+            cx(0.0, 1.0),
+        ];
+        let mut a = vec![cx(0.0, 0.0); n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut s = cx(0.0, 0.0);
+                for k in 0..n {
+                    s += q[i * n + k] * evals_diag[k] * q[j * n + k].conj();
+                }
+                a[i * n + j] = s;
+            }
+        }
+        let res = eig(a.clone(), n);
+        assert_eq!(res.values.len(), n);
+        assert_eq!(res.vectors.len(), n);
+        for k in 0..n {
+            let v = &res.vectors[k];
+            let lam = res.values[k];
+            assert!(lam.re.is_finite() && lam.im.is_finite());
+            // Residuo propio ‖A v_k − λ_k v_k‖ < 1e-12
+            let mut r2 = 0.0f64;
+            for i in 0..n {
+                let mut av_i = cx(0.0, 0.0);
+                for j in 0..n {
+                    av_i += a[i * n + j] * v[j];
+                }
+                r2 += (av_i - lam * v[i]).norm_sqr();
+            }
+            assert!(r2.sqrt() < 1e-12, "P1-1: residuo propio elevado en columna {k}: {}", r2.sqrt());
+            // Ortonormalidad V†V = I
+            for l in 0..n {
+                let ip: Complex<f64> = (0..n).map(|i| res.vectors[k][i].conj() * res.vectors[l][i]).sum();
+                let target = if k == l { cx(1.0, 0.0) } else { cx(0.0, 0.0) };
+                assert!(
+                    (ip - target).norm() < 1e-12,
+                    "P1-1: pérdida de ortogonalidad en matriz unitaria degenerada ({k},{l}): {ip:?}"
+                );
+            }
+        }
+        let res_nan = eig(vec![cx(f64::NAN, 0.0), cx(0.0, 0.0), cx(0.0, 0.0), cx(1.0, 0.0)], 2);
+        assert!(res_nan.values.iter().all(|z| z.re.is_nan() && z.im.is_nan()));
+        assert!(
+            res_nan.vectors.iter().all(|v| v.iter().all(|z| z.re.is_nan() && z.im.is_nan())),
+            "P1-1: entrada no finita en eig debe devolver autovectores NaN"
+        );
+
+        // SVD de rango deficiente (15x8 con rango 4 + ruido 1e-16) debe converger exactamente sin NaN
+        let (rm, rn) = (15usize, 8usize);
+        let mut rank_def_c = vec![cx(0.0, 0.0); rm * rn];
+        let mut rank_def_r = vec![0.0f64; rm * rn];
+        for i in 0..rm {
+            for j in 0..rn {
+                let mut acc_c = cx(0.0, 0.0);
+                let mut acc_r = 0.0f64;
+                for r in 0..4usize {
+                    let lr = ((i + 1) as f64 * (r + 1) as f64 * 0.37).sin();
+                    let li = ((i + 2) as f64 * (r + 1) as f64 * 0.19).cos();
+                    let rr = ((j + 1) as f64 * (r + 1) as f64 * 0.53).cos();
+                    let ri = ((j + 3) as f64 * (r + 1) as f64 * 0.29).sin();
+                    acc_c += cx(lr, li) * cx(rr, ri);
+                    acc_r += lr * rr;
+                }
+                // Pequeño ruido numérico ~1e-16 en el espacio nulo
+                let eps = 1e-16 * (((i * 7 + j * 13) % 11) as f64 - 5.0);
+                rank_def_c[i * rn + j] = acc_c + cx(eps, -eps);
+                rank_def_r[i * rn + j] = acc_r + eps;
+            }
+        }
+        let (uc, sc, vhc) = crate::linalg::svd_complex_tall(&rank_def_c, rm, rn);
+        assert!(sc.len() == rn && sc.iter().all(|v| v.is_finite()), "SVD compleja rango deficiente debe converger sin NaN");
+        let mut max_err_c = 0.0f64;
+        for i in 0..rm {
+            for j in 0..rn {
+                let rec: Complex<f64> = (0..rn).map(|k| uc[i * rn + k] * sc[k] * vhc[k * rn + j]).sum();
+                max_err_c = max_err_c.max((rec - rank_def_c[i * rn + j]).norm());
+            }
+        }
+        assert!(max_err_c < 1e-12, "SVD compleja rango deficiente error de reconstrucción: {max_err_c:e}");
+        let (ur, sr, vtr) = crate::linalg::svd_real_tall(&rank_def_r, rm, rn);
+        assert!(sr.len() == rn && sr.iter().all(|v| v.is_finite()), "SVD real rango deficiente debe converger sin NaN");
+        let mut max_err_r = 0.0f64;
+        for i in 0..rm {
+            for j in 0..rn {
+                let rec: f64 = (0..rn).map(|k| ur[i * rn + k] * sr[k] * vtr[k * rn + j]).sum();
+                max_err_r = max_err_r.max((rec - rank_def_r[i * rn + j]).abs());
+            }
+        }
+        assert!(max_err_r < 1e-12, "SVD real rango deficiente error de reconstrucción: {max_err_r:e}");
+    }
+
+    // 2. P1-2: propagación de NaN hacia tensores, bond_s y center_s en DMRG/U1-DMRG/right_canonicalize
+    {
+        let huge_dmrg_mpo = SparseMpo {
+            l: 512,
+            d_bond: 64,
+            entries: vec![Vec::new(); 512],
+        };
+        let (e_dmrg, mps_dmrg) = run_dmrg(&huge_dmrg_mpo, 256, 1, 7);
+        assert!(e_dmrg.is_nan());
+        assert!(
+            mps_dmrg.a.iter().all(|t| t.iter().all(|v| v.is_nan())),
+            "P1-2: run_dmrg fallido debe envenenar mps.a con NaN"
+        );
+
+        let mut bad_real = RealMps::initial_neel_perturbed(4, 1);
+        bad_real.bond_s[1] = vec![1.0];
+        bad_real.a[2][0] = f64::NAN;
+        bad_real.right_canonicalize();
+        assert!(
+            bad_real.bond_s[1].iter().all(|v| v.is_nan()),
+            "P1-2: RealMps::right_canonicalize ante NaN debe envenenar bond_s obsoletos"
+        );
+
+        let huge_u1 = U1Mpo {
+            sites: (0..1024)
+                .map(|i| U1MpoSite {
+                    dl: if i == 0 { 1 } else { 64 },
+                    dr: if i + 1 == 1024 { 1 } else { 64 },
+                    terms: Vec::new(),
+                })
+                .collect(),
+        };
+        let (e_u1, mps_u1) = run_u1_dmrg(&huge_u1, 256, 1);
+        assert!(e_u1.is_nan());
+        assert!(
+            mps_u1.tensors.iter().all(|t| t.iter().all(|v| v.is_nan())),
+            "P1-2: run_u1_dmrg fallido debe envenenar tensors con NaN"
+        );
+
+        let mpo_c = schwinger_2f_exact_mpo(3, 1.0, 0.45, 0.5);
+        let (_, gs_r) = run_u1_dmrg(&mpo_c, 12, 4);
+        let mut gs_c = U1Cmps::from_real(&gs_r);
+        let n0 = gs_c.right_canonicalize();
+        assert!(n0.is_finite() && n0 > 0.0 && !gs_c.center_s.is_empty());
+        gs_c.tensors[1][0] = cx(f64::NAN, 0.0);
+        let n_bad = gs_c.right_canonicalize();
+        assert!(n_bad.is_nan());
+        assert!(
+            gs_c.center_s.iter().all(|v| v.is_nan()) && gs_c.bond_s.iter().all(|b| b.iter().all(|v| v.is_nan())),
+            "P1-2: U1Cmps::right_canonicalize ante NaN debe envenenar center_s y bond_s"
+        );
+    }
+
+    // 3. P1-3: capacity_pass con vecino +Inf no sintetiza NaN en celdas finitas ni en buffer_read
+    {
+        let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+        u.set_capacity(0.5);
+        u.buffer_read.fill(0.0);
+        let idx_center = 4 * 8 + 4;
+        let idx_inf = 4 * 8 + 5;
+        u.buffer_read[4 * idx_center] = 2.0_f32; // energía 4.0 > cap 0.5
+        u.buffer_read[4 * idx_inf] = f32::INFINITY; // vecino +Inf
+        u.capacity_pass::<4>();
+        assert!(
+            u.buffer_read.iter().all(|v| !v.is_nan()),
+            "P1-3: capacity_pass con vecino +Inf no debe sintetizar NaN en buffer_read"
+        );
+        assert!(
+            u.buffer_read[4 * idx_center].is_finite(),
+            "P1-3: la celda finita junto a +Inf debe permanecer finita"
+        );
+    }
+
+    // 4. P1-4: rollback transaccional unificado de la FSM de escenarios y set_dirac_colour 3D
+    {
+        // Escenarios 6 (SM) y 7 (TWD) rechazados en 2D => permanecen en escenario 0 con aviso y búferes íntegros
+        for target_sc in [6u32, 7] {
+            let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.25, 0.1, 1.0);
+            u.inject_energy_blob(4, 4, 0, 1.5, 2.0);
+            u.set_scenario(target_sc);
+            assert_eq!(u.scenario, 0, "P1-4: fallo al entrar en escenario {target_sc} en 2D debe quedar en 0");
+            assert!(!u.last_message().is_empty(), "P1-4: fallo de escenario {target_sc} debe conservar el aviso");
+            assert!(!u.sw.active && !u.sm.active && matches!(u.scenario_state, crate::ScenarioState::Base));
+            assert_eq!(u.higgs.mode, 0);
+            u.step();
+            assert!(u.total_norm().is_finite(), "P1-4: tras fallo de escenario {target_sc}, escenario 0 debe seguir operable");
+        }
+        // Escenarios 1 (Vórtices) y 4 (Luz) rechazados en 3D, y 7 (TWD) en 3D impar => escenario 0
+        for target_sc in [1u32, 4, 7] {
+            let mut u3d = QuantumSpacetimeUniverse::new(5, 5, 5, 0.25, 0.0, 1.0);
+            u3d.set_scenario(target_sc);
+            assert_eq!(u3d.scenario, 0, "P1-4: fallo en escenario {target_sc} sobre malla 5³ debe quedar en 0");
+            assert!(matches!(u3d.scenario_state, crate::ScenarioState::Base) && !u3d.last_message().is_empty());
+        }
+        // Rollback transaccional unificado desde escenarios autónomos activos (3 Weyl, 8 Skyrme, 9 Floquet)
+        for active_sc in [3u32, 8, 9] {
+            let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.25, 0.0, 1.0);
+            u.set_scenario(active_sc);
+            assert_eq!(u.scenario, active_sc);
+            u.set_message("Error sintético de inicialización.");
+            u.rollback_to_scenario_zero();
+            assert_eq!(u.scenario, 0, "P1-4: rollback desde escenario {active_sc} debe restaurar escenario 0");
+            assert!(!u.sw.active && !u.sm.active && matches!(u.scenario_state, crate::ScenarioState::Base));
+            assert_eq!(u.higgs.mode, 0);
+            assert_eq!(
+                u.last_message(),
+                "Error sintético de inicialización.",
+                "P1-4: rollback_to_scenario_zero debe preservar el mensaje de diagnóstico"
+            );
+            u.step();
+            assert!(u.total_norm().is_finite());
+        }
+
+        // set_dirac_colour en Dirac 3D con asignación previa de sw
+        let mut u_sw3 = QuantumSpacetimeUniverse::new(4, 4, 4, 0.15, 0.0, 1.0);
+        u_sw3.set_scenario(2);
+        assert!(u_sw3.sw.active);
+        u_sw3.set_dirac_colour(2);
+        assert_eq!(u_sw3.ncol, 2);
+        assert_eq!(u_sw3.sw.psi.len(), 2 * 4 * 2 * u_sw3.n);
+        assert!(u_sw3.sw.active);
+        assert!(u_sw3.spinor_band_population().is_finite());
+    }
+
+    // 5. P1-5: techo diferenciado diagonal vs denso en WASM y subpasos iniciales sin inflación 80x
+    {
+        assert_eq!(wigner_max_substeps_wasm(32, true), 120_000);
+        assert_eq!(wigner_max_substeps_wasm(24, false), 30_000);
+        assert_eq!(wigner_max_substeps_wasm(32, false), 16_000);
+        assert!(
+            wigner_max_substeps_wasm(32, false) < wigner_max_substeps_wasm(32, true),
+            "P1-5: el techo denso O(N³) debe ser estrictamente menor que el diagonal O(N²)"
+        );
+        assert_eq!(
+            wigner_initial_substeps(40.0, 4000, 1.0),
+            200,
+            "P1-5: wigner_initial_substeps no debe inflar 80x con .ceil() por paso externo"
+        );
+        // Propagación de NaN en eval_wigner_grid
+        let rho_nan = vec![cx(f64::NAN, 0.0); 16];
+        let (grid, neg, _, _, _) = eval_wigner_grid(&rho_nan, 4, 4, 2.0);
+        assert!(neg.is_nan() && grid.iter().all(|v| v.is_nan()), "P1-5/P1-8: eval_wigner_grid debe propagar NaN");
+    }
+
+    // 6. P1-6: pre-asignación de sm.hop_scratch y g3_ref + guardias en analysis/higgs/walls
+    {
+        let mut u_sm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_sm.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+        assert!(u_sm.sm.active);
+        assert!(u_sm.sm.hop_scratch.row_a.capacity() >= 4, "P1-6: set_scenario_sm debe pre-asignar hop_scratch");
+        assert!(u_sm.sm.hop_scratch.plane.capacity() >= 16, "P1-6: set_scenario_sm debe pre-asignar plane scratch");
+        assert_eq!(u_sm.sm.g3_ref.len(), 8 * u_sm.n, "P1-6: set_scenario_sm debe pre-asignar g3_ref");
+        u_sm.step();
+        assert!(u_sm.total_norm().is_finite());
+
+        // analyze_soup_complexity con has_walls = true y wall vacío no debe entrar en pánico
+        let mut u_an = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+        u_an.inject_energy_blob(4, 4, 0, 1.5, 2.0);
+        u_an.has_walls = true;
+        u_an.wall.clear();
+        let cx_stats = u_an.analyze_soup_complexity();
+        assert_eq!(cx_stats.len(), 7);
+        assert!(cx_stats.iter().all(|v| v.is_finite()));
+    }
+
+    // 7. P1-7: copy_gauge_from (Higgs modo 3 y SU(N) puro) y copy_em_from sin asignaciones fantasma
+    {
+        // Higgs modo 3 (adjunto): copia parámetros escalares EM sin asignar em.a/em.e
+        let mut u_adj_src = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_adj_src.set_adjoint_higgs(0.6, 1.0, 0.05);
+        u_adj_src.em.kappa = 0.37;
+        u_adj_src.em.substeps = 3;
+        let mut u_adj_dst = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_adj_dst.set_adjoint_higgs(0.6, 1.0, 0.05);
+        u_adj_dst.copy_gauge_from(&u_adj_src);
+        assert!((u_adj_dst.em.kappa - 0.37).abs() < 1e-12 && u_adj_dst.em.substeps == 3);
+        assert!(u_adj_dst.em.a.is_empty() && u_adj_dst.em.e.is_empty(), "P1-7: Higgs modo 3 no debe asignar búferes U(1)");
+
+        // SU(2) puro: copy_gauge_from y copy_em_from no deben asignar búferes U(1)
+        let mut u_su2_a = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_su2_a.set_gauge_group(2);
+        u_su2_a.set_em(2, 0.5, 0.25);
+        u_su2_a.ym.e[0] = 0.42;
+        let mut u_su2_b = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_su2_b.set_gauge_group(2);
+        u_su2_b.set_em(2, 0.5, 0.25);
+        u_su2_b.copy_gauge_from(&u_su2_a);
+        assert!((u_su2_b.ym.e[0] - 0.42).abs() < 1e-12);
+        assert!(u_su2_b.em.a.is_empty() && u_su2_b.em.e.is_empty(), "P1-7: SU(2) puro no debe asignar búferes U(1)");
+
+        // copy_em_from entre U(1) y SU(2) puro debe rechazarse sin asignar U(1)
+        let mut u_u1 = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+        u_u1.set_em(2, 0.2, 0.25);
+        u_su2_b.copy_em_from(&u_u1);
+        assert!(u_su2_b.em.a.is_empty(), "P1-7: copy_em_from U(1)->SU(2) puro debe rechazarse");
+    }
+
+    // 8. P1-8: factor 1x en DC/Nyquist de gauge_mode_amplitude, divergencia Floquet -> NaN y propagación de NaN
+    {
+        let mut u_bos = QuantumSpacetimeUniverse::new(8, 4, 1, 0.5, 0.0, 1.0);
+        u_bos.set_em(2, 0.2, 0.25);
+        u_bos.set_electroweak_couplings(0.6, 0.4);
+        u_bos.set_higgs(2, 1.0, 0.01);
+        // DC (k = 0)
+        u_bos.seed_gauge_mode(0, 0, 0.5);
+        let a_dc = u_bos.gauge_mode_amplitude(0, 0);
+        assert!((a_dc - 0.5).abs() < 1e-12, "P1-8: amplitud DC (k=0) debe ser 0.5 exacto, obtenido {a_dc}");
+        // Nyquist (k = W/2 = 4)
+        u_bos.ym.e.fill(0.0);
+        u_bos.seed_gauge_mode(0, 4, 0.5);
+        let a_nyq = u_bos.gauge_mode_amplitude(0, 4);
+        assert!((a_nyq - 0.5).abs() < 1e-12, "P1-8: amplitud Nyquist (k=W/2) debe ser 0.5 exacto, obtenido {a_nyq}");
+        // Modo interior (k = 1)
+        u_bos.ym.e.fill(0.0);
+        u_bos.seed_gauge_mode(0, 1, 0.5);
+        let a_k1 = u_bos.gauge_mode_amplitude(0, 1);
+        assert!((a_k1 - 0.5).abs() < 1e-12, "P1-8: amplitud modo k=1 debe ser 0.5 exacto, obtenido {a_k1}");
+
+        // floquet_exponent con salto de rana divergente (λ·δ₀² grande, substeps=1) => NaN (no 0.0)
+        u_bos.em.substeps = 1;
+        u_bos.higgs.lambda = 10.0;
+        u_bos.bos.delta0 = 1e4;
+        assert!(
+            u_bos.floquet_exponent(0.5, 0).is_nan(),
+            "P1-8: floquet_exponent debe devolver NaN si φ(t) diverge"
+        );
+
+        // healing_length, sound_speed y vortex_multipole propagan NaN
+        let mut u_sf = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, -0.5, 1.0);
+        u_sf.buffer_read[0] = f32::NAN;
+        assert!(u_sf.healing_length().is_nan(), "P1-8: healing_length debe propagar NaN");
+        assert!(u_sf.sound_speed().is_nan(), "P1-8: sound_speed debe propagar NaN");
+        u_sf.has_walls = true;
+        u_sf.wall.clear();
+        assert!(u_sf.vortex_multipole(2, 2.0).is_nan(), "P1-8: vortex_multipole debe propagar NaN");
+
+        // core_half_radius propaga NaN en bines exteriores
+        let mut u_dm = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+        u_dm.buffer_read.fill(0.0);
+        let c_idx = 4 * 8 + 4;
+        u_dm.buffer_read[4 * c_idx] = 2.0; // centro finito > 0
+        u_dm.buffer_read[0] = f32::NAN; // celda en bin exterior con NaN
+        let chr = u_dm.core_half_radius();
+        assert!(chr[0].is_nan(), "P1-8: core_half_radius debe devolver rh=NaN ante bin no finito");
+
+        // Mps::schwinger_energy propaga NaN en e_elec
+        let mut mps_nan = Mps::neel_vacuum(4);
+        mps_nan.a[0][0] = cx(f64::NAN, 0.0);
+        let (e_mps, _) = mps_nan.schwinger_energy(1.0, 0.2, 0.5, &[0; 4]);
+        assert!(e_mps.is_nan(), "P1-8: schwinger_energy debe propagar NaN en lugar de 0.0");
+
+        // CptpLindbladStepper::prepare y add_jump_action rechazan/propagan rate=NaN
+        let (prep_ok, dst_all_nan) = test_cptp_rejects_nonfinite_rate();
+        assert!(!prep_ok && dst_all_nan, "P1-8: Lindblad CPTP no debe silenciar rate=NaN");
+    }
+}

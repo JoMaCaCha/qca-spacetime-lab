@@ -6,8 +6,8 @@ use super::exact_ed::{
 };
 use super::tdvp::{tdvp_2site_step_ws, TdvpWorkspace};
 use super::u1_mps::{
-    run_u1_dmrg, schwinger_2f_exact_mpo, u1_update_right_into, U1Cmps, U1HeffScratch, U1Mpo,
-    U1MpoSite, U1MpoTerm, U1Mps,
+    run_u1_dmrg, schwinger_2f_exact_mpo, u1_update_right_into, validate_u1_mpo, U1Cmps,
+    U1HeffScratch, U1Mpo, U1MpoSite, U1MpoTerm, U1Mps,
 };
 use crate::linalg::{jacobi_symmetric, lanczos_real_ground};
 use crate::research_io::lin_fit_r2;
@@ -180,6 +180,23 @@ fn schwinger_1f_mid_efield(mps: &U1Mps, theta: f64) -> f64 {
 /// Evalúa la energía esperada ⟨ψ|H_mpo|ψ⟩ de un `U1Cmps` usando un barrido derecho exacto.
 fn u1cmps_expect_mpo(mps: &U1Cmps, mpo: &U1Mpo) -> f64 {
     let l = mps.l;
+    if l == 0
+        || mps.tensors.len() != l
+        || mps.q_bonds.len() != l + 1
+        || mpo.sites.len() != l
+        || mps.q_bonds[0].len() != 1
+        || mps.q_bonds[l].len() != 1
+        || !validate_u1_mpo(mpo)
+    {
+        return f64::NAN;
+    }
+    for i in 0..l {
+        let dli = mps.q_bonds[i].len();
+        let dri = mps.q_bonds[i + 1].len();
+        if mps.tensors[i].len() != 2usize.saturating_mul(dli).saturating_mul(dri) {
+            return f64::NAN;
+        }
+    }
     let mut r_cur = vec![cx(1.0, 0.0)];
     let mut r_next = Vec::new();
     let mut scratch = U1HeffScratch::<C>::new();
@@ -284,7 +301,7 @@ pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
     let scan_res: Vec<(usize, usize, f64, f64)> = par_map(&scan_jobs, |&(mi, ti, l_sz, mass, th)| {
         let mpo = schwinger_1f_theta_exact_mpo(l_sz, w_hop, mass, j_gauge, th);
         let (e0, gs) = run_u1_dmrg(&mpo, chi, 6);
-        let emid = schwinger_1f_mid_efield(&gs, th);
+        let emid = if e0.is_finite() { schwinger_1f_mid_efield(&gs, th) } else { f64::NAN };
         (mi, ti, e0, emid)
     });
     let mut e16_m0 = [0.0f64; 6];
@@ -350,12 +367,16 @@ pub fn run_schwinger_theta_vacuum_study(chi_u1: usize) -> Vec<f64> {
             run_u1_dmrg(&mpof, tdvp_chi, 5)
         }
     });
-    let gs0 = &gs_pair[0].1;
+    let (e_gs_0, gs0) = (&gs_pair[0].0, &gs_pair[0].1);
     let e_gs_f = gs_pair[1].0;
     let ramp_jobs = [(24usize, 0.25f64), (4usize, 0.10f64)]; // T_slow = 6,0 (adiabático) vs T_fast = 0,4 (quench)
-    let ramp_res: Vec<(f64, f64)> = par_map(&ramp_jobs, |&(nst, dt)| {
-        schwinger_1f_tdvp_theta_ramp_with_gs(gs0, &mpof, e_gs_f, w_hop, m_heavy, j_gauge, theta_f, nst, dt, tdvp_chi)
-    });
+    let ramp_res: Vec<(f64, f64)> = if e_gs_0.is_finite() && e_gs_f.is_finite() {
+        par_map(&ramp_jobs, |&(nst, dt)| {
+            schwinger_1f_tdvp_theta_ramp_with_gs(gs0, &mpof, e_gs_f, w_hop, m_heavy, j_gauge, theta_f, nst, dt, tdvp_chi)
+        })
+    } else {
+        vec![(f64::NAN, e_gs_f); ramp_jobs.len()]
+    };
     let exc_adiab = ramp_res[0].0;
     let exc_quench = ramp_res[1].0;
 
@@ -432,18 +453,22 @@ pub fn run_via_c_schwinger2f_lorentz(n_rungs_ex: usize, chi_u1: usize) -> Vec<f6
     let dmrg_out: Vec<(f64, f64)> = par_map(&dmrg_ids, |&job| match job {
         0 => {
             let m16 = schwinger_2f_exact_mpo(16, v_a, v_b, 0.0);
-            let (_, p16) = run_u1_dmrg(&m16, chi, 5);
-            (p16.entanglement_at(16), 0.0)
+            let (e16, p16) = run_u1_dmrg(&m16, chi, 5);
+            (if e16.is_finite() { p16.entanglement_at(16) } else { f64::NAN }, 0.0)
         }
         1 => {
             let m16 = schwinger_2f_exact_mpo(16, v_a, v_b, 1.00);
-            let (_, p16) = run_u1_dmrg(&m16, chi, 5);
-            (p16.entanglement_at(16), 0.0)
+            let (e16, p16) = run_u1_dmrg(&m16, chi, 5);
+            (if e16.is_finite() { p16.entanglement_at(16) } else { f64::NAN }, 0.0)
         }
         2 => {
             let mpo_xxz = U1Mpo::xxz(24, 0.5);
             let (e_xxz_u1, mps_xxz_u1) = run_u1_dmrg(&mpo_xxz, chi, 4);
-            (e_xxz_u1 / 24.0, mps_xxz_u1.entanglement_at(12))
+            if e_xxz_u1.is_finite() {
+                (e_xxz_u1 / 24.0, mps_xxz_u1.entanglement_at(12))
+            } else {
+                (f64::NAN, f64::NAN)
+            }
         }
         3 => {
             let sec6 = Schwinger2fSector::new(6);
@@ -454,13 +479,13 @@ pub fn run_via_c_schwinger2f_lorentz(n_rungs_ex: usize, chi_u1: usize) -> Vec<f6
         }
         4 => {
             let m8 = schwinger_2f_exact_mpo(8, v_a, v_b, 0.0);
-            let (_, p8) = run_u1_dmrg(&m8, chi, 5);
-            (p8.entanglement_at(8), 0.0)
+            let (e8, p8) = run_u1_dmrg(&m8, chi, 5);
+            (if e8.is_finite() { p8.entanglement_at(8) } else { f64::NAN }, 0.0)
         }
         _ => {
             let m8 = schwinger_2f_exact_mpo(8, v_a, v_b, 1.00);
-            let (_, p8) = run_u1_dmrg(&m8, chi, 5);
-            (p8.entanglement_at(8), 0.0)
+            let (e8, p8) = run_u1_dmrg(&m8, chi, 5);
+            (if e8.is_finite() { p8.entanglement_at(8) } else { f64::NAN }, 0.0)
         }
     });
     let s16_j0 = dmrg_out[0].0;
@@ -610,7 +635,7 @@ pub(crate) fn run_via_c_continuum_and_scaling_ex(
         let mpo = schwinger_2f_exact_mpo(nr, va, vb, jg);
         let sw = if nr >= 24 { 6 } else { 5 };
         let (e0, mps) = run_u1_dmrg(&mpo, chi, sw);
-        let s_mid = mps.entanglement_at(nr);
+        let s_mid = if e0.is_finite() { mps.entanglement_at(nr) } else { f64::NAN };
         (idx, (nr, jg, e0 / (2 * nr) as f64, s_mid))
     };
 

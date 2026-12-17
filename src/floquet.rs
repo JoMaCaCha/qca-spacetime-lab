@@ -107,7 +107,7 @@ impl Floquet {
                 *z *= ph;
             }
         }
-        self.periods += 1;
+        self.periods = self.periods.wrapping_add(1);
     }
 }
 
@@ -215,28 +215,34 @@ impl QuantumSpacetimeUniverse {
     /// §2.27 (escenario 9): 0 = red cuadrada (lado size_or_level), 1 = alfombra de Sierpinski de ese
     /// nivel; `disorder` ∈ [0, 1] da un quinto paso con fases aleatorias en [−π·disorder, π·disorder].
     pub fn floquet_anomalous_init(&mut self, lattice: u32, size_or_level: u32, disorder: f32) {
+        let _ = self.floquet_anomalous_init_inner(lattice, size_or_level, disorder);
+    }
+}
+
+impl QuantumSpacetimeUniverse {
+    pub(crate) fn floquet_anomalous_init_inner(&mut self, lattice: u32, size_or_level: u32, disorder: f32) -> bool {
         let dis = crate::util::clamp_finite(disorder as f64, 0.0, 1.0, 0.0);
         let (l, mask) = lattice_mask(lattice, size_or_level);
         let sites = l.checked_mul(l);
         let per_site = (if dis > 0.0 { 3 } else { 2 }) * std::mem::size_of::<Complex<f64>>() + 1;
         let est_flq = sites.and_then(|s| s.checked_mul(per_site));
         if !self.check_mode_budget(est_flq, "el escenario Floquet anómalo") {
-            return;
+            return false;
         }
         let Some(sites) = sites else {
-            return;
+            return false;
         };
         let (Some(psi), Some(tmp)) = (
             crate::util::try_alloc_vec(sites, Complex::new(0.0, 0.0)),
             crate::util::try_alloc_vec(sites, Complex::new(0.0, 0.0)),
         ) else {
             self.set_message("Memoria insuficiente para asignar el escenario Floquet anómalo.");
-            return;
+            return false;
         };
         let disorder_phase = if dis > 0.0 {
             let Some(mut dp) = crate::util::try_alloc_vec(sites, Complex::new(1.0, 0.0)) else {
                 self.set_message("Memoria insuficiente para asignar el desorden del escenario Floquet anómalo.");
-                return;
+                return false;
             };
             let mut rng = SplitMix64::new(0xD150);
             for slot in &mut dp {
@@ -265,7 +271,12 @@ impl QuantumSpacetimeUniverse {
         self.scenario = 9;
         self.scenario_state = crate::ScenarioState::Floquet(Box::new(f));
         self.sync_engine();
+        true
     }
+}
+
+#[wasm_bindgen]
+impl QuantumSpacetimeUniverse {
 
     /// Pone una partícula (norma 1) en el sitio (x, y).
     pub fn floquet_inject(&mut self, x: u32, y: u32) {

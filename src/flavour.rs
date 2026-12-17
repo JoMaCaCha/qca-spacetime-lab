@@ -219,7 +219,10 @@ impl QuantumSpacetimeUniverse {
                 C64::from_polar((-dx * dx / (2.0 * sigma * sigma)).exp(), k0 * dx)
             })
             .collect();
-        crate::fftn::plan_fft_forward_f64(w).process(&mut env);
+        let mut scratch = Vec::new();
+        if let Some(fft) = crate::fftn::try_plan_fft_forward_f64(w) {
+            let _ = crate::fftn::fft_1d_with_scratch(&fft, &mut env, &mut scratch);
+        }
         env
     }
 }
@@ -311,7 +314,10 @@ impl QuantumSpacetimeUniverse {
         let (w, h, nf) = (self.w, self.h, self.fl.nf);
         let a = (flavour as usize).min(nf - 1);
         let env = self.flavour_envelope(x as f64, (sigma as f64).max(0.5), k0 as f64);
-        let inv = crate::fftn::plan_fft_inverse_f64(w);
+        let Some(inv) = crate::fftn::try_plan_fft_inverse_f64(w) else {
+            return;
+        };
+        let mut scratch = Vec::new();
         // componentes de masa en real: χ_i(x) = U*_αi·Σ_k env(k)·u_i(k)·e^{ikx}
         let mut fl = vec![vec![c(0.0, 0.0); w]; 2 * nf];
         for i in 0..nf {
@@ -323,8 +329,11 @@ impl QuantumSpacetimeUniverse {
                 up[j] = env[j] * v[0];
                 dn[j] = env[j] * v[1];
             }
-            inv.process(&mut up);
-            inv.process(&mut dn);
+            if !crate::fftn::fft_1d_with_scratch(&inv, &mut up, &mut scratch)
+                || !crate::fftn::fft_1d_with_scratch(&inv, &mut dn, &mut scratch)
+            {
+                return;
+            }
             let ua = self.fl.u[a * nf + i].conj();
             // a la base de sabor: ψ_f = Σ_i U_fi·χ_i
             for f in 0..nf {

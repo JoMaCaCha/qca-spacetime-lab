@@ -166,6 +166,16 @@ pub fn quat_apply_dag_doublet(q: &Quat, v: [C; 2]) -> [C; 2] {
     [u00 * v[0] + u01 * v[1], u10 * v[0] + u11 * v[1]]
 }
 
+/// Carga de color SU(2) `v†·(σ^c/2)·v` directamente en 3 operaciones reales sin bucle disperso (P2-10).
+#[inline(always)]
+pub fn su2_charge_doublet(v: [C; 2]) -> [f64; 3] {
+    [
+        v[0].re * v[1].re + v[0].im * v[1].im,
+        v[0].re * v[1].im - v[0].im * v[1].re,
+        0.5 * (v[0].norm_sqr() - v[1].norm_sqr()),
+    ]
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mat {
     pub n: usize,
@@ -869,15 +879,21 @@ impl Algebra {
         }
     }
 
+    /// Componente individual ρ^c = ψ†·T^c·ψ sin evaluar los otros `ng - 1` generadores.
+    #[inline]
+    pub fn charge_component(&self, v: &[C; 3], cc: usize) -> f64 {
+        let mut s = 0.0;
+        for &(i, j, x) in &self.sparse[cc] {
+            s += (v[i].conj() * x * v[j]).re;
+        }
+        s
+    }
+
     /// ψ†·T^c·ψ = Σ_ij conj(ψ_i)·T^c_ij·ψ_j para un vector de color.
     #[inline(always)]
     pub fn charge(&self, v: &[C; 3], out: &mut [f64]) {
         for (cc, dst) in out.iter_mut().enumerate().take(self.ng) {
-            let mut s = 0.0;
-            for &(i, j, x) in &self.sparse[cc] {
-                s += (v[i].conj() * x * v[j]).re;
-            }
-            *dst = s;
+            *dst = self.charge_component(v, cc);
         }
     }
 

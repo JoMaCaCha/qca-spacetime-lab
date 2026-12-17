@@ -147,16 +147,25 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let k = 2.0 * PI * mode as f64 / w as f64;
-        let cos_x: Vec<f64> = (0..w).map(|x| (k * x as f64).cos()).collect();
         let (mut a, mut t) = (0.0, 0.0);
         let rows = self.n / w;
-        for row in 0..rows {
-            let base = row * w;
-            for (x, &cx_v) in cos_x.iter().enumerate() {
-                let r = self.matter_density_f64(base + x);
-                a += r * cx_v;
-                t += r;
+        const CHUNK: usize = 512;
+        let mut cos_x = [0.0f64; CHUNK];
+        let mut x0 = 0usize;
+        while x0 < w {
+            let len = (w - x0).min(CHUNK);
+            for (dx, slot) in cos_x[..len].iter_mut().enumerate() {
+                *slot = (k * (x0 + dx) as f64).cos();
             }
+            for row in 0..rows {
+                let base = row * w + x0;
+                for (dx, &cx_v) in cos_x[..len].iter().enumerate() {
+                    let r = self.matter_density_f64(base + dx);
+                    a += r * cx_v;
+                    t += r;
+                }
+            }
+            x0 += len;
         }
         if t > 0.0 {
             a / t
@@ -232,14 +241,19 @@ impl QuantumSpacetimeUniverse {
         if w < 2 || self.modes.frames.iter().any(|f| f.len() < need) {
             return vec![f64::NAN; 3];
         }
-        let fft = crate::fftn::plan_fft_forward_f64(w);
+        let Some(fft) = crate::fftn::try_plan_fft_forward_f64(w) else {
+            return vec![f64::NAN; 3];
+        };
+        let mut scratch = Vec::new();
         let mut lines: Vec<Vec<Complex<f64>>> = Vec::with_capacity(nt);
         for f in &self.modes.frames {
             let mut line = vec![cx(0.0, 0.0); w];
             for i in 0..n {
                 line[i % w] += cx(f[a * n + i], 0.0);
             }
-            fft.process(&mut line);
+            if !crate::fftn::fft_1d_with_scratch(&fft, &mut line, &mut scratch) {
+                return vec![f64::NAN; 3];
+            }
             lines.push(line);
         }
         let last = nt - 1;
@@ -259,12 +273,18 @@ impl QuantumSpacetimeUniverse {
         let j = best.1;
         let kx = crate::fftn::wavenumber(j, w);
         let n_fft = nt.next_power_of_two().max(8192);
-        let inv_t = crate::fftn::plan_fft_inverse_f64(n_fft);
-        let mut tbuf = vec![cx(0.0, 0.0); n_fft];
+        let Some(inv_t) = crate::fftn::try_plan_fft_inverse_f64(n_fft) else {
+            return vec![f64::NAN; 3];
+        };
+        let Some(mut tbuf) = crate::util::try_alloc_vec(n_fft, cx(0.0, 0.0)) else {
+            return vec![f64::NAN; 3];
+        };
         for (t, l) in lines.iter().enumerate() {
             tbuf[t] = l[j];
         }
-        inv_t.process(&mut tbuf);
+        if !crate::fftn::fft_1d_with_scratch(&inv_t, &mut tbuf, &mut scratch) {
+            return vec![f64::NAN; 3];
+        }
         let mut bw = (0.0f64, 0.0f64);
         for (s, z) in tbuf.iter().enumerate() {
             let mag2 = z.norm_sqr();

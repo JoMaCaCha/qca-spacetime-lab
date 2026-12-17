@@ -129,7 +129,7 @@ class TestVideoPipelineCommon(unittest.TestCase):
         self.assertEqual(mod.hora(-1.5, ","), "00:00:00,000")
         with self.assertRaises(ValueError):
             mod.hora(float("nan"), ",")
-        self.assertEqual(mod.escape_ass_text("hi\n{\\b1}there"), r"hi \{\\b1\}there")
+        self.assertEqual(mod.escape_ass_text("hi\n{\\b1}there"), "hi \\{\\\u2060b1\\}there")
         self.assertEqual(mod.sanitize_srt_text("line1\r\n\nline2"), "line1 line2")
 
     def test_resolve_subtitle_overlaps_and_loudnorm(self) -> None:
@@ -921,6 +921,185 @@ class TestOla4AuditWave4(unittest.TestCase):
             p_nested.write_text('{"outer": {"k": 1, "k": 2}}\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
                 common.load_json(p_nested)
+
+    def test_wave3_p2_common_security_via_a_and_video_lockfile(self) -> None:
+        """Wave 3 (P2-7, P2-8, P2-11): lin_fit_r2 scaling, parse_int DoS guard, bounded reads, s4_pass_n4 & requirements-video.txt."""
+        import re
+        import time
+        import tomllib
+
+        # 1. P2-7: lin_fit_r2 handles extreme 1e308 coordinates without overflow to NaN
+        intercept, slope, r2 = common.lin_fit_r2([1.5e308, -1.5e308, 1.5e308], [3.0, -3.0, 3.0])
+        self.assertTrue(math.isfinite(slope) and math.isfinite(intercept) and math.isfinite(r2))
+        self.assertAlmostEqual(r2, 1.0, places=12)
+        self.assertAlmostEqual(intercept, 0.0, places=12)
+        self.assertAlmostEqual(slope, 2.0e-308, delta=1e-318)
+
+        # 2. P2-7: parse_int rejects huge exponent strings fast without Decimal->int DoS
+        t0 = time.monotonic()
+        with self.assertRaises(ValueError):
+            common.parse_int("1e9999999", "dos_int")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(common.parse_int("0e9999999", "zero_exp"), 0)
+
+        # 3. P2-7: load_csv / load_json enforce max_bytes cap and regular-file check
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            big_csv = td_p / "big.csv"
+            big_csv.write_text("a,b\n" + "1,2\n" * 100, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "oversized dataset"):
+                common.load_csv(big_csv, max_bytes=32)
+
+            big_json = td_p / "big.json"
+            big_json.write_text('{"x": "' + "a" * 128 + '"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "oversized dataset"):
+                common.load_json(big_json, max_bytes=32)
+
+            with self.assertRaisesRegex(ValueError, "non-regular file"):
+                common.load_json(td_p)
+
+        # 4. P2-8: via_a_resumen.json includes s4_pass_n4 == 1
+        via_a_json = common.load_json(ROOT / "datos_investigacion" / "via_a_resumen.json")
+        self.assertIn("s4_pass_n4", via_a_json)
+        s4_pass = via_a_json["s4_pass_n4"]
+        if not isinstance(s4_pass, (int, float, str)):
+            self.fail(f"Expected int/float/str for s4_pass_n4, got {s4_pass!r}")
+        self.assertEqual(common.parse_int(s4_pass, "s4_pass_n4"), 1)
+
+        # 5. P2-11: requirements-video.txt exists, every entry is hash-pinned, and matches pyproject.toml [video]
+        pyproj = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        video_reqs = pyproj["project"]["optional-dependencies"]["video"]
+        req_vid = (ROOT / "requirements-video.txt").read_text(encoding="utf-8")
+        pins: dict[str, str] = {}
+        cur_pkg: str | None = None
+        hash_counts: dict[str, int] = {}
+        for line in req_vid.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            m = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", s)
+            if m:
+                cur_pkg = m.group(1).lower().replace("_", "-")
+                pins[cur_pkg] = m.group(2)
+                hash_counts[cur_pkg] = 0
+            elif s.startswith("--hash=sha256:") and cur_pkg is not None:
+                hash_counts[cur_pkg] += 1
+        self.assertGreaterEqual(len(pins), 10)
+        for pkg, cnt in hash_counts.items():
+            self.assertGreater(cnt, 0, f"{pkg} in requirements-video.txt must have sha256 hashes")
+        for spec in video_reqs:
+            m = re.match(r"^([A-Za-z0-9_.-]+)==(.+)$", spec.strip())
+            self.assertIsNotNone(m, f"pyproject.toml video dep must be pinned with ==: {spec!r}")
+            assert m is not None
+            pkg = m.group(1).lower().replace("_", "-")
+            self.assertIn(pkg, pins, f"{pkg} missing from requirements-video.txt")
+            self.assertEqual(pins[pkg], m.group(2), f"Version drift for {pkg} in requirements-video.txt")
+
+    def test_wave4_p3_verifiers_assets_and_video_pipelines(self) -> None:
+        """Wave 4 (P3-3, P1-10, P2-12): exact 1-loop RG factor, TDVP & FSS full-vs-summary checks, duplicate-mode guard, and video pipelines."""
+        import importlib.util
+        import wave
+
+        from scripts import generate_publication_assets as gpa
+
+        # 1. P3-3 (Via C): exact 1-loop QED RG factor matches published summary and TDVP check rejects tampering
+        rg_exact = via_c.exact_qed_1loop_photon_rg_factor()
+        scaling_json = common.load_json(ROOT / "datos_investigacion" / "via_c_scaling_resumen.json")
+        self.assertLess(abs(rg_exact - common.require_finite(scaling_json["rg_factor_3d_phot"], "rg")), 1e-4)
+
+        tdvp_path = ROOT / "datos_investigacion" / "via_c_tdvp_resumen.json"
+        via_c.verify_via_c_tdvp_summary(tdvp_path)
+        tdvp_bad = dict(common.load_json(tdvp_path))
+        tdvp_bad["mismatch_LC_J0"] = float(tdvp_bad["mismatch_LC_J0"]) + 0.05
+        with tempfile.TemporaryDirectory() as td_tdvp:
+            bad_tdvp_path = pathlib.Path(td_tdvp) / "via_c_tdvp_resumen.json"
+            common.atomic_write_text(bad_tdvp_path, json.dumps(tdvp_bad) + "\n")
+            with self.assertRaisesRegex(AssertionError, "mismatch_LC_J0"):
+                via_c.verify_via_c_tdvp_summary(bad_tdvp_path)
+
+        # 2. P3-3 (Via B): FSS full-vs-summary parity passes on repo data and rejects tampered summary
+        data_dir = ROOT / "datos_investigacion"
+        summary_rows = common.load_csv(data_dir / "via_b_fss_20rep_summary.csv")
+        by_mode: dict[str, list[dict[str, float]]] = {}
+        for row in summary_rows:
+            num_row = {k: common.require_finite(v, f"summary.{k}") for k, v in row.items() if k != "matter_mode"}
+            by_mode.setdefault(row["matter_mode"], []).append(num_row)
+        self.assertEqual(via_b.verify_fss_full_vs_summary(data_dir, by_mode), 20)
+
+        bad_by_mode = {m: [dict(r) for r in rows] for m, rows in by_mode.items()}
+        first_mode = next(iter(bad_by_mode))
+        bad_by_mode[first_mode][0]["swap_acc"] = 0.9999
+        with self.assertRaisesRegex(AssertionError, "swap mismatch"):
+            via_b.verify_fss_full_vs_summary(data_dir, bad_by_mode)
+
+        # 3. P3-3 (generate_publication_assets): duplicate mode keys rejected
+        ok_idx = gpa.index_unique_fits_by_mode([{"mode": "Puro", "a": 1}, {"mode": "Ising", "a": 2}])
+        self.assertEqual(set(ok_idx.keys()), {"Puro", "Ising"})
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            gpa.index_unique_fits_by_mode([{"mode": "Puro"}, {"mode": "Puro"}])
+
+        # 4. P1-10 / P2-12 / P3-3 (local video pipelines, guarded when videos_divulgacion/ is absent)
+        if vpc is not None:
+            esc = vpc.escape_ass_text(r"a \N b \n c \h d \\N")
+            for seq in (r"\N", r"\n", r"\h"):
+                self.assertNotIn(seq, esc, f"ASS escape sequence {seq!r} leaked in {esc!r}")
+            self.assertIn("\\\u2060N", esc)
+            self.assertIn("\\\u2060n", esc)
+            self.assertIn("\\\u2060h", esc)
+
+            packed = [
+                {"inicio": 4.94 + i * 0.01, "fin": 4.95 + i * 0.01, "texto": f"cue {i}"}
+                for i in range(5)
+            ]
+            resolved = vpc.resolve_subtitle_overlaps(packed, total=5.0)
+            self.assertEqual(len(resolved), 5, "resolve_subtitle_overlaps must not drop jammed cues")
+            prev_fin = 0.0
+            for c in resolved:
+                self.assertGreaterEqual(c["inicio"], prev_fin - 1e-9)
+                self.assertGreater(c["fin"], c["inicio"])
+                self.assertLessEqual(c["fin"], 5.0 + 1e-9)
+                prev_fin = c["fin"]
+
+            with tempfile.TemporaryDirectory() as td:
+                td_p = pathlib.Path(td)
+                dir_dst = td_p / "dir_dst"
+                dir_dst.mkdir()
+                out_bin = td_p / "blob.bin"
+                vpc.atomic_write_bytes(out_bin, b"\x00\x01ok")
+                self.assertEqual(out_bin.read_bytes(), b"\x00\x01ok")
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    vpc.atomic_write_bytes(dir_dst, b"nope")
+
+                out_wav = td_p / "tone.wav"
+                with vpc.atomic_write_wav_stream(out_wav, sample_rate=48000, nchannels=2, sampwidth=2) as wf:
+                    wf.writeframes(b"\x00\x00\x00\x00" * 16)
+                with wave.open(str(out_wav), "rb") as wr:
+                    self.assertEqual((wr.getnchannels(), wr.getsampwidth(), wr.getframerate(), wr.getnframes()), (2, 2, 48000, 16))
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    with vpc.atomic_write_wav_stream(dir_dst, sample_rate=48000):
+                        pass
+
+                v1_dir = ROOT / "videos_divulgacion" / "video1_qca_spacetime_lab"
+                if v1_dir.exists():
+                    ren_src = (v1_dir / "renderizar.py").read_text(encoding="utf-8")
+                    self.assertIn(".then((ok) => Boolean(ok))", ren_src)
+                    self.assertNotIn(".then(() => true)", ren_src)
+                    tarjetas_src = (v1_dir / "tarjetas.html").read_text(encoding="utf-8")
+                    self.assertNotIn("139 experimentos", tarjetas_src)
+                    self.assertIn("143 experimentos", tarjetas_src)
+                    guion_src = (v1_dir / "guion.json").read_text(encoding="utf-8")
+                    self.assertNotIn("139 experimentos", guion_src)
+                    self.assertIn("143 experimentos", guion_src)
+
+                    spec = importlib.util.spec_from_file_location("v1_musica_test", v1_dir / "musica.py")
+                    self.assertIsNotNone(spec)
+                    assert spec is not None and spec.loader is not None
+                    mod_m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod_m)
+                    short_wav = td_p / "short.wav"
+                    mod_m.sintetizar(2.0, short_wav)
+                    with wave.open(str(short_wav), "rb") as wr:
+                        self.assertEqual(wr.getnframes(), 96000)
 
 
 if __name__ == "__main__":

@@ -218,7 +218,7 @@ fn ylm_norms() -> [f64; 10] {
 }
 
 /// Y_jm(n̂) complejos (Condon–Shortley) con j ≤ 3 y m ≥ 0, en el orden (0,0), (1,0), (1,1), (2,0), …, (3,3).
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 #[inline]
 fn ylm_all(n: [f64; 3], c: &[f64; 10]) -> [C; 10] {
     let (x, y, z) = (n[0], n[1], n[2]);
@@ -394,7 +394,7 @@ fn birefringence_bound(dirs: &[[f64; 3]], a1: &[f64], norients: usize) -> [f64; 
     [bounds[bounds.len() / 2], bounds[bounds.len() - 1], norm2.sqrt()]
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 pub(crate) fn verify_birefringence_moments_parity(dirs: &[[f64; 3]], a1: &[f64]) -> f64 {
     let wq = 4.0 * PI / dirs.len().max(1) as f64;
     let norms = ylm_norms();

@@ -313,6 +313,120 @@ def verify_fss_datasets(data_dir: pathlib.Path) -> None:
         seen_fit_modes == set(by_mode.keys()),
         f"Incomplete modes in {fits_path}: seen={sorted(seen_fit_modes)} vs expected={sorted(by_mode.keys())}",
     )
+    verify_fss_full_vs_summary(data_dir, by_mode)
+
+
+def verify_fss_full_vs_summary(
+    data_dir: pathlib.Path,
+    by_mode: dict[str, list[dict[str, float]]] | None = None,
+) -> int:
+    """Cross-check via_b_fss_20rep_full.csv replica rows directly against via_b_fss_20rep_summary.csv."""
+    full_path = data_dir / "via_b_fss_20rep_full.csv"
+    summary_path = data_dir / "via_b_fss_20rep_summary.csv"
+    check(full_path.exists(), f"Missing {full_path}")
+    check(summary_path.exists(), f"Missing {summary_path}")
+
+    if by_mode is None:
+        by_mode = {}
+        for row in load_csv(summary_path):
+            mode = row["matter_mode"].strip()
+            by_mode.setdefault(mode, []).append({
+                "N": float(parse_int(row["N"], f"{mode}.N")),
+                "swap_acc": require_finite(row["swap_acc"], f"{mode}.swap_acc"),
+                "min_pair_swap": require_finite(row["min_pair_swap"], f"{mode}.min_pair_swap"),
+                "beta_c_main": require_finite(row["beta_c_main"], f"{mode}.beta_c_main"),
+                "chi_peak_main": require_finite(row["chi_peak_main"], f"{mode}.chi_peak_main"),
+                "binder_min_main": require_finite(row["binder_min_main"], f"{mode}.binder_min_main"),
+                "dmm_b0": require_finite(row["dmm_b0"], f"{mode}.dmm_b0"),
+                "dmm_b0_err": require_finite(row["dmm_b0_err"], f"{mode}.dmm_b0_err"),
+                "tau_b0": require_finite(row["tau_b0"], f"{mode}.tau_b0"),
+                "s_bhi": require_finite(row["s_bhi"], f"{mode}.s_bhi"),
+                "s_bneg": require_finite(row["s_bneg"], f"{mode}.s_bneg"),
+            })
+
+    summary_map: dict[tuple[int, str], dict[str, float]] = {}
+    for mode, rows in by_mode.items():
+        for r in rows:
+            key = (round(r["N"]), mode)
+            check(key not in summary_map, f"Duplicate summary key {key} in {summary_path}")
+            summary_map[key] = r
+
+    full_groups: dict[tuple[int, str], list[dict[str, float]]] = {}
+    for row in load_csv(full_path):
+        n_val = parse_int(row["N"], "full.N")
+        mode = row["matter_mode"].strip()
+        full_groups.setdefault((n_val, mode), []).append({
+            "swap_acc": require_finite(row["swap_acc"], f"full({n_val},{mode}).swap_acc"),
+            "min_pair_swap": require_finite(row["min_pair_swap"], f"full({n_val},{mode}).min_pair_swap"),
+            "beta": require_finite(row["beta"], f"full({n_val},{mode}).beta"),
+            "s_mean": require_finite(row["s_mean"], f"full({n_val},{mode}).s_mean"),
+            "dmm_mean": require_finite(row["dmm_mean"], f"full({n_val},{mode}).dmm_mean"),
+            "dmm_err": require_finite(row["dmm_err"], f"full({n_val},{mode}).dmm_err"),
+            "chi_s": require_finite(row["chi_s"], f"full({n_val},{mode}).chi_s"),
+            "binder": require_finite(row["binder"], f"full({n_val},{mode}).binder"),
+            "tau_int": require_finite(row["tau_int"], f"full({n_val},{mode}).tau_int"),
+        })
+
+    check(
+        set(full_groups.keys()) == set(summary_map.keys()),
+        f"Group mismatch between {full_path} and {summary_path}: "
+        f"{sorted(set(full_groups.keys()) ^ set(summary_map.keys()))}",
+    )
+
+    for key, s_row in sorted(summary_map.items()):
+        reps = sorted(full_groups[key], key=lambda x: x["beta"])
+        check(len(reps) == 20, f"{key}: expected 20 replicas in {full_path}, got {len(reps)}")
+        # Constant run-level diagnostics across all replicas
+        for rep in reps:
+            check(
+                abs(rep["swap_acc"] - s_row["swap_acc"]) < 2e-4
+                and abs(rep["min_pair_swap"] - s_row["min_pair_swap"]) < 2e-4,
+                f"{key}: full vs summary swap mismatch",
+            )
+        # Extremal betas
+        check(
+            abs(reps[0]["s_mean"] - s_row["s_bneg"]) < 2e-4,
+            f"{key}: s_bneg mismatch full={reps[0]['s_mean']} vs summary={s_row['s_bneg']}",
+        )
+        check(
+            abs(reps[-1]["s_mean"] - s_row["s_bhi"]) < 2e-4,
+            f"{key}: s_bhi mismatch full={reps[-1]['s_mean']} vs summary={s_row['s_bhi']}",
+        )
+        # Exact beta == 0 replica
+        zero_reps = [rep for rep in reps if abs(rep["beta"]) < 1e-6]
+        check(len(zero_reps) == 1, f"{key}: expected exactly one beta=0 replica in {full_path}, got {len(zero_reps)}")
+        r0 = zero_reps[0]
+        check(
+            abs(r0["dmm_mean"] - s_row["dmm_b0"]) < 2e-4,
+            f"{key}: dmm_b0 mismatch full={r0['dmm_mean']} vs summary={s_row['dmm_b0']}",
+        )
+        check(
+            abs(r0["dmm_err"] - s_row["dmm_b0_err"]) < 2e-4,
+            f"{key}: dmm_b0_err mismatch full={r0['dmm_err']} vs summary={s_row['dmm_b0_err']}",
+        )
+        check(
+            abs(r0["tau_int"] - s_row["tau_b0"]) < 2e-3,
+            f"{key}: tau_b0 mismatch full={r0['tau_int']} vs summary={s_row['tau_b0']}",
+        )
+        # Main transition window: 0.0 <= beta <= 0.35 (matches src/via_b_causal_pt.rs)
+        main_reps = [rep for rep in reps if 0.0 <= rep["beta"] <= 0.35 + 1e-9]
+        check(len(main_reps) >= 3, f"{key}: expected >= 3 replicas in main window [0, 0.35], got {len(main_reps)}")
+        peak_rep = max(main_reps, key=lambda rep: rep["chi_s"])
+        min_binder = min(rep["binder"] for rep in main_reps)
+        check(
+            abs(peak_rep["beta"] - s_row["beta_c_main"]) < 2e-4,
+            f"{key}: beta_c_main mismatch full={peak_rep['beta']} vs summary={s_row['beta_c_main']}",
+        )
+        check(
+            abs(peak_rep["chi_s"] - s_row["chi_peak_main"]) < 2e-4,
+            f"{key}: chi_peak_main mismatch full={peak_rep['chi_s']} vs summary={s_row['chi_peak_main']}",
+        )
+        check(
+            abs(min_binder - s_row["binder_min_main"]) < 2e-4,
+            f"{key}: binder_min_main mismatch full={min_binder} vs summary={s_row['binder_min_main']}",
+        )
+    print(f"  Full-vs-summary parity: {len(summary_map)} (N, mode) groups × 20 replicas verified [MATCH]")
+    return len(summary_map)
 
 
 def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:

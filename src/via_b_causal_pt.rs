@@ -150,6 +150,7 @@ fn eval_2order_bd_only_typed<M: CausalBitMask, const CAP: usize>(perm: &[usize])
 fn eval_2order_bd_and_sj_typed<M: CausalBitMask, const CAP: usize>(
     perm: &[usize],
     c_mass: f64,
+    gr_hint: Option<(&[f64], usize, usize)>,
     gr: &mut [f64],
     d_col: &mut [f64],
 ) -> (f64, usize) {
@@ -164,6 +165,44 @@ fn eval_2order_bd_and_sj_typed<M: CausalBitMask, const CAP: usize>(
                 let j = mask.pop_lsb();
                 d_col[j * n + i] = 0.5;
                 d_col[i * n + j] = -0.5;
+            }
+        }
+    } else if let Some((gr_prev, lo, hi)) = gr_hint {
+        // Tras una transposición (lo, hi) con lo < hi, G_R(i, j) solo depende del subposet en [i, j]:
+        // las 3 regiones disjuntas `j < lo`, `lo < i < j < hi` y `hi < i < j` permanecen bit a bit intactas (P2-10).
+        let n2_len = n * n;
+        gr[..n2_len].copy_from_slice(&gr_prev[..n2_len]);
+        for j in lo.max(1)..n {
+            let pj = past[j];
+            let gr_col = &mut gr[(j * n)..((j + 1) * n)];
+            let i_start = if j < hi {
+                lo.min(j - 1)
+            } else if j == hi {
+                hi - 1
+            } else {
+                hi
+            };
+            for i in (0..=i_start).rev() {
+                if !pj.has_bit(i) {
+                    gr_col[i] = 0.0;
+                    continue;
+                }
+                let mut val = 0.5;
+                let mut mid = fut[i] & pj;
+                while !mid.is_zero() {
+                    let k = mid.pop_lsb();
+                    val -= c_mass * gr_col[k];
+                }
+                gr_col[i] = val;
+            }
+        }
+        for (i, &fi) in fut.iter().enumerate().take(n) {
+            let mut mask = fi;
+            while !mask.is_zero() {
+                let j = mask.pop_lsb();
+                let g = gr[j * n + i];
+                d_col[j * n + i] = g;
+                d_col[i * n + j] = -g;
             }
         }
     } else {
@@ -249,6 +288,16 @@ pub(crate) fn eval_2order_bd_and_sj(
     need_matter: bool,
     sc: &mut OrderEvalScratch,
 ) -> Causal2OrderMetrics {
+    eval_2order_bd_and_sj_inner(perm, m_scalar, need_matter, None, sc)
+}
+
+fn eval_2order_bd_and_sj_inner(
+    perm: &[usize],
+    m_scalar: f64,
+    need_matter: bool,
+    gr_hint: Option<(&[f64], usize, usize)>,
+    sc: &mut OrderEvalScratch,
+) -> Causal2OrderMetrics {
     let n = perm.len();
     if n == 0 || n > 128 || !m_scalar.is_finite() {
         let invalid = n > 128 || !m_scalar.is_finite();
@@ -273,15 +322,16 @@ pub(crate) fn eval_2order_bd_and_sj(
     let d_col = &mut sc.d_col[..n2_len];
     let mat = &mut sc.mat[..n2_len];
     let c_mass = 0.5 * m_scalar * m_scalar;
-    if c_mass != 0.0 {
+    let valid_hint = gr_hint.filter(|&(prev, lo, hi)| prev.len() >= n2_len && lo < hi && hi < n);
+    if c_mass != 0.0 && valid_hint.is_none() {
         gr.fill(0.0);
     }
     d_col.fill(0.0);
 
     let (s_bd, n_rel) = if n <= 64 {
-        eval_2order_bd_and_sj_typed::<u64, 64>(perm, c_mass, gr, d_col)
+        eval_2order_bd_and_sj_typed::<u64, 64>(perm, c_mass, valid_hint, gr, d_col)
     } else {
-        eval_2order_bd_and_sj_typed::<u128, 128>(perm, c_mass, gr, d_col)
+        eval_2order_bd_and_sj_typed::<u128, 128>(perm, c_mass, valid_hint, gr, d_col)
     };
 
     // Comprobar desbordamiento exponencial en G_R / Δ antes de formar M = I + Δ^T Δ
@@ -373,6 +423,17 @@ fn eval_2order_fast_scratch(
     sc: &mut OrderEvalScratch,
 ) -> (f64, f64, usize) {
     let m = eval_2order_bd_and_sj(perm, m_scalar, need_matter, sc);
+    (m.s_bd, m.s_mat, m.n_rel)
+}
+
+fn eval_2order_fast_swap(
+    perm: &[usize],
+    m_scalar: f64,
+    need_matter: bool,
+    gr_hint: Option<(&[f64], usize, usize)>,
+    sc: &mut OrderEvalScratch,
+) -> (f64, f64, usize) {
+    let m = eval_2order_bd_and_sj_inner(perm, m_scalar, need_matter, gr_hint, sc);
     (m.s_bd, m.s_mat, m.n_rel)
 }
 
@@ -538,6 +599,7 @@ pub fn run_parallel_tempering_2d(
     let mut rng = SplitMix64::new(seed ^ ((n as u64) << 24) ^ ((matter_mode as u64).wrapping_mul(0x9E37_79B9)));
     let mut perms: Vec<Vec<usize>> = Vec::with_capacity(m_rep);
     let mut spins: Vec<Vec<i8>> = Vec::with_capacity(m_rep);
+    let mut gr_cache: Vec<Vec<f64>> = if matter_mode > 0 { Vec::with_capacity(m_rep) } else { Vec::new() };
     let mut s_cur = vec![0.0; m_rep];
     let mut m_cur = vec![0.0; m_rep];
     let mut r_cur = vec![0usize; m_rep];
@@ -559,6 +621,9 @@ pub fn run_parallel_tempering_2d(
         }
         perms.push(p);
         spins.push(sp);
+        if matter_mode > 0 {
+            gr_cache.push(sc.gr[..n * n].to_vec());
+        }
         s_cur[r] = sb;
         m_cur[r] = mt;
         r_cur[r] = nr;
@@ -568,6 +633,7 @@ pub fn run_parallel_tempering_2d(
         perms,
         spins,
         adj_cache: if is_ising { vec![None; m_rep] } else { Vec::new() },
+        gr_cache,
         s_cur,
         m_cur,
         r_cur,
@@ -720,6 +786,7 @@ struct PtEnsemble {
     perms: Vec<Vec<usize>>,
     spins: Vec<Vec<i8>>,
     adj_cache: Vec<Option<[u128; 128]>>,
+    gr_cache: Vec<Vec<f64>>,
     s_cur: Vec<f64>,
     m_cur: Vec<f64>,
     r_cur: Vec<usize>,
@@ -784,10 +851,16 @@ fn pt_sweep_once(
                 b += 1;
             }
             ens.perms[r].swap(a, b);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             let (sn, mn, rn) = if is_ising {
                 eval_2order_with_ising(&ens.perms[r], &ens.spins[r])
             } else {
-                eval_2order_fast_scratch(&ens.perms[r], params.m_scalar, need_sj, sc)
+                let gr_hint = if need_sj && r < ens.gr_cache.len() {
+                    Some((ens.gr_cache[r].as_slice(), lo, hi))
+                } else {
+                    None
+                };
+                eval_2order_fast_swap(&ens.perms[r], params.m_scalar, need_sj, gr_hint, sc)
             };
             if !(sn.is_finite() && mn.is_finite()) {
                 ens.perms[r].swap(a, b);
@@ -806,6 +879,9 @@ fn pt_sweep_once(
                 ens.s_cur[r] = sn;
                 ens.m_cur[r] = mn;
                 ens.r_cur[r] = rn;
+                if need_sj && r < ens.gr_cache.len() {
+                    std::mem::swap(&mut ens.gr_cache[r], &mut sc.gr);
+                }
                 if is_ising {
                     ens.adj_cache[r] = None;
                 }
@@ -839,6 +915,9 @@ fn pt_sweep_once(
             ens.spins.swap(r, r + 1);
             if is_ising {
                 ens.adj_cache.swap(r, r + 1);
+            }
+            if need_sj && r + 1 < ens.gr_cache.len() {
+                ens.gr_cache.swap(r, r + 1);
             }
             ens.s_cur.swap(r, r + 1);
             ens.m_cur.swap(r, r + 1);
@@ -885,6 +964,9 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
     let (mut best_chi, mut best_beta_c) = (f64::NEG_INFINITY, f64::NAN);
     let (mut best_chi_main, mut best_beta_c_main) = (f64::NEG_INFINITY, f64::NAN);
     let mut binder_min_main = f64::INFINITY;
+    let mut any_chi_nan = false;
+    let mut any_chi_main_nan = false;
+    let mut any_binder_main_nan = false;
     let mut beta_zero_idx = inp.fixed_zero_idx.unwrap_or(0);
     let mut best_zero_dist = f64::INFINITY;
     for r in 0..m_rep {
@@ -906,16 +988,24 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
             best_zero_dist = inp.betas[r].abs();
             beta_zero_idx = r;
         }
-        if inp.betas[r] >= 0.0 && chi > best_chi {
-            best_chi = chi;
-            best_beta_c = inp.betas[r];
+        if inp.betas[r] >= 0.0 {
+            if !chi.is_finite() {
+                any_chi_nan = true;
+            } else if chi > best_chi {
+                best_chi = chi;
+                best_beta_c = inp.betas[r];
+            }
         }
         if inp.betas[r] >= 0.0 && inp.betas[r] <= 0.35 {
-            if chi > best_chi_main {
+            if !chi.is_finite() {
+                any_chi_main_nan = true;
+            } else if chi > best_chi_main {
                 best_chi_main = chi;
                 best_beta_c_main = inp.betas[r];
             }
-            if binder < binder_min_main {
+            if !binder.is_finite() {
+                any_binder_main_nan = true;
+            } else if binder < binder_min_main {
                 binder_min_main = binder;
             }
         }
@@ -949,11 +1039,11 @@ fn pt_summarize_run(inp: PtSummaryInput<'_>) -> PtRunResult {
         matter_mode: inp.matter_mode,
         swap_acceptance: tot_acc as f64 / tot_try.max(1) as f64,
         min_pair_swap,
-        beta_c_est: best_beta_c,
-        chi_peak: if best_chi.is_finite() { best_chi } else { f64::NAN },
-        beta_c_main: best_beta_c_main,
-        chi_peak_main: if best_chi_main.is_finite() { best_chi_main } else { f64::NAN },
-        binder_min_main: if binder_min_main.is_finite() { binder_min_main } else { 0.0 },
+        beta_c_est: if !any_chi_nan && best_chi.is_finite() { best_beta_c } else { f64::NAN },
+        chi_peak: if !any_chi_nan && best_chi.is_finite() { best_chi } else { f64::NAN },
+        beta_c_main: if !any_chi_main_nan && best_chi_main.is_finite() { best_beta_c_main } else { f64::NAN },
+        chi_peak_main: if !any_chi_main_nan && best_chi_main.is_finite() { best_chi_main } else { f64::NAN },
+        binder_min_main: if !any_binder_main_nan && binder_min_main.is_finite() { binder_min_main } else { f64::NAN },
         beta_zero_idx,
         replicas,
         checkpoint_io_errors: 0,
@@ -1114,6 +1204,7 @@ fn run_parallel_tempering_adaptive_impl(cfg: PtAdaptiveConfig<'_>, save_ckpt: bo
     let mut s_cur = vec![0.0; m_rep];
     let mut m_cur = vec![0.0; m_rep];
     let mut r_cur = vec![0usize; m_rep];
+    let mut gr_cache: Vec<Vec<f64>> = if matter_mode > 0 { Vec::with_capacity(m_rep) } else { Vec::new() };
     for r in 0..m_rep {
         let (sb, mt, nr) = if is_ising {
             eval_2order_with_ising(&perms[r], &spins[r])
@@ -1122,6 +1213,9 @@ fn run_parallel_tempering_adaptive_impl(cfg: PtAdaptiveConfig<'_>, save_ckpt: bo
         };
         if !(sb.is_finite() && mt.is_finite()) {
             return pt_nan_result(n, matter_mode, zero_idx, ckpt_io_errors);
+        }
+        if matter_mode > 0 {
+            gr_cache.push(sc.gr[..n * n].to_vec());
         }
         s_cur[r] = sb;
         m_cur[r] = mt;
@@ -1132,6 +1226,7 @@ fn run_parallel_tempering_adaptive_impl(cfg: PtAdaptiveConfig<'_>, save_ckpt: bo
         perms,
         spins,
         adj_cache: if is_ising { vec![None; m_rep] } else { Vec::new() },
+        gr_cache,
         s_cur,
         m_cur,
         r_cur,
@@ -1644,6 +1739,7 @@ pub fn run_via_b_wang_landau_2d(
     if !m_cur.is_finite() {
         return nan_wl(m_scalar);
     }
+    let mut gr_cur = if need_mat { sc.gr[..n * n].to_vec() } else { Vec::new() };
 
     // 1. Wang–Landau controlado por planitud de histograma (Landau–Tsai–Exler / Belardinelli–Pereyra):
     //    Partimos de la pendiente lineal cercana a β_c(N) para evitar muros artificiales en bines no
@@ -1667,7 +1763,9 @@ pub fn run_via_b_wang_landau_2d(
                 b += 1;
             }
             perm.swap(a, b);
-            let (sn, mn, rn) = eval_2order_fast_scratch(&perm, m_scalar, need_mat, &mut sc);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let gr_hint = if need_mat { Some((gr_cur.as_slice(), lo, hi)) } else { None };
+            let (sn, mn, rn) = eval_2order_fast_swap(&perm, m_scalar, need_mat, gr_hint, &mut sc);
             if !mn.is_finite() {
                 return nan_wl(m_scalar);
             }
@@ -1678,6 +1776,9 @@ pub fn run_via_b_wang_landau_2d(
                     m_cur = mn;
                     r_cur = rn;
                     b_cur = bn;
+                    if need_mat {
+                        std::mem::swap(&mut gr_cur, &mut sc.gr);
+                    }
                 } else {
                     perm.swap(a, b);
                 }
@@ -1746,7 +1847,9 @@ pub fn run_via_b_wang_landau_2d(
             b += 1;
         }
         perm.swap(a, b);
-        let (sn, mn, rn) = eval_2order_fast_scratch(&perm, m_scalar, need_mat, &mut sc);
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let gr_hint = if need_mat { Some((gr_cur.as_slice(), lo, hi)) } else { None };
+        let (sn, mn, rn) = eval_2order_fast_swap(&perm, m_scalar, need_mat, gr_hint, &mut sc);
         if !mn.is_finite() {
             return nan_wl(m_scalar);
         }
@@ -1757,6 +1860,9 @@ pub fn run_via_b_wang_landau_2d(
                 m_cur = mn;
                 r_cur = rn;
                 b_cur = bn;
+                if need_mat {
+                    std::mem::swap(&mut gr_cur, &mut sc.gr);
+                }
             } else {
                 perm.swap(a, b);
             }
@@ -1830,81 +1936,99 @@ pub fn run_via_b_wang_landau_2d(
 
     let (_, _, _, dmm_b0, _, _, _) = eval_beta(0.0);
     let mut best_chi = -1.0f64;
-    let mut beta_c = 0.0f64;
+    let mut beta_c = f64::NAN;
     let mut binder_min = f64::INFINITY;
+    let mut any_chi_nan = false;
+    let mut any_binder_nan = false;
     for step in 0..=175 {
         let beta = step as f64 * 0.002;
         let (mean_s_per_n, chi, b4, _, _, _, _) = eval_beta(beta);
-        if chi > best_chi {
+        if !chi.is_finite() {
+            any_chi_nan = true;
+        } else if chi > best_chi {
             best_chi = chi;
             beta_c = beta;
         }
         // Evitar la explosión artificial de curtosis cuando la cola cristalina se aplasta contra s_hi
         let mean_s = mean_s_per_n * n as f64;
-        if mean_s >= s_lo as f64 + bin_w_f && mean_s <= s_hi as f64 - bin_w_f && b4 < binder_min {
-            binder_min = b4;
+        if !mean_s.is_finite() {
+            any_binder_nan = true;
+        } else if mean_s >= s_lo as f64 + bin_w_f && mean_s <= s_hi as f64 - bin_w_f {
+            if !b4.is_finite() {
+                any_binder_nan = true;
+            } else if b4 < binder_min {
+                binder_min = b4;
+            }
         }
     }
 
     // 4. Calor latente Δs y barrera de energía libre ΔF en β_c (dos picos a ambos lados de ⟨S⟩_{β_c})
-    let (mean_s_c, _, _, _, p_by_bin, max_lw_c, z_c) = eval_beta(beta_c);
-    let split_b = ((mean_s_c * n as f64 - s_lo as f64) / bin_w_f).floor().clamp(1.0, (n_bins - 2) as f64) as usize;
-    let mut b_lo_pk = 0usize;
-    let mut p_lo_pk = 0.0f64;
-    for (b, &pb) in p_by_bin.iter().enumerate().take(split_b + 1) {
-        if pb > p_lo_pk {
-            p_lo_pk = pb;
-            b_lo_pk = b;
-        }
-    }
-    let mut b_hi_pk = split_b + 1;
-    let mut p_hi_pk = 0.0f64;
-    for (b, &pb) in p_by_bin.iter().enumerate().skip(split_b + 1) {
-        if pb > p_hi_pk {
-            p_hi_pk = pb;
-            b_hi_pk = b;
-        }
-    }
-    let (latent_heat, barrier_df) = if p_lo_pk > 1e-6 && p_hi_pk > 1e-6 && b_hi_pk > b_lo_pk + 1 {
-        let mut p_min = f64::INFINITY;
-        let mut calibrated_valley = false;
-        for (b, &pb) in p_by_bin.iter().enumerate().take(b_hi_pk).skip(b_lo_pk + 1) {
-            if pb > 0.0 {
-                calibrated_valley = true;
-                if pb < p_min {
-                    p_min = pb;
-                }
-            } else if wl_visited[b] {
-                // Un bin visitado en WL (g[b] calibrado) sin cuentas en producción acota P por ≤ 0.5 cuentas.
-                // Los bines nunca visitados en WL se excluyen para no fabricar una barrera a partir del prior.
-                calibrated_valley = true;
-                let pb_eff = (0.5 * (g[b] + beta_c * bin_center(b) - max_lw_c).exp() / z_c).max(1e-300);
-                if pb_eff < p_min {
-                    p_min = pb_eff;
+    let (latent_heat, barrier_df) = if any_chi_nan || !beta_c.is_finite() || !best_chi.is_finite() || best_chi < 0.0 {
+        (f64::NAN, f64::NAN)
+    } else {
+        let (mean_s_c, _, _, _, p_by_bin, max_lw_c, z_c) = eval_beta(beta_c);
+        if !mean_s_c.is_finite() || !z_c.is_finite() || z_c <= 0.0 {
+            (f64::NAN, f64::NAN)
+        } else {
+            let split_b = ((mean_s_c * n as f64 - s_lo as f64) / bin_w_f).floor().clamp(1.0, (n_bins - 2) as f64) as usize;
+            let mut b_lo_pk = 0usize;
+            let mut p_lo_pk = 0.0f64;
+            for (b, &pb) in p_by_bin.iter().enumerate().take(split_b + 1) {
+                if pb > p_lo_pk {
+                    p_lo_pk = pb;
+                    b_lo_pk = b;
                 }
             }
+            let mut b_hi_pk = split_b + 1;
+            let mut p_hi_pk = 0.0f64;
+            for (b, &pb) in p_by_bin.iter().enumerate().skip(split_b + 1) {
+                if pb > p_hi_pk {
+                    p_hi_pk = pb;
+                    b_hi_pk = b;
+                }
+            }
+            if p_lo_pk > 1e-6 && p_hi_pk > 1e-6 && b_hi_pk > b_lo_pk + 1 {
+                let mut p_min = f64::INFINITY;
+                let mut calibrated_valley = false;
+                for (b, &pb) in p_by_bin.iter().enumerate().take(b_hi_pk).skip(b_lo_pk + 1) {
+                    if pb > 0.0 {
+                        calibrated_valley = true;
+                        if pb < p_min {
+                            p_min = pb;
+                        }
+                    } else if wl_visited[b] {
+                        // Un bin visitado en WL (g[b] calibrado) sin cuentas en producción acota P por ≤ 0.5 cuentas.
+                        // Los bines nunca visitados en WL se excluyen para no fabricar una barrera a partir del prior.
+                        calibrated_valley = true;
+                        let pb_eff = (0.5 * (g[b] + beta_c * bin_center(b) - max_lw_c).exp() / z_c).max(1e-300);
+                        if pb_eff < p_min {
+                            p_min = pb_eff;
+                        }
+                    }
+                }
+                let p_ref = p_lo_pk.min(p_hi_pk);
+                let df = if !calibrated_valley {
+                    f64::NAN
+                } else if p_min.is_finite() && p_min < p_ref {
+                    (p_ref / p_min).ln()
+                } else {
+                    0.0
+                };
+                let lh = (bin_center(b_hi_pk) - bin_center(b_lo_pk)) / n as f64;
+                (lh, df)
+            } else {
+                (0.0, 0.0)
+            }
         }
-        let p_ref = p_lo_pk.min(p_hi_pk);
-        let df = if !calibrated_valley {
-            f64::NAN
-        } else if p_min.is_finite() && p_min < p_ref {
-            (p_ref / p_min).ln()
-        } else {
-            0.0
-        };
-        let lh = (bin_center(b_hi_pk) - bin_center(b_lo_pk)) / n as f64;
-        (lh, df)
-    } else {
-        (0.0, 0.0)
     };
 
     WlResult {
         n_elem: n,
         nf,
         m_scalar,
-        beta_c_wl: beta_c,
-        chi_peak_wl: best_chi,
-        binder_min_wl: if binder_min.is_finite() { binder_min } else { 0.0 },
+        beta_c_wl: if !any_chi_nan && best_chi.is_finite() && best_chi >= 0.0 { beta_c } else { f64::NAN },
+        chi_peak_wl: if !any_chi_nan && best_chi.is_finite() && best_chi >= 0.0 { best_chi } else { f64::NAN },
+        binder_min_wl: if !any_binder_nan && binder_min.is_finite() { binder_min } else { f64::NAN },
         latent_heat,
         barrier_df,
         dmm_b0,

@@ -90,9 +90,9 @@ impl Light {
             return a_start.min(a_max);
         }
         let model = if self.metric_kind == 4 {
-            crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
+            crate::flrw::FlrwModel::lee2026_qcd_de()
         } else {
-            crate::noncubic_pheno::FlrwModel::desi_lcdm()
+            crate::flrw::FlrwModel::desi_lcdm()
         };
         let z_init = 2.0f64;
         let e_init = model.e_of_z(z_init).max(1e-12);
@@ -438,7 +438,7 @@ impl QuantumSpacetimeUniverse {
             }
             l.psi = psi;
             l.tmp = tmp;
-            l.rounds += 1;
+            l.rounds = l.rounds.wrapping_add(1);
             l.tracking
         };
         self.t = self.t.wrapping_add(4);

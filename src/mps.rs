@@ -201,6 +201,7 @@ impl Mps {
             if !crate::util::try_resize_vec(&mut self.scratch.tmp, na_svd_len, cx(0.0, 0.0)) {
                 return;
             }
+            self.scratch.tmp.truncate(na_svd_len);
             let na = &mut self.scratch.tmp;
             for l in 0..dl_prev {
                 for s_idx in 0..2 {
@@ -282,9 +283,22 @@ impl Mps {
         let dr = self.dr[i + 1];
         let a0 = &self.a[i];
         let a1 = &self.a[i + 1];
-        // Theta[l, s0, s1, r] = Σ_m A0[l, s0, m] A1[m, s1, r] reutilizando `scratch.th`
+        // Theta[l, s0, s1, r] = Σ_m A0[l, s0, m] A1[m, s1, r] reutilizando `scratch.th` (reserva falible)
+        let Some(th_len) = dl.checked_mul(4).and_then(|v| v.checked_mul(dr)) else {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        };
         self.scratch.th.clear();
-        self.scratch.th.resize(dl * 4 * dr, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(&mut self.scratch.th, th_len, cx(0.0, 0.0)) {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        }
         let th = &mut self.scratch.th;
         for l in 0..dl {
             for s0 in 0..2 {
@@ -307,7 +321,13 @@ impl Mps {
         let rows = dl * 2;
         let cols = 2 * dr;
         self.scratch.mat.clear();
-        self.scratch.mat.resize(rows * cols, cx(0.0, 0.0));
+        if !crate::util::try_resize_vec(&mut self.scratch.mat, th_len, cx(0.0, 0.0)) {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        }
         let mat = &mut self.scratch.mat;
         for l in 0..dl {
             for r in 0..dr {
@@ -360,18 +380,48 @@ impl Mps {
         chi = chi.max(1).min(k_full);
         let s_norm = slice_real_norm(&svals[..chi]);
         self.bond_s[i].clear();
+        if !crate::util::try_resize_vec(&mut self.bond_s[i], chi, 0.0) {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        }
         if s_norm > 0.0 && s_norm.is_finite() {
-            self.bond_s[i].extend(svals[..chi].iter().map(|v| v / s_norm));
-        } else {
-            self.bond_s[i].resize(chi, 0.0);
+            for (dst, &v) in self.bond_s[i].iter_mut().zip(&svals[..chi]) {
+                *dst = v / s_norm;
+            }
         }
         let norm_div = if renormalize && s_norm > 0.0 && s_norm.is_finite() {
             Some(s_norm)
         } else {
             None
         };
-        self.a[i].resize(dl * 2 * chi, cx(0.0, 0.0));
-        self.a[i + 1].resize(chi * 2 * dr, cx(0.0, 0.0));
+        let Some(len0) = dl.checked_mul(2).and_then(|v| v.checked_mul(chi)) else {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        };
+        let Some(len1) = chi.checked_mul(2).and_then(|v| v.checked_mul(dr)) else {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        };
+        if !crate::util::try_resize_vec(&mut self.a[i], len0, cx(0.0, 0.0))
+            || !crate::util::try_resize_vec(&mut self.a[i + 1], len1, cx(0.0, 0.0))
+        {
+            self.bond_s[i].fill(f64::NAN);
+            self.a[i].fill(cx(f64::NAN, f64::NAN));
+            self.a[i + 1].fill(cx(f64::NAN, f64::NAN));
+            self.right_canonical = false;
+            return;
+        }
+        self.a[i].truncate(len0);
+        self.a[i + 1].truncate(len1);
         let (left_slice, right_slice) = self.a.split_at_mut(i + 1);
         let na0 = &mut left_slice[i];
         let na1 = &mut right_slice[0];
@@ -1449,7 +1499,9 @@ impl Mps {
             std::mem::swap(&mut l2, &mut n2);
             std::mem::swap(&mut lacc, &mut nacc);
         }
-        let e_elec = if l0[0].re > 0.0 && l0[0].re.is_finite() {
+        let e_elec = if !l0[0].re.is_finite() || !lacc[0].re.is_finite() {
+            f64::NAN
+        } else if l0[0].re > 0.0 {
             lacc[0].re / l0[0].re
         } else {
             0.0
@@ -1613,8 +1665,8 @@ pub fn schwinger_string_breaking_mps(cfg: SchwingerStringConfig) -> Vec<f64> {
         mps.normalize_right_and_sweep_left(true);
         let (en, ef) = mps.schwinger_energy(w, m, j_coup, &q_ext);
         let s_vn = mps.entanglement_entropy(mid);
-        e_min = e_min.min(ef[mid]);
-        s_max = s_max.max(s_vn);
+        e_min = crate::util::min_propagating_nan(e_min, ef[mid]);
+        s_max = crate::util::max_propagating_nan(s_max, s_vn);
         series.extend_from_slice(&[step as f64 * dt, ef[mid], s_vn, en]);
     }
     let e_final = series[series.len() - 1];
@@ -1656,6 +1708,9 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         gs.normalize_right_and_sweep_left(cool == 49);
     }
     let sz_bg = gs.expect_sz();
+    if !sz_bg.iter().all(|v| v.is_finite()) {
+        return vec![f64::NAN; 5];
+    }
     let s_gs = gs.entanglement_entropy(l / 2 - 1);
 
     // 2. Inyectamos una excitación fermiónica/espín localizada (σ⁺ si ⟨σ^z⟩ ≤ 0, σ⁻ si ⟨σ^z⟩ > 0)
@@ -1682,16 +1737,19 @@ pub fn mps_interacting_lightcone(l: usize, w: f64, delta: f64, chi_max: usize, d
         gs.apply_bond_layer_lr(0, &u_even, chi_max, 1e-10, false);
         gs.normalize_right_and_sweep_left(step == steps);
         let sz = gs.expect_sz();
+        if !sz.iter().all(|v| v.is_finite()) {
+            return vec![f64::NAN; 5];
+        }
         let mut num = 0.0;
         let mut den = 0.0;
         for (i, (&szi, &bgi)) in sz.iter().zip(&sz_bg).enumerate() {
-            let dn = (0.5 * sign * (szi - bgi)).max(0.0);
+            let dn = crate::util::max_propagating_nan(0.5 * sign * (szi - bgi), 0.0);
             let dist = (i as f64 - center as f64).abs();
             num += dn * dist * dist;
             den += dn;
         }
         // En 1D para un paquete en el mar de Fermi libre, r_rms(t) = v_F·t/√2 ⇒ √2·r_rms mide v_F
-        let r_eff = (2.0 * num / den.max(1e-30)).sqrt();
+        let r_eff = (2.0 * num / crate::util::max_propagating_nan(den, 1e-30)).sqrt();
         ts.push(step as f64 * dt);
         radii.push(r_eff);
         if step == steps {

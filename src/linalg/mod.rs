@@ -10,6 +10,7 @@
 mod eigen;
 #[cfg(feature = "research-batch")]
 mod krylov;
+mod matmul;
 mod svd;
 
 pub use eigen::{
@@ -23,10 +24,14 @@ pub use krylov::{
 };
 #[cfg(all(test, feature = "research-batch"))]
 pub use krylov::lanczos_restart_vec;
+pub use matmul::{
+    expm4_real, mat_dag, mat_mul, mat_mul_cx_real_into, mat_mul_dag_hermitian_into, mat_mul_into,
+    mat_mul_real_cx_into,
+};
 pub use svd::{
     complete_complex_isometry, lq_complex_thin, lq_real_thin, orthonormalize_columns,
     qr_complex_thin, qr_real_thin, reorth_complex_dgks, reorth_real_dgks, svd_complex_tall,
-    svd_real_tall,
+    svd_complex_tall_into, svd_real_tall, svd_real_tall_into, SvdWorkspace,
 };
 pub(crate) use svd::{reorth_complex_dgks_flat, reorth_real_dgks_flat};
 #[cfg(test)]
@@ -288,28 +293,12 @@ pub fn expm_c64(a: &[C], n: usize) -> Vec<C> {
     for (dst, &src) in b1.iter_mut().zip(&a[..n2]) {
         *dst = src * scale;
     }
-    let mul = |x: &[C], y: &[C], out: &mut [C]| {
-        out.fill(cz());
-        for i in 0..n {
-            let out_row = &mut out[i * n..(i + 1) * n];
-            for k in 0..n {
-                let xik = x[i * n + k];
-                if xik.re == 0.0 && xik.im == 0.0 {
-                    continue;
-                }
-                let y_row = &y[k * n..(k + 1) * n];
-                for (oj, &ykj) in out_row.iter_mut().zip(y_row.iter()) {
-                    *oj += xik * ykj;
-                }
-            }
-        }
-    };
     let mut b2 = vec![cz(); n2];
     let mut b3 = vec![cz(); n2];
     let mut b4 = vec![cz(); n2];
-    mul(&b1, &b1, &mut b2);
-    mul(&b2, &b1, &mut b3);
-    mul(&b2, &b2, &mut b4);
+    mat_mul_into(&b1, &b1, n, &mut b2);
+    mat_mul_into(&b2, &b1, n, &mut b3);
+    mat_mul_into(&b2, &b2, n, &mut b4);
 
     let add_block = |dst: &mut [C], c0: f64, c1: f64, c2: f64, c3: f64| {
         for k in 0..n2 {
@@ -322,18 +311,18 @@ pub fn expm_c64(a: &[C], n: usize) -> Vec<C> {
     let mut res = vec![cz(); n2];
     let mut next = vec![cz(); n2];
     add_block(&mut res, EXPM_INV_FACT[12], EXPM_INV_FACT[13], EXPM_INV_FACT[14], EXPM_INV_FACT[15]);
-    mul(&res, &b4, &mut next);
+    mat_mul_into(&res, &b4, n, &mut next);
     std::mem::swap(&mut res, &mut next);
     add_block(&mut res, EXPM_INV_FACT[8], EXPM_INV_FACT[9], EXPM_INV_FACT[10], EXPM_INV_FACT[11]);
-    mul(&res, &b4, &mut next);
+    mat_mul_into(&res, &b4, n, &mut next);
     std::mem::swap(&mut res, &mut next);
     add_block(&mut res, EXPM_INV_FACT[4], EXPM_INV_FACT[5], EXPM_INV_FACT[6], EXPM_INV_FACT[7]);
-    mul(&res, &b4, &mut next);
+    mat_mul_into(&res, &b4, n, &mut next);
     std::mem::swap(&mut res, &mut next);
     add_block(&mut res, EXPM_INV_FACT[0], EXPM_INV_FACT[1], EXPM_INV_FACT[2], EXPM_INV_FACT[3]);
 
     for _ in 0..s {
-        mul(&res, &res, &mut next);
+        mat_mul_into(&res, &res, n, &mut next);
         std::mem::swap(&mut res, &mut next);
     }
     res

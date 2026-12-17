@@ -1315,14 +1315,17 @@ test('Audit Ola 4 (2026-12): a11y landmarks/scope/bounds, bindPreBootUI idempote
 
     const prevLang = i18nMod.getLang();
     await withRestoredState(stateMod, async () => {
-      // 4a. bindPreBootUI idempotency on same document: calling twice must not double-append experiment cards or listeners
+      // 4a. bindPreBootUI stays non-blocking (P2-9 lazy experiment loading) and initExperiments() is idempotent
       const expsEl = getEl('exps');
       expsEl.children = [];
       controlsMod.bindPreBootUI();
+      assert.equal(expsEl.children.length, 0, 'P2-9: bindPreBootUI defers building 143 experiment cards off the critical boot path');
+      await labUiMod.initExperiments();
       const firstCount = expsEl.children.length;
-      assert.equal(firstCount, 143, 'Ola 4: first bindPreBootUI registers 143 experiment cards');
+      assert.equal(firstCount, 143, 'Ola 4 / P2-9: lazy initExperiments registers 143 experiment cards');
       controlsMod.bindPreBootUI();
-      assert.equal(expsEl.children.length, firstCount, 'Ola 4: second bindPreBootUI on same document must be a no-op');
+      await labUiMod.initExperiments();
+      assert.equal(expsEl.children.length, firstCount, 'Ola 4: repeated bindPreBootUI + initExperiments on same document must be idempotent');
 
       // 4b. scope="col" on dynamic <th> in updatePopulation() and renderResult()
       const popThead = getEl('pop-thead');
@@ -1377,8 +1380,524 @@ test('Audit Ola 4 (2026-12): a11y landmarks/scope/bounds, bindPreBootUI idempote
       assert.equal(filterBtn.disabled, true, 'Ola 4: lockUiAfterCrash must disable filter buttons');
       assert.equal(popSortBtn.disabled, true, 'Ola 4: lockUiAfterCrash must disable population sort buttons');
       assert.equal(getEl('btn-exp-cancel').disabled, true, 'Ola 4: lockUiAfterCrash must disable cancel buttons');
-      assert.equal(viewEl.style.pointerEvents, 'none', 'Ola 4: lockUiAfterCrash must disable #view pointer events');
+      assert.equal(viewEl.getAttribute('aria-disabled'), 'true', 'Ola 4 / P3-2: lockUiAfterCrash must mark #view aria-disabled="true"');
+      assert.equal(viewEl.style.pointerEvents, undefined, 'P3-2: lockUiAfterCrash must use CSS aria-disabled instead of inline CSSOM pointerEvents');
     });
     i18nMod.setLangState(prevLang);
   });
+});
+
+test('Audit Wave 1 (2026-12 P0): use-after-free FFI guards (build_wasm + hardenUniversePrototype + live WASM) & i18n parity', async (t) => {
+  const { patchWasmSelfAliasGuards } = await import('../build_wasm.mjs');
+  const stateMod = await import('../../js/state.js');
+
+  // 1. P2-3: build_wasm.mjs injects UAF (__wbg_ptr === 0) guards on all 4 mutating & 3 read-only cross-Universe shims
+  const fullSyntheticGlue = [
+    'class QuantumSpacetimeUniverse {',
+    '    add_field_from(other, dx, dy, dz, phase) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_add_field_from(this.__wbg_ptr, other.__wbg_ptr, dx, dy, dz, phase);',
+    '    }',
+    '    copy_em_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_em_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '    copy_field_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_field_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '    copy_gauge_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_gauge_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '    plaquette_distance(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        const ret = wasm.quantumspacetimeuniverse_plaquette_distance(this.__wbg_ptr, other.__wbg_ptr);',
+    '        return ret;',
+    '    }',
+    '    sm_density_distance(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        const ret = wasm.quantumspacetimeuniverse_sm_density_distance(this.__wbg_ptr, other.__wbg_ptr);',
+    '        return ret;',
+    '    }',
+    '    spinor_density_distance(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        const ret = wasm.quantumspacetimeuniverse_spinor_density_distance(this.__wbg_ptr, other.__wbg_ptr);',
+    '        return ret;',
+    '    }',
+    '}',
+  ].join('\n');
+  const patched = patchWasmSelfAliasGuards(fullSyntheticGlue);
+  assert.equal((patched.match(/this\.__wbg_ptr === 0 \|\| other\.__wbg_ptr === 0/g) || []).length, 7, 'P2-3: all 7 cross-Universe shims must guard ptr === 0');
+  assert.equal(patchWasmSelfAliasGuards(patched), patched, 'P2-3: patchWasmSelfAliasGuards must stay idempotent with UAF guards');
+
+  // 2. P2-3: runtime hardenUniversePrototype rejects freed handles on both mutating and read-only cross-Universe methods
+  let rawCalls = 0;
+  class FakeUniverseUaf {
+    constructor(ptr) { this.__wbg_ptr = ptr; }
+    copy_field_from() { rawCalls++; }
+    copy_em_from() { rawCalls++; }
+    copy_gauge_from() { rawCalls++; }
+    add_field_from() { rawCalls++; }
+    add_self_shifted() { rawCalls++; }
+    plaquette_distance() { rawCalls++; return 0; }
+    sm_density_distance() { rawCalls++; return 0; }
+    spinor_density_distance() { rawCalls++; return 0; }
+  }
+  stateMod.hardenUniversePrototype(FakeUniverseUaf);
+  const live = new FakeUniverseUaf(111);
+  const freed = new FakeUniverseUaf(0);
+  for (const m of ['copy_field_from', 'copy_em_from', 'copy_gauge_from', 'plaquette_distance', 'sm_density_distance', 'spinor_density_distance']) {
+    assert.throws(() => live[m](freed), /Use-after-free/, `P2-3: live.${m}(freed) must throw recoverable JS Error`);
+    assert.throws(() => freed[m](live), /Use-after-free/, `P2-3: freed.${m}(live) must throw recoverable JS Error`);
+    assert.throws(() => freed[m](freed), /Use-after-free/, `P2-3: freed.${m}(freed) must throw recoverable JS Error`);
+  }
+  assert.throws(() => live.add_field_from(freed, 0, 0, 0, 0), /Use-after-free/);
+  assert.throws(() => freed.add_field_from(freed, 0, 0, 0, 0), /Use-after-free/);
+  assert.equal(rawCalls, 0, 'P2-3: freed-handle calls must never reach WASM ABI');
+
+  // 3. Live WASM runtime verification: calling cross-Universe methods with a freed handle throws JS Error without bricking WASM
+  if (hasWasmOrFail(t)) {
+    const { mod } = await ensureWasmInit();
+    const u1 = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.1, 1.0);
+    const u2 = new mod.QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.1, 1.0);
+    try {
+      u1.inject_energy_blob(4, 4, 0, 2.0, 2.0);
+      u2.free();
+      const assertRecoverable = (fn, label) => {
+        let caught = null;
+        try { fn(); } catch (err) { caught = err; }
+        assert.ok(caught instanceof Error, `${label}: must throw Error`);
+        assert.ok(!(caught instanceof WebAssembly.RuntimeError), `${label}: must NOT trap WASM`);
+        assert.match(caught.message, /Use-after-free/, `${label}: unexpected message`);
+      };
+      assertRecoverable(() => u1.copy_field_from(u2), 'copy_field_from(freed)');
+      assertRecoverable(() => u2.copy_field_from(u1), 'freed.copy_field_from(live)');
+      assertRecoverable(() => u2.copy_field_from(u2), 'freed.copy_field_from(freed)');
+      assertRecoverable(() => u1.copy_em_from(u2), 'copy_em_from(freed)');
+      assertRecoverable(() => u1.copy_gauge_from(u2), 'copy_gauge_from(freed)');
+      assertRecoverable(() => u1.add_field_from(u2, 0, 0, 0, 0), 'add_field_from(freed)');
+      assertRecoverable(() => u1.plaquette_distance(u2), 'plaquette_distance(freed)');
+      assertRecoverable(() => u1.sm_density_distance(u2), 'sm_density_distance(freed)');
+      assertRecoverable(() => u1.spinor_density_distance(u2), 'spinor_density_distance(freed)');
+      // Live universe must remain 100% healthy after all freed-handle attempts
+      u1.step();
+      assert.ok(Number.isFinite(u1.total_norm()) && u1.total_norm() > 0, 'P2-3: live WASM instance stays unharmed');
+    } finally {
+      u1.free();
+    }
+  }
+});
+
+test('Audit Wave 2 (2026-12 P1-9): build_wasm Windows .cmd safe spawn & non-destructive rollback backupDir', async () => {
+  const os = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const { prepareSpawnInvocation, swapDirectoriesAtomic } = await import('../build_wasm.mjs');
+
+  // 1. prepareSpawnInvocation: Windows .cmd prefers sibling .exe when present
+  const invSibling = prepareSpawnInvocation('C:\\tools\\bin\\wasm-opt.cmd', ['--version'], {
+    platform: 'win32',
+    existsSync: (p) => p === 'C:\\tools\\bin\\wasm-opt.exe',
+  });
+  assert.equal(invSibling.command, 'C:\\tools\\bin\\wasm-opt.exe');
+  assert.deepEqual(invSibling.args, ['--version']);
+  assert.deepEqual(invSibling.options, {});
+
+  // 2. prepareSpawnInvocation: Windows .cmd without sibling .exe uses ComSpec /d /s /c + windowsVerbatimArguments (never shell:true)
+  const invCmd = prepareSpawnInvocation('C:\\Program Files\\Tool\\wasm-opt.cmd', ['--version', '-o', 'C:\\out dir\\a.wasm'], {
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    existsSync: () => false,
+  });
+  assert.equal(invCmd.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(invCmd.args.slice(0, 3), ['/d', '/s', '/c']);
+  assert.equal(invCmd.options.windowsVerbatimArguments, true);
+  assert.equal(invCmd.options.shell, undefined);
+  assert.ok(invCmd.args[3].includes('"C:\\Program Files\\Tool\\wasm-opt.cmd"'));
+  assert.ok(invCmd.args[3].includes('"C:\\out dir\\a.wasm"'));
+
+  // 3. prepareSpawnInvocation: rejects cmd.exe metacharacters & trailing backslash before quote
+  for (const badArg of ['foo&calc', 'a|b', 'a>out', 'a<in', '^foo', '%COMSPEC%', '!VAR!', '"quoted"', 'line1\nline2', 'C:\\dir with space\\']) {
+    assert.throws(
+      () => prepareSpawnInvocation('wasm-opt.cmd', [badArg], { platform: 'win32', existsSync: () => false }),
+      /Refusing unsafe/,
+      `P1-9: must reject unsafe Windows cmd argument: ${JSON.stringify(badArg)}`,
+    );
+  }
+
+  // 4. prepareSpawnInvocation: non-Windows or native .exe passes through untouched
+  const invLinux = prepareSpawnInvocation('wasm-opt.cmd', ['--version'], { platform: 'linux' });
+  assert.equal(invLinux.command, 'wasm-opt.cmd');
+  assert.deepEqual(invLinux.options, {});
+
+  // 5. Real Windows smoke execution of a .cmd script inside a directory with spaces (CVE-2024-27980 regression)
+  if (process.platform === 'win32') {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'qca cmd test '));
+    try {
+      const cmdFile = path.join(tmpBase, 'mock-opt.cmd');
+      fs.writeFileSync(cmdFile, '@echo off\r\necho wasm-opt version 121 (%~1)\r\n', 'utf8');
+      const inv = prepareSpawnInvocation(cmdFile, ['--version']);
+      const res = spawnSync(inv.command, inv.args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...inv.options });
+      assert.equal(res.error, undefined, `P1-9: Windows .cmd execution must not fail with EINVAL: ${res.error}`);
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /wasm-opt version 121 \(--version\)/);
+    } finally {
+      try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+    }
+  }
+
+  // 6. swapDirectoriesAtomic: removes backupDir ONLY when promotion succeeds; preserves backupDir if rollback also fails
+  {
+    const removed = [];
+    const ops = [];
+    const present = new Set(['/repo/stage', '/repo/pkg']);
+    const resOk = swapDirectoriesAtomic('/repo/stage', '/repo/pkg', {
+      backupDir: '/repo/.pkg-backup-ok',
+      existsSync: (p) => present.has(p),
+      renameFn: (src, dst) => {
+        ops.push([src, dst]);
+        present.delete(src);
+        present.add(dst);
+      },
+      rmFn: (p) => { removed.push(p); present.delete(p); },
+    });
+    assert.equal(resOk.promoted, true);
+    assert.deepEqual(removed, ['/repo/.pkg-backup-ok']);
+    assert.equal(present.has('/repo/pkg'), true);
+    assert.equal(ops.length, 2);
+  }
+  {
+    // Promote fails, rollback succeeds => pkg restored, backupDir not deleted by rmFn
+    const removed = [];
+    const present = new Set(['/repo/stage', '/repo/pkg']);
+    assert.throws(() => swapDirectoriesAtomic('/repo/stage', '/repo/pkg', {
+      backupDir: '/repo/.pkg-backup-rb-ok',
+      existsSync: (p) => present.has(p),
+      renameFn: (src, dst) => {
+        if (src === '/repo/stage' && dst === '/repo/pkg') {
+          throw Object.assign(new Error('EPERM promote'), { code: 'EPERM' });
+        }
+        present.delete(src);
+        present.add(dst);
+      },
+      rmFn: (p) => { removed.push(p); present.delete(p); },
+    }), (err) => err.message === 'EPERM promote' && err.preservedBackupDir === undefined);
+    assert.deepEqual(removed, [], 'P1-9: rmFn must not run when promotion failed');
+    assert.equal(present.has('/repo/pkg'), true, 'P1-9: rollback must restore pkg/');
+  }
+  {
+    // Promote fails AND rollback fails => backupDir MUST be preserved (never deleted!)
+    const removed = [];
+    let rollbackNotified = null;
+    const present = new Set(['/repo/stage', '/repo/pkg']);
+    assert.throws(() => swapDirectoriesAtomic('/repo/stage', '/repo/pkg', {
+      backupDir: '/repo/.pkg-backup-keep',
+      existsSync: (p) => present.has(p),
+      renameFn: (src, dst) => {
+        if (src === '/repo/pkg' && dst === '/repo/.pkg-backup-keep') {
+          present.delete(src);
+          present.add(dst);
+          return;
+        }
+        throw Object.assign(new Error(`EBUSY ${src} -> ${dst}`), { code: 'EBUSY' });
+      },
+      rmFn: (p) => { removed.push(p); present.delete(p); },
+      onRollbackFailed: (preservedPath, rbErr) => { rollbackNotified = { preservedPath, msg: rbErr.message }; },
+    }), (err) => err.preservedBackupDir === '/repo/.pkg-backup-keep' && err.rollbackError instanceof Error);
+    assert.deepEqual(removed, [], 'P1-9: failed rollback MUST NOT delete backupDir');
+    assert.equal(present.has('/repo/.pkg-backup-keep'), true, 'P1-9: backupDir must remain on disk for manual recovery');
+    assert.equal(rollbackNotified?.preservedPath, '/repo/.pkg-backup-keep');
+  }
+});
+
+test('Audit Wave 3 (2026-12 P2): UI sync, lazy boot/preload, HiDPI canvas redraw, symlink WASM_OPT & CI', async () => {
+  // 1. P2-2: #units is excluded from SAFE_WHEN_BUSY_IDS; applyHiggs syncs #gauge-group; runExperiment finally resets conformal/light metric
+  const universeSrc = fs.readFileSync(path.join(ROOT, 'js', 'universe.js'), 'utf8');
+  const safeIdsMatch = universeSrc.match(/const SAFE_WHEN_BUSY_IDS = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(safeIdsMatch, 'SAFE_WHEN_BUSY_IDS must exist in js/universe.js');
+  assert.ok(!safeIdsMatch[1].includes("'units'"), 'P2-2: #units must be disabled while busy');
+  assert.ok(universeSrc.includes('syncGroupUI()'), 'P2-2: applyHiggs must call syncGroupUI()');
+
+  const labUiSrc = fs.readFileSync(path.join(ROOT, 'js', 'lab-ui.js'), 'utf8');
+  assert.ok(!/^import\s+.*from\s+['"]\.\/experiments\.js['"]/m.test(labUiSrc), 'P2-9: lab-ui.js must lazy-import ./experiments.js');
+  assert.ok(labUiSrc.includes('set_conformal_potential(0, 0, 0, 0, 1)'), 'P2-2: runExperiment finally must reset conformal potential');
+  assert.ok(labUiSrc.includes('set_light_metric_t(0, 0, 1)'), 'P2-2: runExperiment finally must reset light metric');
+  assert.ok(labUiSrc.includes('S.nordKind = 0'), 'P2-2: runExperiment finally must reset S.nordKind');
+
+  // 2. P2-9: index.html preloads WASM binary & app.js module
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  assert.ok(
+    html.includes('<link rel="preload" as="fetch" crossorigin href="./pkg/qca_spacetime_lab_bg.wasm">'),
+    'P2-9: index.html must preload qca_spacetime_lab_bg.wasm',
+  );
+  assert.ok(
+    html.includes('<link rel="modulepreload" href="./js/app.js">'),
+    'P2-9: index.html must modulepreload js/app.js',
+  );
+
+  // 3. P2-9: drawLocalizedPlot + redrawCachedCanvas re-evaluates spec factory on language/resize change, and watchDevicePixelRatio re-arms
+  const plotsMod = await import('../../js/plots.js');
+  const ptrMod = await import('../../js/controls-pointer.js');
+  const drawnTitles = [];
+  const fakeCanvas = {
+    id: 'pl-canvas',
+    clientWidth: 320,
+    clientHeight: 180,
+    width: 0,
+    height: 0,
+    getBoundingClientRect() { return { width: 320, height: 180 }; },
+    getContext() {
+      return {
+        setTransform() {},
+        clearRect() {},
+        fillRect() {},
+        strokeRect() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        arc() {},
+        stroke() {},
+        fill() {},
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        clip() {},
+        rect() {},
+        setLineDash() {},
+        fillText(txt) { drawnTitles.push(txt); },
+        measureText(txt) { return { width: String(txt).length * 6 }; },
+      };
+    },
+  };
+  await withRestoredGlobals({
+    window: { devicePixelRatio: 1 },
+    document: { getElementById: () => null },
+  }, () => {
+    let langTag = 'ES';
+    plotsMod.drawLocalizedPlot(fakeCanvas, () => ({
+      xlabel: `AxisX-${langTag}`,
+      ylabel: `AxisY-${langTag}`,
+      series: [{ label: `Series-${langTag}`, color: '#fff', x: [0, 1], y: [0, 1] }],
+    }));
+    assert.ok(drawnTitles.includes('AxisX-ES') && drawnTitles.includes('Series-ES'), 'P2-9: initial drawLocalizedPlot draws ES labels');
+    langTag = 'EN';
+    plotsMod.redrawCachedCanvas(fakeCanvas);
+    assert.ok(drawnTitles.includes('AxisX-EN') && drawnTitles.includes('Series-EN'), 'P2-9: redrawCachedCanvas re-evaluates localized factory for EN');
+  });
+
+  {
+    const listeners = [];
+    let dpr = 1;
+    const mockWin = {
+      get devicePixelRatio() { return dpr; },
+      matchMedia(q) {
+        const mq = {
+          media: q,
+          addEventListener(ev, fn) { if (ev === 'change') listeners.push({ q, fn }); },
+          removeEventListener() {},
+        };
+        return mq;
+      },
+    };
+    let dprHits = 0;
+    const stop = ptrMod.watchDevicePixelRatio(() => { dprHits++; }, mockWin);
+    assert.equal(listeners.length, 1);
+    assert.equal(listeners[0].q, '(resolution: 1dppx)');
+    dpr = 2;
+    listeners[0].fn();
+    assert.equal(dprHits, 1, 'P2-9: watchDevicePixelRatio invokes callback on DPR change');
+    assert.equal(listeners.length, 2, 'P2-9: watchDevicePixelRatio re-arms matchMedia for new DPR');
+    assert.equal(listeners[1].q, '(resolution: 2dppx)');
+    stop();
+  }
+
+  // 4. P2-8: build_wasm.mjs isExistingRegularFile follows input symlinks (and rejects dirs / missing)
+  const buildMod = await import('../build_wasm.mjs');
+  assert.equal(buildMod.isExistingRegularFile(path.join(ROOT, 'Cargo.toml')), true);
+  assert.equal(buildMod.isExistingRegularFile(path.join(ROOT, 'js')), false);
+  assert.equal(buildMod.isExistingRegularFile(path.join(ROOT, '__nonexistent_wave3_bin__')), false);
+
+  // 5. P2-11: ci.yml gates (--no-default-features, fig_via_*.svg diff, qsu_cli FULL_RUST exclusion, requirements-video.txt pip-audit)
+  const ciSrc = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciSrc.includes('--no-default-features --all-targets'), 'P2-11: ci.yml must run native --no-default-features clippy');
+  assert.ok(ciSrc.includes('--target wasm32-unknown-unknown --locked --no-default-features --lib'), 'P2-11: ci.yml must run wasm32 --no-default-features clippy');
+  assert.ok(ciSrc.includes('cargo test --release --locked --no-default-features --lib -- tests::phase1'), 'P2-11: ci.yml must run --no-default-features tests');
+  assert.ok(ciSrc.includes('figuras_publicacion/fig_via_*.svg'), 'P2-11: ci.yml must verify SVG parity alongside tablas_latex.tex');
+  assert.ok(ciSrc.includes('!/^src\\/bin\\/qsu_cli\\//'), 'P2-11: ci.yml must exclude src/bin/qsu_cli/ from FULL_RUST on PRs');
+  assert.ok(ciSrc.includes('requirements-video.txt'), 'P2-11: ci.yml must audit requirements-video.txt');
+});
+
+test('Audit Wave 4 (2026-12 P3): frontend fixes, deep state cloning, hasWasmOrFail uniformity & build_wasm runtime tests', async () => {
+  const os = await import('node:os');
+  const { cloneStateValue } = await import('../test_helpers.mjs');
+  const buildMod = await import('../build_wasm.mjs');
+  const i18nMod = await import('../../js/i18n.js');
+  const stateMod = await import('../../js/state.js');
+  const pairLabMod = await import('../../js/pair-lab.js');
+
+  // 1. P3-3: cloneStateValue clones deeply beyond depth 2 and handles cyclic graphs safely
+  const deep = { a: { b: { c: { d: [1, 2, { e: new Map([['k', new Set([42])]]) }] } } } };
+  deep.self = deep;
+  const cloned = cloneStateValue(deep);
+  assert.notEqual(cloned, deep);
+  assert.equal(cloned.self, cloned, 'P3-3: cyclic reference must be preserved');
+  assert.notEqual(cloned.a.b.c.d, deep.a.b.c.d, 'P3-3: depth > 2 arrays must be deeply cloned');
+  cloned.a.b.c.d[2].e.get('k').add(99);
+  assert.equal(deep.a.b.c.d[2].e.get('k').has(99), false, 'P3-3: mutating depth-5 clone must not leak to original');
+
+  // 2. P3-3: Zero `{ skip: SKIP_WASM }` blocks remain in scripts/tests/*.mjs
+  for (const name of fs.readdirSync(path.join(ROOT, 'scripts', 'tests')).filter((f) => f.endsWith('.test.mjs'))) {
+    const src = fs.readFileSync(path.join(ROOT, 'scripts', 'tests', name), 'utf8');
+    assert.ok(!/test\s*\([^;\n]*\{\s*skip\s*:\s*SKIP_WASM\s*\}/.test(src), `P3-3: scripts/tests/${name} must use hasWasmOrFail(t) instead of skip: SKIP_WASM`);
+  }
+
+  // 3. P3-2: CSS #view[aria-disabled="true"] replaces inline CSSOM pointerEvents, flushPausedIdle covers static batch,
+  //    btn-emb gates on consumeWasmMessage, and zero unused api/helpers destructurings in js/experiments/*.js
+  const cssSrc = fs.readFileSync(path.join(ROOT, 'styles', 'main.css'), 'utf8');
+  assert.match(cssSrc, /#view\[aria-disabled="true"\]\s*\{[^}]*pointer-events:\s*none/, 'P3-2: CSS must disable pointer-events on #view[aria-disabled="true"]');
+  const stateSrc = fs.readFileSync(path.join(ROOT, 'js', 'state.js'), 'utf8');
+  assert.ok(!stateSrc.includes('.style.pointerEvents'), 'P3-2: state.js must not mutate viewEl.style.pointerEvents');
+  const renderSrc = fs.readFileSync(path.join(ROOT, 'js', 'render.js'), 'utf8');
+  assert.match(renderSrc, /flushPausedIdle\s*=\s*Boolean\(\(S\.paused\s*\|\|\s*isStaticBatchEngine\(\)\)/, 'P3-2: flushPausedIdle must include isStaticBatchEngine()');
+  const controlsSrc = fs.readFileSync(path.join(ROOT, 'js', 'controls.js'), 'utf8');
+  const embBlock = controlsSrc.slice(controlsSrc.indexOf("$('btn-emb')"), controlsSrc.indexOf("$('btn-cmb')"));
+  assert.ok(embBlock.includes('consumeWasmMessage(S.u'), 'P3-2: btn-emb must check consumeWasmMessage before mutating UI state');
+  assert.ok(embBlock.indexOf('consumeWasmMessage(S.u') < embBlock.indexOf('S.diagSeries ='), 'P3-2: btn-emb must gate S.diagSeries on consumeWasmMessage');
+  assert.ok(embBlock.indexOf('consumeWasmMessage(S.u') < embBlock.indexOf("chk-compact"), 'P3-2: btn-emb must gate #chk-compact on consumeWasmMessage');
+
+  for (const name of fs.readdirSync(path.join(ROOT, 'js', 'experiments')).filter((f) => f.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(ROOT, 'js', 'experiments', name), 'utf8');
+    for (const m of src.matchAll(/const\s*\{([^}]+)\}\s*=\s*(api|helpers)/g)) {
+      const names = m[1].split(',').map((x) => x.trim()).filter(Boolean).map((x) => (x.includes(':') ? x.split(':')[1].trim() : x));
+      const rest = src.slice(m.index + m[0].length);
+      for (const id of names) {
+        assert.ok(new RegExp(`\\b${id}\\b`).test(rest), `P3-2: unused destructured binding ${id} from ${m[2]} in js/experiments/${name}`);
+      }
+    }
+  }
+
+  // 4. P3-2: S.diagSeries dynamic title re-translates when switching ES <-> EN
+  const prevLang = i18nMod.getLang();
+  try {
+    const ops = [];
+    const ctx2d = createMockCanvas2D({ ops });
+    const { doc: mockDoc, getEl } = createMockDocument({ autoCreate: true });
+    getEl('diag').getContext = () => ctx2d;
+    await withRestoredGlobals({
+      document: mockDoc,
+      window: { devicePixelRatio: 1, location: { search: '' } },
+    }, async () => {
+      await withRestoredState(stateMod, async () => {
+        stateMod.refreshCanvasBindings();
+        stateMod.S.diagSeries = {
+          kind: 'emb',
+          title: () => i18nMod.bi('W de Ambjørn–Olesen: energía', 'Ambjørn–Olesen W instability: energy'),
+          t: [0, 10],
+          y: [1e-4, 2e-4],
+        };
+        i18nMod.setLangState('es');
+        ops.length = 0;
+        pairLabMod.phase9Diag(10, 10, 280, 140);
+        assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('energía')), 'P3-2: ES title must render in Spanish');
+
+        i18nMod.setLangState('en');
+        ops.length = 0;
+        pairLabMod.phase9Diag(10, 10, 280, 140);
+        assert.ok(ops.some((o) => o[0] === 'fillText' && String(o[1]).includes('instability: energy')), 'P3-2: EN title must re-translate dynamically');
+      });
+    });
+  } finally {
+    i18nMod.setLangState(prevLang);
+  }
+
+  // 5. P3-3: Real runtime tests on temp directories for build_wasm.mjs (findWasmOpt, runStep, swapDirectoriesAtomic)
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'qca-build-wasm-'));
+  try {
+    // 5a. runStep succeeds on exit 0, throws exitCode on non-zero, and fails cleanly on missing binary
+    buildMod.runStep(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'pipe' });
+    assert.throws(
+      () => buildMod.runStep(process.execPath, ['-e', 'process.exit(7)'], { stdio: 'pipe' }),
+      (err) => err && err.exitCode === 7,
+      'P3-3: runStep must throw with exitCode on non-zero status',
+    );
+    assert.throws(
+      () => buildMod.runStep(path.join(tmpBase, 'nonexistent_qca_tool_xyz'), [], { stdio: 'pipe' }),
+      /Failed to launch/,
+      'P3-3: runStep must throw Failed to launch on ENOENT',
+    );
+
+    // 5b. findWasmOpt discovers a real executable wrapper via WASM_OPT env var (including .cmd on Windows)
+    const isWin = process.platform === 'win32';
+    const fakeWasmOpt = path.join(tmpBase, isWin ? 'wasm-opt-fake.cmd' : 'wasm-opt-fake.sh');
+    if (isWin) {
+      fs.writeFileSync(fakeWasmOpt, '@echo off\r\necho wasm-opt version 125\r\n', 'utf8');
+    } else {
+      fs.writeFileSync(fakeWasmOpt, '#!/bin/sh\necho "wasm-opt version 125"\n', { mode: 0o755 });
+    }
+    const prevWasmOpt = process.env.WASM_OPT;
+    try {
+      process.env.WASM_OPT = fakeWasmOpt;
+      const found = buildMod.findWasmOpt();
+      assert.ok(found && found.cand === fakeWasmOpt && found.ver === 125, 'P3-3: findWasmOpt must probe real WASM_OPT shim');
+    } finally {
+      if (prevWasmOpt === undefined) delete process.env.WASM_OPT;
+      else process.env.WASM_OPT = prevWasmOpt;
+    }
+
+    // 5c. swapDirectoriesAtomic on real directories: promote (backup deleted), rollback (target restored), double-fail (backup preserved)
+    const targetDir = path.join(tmpBase, 'pkg');
+    const stage1 = path.join(tmpBase, 'stage1');
+    const backup1 = path.join(tmpBase, 'backup1');
+    fs.mkdirSync(targetDir);
+    fs.writeFileSync(path.join(targetDir, 'v.txt'), 'v1', 'utf8');
+    fs.mkdirSync(stage1);
+    fs.writeFileSync(path.join(stage1, 'v.txt'), 'v2', 'utf8');
+    const resOk = buildMod.swapDirectoriesAtomic(stage1, targetDir, { backupDir: backup1 });
+    assert.equal(resOk.promoted, true);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'v.txt'), 'utf8'), 'v2');
+    assert.equal(fs.existsSync(backup1), false, 'P3-3: backupDir must be removed after successful real promotion');
+
+    // Single failure -> real rollback restores v2 into targetDir
+    const stage2 = path.join(tmpBase, 'stage2');
+    const backup2 = path.join(tmpBase, 'backup2');
+    fs.mkdirSync(stage2);
+    fs.writeFileSync(path.join(stage2, 'v.txt'), 'v3', 'utf8');
+    assert.throws(
+      () => buildMod.swapDirectoriesAtomic(stage2, targetDir, {
+        backupDir: backup2,
+        renameFn(src, dst) {
+          if (src === stage2) throw new Error('Simulated promotion lock');
+          fs.renameSync(src, dst);
+        },
+      }),
+      /Simulated promotion lock/,
+    );
+    assert.equal(fs.readFileSync(path.join(targetDir, 'v.txt'), 'utf8'), 'v2', 'P3-3: rollback must restore targetDir on real disk');
+    assert.equal(fs.existsSync(backup2), false, 'P3-3: backupDir must be moved back on successful rollback');
+
+    // Double failure -> real backupDir preserved on disk with intact v2
+    const stage3 = path.join(tmpBase, 'stage3');
+    const backup3 = path.join(tmpBase, 'backup3');
+    fs.mkdirSync(stage3);
+    fs.writeFileSync(path.join(stage3, 'v.txt'), 'v4', 'utf8');
+    let preserved = null;
+    assert.throws(
+      () => buildMod.swapDirectoriesAtomic(stage3, targetDir, {
+        backupDir: backup3,
+        renameFn(src, dst) {
+          if (src === targetDir) { fs.renameSync(src, dst); return; }
+          throw new Error(`Simulated EBUSY on ${path.basename(src)}`);
+        },
+        onRollbackFailed(bDir) { preserved = bDir; },
+      }),
+      /Simulated EBUSY/,
+    );
+    assert.equal(preserved, backup3);
+    assert.equal(fs.existsSync(backup3), true, 'P3-3: double-failure must preserve backup3 on real disk');
+    assert.equal(fs.readFileSync(path.join(backup3, 'v.txt'), 'utf8'), 'v2');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
 });

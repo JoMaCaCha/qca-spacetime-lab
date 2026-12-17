@@ -30,6 +30,7 @@ mod ergo;
 mod fftn;
 mod floquet;
 mod flavour;
+mod flrw;
 #[cfg(feature = "research-batch")]
 mod frontier;
 #[cfg(feature = "research-batch")]
@@ -42,6 +43,7 @@ mod linalg;
 mod metric;
 #[cfg(feature = "research-batch")]
 mod mps;
+#[cfg(feature = "research-batch")]
 mod noncubic_pheno;
 #[cfg(feature = "research-batch")]
 mod open_quantum;
@@ -105,7 +107,7 @@ pub mod batch {
         run_cosmo_qcd_de_and_liv_systematics, run_kaplan_sen_and_4comp_qca, run_noncubic_lattice_lv_map,
         run_real_catalog_lv_likelihood,
     };
-    pub use crate::noncubic_pheno::FlrwModel;
+    pub use crate::flrw::FlrwModel;
     #[cfg(feature = "research-batch")]
     pub use crate::open_quantum::{
         run_false_vacuum_lockdown_typed, run_proper_time_superoscillation,
@@ -158,7 +160,7 @@ mod walls;
 mod weyl;
 mod yangmills;
 
-#[cfg(all(test, feature = "research-batch"))]
+#[cfg(test)]
 mod tests;
 
 pub use walk::apply_coin;
@@ -736,11 +738,15 @@ impl QuantumSpacetimeUniverse {
             ActiveEngine::StandardModel => self.sm_step(),
             ActiveEngine::WilsonDirac3d => self.twd_step_universe(),
             ActiveEngine::Skyrme => {
-                // una iteración de L-BFGS por paso: la relajación se ve en vivo
-                if self.scenario_state.skyrme().is_some_and(|s| s.active) {
-                    self.skyrme_relax(1);
+                // una iteración de L-BFGS por paso: la relajación se ve en vivo (alineado con `step_n(1)`)
+                if !self.scenario_state.skyrme().is_some_and(|s| s.active) {
+                    return false;
                 }
-                self.t = self.t.wrapping_add(1);
+                let (_, ran) = self.skyrme_relax_counted(1);
+                if ran == 0 {
+                    return false;
+                }
+                self.t = self.t.wrapping_add(ran);
             }
             ActiveEngine::Floquet => {
                 if let Some(flq) = self.scenario_state.floquet_mut() {
@@ -832,7 +838,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Presupuesto síncrono de pasos por llamada a `step_n` en `wasm32`, acotado por
     /// `n_sitios × factor_coste_motor` para evitar bloqueos DoS en el hilo JS/Worker.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", all(test, feature = "research-batch"))), allow(dead_code))]
     pub(crate) fn wasm_step_n_cap(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -874,7 +880,7 @@ impl QuantumSpacetimeUniverse {
             }
             ActiveEngine::Kaplan => {
                 let s = self.scenario_state.kaplan().map(|k| k.ls).unwrap_or(self.n).max(1);
-                (s, 1usize, 50_000usize)
+                (s, 48usize, 50_000usize)
             }
             ActiveEngine::StandardModel => {
                 let sm_ng = self.sm.ng.max(1);
@@ -886,7 +892,7 @@ impl QuantumSpacetimeUniverse {
                 )
             }
             ActiveEngine::Higgs => (self.n.max(1), 4usize.saturating_mul(substeps), 50_000usize),
-            ActiveEngine::WilsonDirac3d => (self.n.max(1), 4usize, 50_000usize),
+            ActiveEngine::WilsonDirac3d => (self.n.max(1), 28usize, 50_000usize),
             ActiveEngine::Spinor => {
                 let ns_factor = (self.sw.ns / 2).max(1);
                 let parts_factor = 1usize.saturating_add(self.sw.parts.len());
@@ -1365,8 +1371,18 @@ impl QuantumSpacetimeUniverse {
     /// Solo 3D: 0 = MIP a lo largo de z, 1 = corte z = slice, 2 = volumétrica (la dibuja JS).
     /// En 2D (`dim == 2`) se fija siempre a `0` para impedir que `view == 2` congele `self.image`.
     pub fn set_view(&mut self, view: u32, slice: u32) {
+        let prev = self.view;
         self.view = if self.dim == 2 { 0 } else { view.min(2) };
         self.slice = (slice as usize).min(self.d - 1);
+        if self.view != prev {
+            if self.view == 2 {
+                // La vista volumétrica 3D usa `e_eff` y no necesita búferes MIP/2D en `render_scratch`.
+                self.render_scratch.release();
+            } else if self.compute_engine() != ActiveEngine::Grover {
+                // Los motores autónomos solo reservan `e_eff` para vista volumétrica: liberar al salir (P2-10).
+                self.e_eff = Vec::new();
+            }
+        }
     }
 
     pub fn get_image_ptr(&self) -> *const u8 {

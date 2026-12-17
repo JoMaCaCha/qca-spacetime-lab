@@ -175,6 +175,10 @@ main {
   outline-offset: -2px;
 }
 
+#view[aria-disabled="true"] {
+  pointer-events: none;
+}
+
 #overlay {
   pointer-events: none;
 }

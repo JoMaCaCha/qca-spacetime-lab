@@ -57,22 +57,32 @@ export function createExperimentHelpers(api) {
   }
 
   function setEMUI(mode, q, kappa, s) {
-    $('em-mode').value = String(mode);
+    if (typeof api.syncEmControlsFromUniverse === 'function' && api.S && api.S.u) {
+      api.syncEmControlsFromUniverse();
+      return;
+    }
+    if ($('em-mode')) $('em-mode').value = String(mode);
     const subsEl = $('s-subs');
-    if (Number.isFinite(s) && s > Number(subsEl.max || 4)) subsEl.max = String(s);
-    subsEl.value = String(s);
-    $('o-subs').textContent = subsEl.value;
+    if (subsEl) {
+      if (Number.isFinite(s) && s > Number(subsEl.max || 4)) subsEl.max = String(s);
+      subsEl.value = String(s);
+      if ($('o-subs')) $('o-subs').textContent = subsEl.value;
+    }
     const qEl = $('s-q');
-    if (Number.isFinite(q) && q > Number(qEl.max || 0.01)) qEl.max = String(q);
-    qEl.value = String(q);
-    $('o-q').textContent = Number(qEl.value).toFixed(4);
+    if (qEl) {
+      if (Number.isFinite(q) && q > Number(qEl.max || 0.01)) qEl.max = String(q);
+      qEl.value = String(q);
+      if ($('o-q')) $('o-q').textContent = Number(qEl.value).toFixed(4);
+    }
     const cgamEl = $('s-cgam');
-    const cgam = Math.sqrt(Math.max(0, kappa));
-    const dim = (api.S && api.S.dim) || 2;
-    const maxCgam = Math.max(cgam, (Number(s) || 1) / Math.sqrt(dim));
-    cgamEl.max = maxCgam.toFixed(3);
-    cgamEl.value = String(cgam);
-    $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
+    if (cgamEl) {
+      const cgam = Math.sqrt(Math.max(0, kappa));
+      const dim = (api.S && api.S.dim) || 2;
+      const maxCgam = Math.max(cgam, (Number(s) || 1) / Math.sqrt(dim));
+      cgamEl.max = maxCgam.toFixed(3);
+      cgamEl.value = String(cgam);
+      if ($('o-cgam')) $('o-cgam').textContent = Number(cgamEl.value).toFixed(2);
+    }
   }
 
   function emOn(u, mode, q, kappa, s = 1) {

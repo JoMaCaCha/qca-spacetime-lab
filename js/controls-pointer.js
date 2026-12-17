@@ -6,6 +6,7 @@ import {
   readInt,
 } from './utils.js';
 import { bi } from './i18n.js';
+import { redrawCachedCanvas } from './plots.js';
 import {
   S,
   viewCanvas,
@@ -56,6 +57,59 @@ export function togglePause() {
   updatePauseLabel();
   updateHUD();
   markOverlayDirty();
+}
+
+function redrawSecondaryCanvases() {
+  redrawCachedCanvas($('hist'));
+  redrawCachedCanvas($('pl-canvas'));
+  redrawCachedCanvas($('an-canvas'));
+}
+
+/**
+ * Watches `window.devicePixelRatio` changes (zoom / HiDPI monitor moves) via
+ * `matchMedia('(resolution: <dpr>dppx)')` and invokes `onChange` cleanly on every change.
+ */
+export function watchDevicePixelRatio(onChange, win = typeof window !== 'undefined' ? window : null) {
+  if (!win || typeof win.matchMedia !== 'function' || typeof onChange !== 'function') {
+    return () => {};
+  }
+  let stopped = false;
+  let currentMq = null;
+  let currentHandler = null;
+  const detach = () => {
+    if (currentMq && currentHandler) {
+      if (typeof currentMq.removeEventListener === 'function') {
+        currentMq.removeEventListener('change', currentHandler);
+      } else if (typeof currentMq.removeListener === 'function') {
+        currentMq.removeListener(currentHandler);
+      }
+    }
+    currentMq = null;
+    currentHandler = null;
+  };
+  const arm = () => {
+    detach();
+    if (stopped) return;
+    const rawDpr = Number(win.devicePixelRatio);
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+    currentMq = win.matchMedia(`(resolution: ${dpr}dppx)`);
+    if (!currentMq) return;
+    currentHandler = () => {
+      if (stopped) return;
+      onChange();
+      arm();
+    };
+    if (typeof currentMq.addEventListener === 'function') {
+      currentMq.addEventListener('change', currentHandler, { once: true });
+    } else if (typeof currentMq.addListener === 'function') {
+      currentMq.addListener(currentHandler);
+    }
+  };
+  arm();
+  return () => {
+    stopped = true;
+    detach();
+  };
 }
 
 export function bindPointerAndResizeControls(setPlacement) {
@@ -291,6 +345,7 @@ export function bindPointerAndResizeControls(setPlacement) {
         resizeDiag();
         if (S.u && !S.crashed && !isBusy()) drawDiag();
         redrawVisibleExperimentPlots();
+        redrawSecondaryCanvases();
       }
     };
     const ro = new ResizeObserver((entries) => {
@@ -310,9 +365,18 @@ export function bindPointerAndResizeControls(setPlacement) {
     window.addEventListener('resize', () => {
       resizeDiag();
       redrawVisibleExperimentPlots();
+      redrawSecondaryCanvases();
       resizeOverlay();
       if (S.u && !S.crashed && !isBusy()) drawDiag();
       markOverlayDirty();
     });
   }
+  watchDevicePixelRatio(() => {
+    resizeOverlay();
+    resizeDiag();
+    if (S.u && !S.crashed && !isBusy()) drawDiag();
+    redrawVisibleExperimentPlots();
+    redrawSecondaryCanvases();
+    markOverlayDirty();
+  });
 }

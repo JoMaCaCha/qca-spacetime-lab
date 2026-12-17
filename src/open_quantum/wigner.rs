@@ -256,7 +256,7 @@ pub(crate) fn eval_wigner_grid(rho: &[C], n_fock: usize, grid_n: usize, lim: f64
     }
     // Negatividad de Kenfack–Życzkowski invariante al recorte de colas en la caja finita:
     // ∫(|W| − W) = −2 ∫_{W<0} W (coincide con ∫|W| − 1 cuando ∫W = 1).
-    let neg = (int_abs - int_w).max(0.0);
+    let neg = crate::util::max_propagating_nan(int_abs - int_w, 0.0);
     (grid, neg, w_min, int_w, s_wig_pos)
 }
 
@@ -292,10 +292,22 @@ pub(super) struct FockBasisOps {
 
 impl FockBasisOps {
     pub(super) fn new(nf: usize) -> Self {
+        if nf == 0 {
+            return Self {
+                a_op: Vec::new(),
+                adag_op: Vec::new(),
+                q_op: Vec::new(),
+                p_op: Vec::new(),
+                q2: Vec::new(),
+                p2: Vec::new(),
+                n_op: Vec::new(),
+                a_adag: Vec::new(),
+            };
+        }
         let nf2 = nf * nf;
         let inv_s2 = 1.0 / 2.0f64.sqrt();
         let mut a_op = vec![cx(0.0, 0.0); nf2];
-        for n in 0..(nf - 1) {
+        for n in 0..nf.saturating_sub(1) {
             a_op[n * nf + (n + 1)] = cx(((n + 1) as f64).sqrt(), 0.0);
         }
         let adag_op = mat_dag(&a_op, nf);
@@ -316,6 +328,9 @@ impl FockBasisOps {
 /// Construye un estado puro normalizado en base de Fock (`init_kind`: 0 = vacío, 1 = coherente `|α₀⟩`,
 /// 2 = gato par `(|α₀⟩ + |−α₀⟩)/√N`) y su matriz densidad `ρ = |ψ₀⟩⟨ψ₀|`.
 pub(super) fn build_fock_pure_density(nf: usize, init_kind: u32, alpha0: f64) -> (Vec<C>, Vec<C>) {
+    if nf == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut psi0 = vec![cx(0.0, 0.0); nf];
     match init_kind {
         1 => {
@@ -393,6 +408,29 @@ pub(super) fn expect_real_op(op: &[C], rho: &[C], nf: usize) -> f64 {
         }
     }
     s
+}
+
+/// Presupuesto de subpasos CPTP en `wasm32` diferenciado entre la ruta diagonal O(N²) y la densa O(N³) (P1-5).
+#[cfg_attr(not(any(target_arch = "wasm32", all(test, feature = "research-batch"))), allow(dead_code))]
+pub(crate) fn wigner_max_substeps_wasm(nf: usize, is_diagonal: bool) -> usize {
+    if is_diagonal {
+        120_000
+    } else if nf > 24 {
+        16_000
+    } else {
+        30_000
+    }
+}
+
+/// Calcula el número inicial total de subpasos directamente sobre `t_max` sin cuantizar por paso externo (P1-5).
+#[inline]
+pub(crate) fn wigner_initial_substeps(t_max: f64, steps: usize, eff_norm: f64) -> usize {
+    let n_sub_phys = if eff_norm > 0.0 && eff_norm.is_finite() {
+        ((t_max * eff_norm) / 0.8).ceil().max(1.0) as usize
+    } else {
+        1usize
+    };
+    n_sub_phys.max(steps.clamp(1, 200))
 }
 
 /// Evolución Lindblad en base de Fock (N_F = 24) con compresión ξ, no linealidad g₃ q³ + g₄ q⁴,
@@ -473,8 +511,6 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     }
 
     if t_max > 0.0 && !evolved_exact {
-        let n_outer = steps.max(1);
-        let dt_outer = t_max / n_outer as f64;
         // En el integrador CPTP de 2.º orden, K₀ = exp(−i h H/2 − h Γ/4) integra exactamente la parte
         // unitaria y el decaimiento Γ = ½ Σ γ_k L_k†L_k; el paso se controla por la norma de saltos
         // `gamma_norm = ½ d_norm` y el término de conmutador `O(h³ ‖H‖² ‖Γ‖)` → `(‖H‖² ‖Γ‖)^{1/3}`.
@@ -485,18 +521,18 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
             0.0
         };
         let eff_norm = gamma_norm.max(comm_norm);
-        let n_sub_init = if eff_norm > 0.0 && eff_norm.is_finite() {
-            ((dt_outer * eff_norm) / 0.8).ceil().max(1.0) as usize
-        } else {
-            1usize
-        };
+        let n_sub_total = wigner_initial_substeps(t_max, steps, eff_norm);
+        let is_diagonal_path = gamma_phi == 0.0 && xi == 0.0 && g3 == 0.0 && g4 == 0.0;
         #[cfg(target_arch = "wasm32")]
-        const MAX_TOTAL_SUBSTEPS: usize = 120_000;
+        let max_total_substeps: usize = wigner_max_substeps_wasm(nf, is_diagonal_path);
         #[cfg(not(target_arch = "wasm32"))]
-        const MAX_TOTAL_SUBSTEPS: usize = 500_000;
+        let max_total_substeps: usize = {
+            let _ = is_diagonal_path;
+            500_000
+        };
 
         // Fallo rápido antes de asignar ni ejecutar trabajo si la estimación mínima ya excede el presupuesto
-        if n_outer.saturating_mul(n_sub_init) > MAX_TOTAL_SUBSTEPS {
+        if n_sub_total > max_total_substeps {
             return (vec![f64::NAN; 11], vec![f64::NAN; grid_n * grid_n]);
         }
 
@@ -510,7 +546,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         let mut k1 = vec![cx(0.0, 0.0); nf2];
         let mut cand = vec![cx(0.0, 0.0); nf2];
         let mut total_substeps = 0usize;
-        let mut h = dt_outer / n_sub_init as f64;
+        let mut h = t_max / n_sub_total as f64;
         let mut truncated = false;
 
         let rhs_full = |r: &[C], dr: &mut [C], sc_r: &mut LindbladScratch| {
@@ -532,7 +568,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
         let mut t_cur = 0.0f64;
         let mut halvings = 0usize;
         while t_cur + 1e-14 * t_max < t_max {
-            if total_substeps >= MAX_TOTAL_SUBSTEPS {
+            if total_substeps >= max_total_substeps {
                 truncated = true;
                 break;
             }
@@ -585,9 +621,9 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
     let purity: f64 = rho.iter().map(|z| z.norm_sqr()).sum();
     let mean_q = expect_real_op(&fock.q_op, &rho, nf);
     let mean_p = expect_real_op(&fock.p_op, &rho, nf);
-    let var_q = (expect_real_op(&fock.q2, &rho, nf) - mean_q * mean_q).max(0.0);
-    let var_p = (expect_real_op(&fock.p2, &rho, nf) - mean_p * mean_p).max(0.0);
-    let edge_prob = rho[(nf - 1) * nf + (nf - 1)].re.max(0.0);
+    let var_q = crate::util::max_propagating_nan(expect_real_op(&fock.q2, &rho, nf) - mean_q * mean_q, 0.0);
+    let var_p = crate::util::max_propagating_nan(expect_real_op(&fock.p2, &rho, nf) - mean_p * mean_p, 0.0);
+    let edge_prob = crate::util::max_propagating_nan(rho[(nf - 1) * nf + (nf - 1)].re, 0.0);
     let mean_n = expect_real_op(&fock.n_op, &rho, nf);
     let (grid, w_neg, w_min, w_norm, s_wig_pos) = eval_wigner_grid(&rho, nf, grid_n, lim);
     // [0] w_neg, [1] w_min, [2] purity, [3] var_q, [4] var_p, [5] w_norm,

@@ -192,13 +192,13 @@ impl QuantumSpacetimeUniverse {
         // Ruta SIMD vertical (4 celdas contiguas en paralelo): vectoriza omega_nl, potential y
         // fast_cos_sin_x4 en cada bloque de 4 celdas sin muros (incluso si hay muros en otras partes de la malla).
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if w >= 6 && self.potential.len() >= self.n {
+        if w >= 6 && (!has_pot || self.potential.len() >= self.n) {
             use core::arch::wasm32::*;
             let g_v = f32x4_splat(g);
             let c_own = f32x4_splat(g * (1.0 - alpha));
             let c_nb = f32x4_splat(g * alpha / NC as f32);
             let e_ptr = self.e_eff.as_ptr();
-            let pot_ptr = self.potential.as_ptr();
+            let pot_ptr = if has_pot { self.potential.as_ptr() } else { core::ptr::null() };
             for z in 0..d {
                 let zm = if z == 0 { d - 1 } else { z - 1 };
                 let zp = if z + 1 == d { 0 } else { z + 1 };
@@ -453,7 +453,7 @@ impl QuantumSpacetimeUniverse {
                         }
                         if cap_active && !(has_walls && wall[i] != 0) {
                             let e = pair_sum_sq::<NC>(&dst[b..b + stride]);
-                            if e > cap_hi {
+                            if e > cap_hi && cap_stack.try_reserve(1).is_ok() {
                                 cap_stack.push_back(i as u32);
                                 cap_flag[i] = 1;
                             }
@@ -474,9 +474,13 @@ impl QuantumSpacetimeUniverse {
     }
 
     /// Copia la celda i a la sombra f64 del tope la primera vez que el reparto la toca.
+    /// Devuelve `false` si `cap_touched_list` no pudo reservar memoria (evitando aborto OOM en WASM).
     #[inline(always)]
-    fn cap_touch(&mut self, i: usize, stride: usize) {
+    fn cap_touch(&mut self, i: usize, stride: usize) -> bool {
         if self.cap_touched[i] == 0 {
+            if self.cap_touched_list.try_reserve(1).is_err() {
+                return false;
+            }
             self.cap_touched[i] = 1;
             self.cap_touched_list.push(i as u32);
             let b = i * stride;
@@ -484,6 +488,7 @@ impl QuantumSpacetimeUniverse {
                 *dst = src as f64;
             }
         }
+        true
     }
 
     #[inline(always)]
@@ -538,9 +543,13 @@ impl QuantumSpacetimeUniverse {
             self.set_message("Malla demasiado grande para el tope de capacidad.");
             return false;
         };
+        // Incluye `cap_shadow` + `cap_flag` + `cap_touched` + peor caso de `cap_stack` y `cap_touched_list`.
+        let aux_bytes = self
+            .n
+            .checked_mul(2 + 2 * std::mem::size_of::<u32>());
         let est = len
             .checked_mul(std::mem::size_of::<f64>())
-            .and_then(|b| b.checked_add(self.n.checked_mul(2)?));
+            .and_then(|b| b.checked_add(aux_bytes?));
         if !self.check_mode_budget(est, "el tope de capacidad") {
             self.release_cap_buffers();
             return false;
@@ -614,13 +623,20 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let mut iter_limit = self.cap_max_iters;
         let book_u1 = self.u1_books_capacity();
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         while let Some(ci) = self.cap_stack.pop_front() {
             let i = ci as usize;
             self.cap_flag[i] = 0;
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
-            self.cap_touch(i, stride);
+            if !self.cap_touch(i, stride) {
+                for &c in &self.cap_stack {
+                    self.cap_flag[c as usize] = 0;
+                }
+                self.cap_stack.clear();
+                break;
+            }
             let e = self.shadow_energy(i, stride);
             if !e.is_finite() || e <= cap_hi {
                 continue;
@@ -633,7 +649,7 @@ impl QuantumSpacetimeUniverse {
                 let mut total_energy = 0.0f64;
                 let mut n_open = 0usize;
                 for cell in 0..self.n {
-                    if self.has_walls && self.wall[cell] != 0 {
+                    if has_walls && self.wall[cell] != 0 {
                         continue;
                     }
                     n_open += 1;
@@ -651,7 +667,7 @@ impl QuantumSpacetimeUniverse {
                 let touched_open = self.cap_touched_list.len();
                 let mut touched_energy = 0.0f64;
                 let mut is_closed_pocket = false;
-                if self.has_walls && touched_open > 0 {
+                if has_walls && touched_open > 0 {
                     is_closed_pocket = true;
                     for &tc in &self.cap_touched_list {
                         let cell = tc as usize;
@@ -680,7 +696,7 @@ impl QuantumSpacetimeUniverse {
                 }
                 if !total_energy.is_finite()
                     || total_energy > (n_open as f64) * cap_hi
-                    || (is_closed_pocket && touched_energy > (touched_open as f64) * cap_hi)
+                    || (is_closed_pocket && (!touched_energy.is_finite() || touched_energy > (touched_open as f64) * cap_hi))
                 {
                     iter_limit = 1999;
                 }
@@ -712,11 +728,34 @@ impl QuantumSpacetimeUniverse {
                 nbrs[5] = self.idx(x, y, if z + 1 == d { 0 } else { z + 1 });
                 axis_dir[5] = (2, 1);
             }
+            // Tocar primero todas las vecinas válidas y excluir vecinas con energía no finita (±Inf/NaN)
+            // para evitar `(+Inf + share) / +Inf = NaN` (P1-3) y conservar la norma si falla `try_reserve`.
+            let mut nbr_ok = [false; 6];
+            let mut nbr_e = [0.0f64; 6];
             let mut count = 0usize;
-            for &j in &nbrs[..NC] {
-                if j != i && !(self.has_walls && self.wall[j] != 0) {
+            let mut touch_ok = true;
+            for k in 0..NC {
+                let j = nbrs[k];
+                if j == i || (has_walls && self.wall[j] != 0) {
+                    continue;
+                }
+                if !self.cap_touch(j, stride) {
+                    touch_ok = false;
+                    break;
+                }
+                let ej = self.shadow_energy(j, stride);
+                if ej.is_finite() {
+                    nbr_ok[k] = true;
+                    nbr_e[k] = ej;
                     count += 1;
                 }
+            }
+            if !touch_ok {
+                for &c in &self.cap_stack {
+                    self.cap_flag[c as usize] = 0;
+                }
+                self.cap_stack.clear();
+                break;
             }
             if count == 0 {
                 continue;
@@ -728,47 +767,66 @@ impl QuantumSpacetimeUniverse {
             for v in &mut self.cap_shadow[b..b + stride] {
                 *v *= sc;
             }
-            for (&j, &(axis, dir)) in nbrs[..NC].iter().zip(&axis_dir[..NC]) {
-                if j == i || (self.has_walls && self.wall[j] != 0) {
+            for k in 0..NC {
+                if !nbr_ok[k] {
                     continue;
                 }
-                self.cap_touch(j, stride);
-                let ej = self.shadow_energy(j, stride);
+                let j = nbrs[k];
+                let (axis, dir) = axis_dir[k];
+                let ej = nbr_e[k];
                 let bj = j * stride;
                 if ej > 1e-30 * cap {
                     let s = ((ej + share) / ej).sqrt();
-                    for v in &mut self.cap_shadow[bj..bj + stride] {
-                        *v *= s;
+                    if s.is_finite() {
+                        for v in &mut self.cap_shadow[bj..bj + stride] {
+                            *v *= s;
+                        }
                     }
                 } else {
                     // Vecina vacía: recibe el espinor de la celda que reparte con energía `ej + share`.
                     let s = ((ej + share) / cap).sqrt();
-                    for c in 0..stride {
-                        self.cap_shadow[bj + c] = self.cap_shadow[b + c] * s;
+                    if s.is_finite() {
+                        for c in 0..stride {
+                            self.cap_shadow[bj + c] = self.cap_shadow[b + c] * s;
+                        }
                     }
                 }
                 if book_u1 {
                     self.book_capacity_current(i, j, axis, dir, share);
                 }
-                if ej + share > cap_hi && self.cap_flag[j] == 0 {
+                if ej + share > cap_hi && self.cap_flag[j] == 0 && self.cap_stack.try_reserve(1).is_ok() {
                     self.cap_flag[j] = 1;
                     self.cap_stack.push_back(j as u32);
                 }
             }
         }
-        // Devuelve las celdas tocadas a f32 (un único redondeo por celda), evitando +Inf por cast.
+        // Devuelve las celdas tocadas a f32 (un único redondeo por celda), evitando +Inf y saneando NaN (P1-3).
         let list = std::mem::take(&mut self.cap_touched_list);
         for &c in &list {
             let i = c as usize;
             let b = i * stride;
             for (dst, &src) in self.buffer_read[b..b + stride].iter_mut().zip(&self.cap_shadow[b..b + stride]) {
                 let v = src as f32;
-                *dst = if v.is_finite() { v } else { v.clamp(-f32::MAX, f32::MAX) };
+                *dst = if v.is_finite() {
+                    v
+                } else if v.is_nan() {
+                    0.0
+                } else {
+                    v.clamp(-f32::MAX, f32::MAX)
+                };
             }
             self.cap_touched[i] = 0;
         }
         self.cap_touched_list = list;
         self.cap_touched_list.clear();
+        // Evitar que una cascada puntual retenga permanentemente 8–16 MiB en `cap_stack`/`cap_touched_list` (P2-10).
+        const CAP_RETAIN: usize = 4096;
+        if self.cap_stack.is_empty() && self.cap_stack.capacity() > CAP_RETAIN {
+            self.cap_stack.shrink_to(CAP_RETAIN);
+        }
+        if self.cap_touched_list.is_empty() && self.cap_touched_list.capacity() > CAP_RETAIN {
+            self.cap_touched_list.shrink_to(CAP_RETAIN);
+        }
         if iters > 0 {
             self.cap_steps_active += 1;
         }

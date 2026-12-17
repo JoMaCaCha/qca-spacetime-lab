@@ -9,13 +9,17 @@ impl QuantumSpacetimeUniverse {
     /// Escenario 7 (§2.25): brillo = |ψ|² (MIP o corte), tono = fase de Σψ; con el U(1) dinámico, la
     /// energía eléctrica de fondo en azul tenue.
     pub(super) fn render_twd(&mut self) {
-        if self.scenario_state.twd().is_none() {
-            return;
-        }
         let (w, h, d) = (self.w, self.h, self.d);
         let wh = w * h;
         let n = self.n;
         if self.scenario_state.twd().is_none_or(|twd| twd.psi.len() < 4 * n) {
+            if self.view == 2 {
+                if self.ensure_render_e_eff() {
+                    self.e_eff[..n].fill(0.0);
+                }
+            } else {
+                self.fill_black_rgba();
+            }
             return;
         }
         if self.view == 2 && !self.ensure_render_e_eff() {
@@ -108,11 +112,13 @@ impl QuantumSpacetimeUniverse {
     /// Escenario 8 (§2.26): MIP de la densidad de energía de Skyrme (o corte central), escalada a la imagen.
     pub(super) fn render_skyrme(&mut self) {
         let Some(sky) = self.scenario_state.skyrme() else {
+            self.fill_black_rgba();
             return;
         };
         let (w, h) = (self.w, self.h);
         let n = sky.n;
         if n == 0 || sky.dens.len() != n * n * n {
+            self.fill_black_rgba();
             return;
         }
         let dmax = sky
@@ -189,6 +195,7 @@ impl QuantumSpacetimeUniverse {
         if self.an.setup == 1 && self.an.map_n > 0 {
             let nm = self.an.map_n;
             if self.an.map.len() < nm.saturating_mul(nm) {
+                self.fill_black_rgba();
                 return;
             }
             for y in 0..h {
@@ -208,6 +215,7 @@ impl QuantumSpacetimeUniverse {
         };
         let sw = st.w;
         if sw == 0 || !st.rho.is_finite() || st.rho <= 0.0 || st.g.len() < sw || st.psi.len() < sw {
+            self.fill_black_rgba();
             return;
         }
         // préstamos disjuntos (la tira y la imagen) y sin vectores temporales: nada se asigna aquí
@@ -288,12 +296,14 @@ impl QuantumSpacetimeUniverse {
     /// Escenario 9 (§2.27): |ψ|² en la red (los huecos de la alfombra en gris oscuro), escalada a la imagen.
     pub(super) fn render_floquet(&mut self) {
         let Some(flq) = self.scenario_state.floquet() else {
+            self.fill_black_rgba();
             return;
         };
         let (w, h) = (self.w, self.h);
         let l = flq.l;
         let l2 = l.saturating_mul(l);
         if l == 0 || flq.mask.len() < l2 || flq.psi.len() < l2 {
+            self.fill_black_rgba();
             return;
         }
         let pmax = flq
@@ -348,10 +358,12 @@ impl QuantumSpacetimeUniverse {
     /// con n(r) − 1 (azul más intenso cerca de la masa). La trayectoria la dibuja JS encima.
     pub(super) fn render_light(&mut self) {
         let Some(light) = self.scenario_state.light() else {
+            self.fill_black_rgba();
             return;
         };
         let n = self.w * self.h;
         if light.psi.len() != 2 * n {
+            self.fill_black_rgba();
             return;
         }
         let mut emax = 0.0f64;
@@ -393,11 +405,13 @@ impl QuantumSpacetimeUniverse {
     /// azul −1). El fondo se tiñe con el signo de m(s) y las dos paredes se marcan con líneas.
     pub(super) fn render_kaplan(&mut self) {
         let Some(kap) = self.scenario_state.kaplan() else {
+            self.fill_black_rgba();
             return;
         };
         let (w, h) = (self.w, self.h);
         let ls = kap.ls;
         if ls == 0 {
+            self.fill_black_rgba();
             return;
         }
         let mut dens = std::mem::take(&mut self.render_scratch.kap_dens);

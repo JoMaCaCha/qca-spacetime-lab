@@ -180,14 +180,33 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
     // analítico exacto CPTP: (V^T e^{dt D} ρ V)_{ab} = exp(−½ rate (ℓ_a − ℓ_b)² dt) (V^T ρ V)_{ab},
     // incondicionalmente estable (sin explosión RK4 ni pérdida de traza/positividad para cualquier γ).
     let (l_evals, l_evecs) = jacobi_symmetric(&l_sym, m);
-    let l_spread = if m > 0 && l_evals[0].is_finite() && l_evals[m - 1].is_finite() {
+    if m > 0
+        && (l_evals.len() < m
+            || l_evecs.len() < m
+            || !l_evals.iter().all(|v| v.is_finite())
+            || !l_evecs.iter().all(|row| row.iter().all(|x| x.is_finite())))
+    {
+        return vec![
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            e_init,
+            v_barrier,
+            cl_cross,
+            f64::NAN,
+            0.0,
+        ];
+    }
+    let l_spread = if m > 0 {
         (l_evals[m - 1] - l_evals[0]).abs()
     } else {
         0.0
     };
     let rate_eff = 2.0 * gamma_dec;
     // Norma espectral exacta del disipador: ‖L_D‖₂ = ½ rate · (ℓ_máx − ℓ_mín)²
-    let diss_norm = (0.5 * rate_eff * l_spread * l_spread).max(0.0);
+    let diss_norm = crate::util::max_propagating_nan(0.5 * rate_eff * l_spread * l_spread, 0.0);
 
     // Matriz densidad inicial ρ(0) = |ψ₀⟩⟨ψ₀|
     let mut rho = vec![cx(0.0, 0.0); m * m];

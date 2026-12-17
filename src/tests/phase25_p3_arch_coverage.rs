@@ -2452,3 +2452,208 @@ fn t289_ola4_p3_arch_typed_structs_fsm_invariants_and_render_dedup() {
     assert_eq!(u_vol.e_eff.len(), u_vol.n);
     assert!(u_vol.e_eff.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn t290_wave4_p3_render_seed_caps_linalg_monopole_and_krylov() {
+    use crate::higgs::nambu_monopole_pair_ansatz;
+    use crate::linalg::{
+        expm4_real, lanczos_complex_tridiag, lanczos_real_ground_into, lanczos_real_tridiag,
+        mat_mul_cx_real_into, mat_mul_dag_hermitian_into, mat_mul_into, mat_mul_real_cx_into,
+        LanczosWorkspace, C,
+    };
+
+    // 1. P3-4: render_rgba limpia el búfer RGBA a negro en escenarios sin inicializar (sin frames fantasma)
+    let check_black_rgba = |u: &QuantumSpacetimeUniverse, label: &str| {
+        assert!(!u.image.is_empty(), "{label}: image vacío");
+        for (px, rgba) in u.image.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(*rgba, [0, 0, 0, 255], "{label}: píxel {px} conservó basura {rgba:?}");
+        }
+    };
+    // Escenario Skyrme inactivo (sin skyrme_init válido)
+    let mut u_sky = QuantumSpacetimeUniverse::new(8, 8, 8, 0.3, 0.0, 1.0);
+    u_sky.set_scenario(8);
+    if let Some(sky) = u_sky.scenario_state.skyrme_mut() {
+        sky.active = false;
+    }
+    u_sky.image.fill(200);
+    u_sky.render_rgba();
+    check_black_rgba(&u_sky, "Skyrme uninit");
+
+    // Escenario Analog Hawking con mapa vacío/inconsistente
+    let mut u_an = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_an.set_scenario(10);
+    u_an.an.setup = 1;
+    u_an.an.map_n = 4;
+    u_an.an.map.clear();
+    u_an.image.fill(180);
+    u_an.render_rgba();
+    check_black_rgba(&u_an, "Analog map uninit");
+
+    // Escenario Floquet inactivo
+    let mut u_flq = QuantumSpacetimeUniverse::new(8, 8, 1, 0.3, 0.0, 1.0);
+    u_flq.set_scenario(9);
+    if let Some(flq) = u_flq.scenario_state.floquet_mut() {
+        flq.active = false;
+    }
+    u_flq.image.fill(180);
+    u_flq.render_rgba();
+    check_black_rgba(&u_flq, "Floquet uninit");
+
+    // Escenario Spinor 3D con búfer vacío simulado (2D RGBA + 3D volumétrico e_eff)
+    let mut u_sp = QuantumSpacetimeUniverse::new(8, 8, 8, 0.3, 0.0, 1.0);
+    u_sp.set_scenario(2);
+    u_sp.sw.psi.clear();
+    u_sp.image.fill(180);
+    u_sp.render_rgba();
+    check_black_rgba(&u_sp, "Spinor uninit");
+    u_sp.set_view(2, 0);
+    u_sp.e_eff = vec![0.75; u_sp.n];
+    u_sp.render_rgba();
+    assert!(u_sp.e_eff.iter().all(|&v| v == 0.0), "Spinor 3D vol uninit debe poner e_eff a 0");
+
+    // 2. P3-4: step() y step_n(1) coinciden en Skyrme sin inicializar (0 pasos, t==0, steps_total==0)
+    assert_eq!(u_sky.time_step(), 0);
+    u_sky.step();
+    assert_eq!(u_sky.time_step(), 0, "step() en Skyrme no inicializado no debe incrementar t");
+    assert_eq!(u_sky.steps_total, 0, "step() en Skyrme no inicializado no debe incrementar steps_total");
+    u_sky.step_n(1);
+    assert_eq!(u_sky.time_step(), 0);
+    assert_eq!(u_sky.steps_total, 0);
+
+    // 3. P3-4: add_gaussian_potential con v == 0.0 no activa has_potential; add_symmetric_packet resetea sol
+    let mut u_seed = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_seed.add_gaussian_potential(8.0, 8.0, 0.0, 2.0, 0.0);
+    assert!(!u_seed.has_potential, "v=0.0 no debe activar has_potential");
+    u_seed.add_gaussian_potential(8.0, 8.0, 0.0, 2.0, 0.5);
+    assert!(u_seed.has_potential);
+
+    u_seed.inject_energy_blob(8, 8, 0, 2.5, 40.0);
+    let _ = u_seed.analyze_solitons();
+    u_seed.sol.count = 3;
+    u_seed.add_symmetric_packet([8.0, 8.0, 0.0], 2.0, 10.0, [0.0, 0.0, 0.0], 0.0);
+    assert_eq!(u_seed.soliton_count(), 0, "add_symmetric_packet (ncol=1) debe resetear sol");
+
+    let mut u_col = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_col.set_gauge_group(2);
+    u_col.sol.count = 2;
+    u_col.add_symmetric_packet([8.0, 8.0, 0.0], 2.0, 10.0, [0.0, 0.0, 0.0], 0.0);
+    assert_eq!(u_col.soliton_count(), 0, "add_symmetric_packet (ncol=2) debe resetear sol");
+
+    // 4. P3-4: wasm_step_n_cap aplica pesos realistas a Kaplan (48) y WilsonDirac3d (28)
+    let mut u_kap = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    u_kap.set_scenario_kaplan(64, 0.35, 0.1, 0.0, 0.0, false);
+    let cap_kap = u_kap.wasm_step_n_cap(100_000);
+    assert_eq!(cap_kap, (64_000_000usize / (64 * 48)) as u32);
+
+    let mut u_twd = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    u_twd.set_scenario_twd(0.2, 1.0, 0.25, 0.5, true);
+    let cap_twd = u_twd.wasm_step_n_cap(100_000);
+    assert_eq!(cap_twd, (64_000_000usize / (512 * 28)) as u32);
+
+    // 5. P3-1: álgebra lineal consolidada (mat_mul*, expm4_real simpléctica) y ansatz de Nambu compartido
+    let a = [C::new(1.0, 2.0), C::new(-0.5, 0.25), C::new(0.0, -1.0), C::new(3.0, 0.5)];
+    let b = [C::new(2.0, -1.0), C::new(0.5, 1.5), C::new(-1.0, 0.0), C::new(0.25, -2.0)];
+    let mut c_out = [C::new(0.0, 0.0); 4];
+    mat_mul_into(&a, &b, 2, &mut c_out);
+    assert!((c_out[0] - (a[0] * b[0] + a[1] * b[2])).norm() < 1e-14);
+    assert!((c_out[3] - (a[2] * b[1] + a[3] * b[3])).norm() < 1e-14);
+
+    let rmat = [1.5, -0.5, 2.0, 0.25];
+    let rcx: Vec<C> = rmat.iter().map(|&v| C::new(v, 0.0)).collect();
+    let mut out_rc = [C::new(0.0, 0.0); 4];
+    let mut ref_rc = [C::new(0.0, 0.0); 4];
+    mat_mul_real_cx_into(&rmat, &b, 2, &mut out_rc);
+    mat_mul_into(&rcx, &b, 2, &mut ref_rc);
+    for (x, y) in out_rc.iter().zip(&ref_rc) {
+        assert!((*x - *y).norm() < 1e-14);
+    }
+    let mut out_cr = [C::new(0.0, 0.0); 4];
+    let mut ref_cr = [C::new(0.0, 0.0); 4];
+    mat_mul_cx_real_into(&a, &rmat, 2, &mut out_cr);
+    mat_mul_into(&a, &rcx, 2, &mut ref_cr);
+    for (x, y) in out_cr.iter().zip(&ref_cr) {
+        assert!((*x - *y).norm() < 1e-14);
+    }
+    let mut herm = [C::new(0.0, 0.0); 4];
+    mat_mul_dag_hermitian_into(&a, &a, 2, &mut herm);
+    assert!((herm[0].im).abs() < 1e-14 && (herm[1] - herm[2].conj()).norm() < 1e-14);
+
+    // expm4_real de generador hamiltoniano J·S preserva la forma simpléctica Mᵀ J M = J
+    let j_symp = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0, 0.0],
+    ];
+    let s_sym = [
+        [1.2, 0.1, 0.3, -0.2],
+        [0.1, 0.9, 0.05, 0.15],
+        [0.3, 0.05, 1.4, -0.1],
+        [-0.2, 0.15, -0.1, 0.8],
+    ];
+    let mut gen = [0.0f64; 16];
+    for i in 0..4 {
+        for j in 0..4 {
+            for k in 0..4 {
+                gen[i * 4 + j] += j_symp[i][k] * s_sym[k][j] * 0.7;
+            }
+        }
+    }
+    let m_exp = expm4_real(&gen);
+    for i in 0..4 {
+        for j in 0..4 {
+            let mut val = 0.0;
+            for r in 0..4 {
+                for c in 0..4 {
+                    val += m_exp[r * 4 + i] * j_symp[r][c] * m_exp[c * 4 + j];
+                }
+            }
+            assert!((val - j_symp[i][j]).abs() < 1e-12, "expm4_real no preservó Mᵀ J M en ({i},{j}): {val}");
+        }
+    }
+
+    let (dir_near, h_near) = nambu_monopole_pair_ansatz([1.2, -0.7, 0.5], [0.0, 0.0, -2.0], [0.0, 0.0, 2.0], 16.0, 0.5);
+    let norm_near = (dir_near[0] * dir_near[0] + dir_near[1] * dir_near[1] + dir_near[2] * dir_near[2]).sqrt();
+    assert!((norm_near - 1.0).abs() < 1e-12 && h_near > 0.0 && h_near < 1.0);
+    let (dir_far, h_far) = nambu_monopole_pair_ansatz([30.0, 0.0, 0.0], [0.0, 0.0, -2.0], [0.0, 0.0, 2.0], 16.0, 0.5);
+    assert!((dir_far[2] - 1.0).abs() < 1e-12 && (h_far - 1.0).abs() < 1e-10);
+
+    // 6. P2-12: Lanczos con reservas falibles recupera autovalor mínimo exacto (real y complejo)
+    let diag = [-3.25, -1.0, 0.5, 2.0, 4.5];
+    let v0 = [1.0, 0.7, -0.4, 0.2, 0.5];
+    let mut ws = LanczosWorkspace::new();
+    let mut eigvec = Vec::new();
+    let e0 = lanczos_real_ground_into(
+        5,
+        &v0,
+        10,
+        &mut ws,
+        &mut eigvec,
+        |x, y| {
+            for i in 0..5 {
+                y[i] = diag[i] * x[i];
+            }
+        },
+    );
+    assert!((e0 - (-3.25)).abs() < 1e-10 && eigvec.len() == 5, "lanczos_real_ground_into: got {e0}");
+    let (al, _be, qs) = lanczos_real_tridiag(
+        &[1.0, 1.0, 1.0, 1.0, 1.0],
+        5,
+        |x, y| {
+            for i in 0..5 {
+                y[i] = diag[i] * x[i];
+            }
+        },
+    );
+    assert!(!al.is_empty() && qs.len() == al.len());
+    let (alc, _bec, qsc) = lanczos_complex_tridiag(
+        &[C::new(1.0, 0.0); 5],
+        5,
+        |x, y| {
+            for i in 0..5 {
+                y[i] = x[i] * diag[i];
+            }
+        },
+    );
+    assert!(!alc.is_empty() && qsc.len() == alc.len());
+}

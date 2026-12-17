@@ -257,24 +257,33 @@ export async function withRestoredGlobals(overrides, fn) {
   }
 }
 
-function cloneStateValue(val, depth = 0) {
-  if (val === null || typeof val !== 'object' || depth > 2) return val;
-  if (Array.isArray(val)) return val.map((item) => cloneStateValue(item, depth + 1));
+export function cloneStateValue(val, seen = new WeakMap()) {
+  if (val === null || typeof val !== 'object') return val;
+  if (seen.has(val)) return seen.get(val);
+  if (Array.isArray(val)) {
+    const out = new Array(val.length);
+    seen.set(val, out);
+    for (let i = 0; i < val.length; i++) out[i] = cloneStateValue(val[i], seen);
+    return out;
+  }
   if (val instanceof Map) {
     const out = new Map();
-    for (const [k, v] of val.entries()) out.set(k, cloneStateValue(v, depth + 1));
+    seen.set(val, out);
+    for (const [k, v] of val.entries()) out.set(cloneStateValue(k, seen), cloneStateValue(v, seen));
     return out;
   }
   if (val instanceof Set) {
     const out = new Set();
-    for (const v of val.values()) out.add(cloneStateValue(v, depth + 1));
+    seen.set(val, out);
+    for (const v of val.values()) out.add(cloneStateValue(v, seen));
     return out;
   }
   const proto = Object.getPrototypeOf(val);
   if (proto === Object.prototype || proto === null) {
     const out = proto === null ? Object.create(null) : {};
+    seen.set(val, out);
     for (const [k, v] of Object.entries(val)) {
-      out[k] = cloneStateValue(v, depth + 1);
+      out[k] = cloneStateValue(v, seen);
     }
     return out;
   }
@@ -291,9 +300,10 @@ function cloneStateValue(val, depth = 0) {
  * @returns {Promise<T>}
  */
 export async function withRestoredState(stateMod, fn) {
+  const seen = new WeakMap();
   const prevS = {};
   for (const [k, v] of Object.entries(stateMod.S)) {
-    prevS[k] = cloneStateValue(v, 0);
+    prevS[k] = cloneStateValue(v, seen);
   }
   const prevWasm = typeof stateMod.getWasm === 'function' ? stateMod.getWasm() : undefined;
   try {

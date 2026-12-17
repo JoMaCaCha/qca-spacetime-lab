@@ -22,7 +22,11 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
     if !a[..n2].iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
         return Eigen {
             values: vec![Complex::new(f64::NAN, f64::NAN); n],
-            vectors: if want_vectors { vec![vec![cz(); n]; n] } else { Vec::new() },
+            vectors: if want_vectors {
+                vec![vec![Complex::new(f64::NAN, f64::NAN); n]; n]
+            } else {
+                Vec::new()
+            },
         };
     }
     let max_abs = a[..n2]
@@ -261,6 +265,47 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
         .filter(|v| v.is_finite())
         .fold(0.0f64, f64::max);
     let smin = (f64::EPSILON * scale).max(1e-290);
+    let normal_tol = 16.0 * (n as f64).max(1.0) * smin;
+    // Vía rápida normal/unitaria: si la forma de Schur T es diagonal a precisión de máquina
+    // (‖T_strict_upper‖_max ≤ 16·n·ε·scale), las columnas unitarias de Z son ya autovectores
+    // exactamente ortonormales (V†V = I) incluso con degeneración arbitraria (P1-1).
+    if unconverged_hi.is_none()
+        && values.iter().all(|v| v.re.is_finite() && v.im.is_finite())
+    {
+        let mut max_strict_upper = 0.0f64;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mag = a[idx(i, j)].re.hypot(a[idx(i, j)].im);
+                if !mag.is_finite() || mag > max_strict_upper {
+                    max_strict_upper = mag;
+                }
+            }
+        }
+        if max_strict_upper.is_finite() && max_strict_upper <= normal_tol {
+            let mut vectors = Vec::with_capacity(n);
+            for k in 0..n {
+                let mut v: Vec<C> = (0..n).map(|i| z[idx(i, k)]).collect();
+                let v_sc = v.iter().fold(0.0f64, |acc, c| acc.max(c.re.abs().max(c.im.abs())));
+                let nn = if v_sc > 1e-300 {
+                    v.iter().map(|c| (*c / v_sc).norm_sqr()).sum::<f64>().sqrt() * v_sc
+                } else {
+                    1.0
+                };
+                if nn > 1e-300 && nn.is_finite() {
+                    for c in &mut v {
+                        *c /= nn;
+                    }
+                }
+                vectors.push(v);
+            }
+            if scale_back != 1.0 {
+                for v in &mut values {
+                    *v *= scale_back;
+                }
+            }
+            return Eigen { values, vectors };
+        }
+    }
     let mut vectors = Vec::with_capacity(n);
     let mut y = vec![cz(); n];
     for k in 0..n {
@@ -307,7 +352,7 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
             let den = a[idx(i, i)] - values[k];
             let den_n = den.re.hypot(den.im);
             let eff_den = if den_n < smin {
-                if s_n <= f64::EPSILON * smin * y_max {
+                if s_n <= normal_tol * y_max {
                     y[i] = cz();
                     continue;
                 }

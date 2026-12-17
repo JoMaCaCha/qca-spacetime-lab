@@ -912,7 +912,8 @@ test('Audit Wave 4 (P3): rAF spectrumPending/paused flush, idempotent binders, a
   assert.match(phasesSrc, /showToast\(bi\(/, 'B-7: applyScenario must notify via toast when auto-adjusting incompatible grids');
   assert.match(pointerSrc, /e\.button === 2 \|\| \(e\.button === 0 && e\.altKey\)/, 'B-7: controls-pointer must support Alt+click barrier painting');
   assert.match(labUiSrc, /readHiggsVortices,/, 'B-11: lab-ui must pass readHiggsVortices into experiment API');
-  assert.match(higgsWallsSrc, /if \(typeof readHiggsVortices === 'function'\) return readHiggsVortices\(u\)/, 'B-11: higgs-walls must delegate to readHiggsVortices');
+  assert.match(higgsWallsSrc, /readHiggsVortices\(u\)/, 'B-11: higgs-walls must call readHiggsVortices directly');
+  assert.doesNotMatch(higgsWallsSrc, /\bfunction\s+higgsVortices\b/, 'Wave 4 (P3-2): redundant higgsVortices wrapper removed');
 
   // 3. B-7 & B-11: bindVisibilityHandler idempotency on same document, and paused frame() flushes spectrumPending immediately
   const prevDoc = globalThis.document;

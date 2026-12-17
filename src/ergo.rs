@@ -288,7 +288,7 @@ fn bdg_rate(rad: &Radial, f: &[f64], kappa: f64, ell: f64, dt: f64, steps: usize
             }
         }
     }
-    slope.max(0.0)
+    crate::util::max_propagating_nan(slope, 0.0)
 }
 
 /// [r_e/ξ, Im ω/(ρ̄f′)] del vórtice de carga κ en un disco de R/ξ (ρ̄ = 0,5, E_max).
@@ -528,16 +528,17 @@ impl QuantumSpacetimeUniverse {
         let (cx, cy, rd) = self.an.disk.unwrap_or((self.w as f64 / 2.0 - 0.5, self.h as f64 / 2.0 - 0.5, f64::INFINITY));
         let rad = clamp_finite(radius as f64, 1e-4, 1e6, 1.0);
         let r2s = (rad * rad).max(1e-9);
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         let mut eref = 0.0f64;
         for i in 0..self.n {
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
-            eref = eref.max(self.density(i) as f64);
+            eref = crate::util::max_propagating_nan(eref, self.density(i) as f64);
         }
         let mut s = C::new(0.0, 0.0);
         for i in 0..self.n {
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
             let (x, y, _) = self.coords(i);

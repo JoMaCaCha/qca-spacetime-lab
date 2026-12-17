@@ -185,12 +185,24 @@ pub(super) fn safe_ym_rgb(el: f32, mg: f32, ym_max: f32, base: f32) -> (f32, f32
     }
     let el_p = if el.is_finite() { el.max(0.0) } else { 0.0 };
     let mg_p = if mg.is_finite() { mg.max(0.0) } else { 0.0 };
-    let tot = el_p + mg_p;
-    if tot <= 0.0 || !tot.is_finite() {
+    let scale = el_p.max(mg_p);
+    if scale <= 0.0 {
         return (base, base, base);
     }
-    let s = safe_ratio01(tot, ym_max.max(1e-30)).sqrt();
-    (base + s * (mg_p / tot), base + s * (el_p / tot), base + s)
+    // Reescalar por `max(el_p, mg_p)` evita overflow a `+Inf` en `el_p + mg_p` cuando ambos son grandes (~2e38).
+    let el_n = el_p / scale;
+    let mg_n = mg_p / scale;
+    let tot_n = el_n + mg_n;
+    let tot_f64 = (el_p as f64) + (mg_p as f64);
+    let ym_den = (ym_max.max(1e-30)) as f64;
+    let s = if ym_den.is_infinite() {
+        0.0
+    } else if tot_f64.is_finite() && ym_den > 0.0 {
+        ((tot_f64 / ym_den).clamp(0.0, 1.0) as f32).sqrt()
+    } else {
+        1.0
+    };
+    (base + s * (mg_n / tot_n), base + s * (el_n / tot_n), base + s)
 }
 
 #[inline(always)]
@@ -240,7 +252,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     #[inline]
-    fn fill_black_rgba(&mut self) {
+    pub(super) fn fill_black_rgba(&mut self) {
         for p in self.image.as_chunks_mut::<4>().0 {
             *p = [0, 0, 0, 255];
         }
@@ -302,9 +314,13 @@ impl QuantumSpacetimeUniverse {
                     if !self.ensure_render_e_eff() {
                         return;
                     }
-                    for i in 0..self.n {
-                        let e = self.density(i);
-                        self.e_eff[i] = e_eff_sat(e, self.e_max);
+                    if self.ncol == 1 && self.nc == 6 {
+                        self.compute_e_eff::<6>();
+                    } else {
+                        for i in 0..self.n {
+                            let e = self.density(i);
+                            self.e_eff[i] = e_eff_sat(e, self.e_max);
+                        }
                     }
                     return;
                 }
@@ -335,5 +351,25 @@ impl QuantumSpacetimeUniverse {
         if gamma.is_finite() {
             self.brightness_gamma = gamma.clamp(0.1, 4.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::safe_ym_rgb;
+
+    #[test]
+    fn safe_ym_rgb_no_overflow_on_huge_finite_energies() {
+        let (r, g, b) = safe_ym_rgb(2.0e38, 2.0e38, 1.0e38, 0.0);
+        assert!((r - 0.5).abs() < 1e-5 && (g - 0.5).abs() < 1e-5 && (b - 1.0).abs() < 1e-5, "got ({r}, {g}, {b})");
+
+        let (re, ge, be) = safe_ym_rgb(3.0e38, 0.0, 1.0e38, 0.0);
+        assert!(re.abs() < 1e-5 && (ge - 1.0).abs() < 1e-5 && (be - 1.0).abs() < 1e-5, "got ({re}, {ge}, {be})");
+
+        let (rm, gm, bm) = safe_ym_rgb(0.0, 3.0e38, 1.0e38, 0.0);
+        assert!((rm - 1.0).abs() < 1e-5 && gm.abs() < 1e-5 && (bm - 1.0).abs() < 1e-5, "got ({rm}, {gm}, {bm})");
+
+        let (rz, gz, bz) = safe_ym_rgb(0.0, 0.0, 1.0, 0.1);
+        assert!((rz - 0.1).abs() < 1e-6 && (gz - 0.1).abs() < 1e-6 && (bz - 0.1).abs() < 1e-6);
     }
 }

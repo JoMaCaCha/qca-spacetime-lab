@@ -22,10 +22,8 @@ import {
 } from './i18n.js';
 import {
   drawPlot,
+  redrawCachedCanvas,
 } from './plots.js';
-import {
-  registerExperiments,
-} from './experiments.js';
 import {
   Universe,
   SM_SPECIES,
@@ -51,6 +49,7 @@ import {
   setGravUI,
   updateEmHint,
   weylWarning,
+  syncEmControlsFromUniverse,
   syncControlsFromUniverse,
   setBusy,
   createUniverse,
@@ -139,7 +138,7 @@ export function applyExperimentFilter() {
     }
   }
   const countEl = $('exp-count');
-  if (countEl) countEl.textContent = tr('showing', shown, EXP.length);
+  if (countEl) countEl.textContent = EXP.length > 0 ? tr('showing', shown, EXP.length) : '';
 }
 
 export function setExperimentFilter(name) {
@@ -383,6 +382,8 @@ export async function runExperiment(id) {
           if (typeof S.u.set_current_ramp === 'function') S.u.set_current_ramp(0);
           if (typeof S.u.set_current_oscillation === 'function') S.u.set_current_oscillation(0);
           if (typeof S.u.set_harmonic_potential === 'function') S.u.set_harmonic_potential(0, 0, 0, 0);
+          if (typeof S.u.set_conformal_potential === 'function') S.u.set_conformal_potential(0, 0, 0, 0, 1);
+          if (typeof S.u.set_light_metric_t === 'function') S.u.set_light_metric_t(0, 0, 1);
           if (typeof S.u.stop_w_condensate_record === 'function') S.u.stop_w_condensate_record();
           if (typeof S.u.set_packet_norm === 'function') S.u.set_packet_norm(1);
           if (typeof S.u.set_packet_parts === 'function') S.u.set_packet_parts(false);
@@ -390,6 +391,7 @@ export async function runExperiment(id) {
           if (typeof S.u.set_packet_gauge_compensation === 'function') S.u.set_packet_gauge_compensation(false);
           if (typeof S.u.set_sm_bosons_dynamic === 'function') S.u.set_sm_bosons_dynamic(true);
         }
+        S.nordKind = 0;
         S.relaxLeft = 0;
         resetUiCaches();
         resetPlLabBuffers();
@@ -505,6 +507,9 @@ export function applyLang(lang) {
   lastRenderedExpLang = cur;
   if ($('en-legacy-note')) $('en-legacy-note').hidden = cur !== 'en';
   applyExperimentFilter();
+  redrawCachedCanvas($('hist'));
+  redrawCachedCanvas($('pl-canvas'));
+  redrawCachedCanvas($('an-canvas'));
   if (S.u && !isBusy() && !S.crashed) {
     S.lastHudText = '';
     S.lastWarnKey = '';
@@ -519,35 +524,62 @@ export function applyLang(lang) {
   }
 }
 
+let expLoadPromise = null;
+let expLoaded = false;
+
 export function initExperiments() {
-  registerExperiments({
-    Universe,
-    S,
-    addExperiment,
-    sliderSet,
-    scenarioUniverse,
-    f32view,
-    f64view,
-    readHiggsVortices,
-    applyGroupUI,
-    plLab,
-    runInWorker,
-    analogConfigure,
-    setGravUI,
-    SM_SPECIES,
-    nodeLabel,
-    nodeOdd,
-    schPred,
-    higgsPred,
-    wPred,
-    zPred,
-    decayRate,
-    colourDir,
-    cubicInv,
-    shellPower,
-    resonantShells,
-    yieldFrame,
-  });
-  renderExperiments();
-  applyLang(getLang());
+  if (expLoaded) {
+    const container = $('exps');
+    if (container && container.children.length === 0 && EXP.length > 0) {
+      renderExperiments();
+      applyExperimentFilter();
+    }
+    return Promise.resolve();
+  }
+  if (expLoadPromise) return expLoadPromise;
+  // Lazy-load the 9 experiment modules (~530 KB) outside the critical WASM boot waterfall (P2-9).
+  expLoadPromise = import('./experiments.js')
+    .then(({ registerExperiments }) => {
+      if (!expLoaded) {
+        if (EXP.length === 0) {
+          registerExperiments({
+            Universe,
+            S,
+            addExperiment,
+            sliderSet,
+            scenarioUniverse,
+            f32view,
+            f64view,
+            readHiggsVortices,
+            syncEmControlsFromUniverse,
+            applyGroupUI,
+            plLab,
+            runInWorker,
+            analogConfigure,
+            setGravUI,
+            SM_SPECIES,
+            nodeLabel,
+            nodeOdd,
+            schPred,
+            higgsPred,
+            wPred,
+            zPred,
+            decayRate,
+            colourDir,
+            cubicInv,
+            shellPower,
+            resonantShells,
+            yieldFrame,
+          });
+        }
+        expLoaded = true;
+      }
+      renderExperiments();
+      applyExperimentFilter();
+    })
+    .catch((err) => {
+      expLoadPromise = null;
+      throw err;
+    });
+  return expLoadPromise;
 }

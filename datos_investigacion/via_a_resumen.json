@@ -15,5 +15,6 @@
   "s2_a2_mean": -1.564694e-1,
   "s4_a2_spread": 6.055284e-4,
   "s4_a2_mean": -1.860622e-3,
-  "s4_corner_gap": 2.309536
+  "s4_corner_gap": 2.309536,
+  "s4_pass_n4": 1
 }

@@ -16,6 +16,7 @@ import {
 import {
   bi,
   tr,
+  getLang,
 } from './i18n.js';
 import {
   unruhPlot,
@@ -252,7 +253,9 @@ export function bindPreBootUI() {
     });
   });
   document.querySelectorAll('#exp-toolbar .filter-btn').forEach((b) => {
-    b.addEventListener('click', () => setExperimentFilter(b.dataset.filter));
+    b.addEventListener('click', () => {
+      initExperiments().then(() => setExperimentFilter(b.dataset.filter)).catch(console.error);
+    });
   });
   if ($('exp-search')) {
     let searchTimer = null;
@@ -260,7 +263,7 @@ export function bindPreBootUI() {
       if (searchTimer !== null) clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
         searchTimer = null;
-        applyExperimentFilter();
+        initExperiments().then(() => applyExperimentFilter()).catch(console.error);
       }, 150);
     });
   }
@@ -268,9 +271,11 @@ export function bindPreBootUI() {
     $('btn-jump-research').addEventListener('click', () => {
       const labDet = document.querySelector('#lab > details');
       if (labDet) labDet.open = true;
-      setExperimentFilter('research');
-      const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      $('exp-toolbar').scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+      initExperiments().then(() => {
+        setExperimentFilter('research');
+        const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        $('exp-toolbar').scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+      }).catch(console.error);
     });
   }
 
@@ -282,8 +287,10 @@ export function bindPreBootUI() {
   if (labDetEl) {
     labDetEl.addEventListener('toggle', () => {
       if (!labDetEl.open) return;
-      redrawVisibleExperimentPlots();
-      if (S.u && !S.crashed) updatePopulation(true);
+      initExperiments().then(() => {
+        redrawVisibleExperimentPlots();
+        if (S.u && !S.crashed) updatePopulation(true);
+      }).catch(console.error);
     });
   }
 
@@ -317,7 +324,11 @@ export function bindPreBootUI() {
     });
   }
 
-  initExperiments();
+  applyLang(getLang());
+  // Lazy-load the 143 experiment modules only if the lab panel is already open, or after first frame via idle prefetch.
+  if (labDetEl && labDetEl.open) {
+    initExperiments().catch(console.error);
+  }
 }
 
 // ---------------------------------------------------------------- shared busy-button & simulation guards
@@ -411,9 +422,11 @@ function bindEmAndGaugeControls(setPlacement) {
     const n = readInt('gauge-group', 1, 1, 3);
     if (S.dim === 3 && n > 1 && S.W * S.H * S.D > 48 ** 3) {
       createUniverse('3d-32');
-      $('grid').value = '3d-32';
+      $('grid').value = S.grid;
       $('gauge-group').value = String(n);
-      showToast(bi('Con SU(N) en 3D la malla baja a 32³ (memoria, §4.2).', 'With SU(N) in 3D the grid drops to 32³ (memory, §4.2).'));
+      if (S.grid === '3d-32') {
+        showToast(bi('Con SU(N) en 3D la malla baja a 32³ (memoria, §4.2).', 'With SU(N) in 3D the grid drops to 32³ (memory, §4.2).'));
+      }
     }
     S.u.set_gauge_group(n);
     consumeWasmMessage(S.u, 'w-warn');
@@ -433,10 +446,12 @@ function bindEmAndGaugeControls(setPlacement) {
     const n = readInt('dirac-colour', 1, 1, 3);
     if (S.dim === 3 && n > 1 && S.W * S.H * S.D > 32 ** 3) {
       createUniverse('3d-32');
-      $('grid').value = '3d-32';
+      $('grid').value = S.grid;
       applyScenario(2);
       $('dirac-colour').value = String(n);
-      showToast(bi('Con SU(N) los quarks en 3D usan 32³ como máximo (§2.16).', 'With SU(N), 3D quarks use at most 32³ (§2.16).'));
+      if (S.grid === '3d-32') {
+        showToast(bi('Con SU(N) los quarks en 3D usan 32³ como máximo (§2.16).', 'With SU(N), 3D quarks use at most 32³ (§2.16).'));
+      }
     }
     S.u.set_dirac_colour(n);
     consumeWasmMessage(S.u, 'w-warn');
@@ -857,8 +872,10 @@ function bindPhase8Controls() {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 6) return;
     if (readInt('sm-gen', 1, 1, 3) === 3 && S.W * S.H * S.D > 24 ** 3) {
       createUniverse('3d-24');
-      $('grid').value = '3d-24';
-      applyScenario(6);
+      $('grid').value = S.grid;
+      if (S.dim === 3) {
+        applyScenario(6);
+      }
       return;
     }
     smConfigure();
@@ -960,7 +977,7 @@ function bindPhase9To11Controls() {
     S.u.set_higgs_oscillation(readFinite('s-hd0', 0.2, 0.05, 0.5), hb, BigInt((Math.random() * 2 ** 31) >>> 0));
     const sh = shellPower(S.u);
     const res = resonantShells(S.u, sh);
-    S.diagSeries = { kind: 'hosc', title: bi('Higgs oscilante: energía eléctrica en las capas resonantes (log)', 'Oscillating Higgs: electric energy in resonant shells (log)'), res, t: [], w: [], z: [], g: [] };
+    S.diagSeries = { kind: 'hosc', title: () => bi('Higgs oscilante: energía eléctrica en las capas resonantes (log)', 'Oscillating Higgs: electric energy in resonant shells (log)'), res, t: [], w: [], z: [], g: [] };
     const ms = S.u.higgs_masses();
     showToast(bi(
       `Higgs oscilante: m_H = ${fmt(ms[3], 3)}, 2M_W = ${fmt(2 * ms[0], 3)}, 2M_Z = ${fmt(2 * ms[1], 3)}. Capas resonantes: W en k̂² = ${fmt(res.w.k2, 4)} (Floquet ${fmt(res.w.mu, 4)}), Z en ${fmt(res.z.k2, 4)} (${fmt(res.z.mu, 4)}).`,
@@ -973,9 +990,15 @@ function bindPhase9To11Controls() {
     if (S.u.higgs_mode() !== 2) { showToast(bi('Activa primero el Higgs electrodébil.', 'Enable electroweak Higgs first.'), 'w-warn'); return; }
     const gp = typeof S.u.higgs_gp === 'function' ? S.u.higgs_gp() : readFinite('s-hgp', 0.2, 0, 2);
     if (gp <= 1e-6) { showToast(bi('Se requiere g′ > 0 para crear un campo magnético electromagnético uniforme.', 'g′ > 0 is required to create a uniform electromagnetic magnetic field.'), 'w-warn'); return; }
-    $('chk-compact').checked = true;
     S.u.set_uniform_em_b(readInt('embq', 1, 1, 64), 1e-6);
-    S.diagSeries = { kind: 'emb', title: bi('W de Ambjørn–Olesen: energía de los W cargados (log)', 'Ambjørn–Olesen W instability: charged W energy (log)'), t: [], y: [] };
+    if (consumeWasmMessage(S.u, 'w-warn')) {
+      syncControlsFromUniverse();
+      markDirty();
+      return;
+    }
+    syncControlsFromUniverse();
+    if ($('chk-compact')) $('chk-compact').checked = true;
+    S.diagSeries = { kind: 'emb', title: () => bi('W de Ambjørn–Olesen: energía de los W cargados (log)', 'Ambjørn–Olesen W instability: charged W energy (log)'), t: [], y: [] };
     markDirty();
   });
   $('btn-cmb').addEventListener('click', () => {
@@ -988,7 +1011,7 @@ function bindPhase9To11Controls() {
       return;
     }
     syncControlsFromUniverse();
-    S.diagSeries = { kind: 'cmb', title: bi('Nielsen–Olesen: energía de los gluones cargados (log)', 'Nielsen–Olesen instability: charged gluon energy (log)'), t: [], y: [] };
+    S.diagSeries = { kind: 'cmb', title: () => bi('Nielsen–Olesen: energía de los gluones cargados (log)', 'Nielsen–Olesen instability: charged gluon energy (log)'), t: [], y: [] };
     markDirty();
   });
 
@@ -1190,7 +1213,7 @@ function bindPhase9To11Controls() {
         `ℓ = ${ell}, ${dt ? `mar de Floquet con dt = ${dt}` : 'mar del hamiltoniano'}: temperatura de cada nivel ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (referencia 1,000; con dt = 0,1, 0,25 y 0,5: 0,999, 0,996 y 0,984).`,
         `ℓ = ${ell}, ${dt ? `Floquet sea with dt = ${dt}` : 'Hamiltonian sea'}: per-level temperature ω/ln((1 − n)/n) = ${pts.map((p) => fmt(p.T, 4)).join(', ')} × 1/2π (ref 1.000; at dt = 0.1, 0.25, 0.5: 0.999, 0.996, 0.984).`,
       );
-      unruhPlot($('an-canvas'), [{ pts, label: dt ? `Floquet dt = ${dt}` : bi('hamiltoniano', 'Hamiltonian') }]);
+      unruhPlot($('an-canvas'), () => [{ pts, label: dt ? `Floquet dt = ${dt}` : bi('hamiltoniano', 'Hamiltonian') }]);
       markDirty();
     },
   });
@@ -1244,4 +1267,8 @@ export function bindSimulationControls() {
   bindPhase8Controls();
   bindPhase9To11Controls();
   bindPointerAndResizeControls(setPlacement);
+  // Warm up experiment modules on idle after the first interactive frame so opening #lab is instant.
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(() => { initExperiments().catch(() => {}); }, { timeout: 2000 });
+  }
 }

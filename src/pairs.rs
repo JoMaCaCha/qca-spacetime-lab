@@ -257,7 +257,7 @@ impl Ring {
                 self.a[x] -= self.e[x];
             }
         }
-        self.t += 1;
+        self.t = self.t.wrapping_add(1);
     }
 
     pub fn density(&self) -> Vec<f64> {

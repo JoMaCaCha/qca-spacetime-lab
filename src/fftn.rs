@@ -121,7 +121,6 @@ pub(crate) fn plan_fft_pair_f64(len: usize) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f
 }
 
 /// Variante acotada de `plan_fft_forward_f64`: devuelve `None` si `len == 0` o supera `MAX_FFT_AXIS`.
-#[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
 pub(crate) fn try_plan_fft_forward_f64(len: usize) -> Option<Arc<dyn Fft<f64>>> {
     if len == 0 || len > MAX_FFT_AXIS {
         return None;
@@ -130,12 +129,26 @@ pub(crate) fn try_plan_fft_forward_f64(len: usize) -> Option<Arc<dyn Fft<f64>>> 
 }
 
 /// Variante acotada de `plan_fft_inverse_f64`: devuelve `None` si `len == 0` o supera `MAX_FFT_AXIS`.
-#[cfg_attr(not(feature = "research-batch"), allow(dead_code))]
 pub(crate) fn try_plan_fft_inverse_f64(len: usize) -> Option<Arc<dyn Fft<f64>>> {
     if len == 0 || len > MAX_FFT_AXIS {
         return None;
     }
     Some(plan_fft_inverse_f64(len))
+}
+
+/// Ejecuta una FFT 1D in-place con reserva falible de `scratch`, evitando las reservas ocultas
+/// e infalibles de `Fft::process` y permitiendo reutilizar `scratch` en bucles (P2-10).
+pub(crate) fn fft_1d_with_scratch(
+    plan: &Arc<dyn Fft<f64>>,
+    buf: &mut [Complex<f64>],
+    scratch: &mut Vec<Complex<f64>>,
+) -> bool {
+    let need = plan.get_inplace_scratch_len();
+    if scratch.len() < need && !crate::util::try_resize_vec(scratch, need, Complex::new(0.0, 0.0)) {
+        return false;
+    }
+    plan.process_with_scratch(buf, &mut scratch[..need]);
+    true
 }
 
 /// Libera los planes 1D cacheados en `PLANNER_F64` del hilo actual para evitar retención indefinida.
@@ -145,12 +158,12 @@ pub(crate) fn clear_planner_cache() {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 pub(crate) fn cached_plan_contains(len: usize) -> bool {
     PLANNER_F64.with(|p| p.borrow().entries.iter().any(|e| e.len == len))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "research-batch"))]
 pub(crate) fn cached_plan_count() -> usize {
     PLANNER_F64.with(|p| p.borrow().entries.len())
 }
@@ -165,8 +178,11 @@ fn padded_tile_stride(len: usize) -> usize {
 }
 
 const TILE: usize = 16;
-const MAX_FFT_AXIS: usize = 1 << 20;
-const MAX_FFT_TOTAL: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_FFT_AXIS: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_FFT_TOTAL: usize = 4 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_FFT_TOTAL: usize = 64 * 1024 * 1024;
 
 pub struct FftN {
     pub w: usize,
@@ -265,7 +281,7 @@ impl FftN {
         Self::try_new(w, h, d).unwrap_or_else(Self::empty_dummy)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "research-batch"))]
     pub(crate) fn tile_buf_len(&self) -> usize {
         self.tile_buf.len()
     }

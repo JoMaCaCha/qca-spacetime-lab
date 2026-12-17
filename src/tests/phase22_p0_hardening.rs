@@ -1666,3 +1666,135 @@ fn t285_ola1_p0_mps_svd_lanczos_io_fsm_higgs_em_regressions() {
     let vb_b = crate::batch::batch_vortex_radial_bdg(2, 9.5, 2);
     assert_eq!(u_ref_m.batch.vortex_bdg, vb_b);
 }
+
+#[test]
+fn phase22_audit_2026_12_wave1_p0_hardening() {
+    use crate::via_c_schwinger2f::{
+        estimate_u1_dmrg_bytes, estimate_u1_tdvp_bytes, run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step,
+        U1Cmps, U1Mpo, U1MpoSite, U1Mps,
+    };
+
+    // 1. P0-1: higgs_adjoint_substep no panica ni muta pi si ym.u/ym.e están vacíos tras OOM
+    let mut u_adj = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    u_adj.set_adjoint_higgs(0.5, 1.0, 0.01);
+    assert_eq!(u_adj.higgs.mode, 3);
+    u_adj.add_higgs_noise(0.05, 7);
+    let pi_before = u_adj.higgs.pi.clone();
+    let phi_before = u_adj.higgs.phi.clone();
+    let saved_ym_u = std::mem::take(&mut u_adj.ym.u);
+    u_adj.higgs_adjoint_substep(0.25);
+    assert_eq!(u_adj.higgs.pi, pi_before, "P0-1: higgs_adjoint_substep no debe mutar pi sin ym.u");
+    assert_eq!(u_adj.higgs.phi, phi_before, "P0-1: higgs_adjoint_substep no debe mutar phi sin ym.u");
+    u_adj.ym.u = saved_ym_u;
+
+    // 2. P0-2: recuperación tras OOM inicial con potential/wall vacíos: imaginary_time_relax no panica
+    // aunque potential/wall estén vacíos, y `set_scenario(0)` (ensure_matter_buffers) los recupera.
+    let mut u_oom = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_oom.potential = Vec::new();
+    u_oom.wall = Vec::new();
+    u_oom.has_potential = false;
+    u_oom.has_walls = false;
+    u_oom.inject_energy_blob(8, 8, 0, 3.0, 4.0);
+    u_oom.imaginary_time_relax(2, 0.05);
+    assert!(u_oom.total_norm().is_finite() && u_oom.total_norm() > 0.0, "P0-2: imaginary_time_relax sin panic con potential vacío");
+    u_oom.step();
+    assert!(u_oom.total_norm().is_finite(), "P0-2: step() seguro con potential/wall vacíos");
+
+    u_oom.set_scenario(0);
+    assert_eq!(u_oom.potential.len(), u_oom.n, "P0-2: set_scenario(0) debe recuperar potential tras OOM inicial");
+    assert_eq!(u_oom.wall.len(), u_oom.n, "P0-2: set_scenario(0) debe recuperar wall tras OOM inicial");
+    u_oom.add_barrier(2, 2, 0, 3, 3, 1, 0.4);
+    assert!(u_oom.has_potential);
+    u_oom.add_wall(10, 10, 0, 2, 2, 1);
+    assert!(u_oom.has_walls);
+
+    // 3. P0-3: validación previa a chi_max==0 en run_u1_dmrg, cota en seed_u1 y presupuestos totales
+    let oversized_mpo = U1Mpo {
+        sites: (0..1025)
+            .map(|_| U1MpoSite { dl: 1, dr: 1, terms: Vec::new() })
+            .collect(),
+    };
+    let (e_over, mps_over) = run_u1_dmrg(&oversized_mpo, 0, 1);
+    assert!(e_over.is_nan(), "P0-3: run_u1_dmrg debe rechazar l>1024 incluso con chi_max==0");
+    assert_eq!(mps_over.l, 0, "P0-3: run_u1_dmrg con MPO inválido debe devolver MPS vacío");
+    assert_eq!(U1Mps::seed_u1(2048, 1).l, 0, "P0-3: seed_u1 debe rechazar l>1024");
+
+    // Presupuestos realistas vs casos patológicos (wasm32 = 128 MiB)
+    let wasm_cap = 128 * 1024 * 1024;
+    let real_dmrg = estimate_u1_dmrg_bytes(64, 7, 64).expect("real dmrg fits usize");
+    assert!(real_dmrg < wasm_cap, "P0-3: DMRG realista L=64,chi=64 debe caber en 128 MiB ({real_dmrg})");
+    let over_dmrg = estimate_u1_dmrg_bytes(2, 64, 256).expect("over dmrg fits usize");
+    assert!(over_dmrg > wasm_cap, "P0-3: DMRG L=2,Dw=64,chi=256 debe exceder 128 MiB ({over_dmrg})");
+
+    let real_tdvp = estimate_u1_tdvp_bytes(32, 7, 48).expect("real tdvp fits usize");
+    assert!(real_tdvp < wasm_cap, "P0-3: TDVP realista L=32,chi=48 debe caber en 128 MiB ({real_tdvp})");
+    let over_tdvp = estimate_u1_tdvp_bytes(2, 16, 256).expect("over tdvp fits usize");
+    assert!(over_tdvp > wasm_cap, "P0-3: TDVP L=2,Dw=16,chi=256 debe exceder 128 MiB ({over_tdvp})");
+
+    // Bypass por dimensión de enlace de entrada enorme con chi_max pequeño en tdvp_2site_step
+    let mpo4 = schwinger_2f_exact_mpo(2, 1.0, 1.0, 0.5); // L = 4, max_dw = 7
+    let big_d = 1200usize;
+    let mut big_mps = U1Cmps {
+        l: 4,
+        q_bonds: vec![vec![0], vec![1; big_d], vec![0], vec![1], vec![0]],
+        tensors: vec![
+            vec![crate::util::cx(0.0, 0.0); 2 * big_d],
+            vec![crate::util::cx(0.0, 0.0); 2 * big_d],
+            vec![crate::util::cx(0.0, 0.0); 2],
+            vec![crate::util::cx(0.0, 0.0); 2],
+        ],
+        center_s: vec![1.0],
+        bond_s: vec![vec![1.0]; 5],
+    };
+    let mut l_env = vec![vec![crate::util::cx(1.0, 0.0)], Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut r_env = vec![
+        vec![crate::util::cx(0.0, 0.0); 7],
+        vec![crate::util::cx(0.0, 0.0); big_d * 7 * big_d],
+        vec![crate::util::cx(0.0, 0.0); 7],
+        vec![crate::util::cx(0.0, 0.0); 7],
+        vec![crate::util::cx(1.0, 0.0)],
+    ];
+    assert!(
+        !tdvp_2site_step(&mut big_mps, &mpo4, &mut l_env, &mut r_env, 0.1, 8),
+        "P0-3: tdvp_2site_step debe rechazar enlaces de entrada enormes aunque chi_max sea pequeño"
+    );
+
+    // 4. P0-4: cascada de capacidad conserva norma exacta y tolera has_walls con wall vacío sin panic
+    let mut u_cap = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_cap.set_capacity(2.0);
+    u_cap.inject_energy_blob(8, 8, 0, 2.0, 40.0);
+    let n0 = u_cap.total_norm();
+    u_cap.step();
+    let n1 = u_cap.total_norm();
+    assert!(((n1 - n0) / n0).abs() < 1e-4, "P0-4: capacity_pass debe conservar norma: n0={n0}, n1={n1}");
+
+    // 5. Regresión Lanczos workspace reuse: lanczos_restart_flat debe truncar `cand` al encoger `dim`
+    {
+        use crate::linalg::{lanczos_real_ground_into, LanczosWorkspace};
+        let mut ws = LanczosWorkspace::new();
+        let mut out = Vec::new();
+        // Primera llamada con dim = 16 iniciando en autovector exacto e_0 (fuerza reinicio y llena cand con len = 16)
+        let mut init16 = vec![0.0; 16];
+        init16[0] = 1.0;
+        let diag16: Vec<f64> = (0..16).map(|i| 5.0 - i as f64).collect();
+        let e16 = lanczos_real_ground_into(16, &init16, 16, &mut ws, &mut out, |x, y| {
+            for (yi, (&xi, &di)) in y.iter_mut().zip(x.iter().zip(&diag16)) {
+                *yi = di * xi;
+            }
+        });
+        assert!((e16 - (-10.0)).abs() < 1e-10, "Lanczos dim=16 con reinicio debe hallar -10.0, obtuvo {e16}");
+
+        // Segunda llamada reutilizando `ws` con dim = 6 < 16 e inicio en autovector exacto e_0 (fuerza reinicio)
+        let diag6 = [10.0, -3.5, 2.0, 1.0, 4.0, 7.0];
+        let init6 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let e6 = lanczos_real_ground_into(6, &init6, 6, &mut ws, &mut out, |x, y| {
+            for (yi, (&xi, &di)) in y.iter_mut().zip(x.iter().zip(&diag6)) {
+                *yi = di * xi;
+            }
+        });
+        assert!(
+            (e6 - (-3.5)).abs() < 1e-10 && out.len() == 6 && (out[1].abs() - 1.0).abs() < 1e-9,
+            "Lanczos reuse al encoger dim (16→6) debe truncar cand y hallar -3.5 exacto: e6={e6}, out={out:?}"
+        );
+    }
+}

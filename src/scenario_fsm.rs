@@ -64,12 +64,16 @@ impl QuantumSpacetimeUniverse {
             return;
         };
         let need_any = need_read || need_write || need_e_eff;
+        let need_pot_recover = need_read && self.potential.len() < self.n;
+        let need_wall_recover = need_read && self.wall.len() < self.n;
         if need_any {
             let f32_sz = std::mem::size_of::<f32>();
             let est = Some(0usize)
                 .and_then(|acc| if need_read { acc.checked_add(len.checked_mul(f32_sz)?) } else { Some(acc) })
                 .and_then(|acc| if need_write { acc.checked_add(len.checked_mul(f32_sz)?) } else { Some(acc) })
-                .and_then(|acc| if need_e_eff { acc.checked_add(self.n.checked_mul(f32_sz)?) } else { Some(acc) });
+                .and_then(|acc| if need_e_eff { acc.checked_add(self.n.checked_mul(f32_sz)?) } else { Some(acc) })
+                .and_then(|acc| if need_pot_recover { acc.checked_add(self.n.checked_mul(f32_sz)?) } else { Some(acc) })
+                .and_then(|acc| if need_wall_recover { acc.checked_add(self.n) } else { Some(acc) });
             if !self.check_mode_budget(est, "los búferes de materia") {
                 self.buffer_read = Vec::new();
                 self.buffer_write = Vec::new();
@@ -120,6 +124,42 @@ impl QuantumSpacetimeUniverse {
             }
         } else {
             self.e_eff = Vec::new();
+        }
+        // Si `new()` sufrió un fallo OOM inicial dejando vacíos `potential`/`wall`, recuperarlos
+        // aquí al restaurar los búferes de materia (p. ej. tras `set_scenario(0)`).
+        if need_pot_recover {
+            let _ = self.ensure_potential_buffer();
+        }
+        if need_wall_recover {
+            let _ = self.ensure_wall_buffer();
+        }
+    }
+
+    /// Reasigna perezosamente `self.potential` tras un fallo OOM inicial en `new()`.
+    pub(crate) fn ensure_potential_buffer(&mut self) -> bool {
+        if self.potential.len() >= self.n {
+            return true;
+        }
+        if let Some(v) = util::try_alloc_vec(self.n, 0.0f32) {
+            self.potential = v;
+            true
+        } else {
+            self.set_message("Memoria insuficiente para asignar el búfer de potencial.");
+            false
+        }
+    }
+
+    /// Reasigna perezosamente `self.wall` tras un fallo OOM inicial en `new()`.
+    pub(crate) fn ensure_wall_buffer(&mut self) -> bool {
+        if self.wall.len() >= self.n {
+            return true;
+        }
+        if let Some(v) = util::try_alloc_vec(self.n, 0u8) {
+            self.wall = v;
+            true
+        } else {
+            self.set_message("Memoria insuficiente para asignar el búfer de muros.");
+            false
         }
     }
 
@@ -333,6 +373,26 @@ impl QuantumSpacetimeUniverse {
         }
     }
 
+    /// Rollback transaccional al escenario base 0 preservando `self.message`, desmontando
+    /// subsistemas autónomos y restaurando parámetros y búferes de materia (P1-4).
+    pub(crate) fn rollback_to_scenario_zero(&mut self) {
+        let msg = std::mem::take(&mut self.message);
+        self.scenario_state = ScenarioState::Base;
+        self.sm = sm::Sm::new();
+        self.sw = spinor::SpinorWalk::new();
+        self.higgs = higgs::HiggsField::new();
+        self.fl = flavour::Flavour::new();
+        self.an = analog::Analog::new();
+        self.ym = yangmills::YmField::new(1, self.dim, 0);
+        self.em = em::EmField::new(self.w, self.h, self.d);
+        self.ncol = 1;
+        self.configure_scenario_parameters(0, false);
+        self.sync_engine();
+        if !msg.is_empty() {
+            self.message = msg;
+        }
+    }
+
     /// Configura parámetros base (`nc`, masa, `g`, `e_cap`, `render_mode`) del escenario seleccionado.
     fn configure_scenario_parameters(&mut self, scenario: u32, init_defaults: bool) {
         match scenario {
@@ -373,10 +433,7 @@ impl QuantumSpacetimeUniverse {
                 self.set_em(0, self.em.q as f32, self.em.kappa as f32);
                 self.scenario_state = ScenarioState::Light(Box::new(light::Light::new()));
                 if !self.light_alloc() {
-                    self.scenario_state = ScenarioState::Base;
-                    let msg = std::mem::take(&mut self.message);
-                    self.configure_scenario_parameters(0, false);
-                    self.message = msg;
+                    self.rollback_to_scenario_zero();
                     return;
                 }
                 self.scenario = 4;
@@ -464,10 +521,14 @@ impl QuantumSpacetimeUniverse {
 
     /// Activa espinores, sincroniza motor/búferes y opcionalmente inicializa configuraciones por defecto.
     fn finalize_scenario_transition(&mut self, init_defaults: bool) {
-        match self.scenario {
+        let sw_ok = match self.scenario {
             2 if self.dim == 3 => self.sw_activate(4, false),
             3 => self.sw_activate(2, true),
-            _ => {}
+            _ => true,
+        };
+        if !sw_ok {
+            self.rollback_to_scenario_zero();
+            return;
         }
         if matches!(self.scenario, 6 | 7) {
             // Escenarios autónomos (SM / Wilson-Dirac 3D): no asignar búferes Grover intermedios.
@@ -489,18 +550,26 @@ impl QuantumSpacetimeUniverse {
             self.clear();
         }
         if init_defaults {
-            match self.scenario {
-                6 => self.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8),
-                7 => {
-                    let _ = self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false);
-                }
-                8 => self.skyrme_init(1, 0.2, 5.0),
+            let init_ok = match self.scenario {
+                6 => self.set_scenario_sm_inner(1, true, true, 0.6, 0.4, 0.8),
+                7 => self.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false),
+                8 => self.skyrme_init_inner(1, 0.2, 5.0),
                 9 => {
-                    self.floquet_anomalous_init(0, 20, 0.0);
-                    self.floquet_inject(0, 11);
+                    let ok = self.floquet_anomalous_init_inner(0, 20, 0.0);
+                    if ok {
+                        self.floquet_inject(0, 11);
+                    }
+                    ok
                 }
-                10 => self.set_analog_setup(if self.dim == 3 { 3 } else { 0 }),
-                _ => {}
+                10 => {
+                    self.set_analog_setup(if self.dim == 3 { 3 } else { 0 });
+                    true
+                }
+                _ => true,
+            };
+            if !init_ok {
+                self.rollback_to_scenario_zero();
+                return;
             }
         }
         self.sync_engine();

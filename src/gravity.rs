@@ -301,9 +301,9 @@ impl QuantumSpacetimeUniverse {
                 // (1 = ΛCDM, 2 = QCD-DE de Lee et al. 2026) partiendo de z_init = 2,0:
                 //   da/dτ = c · a³ · E(z = (1 + z_init)/a − 1) / E(z_init)
                 let model = if self.grav.exp_model == 2 {
-                    crate::noncubic_pheno::FlrwModel::lee2026_qcd_de()
+                    crate::flrw::FlrwModel::lee2026_qcd_de()
                 } else {
-                    crate::noncubic_pheno::FlrwModel::desi_lcdm()
+                    crate::flrw::FlrwModel::desi_lcdm()
                 };
                 let z_init = 2.0f64;
                 let e_init = model.e_of_z(z_init).max(1e-12);
@@ -399,7 +399,7 @@ impl QuantumSpacetimeUniverse {
     /// Presupuesto de iteraciones para `imaginary_time_relax` en `wasm32`, proporcional a `n`
     /// para evitar decenas de miles de FFTs 3D síncronas en una sola llamada.
     #[inline]
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", all(test, feature = "research-batch"))), allow(dead_code))]
     pub(crate) fn wasm_imaginary_time_cap(n: usize) -> u32 {
         (40_000_000u64 / (n.max(1) as u64)).clamp(1, 2_000) as u32
     }
@@ -474,6 +474,9 @@ impl QuantumSpacetimeUniverse {
         };
         let g = self.g as f64;
         let emax = self.e_max as f64;
+        let has_pot = self.has_potential && self.potential.len() >= n;
+        let has_walls = self.has_walls && self.wall.len() >= n;
+        let has_ext = self.grav.has_ext && self.grav.phi_ext.len() >= n;
         for _ in 0..iterations {
             prev_phi.copy_from_slice(&phi);
             // potencial V − g f(ρ) − γΦ
@@ -491,9 +494,10 @@ impl QuantumSpacetimeUniverse {
             for i in 0..n {
                 let r = phi[i].norm_sqr();
                 let f = if emax > 0.0 { r / (1.0 + r / emax) } else { 0.0 };
-                let mut p = self.potential[i] as f64 - g * f;
+                let v_pot = if has_pot { self.potential[i] as f64 } else { 0.0 };
+                let mut p = v_pot - g * f;
                 if use_grav {
-                    let ph = if self.grav.mode != 0 { rho[i].re } else { 0.0 } + if self.grav.has_ext { self.grav.phi_ext[i] as f64 } else { 0.0 };
+                    let ph = if self.grav.mode != 0 { rho[i].re } else { 0.0 } + if has_ext { self.grav.phi_ext[i] as f64 } else { 0.0 };
                     p -= gamma * ph;
                 }
                 let eh = if p.is_finite() { (-0.5 * dtau * p).clamp(-40.0, 40.0).exp() } else { 1.0 };
@@ -507,7 +511,7 @@ impl QuantumSpacetimeUniverse {
             fft.inverse(&mut phi);
             for i in 0..n {
                 phi[i] *= exp_half[i];
-                if self.has_walls && self.wall[i] != 0 {
+                if has_walls && self.wall[i] != 0 {
                     phi[i] = Complex::new(0.0, 0.0);
                 }
             }

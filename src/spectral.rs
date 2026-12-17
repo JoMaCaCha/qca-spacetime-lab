@@ -3,7 +3,7 @@
 //! los picos son las cuasi-energías del paso (niveles de Landau sin diagonalizar ninguna matriz).
 
 use crate::dirac2d::{dirac2d_matrix, su2_band};
-use crate::fftn::plan_fft_inverse_f64;
+use crate::fftn::{fft_1d_with_scratch, try_plan_fft_inverse_f64};
 use crate::rng::SplitMix64;
 use crate::QuantumSpacetimeUniverse;
 use rustfft::num_complex::Complex;
@@ -215,9 +215,36 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let norm: f64 = self.buffer_read[..total_len].iter().map(|v| (*v as f64).powi(2)).sum();
-        let s = if norm > 0.0 { (1.0 / norm).sqrt() as f32 } else { 0.0 };
-        for v in self.buffer_read[..total_len].iter_mut() {
-            *v *= s;
+        if norm.is_finite() && norm > 0.0 {
+            let s = (1.0 / norm).sqrt() as f32;
+            for v in self.buffer_read[..total_len].iter_mut() {
+                *v *= s;
+            }
+        } else if !norm.is_finite() {
+            // Normalización reescalada cuando `norm` desborda a +Inf (evita Inf * 0.0 = NaN, P2-12).
+            let max_abs = self.buffer_read[..total_len]
+                .iter()
+                .map(|&v| if v.is_finite() { (v as f64).abs() } else { 0.0 })
+                .fold(0.0f64, f64::max);
+            if max_abs > 0.0 {
+                let inv_m = 1.0 / max_abs;
+                let scaled_norm: f64 = self.buffer_read[..total_len]
+                    .iter()
+                    .map(|&v| if v.is_finite() { (v as f64 * inv_m).powi(2) } else { 0.0 })
+                    .sum();
+                let s = if scaled_norm.is_finite() && scaled_norm > 0.0 {
+                    inv_m / scaled_norm.sqrt()
+                } else {
+                    0.0
+                };
+                for v in self.buffer_read[..total_len].iter_mut() {
+                    *v = if v.is_finite() { (*v as f64 * s) as f32 } else { 0.0 };
+                }
+            } else {
+                self.buffer_read[..total_len].fill(0.0);
+            }
+        } else {
+            self.buffer_read[..total_len].fill(0.0);
         }
         psi0_buf.copy_from_slice(&self.buffer_read[..total_len]);
         self.autocorr.psi0 = psi0_buf;
@@ -372,7 +399,13 @@ impl QuantumSpacetimeUniverse {
             *dst = self.autocorr.c[t] * wv;
         }
         // e^{+iωt}: la transformada inversa sin normalizar reutilizando la caché TLS acotada de `fftn`
-        plan_fft_inverse_f64(l).process(&mut buf);
+        let Some(inv) = try_plan_fft_inverse_f64(l) else {
+            return 0;
+        };
+        let mut scratch = Vec::new();
+        if !fft_1d_with_scratch(&inv, &mut buf, &mut scratch) {
+            return 0;
+        }
         self.autocorr.spec_f64.resize(l, 0.0);
         let mut smax = 0.0f64;
         for (j, dst) in self.autocorr.spec_f64.iter_mut().enumerate().take(l) {

@@ -528,7 +528,13 @@ impl QuantumSpacetimeUniverse {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());
             *dst = kap.autocorr[t] * wv;
         }
-        crate::fftn::plan_fft_inverse_f64(l).process(&mut buf);
+        let Some(inv) = crate::fftn::try_plan_fft_inverse_f64(l) else {
+            return Vec::new();
+        };
+        let mut scratch = Vec::new();
+        if !crate::fftn::fft_1d_with_scratch(&inv, &mut buf, &mut scratch) {
+            return Vec::new();
+        }
         let mut out = vec![0.0f32; 2 * l];
         for j in 0..l {
             let src = (j + l / 2) % l;

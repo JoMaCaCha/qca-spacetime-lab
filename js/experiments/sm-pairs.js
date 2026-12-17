@@ -15,7 +15,6 @@ export function registerSmPairs(api, helpers) {
     S,
     addExperiment,
     scenarioUniverse,
-    f64view,
     plLab,
     runInWorker,
     SM_SPECIES,
@@ -346,12 +345,21 @@ addExperiment({
   }
 });
 
+/** Universo electrodébil compartido (g = 0,6, g′ = 0,4, κ = 0,25, s = 2, modo Higgs 2). */
+function ewUniverse(ctx, grid, v, lam) {
+  const u = ctx.universe(grid);
+  u.set_field_substeps(2);
+  u.set_em(2, 0.2, 0.25);
+  u.set_electroweak_couplings(0.6, 0.4);
+  u.set_higgs(2, v, lam);
+  return u;
+}
+
 addExperiment({
   id: 91, title: 'Higgs → W y Z clásico', desc: 'Escenario electrodébil en 32³ (g = 0,6, g′ = 0,4, κ = 0,25, s = 2, v = 1), Higgs uniforme con m_H = 0,6 (λ = 0,09) y δ₀ = 0,2, semilla transversa de ħ_ef/2 por enlace (ħ_ef = 10⁻⁸), 900 pasos: la energía eléctrica de W±, Z y fotón en las capas resonantes frente a Floquet, y el reparto de energía. Después, el control con m_H = 0,35 < 2M_W en 24³. Tarda ~1–2 minutos.',
   async run(ctx) {
     const rows = [];
-    const ewU = (grid, lam) => { const u = ctx.universe(grid); u.set_field_substeps(2); u.set_em(2, 0.2, 0.25); u.set_electroweak_couplings(0.6, 0.4); u.set_higgs(2, 1, lam); return u; };
-    const u = ewU('3d-32', 0.09); u.set_higgs_oscillation(0.2, 1e-8, 91n);
+    const u = ewUniverse(ctx, '3d-32', 1, 0.09); u.set_higgs_oscillation(0.2, 1e-8, 91n);
     const res = resonantShells(u, shellPower(u)), ms = u.higgs_masses();
     const ts = [], pw = [], pz = [], pg = []; let split300 = null;
     const pick = (sh, k2) => sh.find(s => Math.abs(s.k2 - k2) < 1e-6) || { w: 0, z: 0, g: 0 };
@@ -374,7 +382,7 @@ addExperiment({
     const ok300 = Boolean(split300 && split300.length >= 5) && split300[4] / (split300[2] + split300[3] + split300[4]) < 0.1;
     rows.push({ label: 'energía eléctrica de gauge en t = 300', pred: 'casi toda del Z y el W (ref. 93,5 % Z, 5,9 % W, 0,6 % fotón)', meas: frac(split300), ok: ok300 });
     rows.push({ label: 'fase no lineal (t = 900)', pred: 'la redispersión reparte la energía, fotón incluido; el Higgs pierde energía (ref. 589 → 264)', meas: `${frac(end)}; Higgs ${fmt(split300 && split300.length >= 2 ? split300[1] : NaN, 1)} (t = 300) → ${fmt(end[1], 1)}; Gauss ${e3(u.higgs_gauss_residuals()[0])}`, ok: end[4] / (end[2] + end[3] + end[4]) > 0.02 });
-    const c = ewU('3d-24', 0.030625); c.set_higgs_oscillation(0.2, 1e-8, 92n);
+    const c = ewUniverse(ctx, '3d-24', 1, 0.030625); c.set_higgs_oscillation(0.2, 1e-8, 92n);
     const resc = resonantShells(c, shellPower(c)), e0 = c.gauge_energy_split(); let emax = 0;
     await ctx.run(600, 4, d => { if (d % 50 === 0) { const e = c.gauge_energy_split(); emax = Math.max(emax, e[2] + e[3]); } ctx.progress(0.75 + 0.25 * d / 600, 'control m_H = 0,35'); });
     rows.push({ label: 'control: m_H = 0,35 < 2M_W = 0,424', pred: 'Floquet 0 en todas las capas: nada crece', meas: `Floquet máximo ${fmt(Math.max(resc.w.mu, resc.z.mu), 5)}; energía de W y Z ${e3(e0[2] + e0[3])} → máx ${e3(emax)}`, ok: Math.max(resc.w.mu, resc.z.mu) < 1e-3 && emax < 10 * (e0[2] + e0[3]) });
@@ -403,7 +411,7 @@ addExperiment({
       rows.push({ label: `gluones cargados, ${m} cuanto${m > 1 ? 's' : ''} (B = ${fmt(b, 5)})`, pred: `√(κB) = ${fmt(p, 5)} ± 2 % (ref. 0,05540 y 0,07842)`, meas: `${fmt(r, 5)}; energía ${e3(es[3])} → ${fmt(Math.max(...es), 3)} (satura); Gauss ${e3(u.gauss_residual())}`, ok: Math.abs(r / p - 1) < 0.02 });
       series.push({ x: ts, y: es.map(e => Math.log10(Math.max(e, 1e-300))), label: `gluones, ${m} cuanto${m > 1 ? 's' : ''}`, color: j ? '#f0883e' : '#6cb6ff' });
     }
-    const ew = (v) => { const u = ctx.universe('3d-32x32x8'); u.set_field_substeps(2); u.set_em(2, 0.2, 0.25); u.set_electroweak_couplings(0.6, 0.4); u.set_higgs(2, v, 0.5); return u; };
+    const ew = (v) => ewUniverse(ctx, '3d-32x32x8', v, 0.5);
     const b = 4 * Math.PI / 1024;
     for (const [j, v] of [0.15, 0.3].entries()) {
       const u = ew(v); u.set_uniform_em_b(1, 1e-6); const ts = [0], es = [u.charged_w_energy()];
@@ -475,7 +483,7 @@ addExperiment({
   id: 94, title: 'Higgs desde un condensado de W', desc: 'Escenario electrodébil en 64×2×2 (v = 1, m_H = 0,15 con λ = 0,0056 < M_W = 0,2121): un W¹ uniforme en los enlaces z con θ₀ = 0,15 y un modo radial del Higgs con k = 3·2π/64 (ω₀ ≈ M_W) sembrado a 10⁻⁷, 4000 pasos, frente a la integración lineal con la serie θ(t), φ(t) de la red. Controles: k = 5·2π/64 y m_H = 0,25 > M_W. Después, θ₀ = 0,6 (restauración de la simetría).',
   async run(ctx) {
     const rows = [];
-    const ew = (lam) => { const u = ctx.universe('3d-64x2x2'); u.set_field_substeps(2); u.set_em(2, 0.2, 0.25); u.set_electroweak_couplings(0.6, 0.4); u.set_higgs(2, 1, lam); return u; };
+    const ew = (lam) => ewUniverse(ctx, '3d-64x2x2', 1, lam);
     const series = (u) => { const s = u.w_condensate_series(), n = s[0]; return { lat: Array.from(s.slice(1, n + 2)), lin: Array.from(s.slice(n + 2, 2 * n + 3)), ch: Array.from(s.slice(2 * n + 3)) }; };
     let u = ew(0.15 * 0.15 / 4);
     let s;

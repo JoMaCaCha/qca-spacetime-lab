@@ -141,6 +141,7 @@ impl QuantumSpacetimeUniverse {
             let mut col = crate::sun::basis_colour(self.ncol, 0);
             col[0] = rustfft::num_complex::Complex::from_polar(1.0, phase0);
             self.add_colour_packet(c0, sigma, amount, k, col);
+            self.sol.reset();
             return;
         }
         let mut sum = 0.0f64;
@@ -168,6 +169,7 @@ impl QuantumSpacetimeUniverse {
             }
         });
         self.buffer_read = buf;
+        self.sol.reset();
     }
 
     /// q·A(r₀) promediado en los enlaces de la celda (2D o 3D).
@@ -429,6 +431,8 @@ impl QuantumSpacetimeUniverse {
         let has_read = self.has_matter_read();
         let sw_active = self.sw.active;
         let sw_st = if sw_active { 2 * self.sw_namp() } else { 0 };
+        let fl_active = self.fl.active;
+        let fl_st = if fl_active { 2 * self.fl.nf } else { 0 };
         let x0 = wrap_i(x, self.w) as i32;
         let y0 = wrap_i(y, self.h) as i32;
         let z0 = if self.dim == 3 { wrap_i(z, self.d) as i32 } else { 0 };
@@ -456,8 +460,14 @@ impl QuantumSpacetimeUniverse {
                             }
                         }
                     }
+                    if fl_active && fl_st > 0 && (c + 1) * fl_st <= self.fl.psi.len() {
+                        self.fl.psi[c * fl_st..(c + 1) * fl_st].fill(crate::sun::C::new(0.0, 0.0));
+                    }
                 }
             }
+        }
+        if fl_active {
+            self.flavour_mirror();
         }
         self.has_walls = self.wall.iter().any(|&v| v != 0);
     }
@@ -467,6 +477,7 @@ impl QuantumSpacetimeUniverse {
     pub fn add_gaussian_potential(&mut self, x: f32, y: f32, z: f32, sigma: f32, v: f32) {
         if !(x.is_finite() && y.is_finite() && z.is_finite() && sigma.is_finite() && v.is_finite())
             || sigma <= 0.0
+            || v == 0.0
             || self.potential.len() < self.n
         {
             return;
@@ -748,8 +759,7 @@ impl QuantumSpacetimeUniverse {
         if self.grav.mode != 0 {
             self.grav.phi.fill(0.0);
             self.grav.phi_prev.fill(0.0);
-            self.grav.phi_min = 0.0;
-            self.grav.phi_max = 0.0;
+            self.update_phi_minmax();
         }
         if self.em.mode == 2 {
             if self.ncol > 1 {
@@ -768,6 +778,9 @@ impl QuantumSpacetimeUniverse {
     pub(crate) fn reset_after_field_replace(&mut self) {
         self.t = 0;
         self.theta_ref = 0.0;
+        self.grav.exp_tau = 0.0;
+        self.grav.exp_a = 1.0;
+        self.grav.exp_stopped = false;
         self.reset_capacity_stats();
         self.reset_derived_state_after_field_change();
     }
@@ -886,17 +899,30 @@ impl QuantumSpacetimeUniverse {
     /// Una onda estacionaria oscila con su frecuencia (el módulo de `density_mode_amplitude` la duplica).
     pub fn density_mode_cos(&self, mode: u32) -> f64 {
         let w = self.w;
+        if w == 0 {
+            return 0.0;
+        }
         let k = 2.0 * std::f64::consts::PI * mode as f64 / w as f64;
-        let cos_tab: Vec<f64> = (0..w).map(|x| (k * x as f64).cos()).collect();
         let (mut c, mut tot) = (0.0f64, 0.0f64);
         let rows = self.h * self.d;
-        for row in 0..rows {
-            let base = row * w;
-            for (x, &cx) in cos_tab.iter().enumerate() {
-                let e = self.density(base + x) as f64;
-                c += e * cx;
-                tot += e;
+        // Búfer de pila por bloques de 512 para evitar asignaciones de heap por llamada (P2-10).
+        const CHUNK: usize = 512;
+        let mut cos_tab = [0.0f64; CHUNK];
+        let mut x0 = 0usize;
+        while x0 < w {
+            let len = (w - x0).min(CHUNK);
+            for (dx, slot) in cos_tab[..len].iter_mut().enumerate() {
+                *slot = (k * (x0 + dx) as f64).cos();
             }
+            for row in 0..rows {
+                let base = row * w + x0;
+                for (dx, &cx) in cos_tab[..len].iter().enumerate() {
+                    let e = self.density(base + dx) as f64;
+                    c += e * cx;
+                    tot += e;
+                }
+            }
+            x0 += len;
         }
         if !(c.is_finite() && tot.is_finite()) {
             f64::NAN
@@ -910,23 +936,31 @@ impl QuantumSpacetimeUniverse {
     /// Amplitud relativa del modo cos(2π·mode·x/W) de la densidad: 2|Σ E e^{−ikx}|/(N·⟨E⟩).
     pub fn density_mode_amplitude(&self, mode: u32) -> f64 {
         let w = self.w;
+        if w == 0 {
+            return 0.0;
+        }
         let k = 2.0 * std::f64::consts::PI * mode as f64 / w as f64;
-        let cs_tab: Vec<(f64, f64)> = (0..w)
-            .map(|x| {
-                let (sn, cs) = (k * x as f64).sin_cos();
-                (cs, sn)
-            })
-            .collect();
         let (mut c, mut s, mut tot) = (0.0f64, 0.0f64, 0.0f64);
         let rows = self.h * self.d;
-        for row in 0..rows {
-            let base = row * w;
-            for (x, &(cx, sx)) in cs_tab.iter().enumerate() {
-                let e = self.density(base + x) as f64;
-                c += e * cx;
-                s += e * sx;
-                tot += e;
+        const CHUNK: usize = 512;
+        let mut cs_tab = [(0.0f64, 0.0f64); CHUNK];
+        let mut x0 = 0usize;
+        while x0 < w {
+            let len = (w - x0).min(CHUNK);
+            for (dx, slot) in cs_tab[..len].iter_mut().enumerate() {
+                let (sn, cs) = (k * (x0 + dx) as f64).sin_cos();
+                *slot = (cs, sn);
             }
+            for row in 0..rows {
+                let base = row * w + x0;
+                for (dx, &(cx, sx)) in cs_tab[..len].iter().enumerate() {
+                    let e = self.density(base + dx) as f64;
+                    c += e * cx;
+                    s += e * sx;
+                    tot += e;
+                }
+            }
+            x0 += len;
         }
         if !(c.is_finite() && s.is_finite() && tot.is_finite()) {
             f64::NAN

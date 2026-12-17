@@ -10,6 +10,7 @@ import math
 import os
 import pathlib
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -18,6 +19,7 @@ from typing import Any
 ROOT: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR: pathlib.Path = ROOT / "datos_investigacion"
 E_PLANCK_GEV: float = 1.22089e19
+MAX_DATA_FILE_BYTES: int = 32 * 1024 * 1024
 
 _LATEX_SPECIAL_RE = re.compile(r"[\\{}%&#$_~^]")
 _LATEX_ESCAPES: dict[str, str] = {
@@ -64,25 +66,29 @@ def lin_fit_r2(xs: Any, ys: Any) -> tuple[float, float, float]:
         return math.nan, math.nan, math.nan
     max_x = max(abs(x) for x in x_list)
     max_y = max(abs(y) for y in y_list)
-    mx = (sum(x / max_x for x in x_list) / n) * max_x if max_x > 0.0 else 0.0
-    my = (sum(y / max_y for y in y_list) / n) * max_y if max_y > 0.0 else 0.0
-    if not (math.isfinite(mx) and math.isfinite(my)):
+    if max_x == 0.0:
         return math.nan, math.nan, math.nan
-    dx = [x - mx for x in x_list]
-    dy = [y - my for y in y_list]
-    sx_scale = max(abs(d) for d in dx)
-    sy_scale = max(abs(d) for d in dy)
+    mx_s = sum(x / max_x for x in x_list) / n
+    my_s = (sum(y / max_y for y in y_list) / n) if max_y > 0.0 else 0.0
+    if not (math.isfinite(mx_s) and math.isfinite(my_s)):
+        return math.nan, math.nan, math.nan
+    dx_s = [(x / max_x) - mx_s for x in x_list]
+    dy_s = [(y / max_y) - my_s for y in y_list] if max_y > 0.0 else [0.0] * n
+    sx_scale = max(abs(d) for d in dx_s)
+    sy_scale = max(abs(d) for d in dy_s)
     if not (math.isfinite(sx_scale) and math.isfinite(sy_scale)) or sx_scale == 0.0:
         return math.nan, math.nan, math.nan
-    if sy_scale == 0.0:
-        return my, 0.0, 1.0
-    sxx_s = sum((d / sx_scale) ** 2 for d in dx)
-    syy_s = sum((d / sy_scale) ** 2 for d in dy)
-    sxy_s = sum((a / sx_scale) * (b / sy_scale) for a, b in zip(dx, dy))
+    if max_y == 0.0 or sy_scale == 0.0:
+        my = my_s * max_y
+        return (my, 0.0, 1.0) if math.isfinite(my) else (math.nan, math.nan, math.nan)
+    sxx_s = sum((d / sx_scale) ** 2 for d in dx_s)
+    syy_s = sum((d / sy_scale) ** 2 for d in dy_s)
+    sxy_s = sum((a / sx_scale) * (b / sy_scale) for a, b in zip(dx_s, dy_s))
     if not (math.isfinite(sxx_s) and math.isfinite(syy_s) and math.isfinite(sxy_s)) or sxx_s <= 0.0:
         return math.nan, math.nan, math.nan
-    slope = (sxy_s / sxx_s) * (sy_scale / sx_scale)
-    intercept = my - slope * mx
+    slope_scaled = (sxy_s / sxx_s) * (sy_scale / sx_scale)
+    slope = slope_scaled * (max_y / max_x)
+    intercept = (my_s - slope_scaled * mx_s) * max_y
     denom = math.sqrt(sxx_s * syy_s)
     r = (sxy_s / denom) if denom > 0.0 else 0.0
     r2 = r * r
@@ -134,6 +140,10 @@ def parse_int(val: int | float | str, label: str = "int") -> int:
             raise ValueError(f"Invalid integer value for {label}: {val!r}") from exc
         if not dec.is_finite():
             raise ValueError(f"Non-finite integer value for {label}: {val!r}")
+        if dec.is_zero():
+            return 0
+        if abs(dec.adjusted()) > 308:
+            raise ValueError(f"Integer magnitude out of safe bounds for {label}: {val!r}")
         if dec != dec.to_integral_value():
             raise ValueError(f"Non-integer value for {label}: {val!r}")
         return int(dec)
@@ -157,11 +167,22 @@ def fmt_latex_sci(val: float, prec: int = 2, signed: bool = False) -> str:
     return rf"{mant} \times 10^{{{exp}}}"
 
 
-def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]:
-    """Read a UTF-8 CSV file into a list of dicts, rejecting duplicate headers or column count mismatches."""
-    if not path.exists():
+def _check_regular_readable_file(path: pathlib.Path, missing_hint: str = "", max_bytes: int = MAX_DATA_FILE_BYTES) -> None:
+    """Ensure `path` exists, is a regular file (not FIFO/dir/device), and stays within `max_bytes`."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError as exc:
         suffix = f" {missing_hint}" if missing_hint else ""
-        raise FileNotFoundError(f"Missing dataset {path}.{suffix}")
+        raise FileNotFoundError(f"Missing dataset {path}.{suffix}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular file {path}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"Refusing oversized dataset {path} ({st.st_size} bytes > {max_bytes} limit)")
+
+
+def load_csv(path: pathlib.Path, missing_hint: str = "", max_bytes: int = MAX_DATA_FILE_BYTES) -> list[dict[str, str]]:
+    """Read a UTF-8 CSV file into a list of dicts, rejecting duplicate headers or column count mismatches."""
+    _check_regular_readable_file(path, missing_hint=missing_hint, max_bytes=max_bytes)
     with path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames:
@@ -192,10 +213,9 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def load_json(path: pathlib.Path) -> dict[str, Any]:
+def load_json(path: pathlib.Path, max_bytes: int = MAX_DATA_FILE_BYTES) -> dict[str, Any]:
     """Read a UTF-8 RFC 8259 JSON object from disk, rejecting NaN/Infinity tokens, duplicate keys, and non-objects."""
-    if not path.exists():
-        raise FileNotFoundError(f"Missing dataset {path}.")
+    _check_regular_readable_file(path, max_bytes=max_bytes)
     with path.open("r", encoding="utf-8") as f:
         data = json.load(
             f,
@@ -305,14 +325,25 @@ def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
             if _is_symlink_or_junction(cur):
                 raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
         return
-    # For absolute paths outside ROOT, still check every intermediate component below tempdir (or anchor).
-    tmp_abs = pathlib.Path(os.path.abspath(tempfile.gettempdir()))
-    try:
-        rel_tmp = abs_path.relative_to(tmp_abs)
-    except ValueError:
-        rel_tmp = None
-    if rel_tmp is not None:
-        cur = tmp_abs
+    # For absolute paths outside ROOT, check every intermediate component below a known temp root
+    # (including macOS `/tmp` -> `/private/tmp` without falsely flagging OS-level root symlinks).
+    temp_roots = [
+        pathlib.Path(os.path.abspath(tempfile.gettempdir())),
+        pathlib.Path(os.path.realpath(tempfile.gettempdir())),
+    ]
+    if os.name != "nt":
+        temp_roots.extend([pathlib.Path("/tmp"), pathlib.Path(os.path.realpath("/tmp"))])
+    matched_root: pathlib.Path | None = None
+    rel_tmp: pathlib.Path | None = None
+    for cand_root in temp_roots:
+        try:
+            rel_tmp = abs_path.relative_to(cand_root)
+            matched_root = cand_root
+            break
+        except ValueError:
+            continue
+    if matched_root is not None and rel_tmp is not None:
+        cur = matched_root
         for part in rel_tmp.parts:
             cur = cur / part
             if _is_symlink_or_junction(cur):

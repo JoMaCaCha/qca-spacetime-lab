@@ -254,9 +254,69 @@ function readWasmOptFlags() {
   return parseTomlWasmOptFlags(fs.readFileSync(CARGO_TOML, 'utf8'));
 }
 
+const WIN_CMD_SCRIPT_RE = /\.(?:cmd|bat)$/i;
+const WIN_CMD_UNSAFE_RE = /[&|<>^%!"\x00-\x1f\x7f]/;
+
+/**
+ * Prepares a safe `spawnSync` invocation across platforms.
+ * On Windows (Node >= 18.20.2 / CVE-2024-27980), launching `.cmd`/`.bat` directly via
+ * `spawnSync` without a shell fails with `EINVAL`. Prefer a sibling `.exe` when present;
+ * otherwise validate every token against `cmd.exe` metacharacters and invoke `ComSpec`
+ * with `/d /s /c` and `windowsVerbatimArguments: true` (never blind `shell: true`).
+ */
+export function prepareSpawnInvocation(cmd, args = [], opts = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    existsSync = fs.existsSync,
+  } = opts;
+  if (typeof cmd !== 'string' || !cmd.length) {
+    throw new Error('Refusing empty command for spawn');
+  }
+  const argList = Array.from(args, (a) => String(a));
+  if (platform === 'win32' && WIN_CMD_SCRIPT_RE.test(cmd)) {
+    const siblingExe = cmd.replace(WIN_CMD_SCRIPT_RE, '.exe');
+    const hasDirSep = path.isAbsolute(siblingExe) || siblingExe.includes('\\') || siblingExe.includes('/');
+    if (hasDirSep && siblingExe !== cmd && existsSync(siblingExe)) {
+      return { command: siblingExe, args: argList, options: {} };
+    }
+    const tokens = [cmd, ...argList];
+    const quoted = tokens.map((tok) => {
+      if (WIN_CMD_UNSAFE_RE.test(tok)) {
+        throw new Error(`Refusing unsafe cmd.exe metacharacter in argument: ${tok}`);
+      }
+      if (tok.length === 0) return '""';
+      if (/[\s(),;=]/.test(tok)) {
+        if (tok.endsWith('\\')) {
+          throw new Error(`Refusing unsafe trailing backslash in Windows cmd argument: ${tok}`);
+        }
+        return `"${tok}"`;
+      }
+      return tok;
+    });
+    const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', `"${quoted.join(' ')}"`],
+      options: { windowsVerbatimArguments: true },
+    };
+  }
+  return { command: cmd, args: argList, options: {} };
+}
+
+function spawnSafe(cmd, args, spawnOpts) {
+  const inv = prepareSpawnInvocation(cmd, args);
+  return spawnSync(inv.command, inv.args, { ...spawnOpts, ...inv.options });
+}
+
 function probeWasmOptVersion(bin) {
-  const res = spawnSync(bin, ['--version'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (res.status !== 0) return null;
+  let res;
+  try {
+    res = spawnSafe(bin, ['--version'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (_) {
+    return null;
+  }
+  if (res.error || res.status !== 0) return null;
   const m = String(res.stdout || '').match(/version[_\s]+(\d+)/i);
   return m ? Number(m[1]) : 0;
 }
@@ -297,10 +357,22 @@ function isRegularNonSymlink(targetPath, expectDir = false) {
   return expectDir ? st.isDirectory() : st.isFile();
 }
 
-function findWasmOpt() {
+export function isExistingRegularFile(targetPath) {
+  let st;
+  try {
+    st = fs.statSync(targetPath);
+  } catch (_) {
+    return false;
+  }
+  return st.isFile();
+}
+
+export function findWasmOpt() {
   const candidates = [];
   const envBin = process.env.WASM_OPT ? String(process.env.WASM_OPT).trim() : '';
-  if (envBin && isRegularNonSymlink(envBin, false)) {
+  // Use fs.statSync (follows symlinks) for explicit input WASM_OPT paths so Homebrew/Nix/Scoop/WinGet
+  // shims work, while output destinations (pkg/) still strictly enforce fs.lstatSync via assertNotSymlink.
+  if (envBin && isExistingRegularFile(envBin)) {
     const envVer = probeWasmOptVersion(envBin);
     if (envVer !== null) {
       const envCand = { cand: envBin, ver: envVer, mtimeMs: Number.MAX_SAFE_INTEGER, fromPath: true };
@@ -392,49 +464,126 @@ function writeAtomicText(targetPath, content) {
 }
 
 /**
- * Injects deterministic self-aliasing guards into wasm-bindgen's generated JS glue for
- * `copy_field_from`, `copy_em_from`, `copy_gauge_from`, and `add_field_from`.
- * Prevents `WasmRefCell::borrow_mut()` + `borrow()` from permanently bricking the handle
- * under `panic = "abort"` when JS passes the same `QuantumSpacetimeUniverse` as `this` and `other`.
+ * Injects deterministic use-after-free (`__wbg_ptr === 0`) and self-aliasing guards into
+ * wasm-bindgen's generated JS glue for cross-Universe methods (`copy_field_from`,
+ * `copy_em_from`, `copy_gauge_from`, `add_field_from`, and read-only distance methods).
+ * Prevents `WasmRefCell::borrow_mut()` / `RefFromWasmAbi::assert_not_null` panics from
+ * permanently bricking the WASM module under `panic = "abort"`.
  */
 export function patchWasmSelfAliasGuards(jsSrc) {
   if (typeof jsSrc !== 'string' || !jsSrc.length) {
     throw new Error('Empty wasm-bindgen JS glue source');
   }
   let out = jsSrc;
+  const uafGuard = `if (this.__wbg_ptr === 0 || other.__wbg_ptr === 0) throw new Error('Use-after-free on QuantumSpacetimeUniverse handle');`;
   const noopMethods = ['copy_field_from', 'copy_em_from', 'copy_gauge_from'];
   for (const name of noopMethods) {
     const re = new RegExp(
       `(${name}\\(other\\) \\{\\r?\\n)(\\s*)_assertClass\\(other, QuantumSpacetimeUniverse\\);(\\r?\\n)(\\s*wasm\\.quantumspacetimeuniverse_${name}\\(this\\.__wbg_ptr, other\\.__wbg_ptr\\);)`,
     );
-    const guardMarker = `if (this.__wbg_ptr !== 0 && (other === this || other.__wbg_ptr === this.__wbg_ptr)) return;`;
-    if (out.includes(`${name}(other)`) && out.includes(guardMarker)) {
-      // Check if this specific method is already guarded
-      const alreadyRe = new RegExp(`${name}\\(other\\)[\\s\\S]{0,220}other\\.__wbg_ptr === this\\.__wbg_ptr`);
-      if (alreadyRe.test(out)) continue;
-    }
+    const alreadyRe = new RegExp(`${name}\\(other\\)[\\s\\S]{0,360}other\\.__wbg_ptr === this\\.__wbg_ptr`);
+    if (alreadyRe.test(out)) continue;
     if (!re.test(out)) {
       throw new Error(`Could not locate wasm-bindgen shim for ${name} to inject self-alias guard`);
     }
-    out = out.replace(re, `$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2${guardMarker}$3$4`);
+    const guardMarker = `if (other === this || other.__wbg_ptr === this.__wbg_ptr) return;`;
+    out = out.replace(
+      re,
+      `$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2${uafGuard}$3$2${guardMarker}$3$4`,
+    );
   }
 
   const addRe = /(add_field_from\(other, dx, dy, dz, phase\) \{\r?\n)(\s*)_assertClass\(other, QuantumSpacetimeUniverse\);(\r?\n)(\s*wasm\.quantumspacetimeuniverse_add_field_from\(this\.__wbg_ptr, other\.__wbg_ptr, dx, dy, dz, phase\);)/;
-  const alreadyAddRe = /add_field_from\(other, dx, dy, dz, phase\)[\s\S]{0,260}quantumspacetimeuniverse_add_self_shifted/;
+  const alreadyAddRe = /add_field_from\(other, dx, dy, dz, phase\)[\s\S]{0,420}quantumspacetimeuniverse_add_self_shifted/;
   if (!alreadyAddRe.test(out)) {
     if (!addRe.test(out)) {
       throw new Error('Could not locate wasm-bindgen shim for add_field_from to inject self-alias guard');
     }
     out = out.replace(
       addRe,
-      '$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2if (this.__wbg_ptr !== 0 && (other === this || other.__wbg_ptr === this.__wbg_ptr)) {$3$2    wasm.quantumspacetimeuniverse_add_self_shifted(this.__wbg_ptr, dx, dy, dz, phase);$3$2    return;$3$2}$3$4',
+      `$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2${uafGuard}$3$2if (other === this || other.__wbg_ptr === this.__wbg_ptr) {$3$2    wasm.quantumspacetimeuniverse_add_self_shifted(this.__wbg_ptr, dx, dy, dz, phase);$3$2    return;$3$2}$3$4`,
     );
+  }
+
+  // Defense-in-depth UAF guard on read-only cross-Universe distance methods when present in full glue.
+  const roCrossMethods = [
+    'plaquette_distance',
+    'sm_density_distance',
+    'spinor_density_distance',
+  ];
+  for (const name of roCrossMethods) {
+    const alreadyRoRe = new RegExp(`${name}\\(other\\)[\\s\\S]{0,280}other\\.__wbg_ptr === 0`);
+    if (alreadyRoRe.test(out)) continue;
+    const roRe = new RegExp(
+      `(${name}\\(other\\) \\{\\r?\\n)(\\s*)_assertClass\\(other, QuantumSpacetimeUniverse\\);(\\r?\\n)(\\s*const ret = wasm\\.quantumspacetimeuniverse_${name}\\(this\\.__wbg_ptr, other\\.__wbg_ptr\\);)`,
+    );
+    if (roRe.test(out)) {
+      out = out.replace(
+        roRe,
+        `$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2${uafGuard}$3$4`,
+      );
+    }
   }
   return out;
 }
 
-function runStep(cmd, args) {
-  const res = spawnSync(cmd, args, { cwd: ROOT, stdio: 'inherit' });
+/**
+ * Atomically promotes `stageDir` into `targetDir` via a sibling `backupDir`.
+ * Removes `backupDir` ONLY after `stageDir` has been promoted into `targetDir`.
+ * If promotion fails and rollback of `backupDir -> targetDir` also fails, `backupDir`
+ * is intentionally preserved on disk so the previous working `pkg/` is never destroyed.
+ */
+export function swapDirectoriesAtomic(stageDir, targetDir, opts = {}) {
+  const {
+    backupDir = path.join(path.dirname(targetDir), `.pkg-backup-${process.pid}-${Date.now()}`),
+    existsSync = fs.existsSync,
+    renameFn = renameWithRetry,
+    rmFn = (p) => fs.rmSync(p, { recursive: true, force: true }),
+    onRollbackFailed = null,
+  } = opts;
+  let activeBackup = null;
+  let promoted = false;
+  if (existsSync(targetDir)) {
+    renameFn(targetDir, backupDir);
+    activeBackup = backupDir;
+  }
+  try {
+    renameFn(stageDir, targetDir);
+    promoted = true;
+  } catch (swapErr) {
+    if (activeBackup && existsSync(activeBackup) && !existsSync(targetDir)) {
+      try {
+        renameFn(activeBackup, targetDir);
+        activeBackup = null;
+      } catch (rollbackErr) {
+        swapErr.preservedBackupDir = activeBackup;
+        swapErr.rollbackError = rollbackErr;
+        if (typeof onRollbackFailed === 'function') {
+          onRollbackFailed(activeBackup, rollbackErr);
+        }
+      }
+    }
+    throw swapErr;
+  } finally {
+    if (promoted && activeBackup) {
+      try { rmFn(activeBackup); } catch (_) { /* ignore */ }
+    }
+  }
+  return { promoted, backupDir: activeBackup };
+}
+
+export function runStep(cmd, args, opts = {}) {
+  const spawnOpts = { cwd: opts.cwd || ROOT, stdio: opts.stdio || 'inherit' };
+  let res = spawnSafe(cmd, args, spawnOpts);
+  if (
+    res.error
+    && res.error.code === 'ENOENT'
+    && process.platform === 'win32'
+    && !/\.[a-z0-9]+$/i.test(cmd)
+    && ((!cmd.includes('/') && !cmd.includes('\\')) || isExistingRegularFile(`${cmd}.cmd`))
+  ) {
+    res = spawnSafe(`${cmd}.cmd`, args, spawnOpts);
+  }
   if (res.error) {
     const err = new Error(`Failed to launch ${cmd}: ${res.error.message}`);
     err.exitCode = 1;
@@ -456,6 +605,7 @@ function runStep(cmd, args) {
 function main() {
   let stageDir = null;
   let backupDir = null;
+  let promoted = false;
   try {
     const { mode, requireWasmOpt } = parseArgs(process.argv.slice(2));
     // Validate Cargo.toml flags and resolve wasm-opt BEFORE compiling so bad configs fail fast
@@ -528,22 +678,20 @@ function main() {
     }
 
     // Promote the entire validated staging directory atomically into pkg/ so consumers never observe
-    // a mixed old .wasm + new .js pair.
+    // a mixed old .wasm + new .js pair. Preserve backupDir on failed rollback instead of deleting it.
     assertNotSymlink(pkgDir);
-    const hadExistingPkg = fs.existsSync(pkgDir);
-    if (hadExistingPkg) {
-      backupDir = path.join(ROOT, `.pkg-backup-${process.pid}-${Date.now()}`);
-      renameWithRetry(pkgDir, backupDir);
-    }
-    try {
-      renameWithRetry(stageDir, pkgDir);
-      stageDir = null;
-    } catch (swapErr) {
-      if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(pkgDir)) {
-        try { renameWithRetry(backupDir, pkgDir); backupDir = null; } catch (_) { /* ignore */ }
-      }
-      throw swapErr;
-    }
+    backupDir = path.join(ROOT, `.pkg-backup-${process.pid}-${Date.now()}`);
+    swapDirectoriesAtomic(stageDir, pkgDir, {
+      backupDir,
+      onRollbackFailed(preservedPath, rollbackErr) {
+        console.error(
+          `[build_wasm] ERROR: Failed to roll back ${path.relative(ROOT, preservedPath)} -> pkg/: ${rollbackErr?.message || rollbackErr}. `
+          + `Preserving backup at ${preservedPath} for manual recovery.`,
+        );
+      },
+    });
+    stageDir = null;
+    promoted = true;
 
     console.log(
       `[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} / ${(MAX_WASM_BUDGET_BYTES / 1024).toFixed(1)} KiB budget, valid=true)`,
@@ -557,7 +705,7 @@ function main() {
     if (stageDir) {
       try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     }
-    if (backupDir) {
+    if (promoted && backupDir) {
       try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     }
   }

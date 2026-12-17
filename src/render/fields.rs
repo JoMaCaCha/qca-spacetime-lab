@@ -86,6 +86,7 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let stride = self.stride();
         if self.nc != 2 || stride < 4 * nco || self.buffer_read.len() < n.saturating_mul(stride) {
+            self.fill_black_rgba();
             return;
         }
         let want_gauge = self.render_mode == 4 && self.em.mode != 0 && nco == 1;
@@ -275,6 +276,13 @@ impl QuantumSpacetimeUniverse {
         let need_len = self.n.saturating_mul(st);
         let has_distinct = self.sw.distinct && self.sw.parts.iter().any(|p| p.len() >= need_len);
         if st == 0 || (self.sw.psi.len() < need_len && !has_distinct) {
+            if self.dim == 3 && self.view == 2 {
+                if self.ensure_render_e_eff() {
+                    self.e_eff[..self.n].fill(0.0);
+                }
+            } else {
+                self.fill_black_rgba();
+            }
             return;
         }
         if !(self.dim == 3 && self.view == 2) && self.image.len() < wh.saturating_mul(4) {
@@ -424,6 +432,13 @@ impl QuantumSpacetimeUniverse {
             .checked_mul(2 * crate::sm::NGF)
             .and_then(|v| v.checked_mul(self.sm.ng));
         if self.sm.ng == 0 || need_psi.is_none_or(|len| self.sm.psi.len() < len) {
+            if self.view == 2 {
+                if self.ensure_render_e_eff() {
+                    self.e_eff[..self.n].fill(0.0);
+                }
+            } else {
+                self.fill_black_rgba();
+            }
             return;
         }
         let mut emax = 0.0f32;
@@ -565,6 +580,17 @@ impl QuantumSpacetimeUniverse {
     /// En 3D, la MIP toma el máximo de cada columna.
     pub(super) fn render_higgs(&mut self) {
         let (w, h, d) = (self.w, self.h, self.d);
+        let need_phi = self.n.checked_mul(self.higgs.nf);
+        if self.higgs.nf == 0 || need_phi.is_none_or(|len| self.higgs.phi.len() < len) {
+            if self.dim == 3 && self.view == 2 {
+                if self.ensure_render_e_eff() {
+                    self.e_eff[..self.n].fill(0.0);
+                }
+            } else {
+                self.fill_black_rgba();
+            }
+            return;
+        }
         if self.dim == 3 && self.view == 2 {
             if !self.ensure_render_e_eff() {
                 return;

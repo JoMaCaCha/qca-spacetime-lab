@@ -33,10 +33,10 @@ dev = [
   "scipy-stubs==1.18.1.1",
 ]
 video = [
-  "numpy>=2.0.0,<3",
-  "pillow>=13.0.0,<14",
-  "playwright>=1.45.0,<2",
-  "edge-tts>=6.1.12,<8",
+  "numpy==2.5.5",
+  "pillow==13.0.0",
+  "playwright==1.66.0",
+  "edge-tts==7.4.2",
 ]
 
 [tool.pyrefly]

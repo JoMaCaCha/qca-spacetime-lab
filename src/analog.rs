@@ -8,7 +8,7 @@
 //! C(m) = cos m·I − i·sin m·G y desplazamiento *gather* (canal 2 ← x + 1, 3 ← x − 1). En la tira de
 //! altura 1 los canales N y S no se mueven (k_y = 0). El autovalor de U(k) = S(k)·C es e^{−iω(k)}.
 
-use crate::fftn::{plan_fft_forward_f64, plan_fft_inverse_f64};
+use crate::fftn::{fft_1d_with_scratch, plan_fft_forward_f64, plan_fft_inverse_f64, try_plan_fft_forward_f64};
 use crate::linalg::{self, C};
 use crate::rng::SplitMix64;
 use crate::util::{clamp_finite, wrap_angle};
@@ -331,7 +331,7 @@ pub(crate) fn parametric_rate_grid(cfg: ParametricGridCfg) -> (f64, [f64; 3]) {
             }
         }
     }
-    (best.0.max(0.0), best.1)
+    (crate::util::max_propagating_nan(best.0, 0.0), best.1)
 }
 
 /// Smoothstep 3u² − 2u³ en [0, 1].
@@ -540,9 +540,14 @@ impl Strip {
     /// Modo de Fourier dominante de δn = n − ρ̄ (q > 0): [q, |δn_q|/W].
     pub fn dominant_mode(&self) -> (f64, f64) {
         let w = self.w;
+        let Some(fft) = try_plan_fft_forward_f64(w) else {
+            return (0.0, 0.0);
+        };
         let mut buf: Vec<C> = (0..w).map(|x| C::new(self.density(x) - self.rho, 0.0)).collect();
-        let fft = plan_fft_forward_f64(w);
-        fft.process(&mut buf);
+        let mut scratch = Vec::new();
+        if !fft_1d_with_scratch(&fft, &mut buf, &mut scratch) {
+            return (0.0, 0.0);
+        }
         let mut best = (0.0, 0.0);
         for (j, b) in buf.iter().enumerate().take(w / 2 + 1).skip(1) {
             let a = b.norm() / w as f64;

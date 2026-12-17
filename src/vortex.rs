@@ -224,8 +224,12 @@ impl QuantumSpacetimeUniverse {
         if !m_star.is_finite() || m_star <= 0.0 || self.g >= 0.0 {
             return 0.0;
         }
-        let rho = self.mean_density().max(1e-12);
-        let fp = self.nonlinear_slope(rho).max(1e-15);
+        let raw_rho = self.mean_density();
+        if !raw_rho.is_finite() {
+            return f64::NAN;
+        }
+        let rho = raw_rho.max(1e-12);
+        let fp = crate::util::max_propagating_nan(self.nonlinear_slope(rho), 1e-15);
         1.0 / (2.0 * m_star * rho * fp).sqrt()
     }
 
@@ -235,7 +239,7 @@ impl QuantumSpacetimeUniverse {
         if !m_star.is_finite() || m_star <= 0.0 || self.g >= 0.0 {
             return 0.0;
         }
-        let rho = self.mean_density().max(0.0);
+        let rho = crate::util::max_propagating_nan(self.mean_density(), 0.0);
         (rho * self.nonlinear_slope(rho) / m_star).sqrt()
     }
 }
