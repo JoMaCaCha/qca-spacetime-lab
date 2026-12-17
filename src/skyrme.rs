@@ -238,14 +238,18 @@ impl Skyrme {
         }
         let h = self.h;
         let np = n * n * n;
-        self.phi_buf.resize(np, [0.0; 4]);
-        for (i, slot) in self.phi_buf.iter_mut().enumerate() {
+        if !crate::util::try_resize_vec(&mut self.phi_buf, np, [0.0; 4])
+            || !crate::util::try_resize_vec(&mut self.dens, np, 0.0f32)
+        {
+            self.dens.clear();
+            return;
+        }
+        for (i, slot) in self.phi_buf.iter_mut().enumerate().take(np) {
             let p = &self.psi[4 * i..4 * i + 4];
             let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]).sqrt().max(1e-300);
             *slot = [p[0] / r, p[1] / r, p[2] / r, p[3] / r];
         }
-        self.dens.resize(np, 0.0f32);
-        self.dens.fill(0.0f32);
+        self.dens[..np].fill(0.0f32);
         let strides = [1usize, n, n * n];
         let inv_h = 1.0 / h;
         let inv_2h = 0.5 * inv_h;
@@ -634,15 +638,6 @@ impl QuantumSpacetimeUniverse {
     /// alrededor de z (el canal atractivo, B = 2), perfil inicial tosco f = π·e^{−r/1,2}, en una malla
     /// cúbica de ±half_box con paso h. El vacío queda fijo en las dos capas del borde.
     pub fn skyrme_init(&mut self, baryons: u32, h: f32, half_box: f32) {
-        if self.scenario != 8
-            || self.sm.active
-            || self.higgs.mode != 0
-            || self.fl.active
-            || self.sw.active
-            || self.ncol > 1
-        {
-            self.set_scenario_core(8, false);
-        }
         let mut h = clamp_finite(h as f64, 0.05, 5.0, 0.15);
         let half = clamp_finite(half_box as f64, 1.0, 20.0, 5.0);
         let n_raw = (2.0 * half / h).round() as usize + 1;
@@ -657,14 +652,35 @@ impl QuantumSpacetimeUniverse {
         if !self.check_mode_budget(est_sky, "el modelo de Skyrme") {
             return;
         }
+        let np = n * n * n;
+        let (Some(psi), Some(free), Some(mut g), Some(mut phi_buf), Some(mut gphi_buf), Some(dens)) = (
+            crate::util::try_alloc_vec(4 * np, 0.0f64),
+            crate::util::try_alloc_vec(np, false),
+            crate::util::try_alloc_vec(4 * np, 0.0f64),
+            crate::util::try_alloc_vec(np, [0.0f64; 4]),
+            crate::util::try_alloc_vec(np, [0.0f64; 4]),
+            crate::util::try_alloc_vec(np, 0.0f32),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el modelo de Skyrme.");
+            return;
+        };
+        if self.scenario != 8
+            || self.sm.active
+            || self.higgs.mode != 0
+            || self.fl.active
+            || self.sw.active
+            || self.ncol > 1
+        {
+            self.set_scenario_core(8, false);
+        }
         let mut sky = Skyrme::new();
         sky.n = n;
         sky.h = h;
         sky.half = half;
         sky.baryons = baryons.clamp(1, 2);
-        let np = n * n * n;
-        sky.psi = vec![0.0; 4 * np];
-        sky.free = vec![false; np];
+        sky.psi = psi;
+        sky.free = free;
+        sky.dens = dens;
         let hedgehog = |x: f64, y: f64, z: f64| -> [f64; 4] {
             let r = (x * x + y * y + z * z).sqrt();
             let f = PI * (-r / 1.2).exp();
@@ -697,9 +713,6 @@ impl QuantumSpacetimeUniverse {
             }
         }
         sky.active = true;
-        let mut g = vec![0.0; 4 * np];
-        let mut phi_buf = Vec::with_capacity(np);
-        let mut gphi_buf = Vec::with_capacity(np);
         let f = sky.energy_grad_scratch(&sky.psi, Some(&mut g), &mut phi_buf, &mut gphi_buf);
         sky.phi_buf = phi_buf;
         sky.gphi_buf = gphi_buf;
@@ -856,7 +869,7 @@ impl QuantumSpacetimeUniverse {
     /// [E/12π², Λ, e, F_π, masa clásica, radio isoescalar, C].
     pub fn skyrme_radial_quantization(&mut self) -> *const f64 {
         self.batch.sky_quant = anw_quantization(30.0, 6001);
-        self.batch.sky_quant.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.sky_quant)
     }
 
     /// Longitud en `f64` del resultado de `skyrme_radial_quantization`.

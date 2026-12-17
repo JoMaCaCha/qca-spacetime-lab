@@ -48,15 +48,25 @@ def max_propagating_nan(a: float, b: float) -> float:
 
 def lin_fit_r2(xs: Any, ys: Any) -> tuple[float, float, float]:
     """Ordinary least-squares fit y = a + b*x returning (intercept, slope, R^2); scale-invariant and NaN-safe."""
-    x_list = [float(v) for v in xs]
-    y_list = [float(v) for v in ys]
+    xs_raw = list(xs)
+    ys_raw = list(ys)
+    if any(isinstance(v, bool) or getattr(getattr(v, "dtype", None), "kind", "") == "b" for v in xs_raw) or any(
+        isinstance(v, bool) or getattr(getattr(v, "dtype", None), "kind", "") == "b" for v in ys_raw
+    ):
+        return math.nan, math.nan, math.nan
+    x_list = [float(v) for v in xs_raw]
+    y_list = [float(v) for v in ys_raw]
     n = len(x_list)
     if n < 2 or n != len(y_list):
         return math.nan, math.nan, math.nan
     if not (all(math.isfinite(v) for v in x_list) and all(math.isfinite(v) for v in y_list)):
         return math.nan, math.nan, math.nan
-    mx = sum(x_list) / n
-    my = sum(y_list) / n
+    max_x = max(abs(x) for x in x_list)
+    max_y = max(abs(y) for y in y_list)
+    mx = (sum(x / max_x for x in x_list) / n) * max_x if max_x > 0.0 else 0.0
+    my = (sum(y / max_y for y in y_list) / n) * max_y if max_y > 0.0 else 0.0
+    if not (math.isfinite(mx) and math.isfinite(my)):
+        return math.nan, math.nan, math.nan
     dx = [x - mx for x in x_list]
     dy = [y - my for y in y_list]
     sx_scale = max(abs(d) for d in dx)
@@ -129,7 +139,7 @@ def load_csv(path: pathlib.Path, missing_hint: str = "") -> list[dict[str, str]]
             raise ValueError(f"CSV {path} is missing a header row.")
         seen_headers: set[str] = set()
         for col in reader.fieldnames:
-            if col is None or col in seen_headers:
+            if col is None or not col.strip() or col in seen_headers:
                 raise ValueError(f"Duplicate or empty CSV header {col!r} in {path}")
             seen_headers.add(col)
         rows: list[dict[str, str]] = []
@@ -212,21 +222,41 @@ def _default_file_mode() -> int:
     return 0o644
 
 
-def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
-    """Refuse symlink destinations on the leaf, direct parent, and any component inside ROOT."""
+def _is_symlink_or_junction(path: pathlib.Path) -> bool:
+    """Return True if `path` is a symlink or (on Windows) an NTFS junction/mount point."""
     if path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink destination: {path}")
-    if path.parent.is_symlink():
-        raise ValueError(f"Refusing to write through symlink parent directory: {path.parent}")
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction is not None and isjunction(path))
+
+
+def _reject_symlink_target_and_parent(path: pathlib.Path) -> None:
+    """Refuse symlink/junction destinations on the leaf, direct parent, relative ancestors, and any component inside ROOT."""
+    abs_path = pathlib.Path(os.path.abspath(str(path)))
+    if _is_symlink_or_junction(abs_path):
+        raise ValueError(f"Refusing to overwrite symlink or junction destination: {path}")
+    if abs_path.exists() and abs_path.is_dir():
+        raise ValueError(f"Refusing to overwrite directory destination: {path}")
+    if _is_symlink_or_junction(abs_path.parent):
+        raise ValueError(f"Refusing to write through symlink or junction parent directory: {abs_path.parent}")
+    if not path.is_absolute():
+        cur_rel = pathlib.Path(os.getcwd())
+        for part in path.parts:
+            cur_rel = cur_rel / part
+            if _is_symlink_or_junction(cur_rel):
+                raise ValueError(f"Refusing symlink or junction component in destination path: {cur_rel}")
+    root_abs = pathlib.Path(os.path.abspath(str(ROOT)))
     try:
-        rel = path.relative_to(ROOT)
+        rel = abs_path.relative_to(root_abs)
     except ValueError:
         return
-    cur = ROOT
+    if _is_symlink_or_junction(root_abs):
+        raise ValueError(f"Refusing symlink or junction root directory: {root_abs}")
+    cur = root_abs
     for part in rel.parts:
         cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"Refusing symlink component in destination path: {cur}")
+        if _is_symlink_or_junction(cur):
+            raise ValueError(f"Refusing symlink or junction component in destination path: {cur}")
 
 
 def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:

@@ -18,8 +18,7 @@ pub fn run_gaussian_same_purity_comparison(lambda_a: f64, lambda_b: f64, gamma_a
     // Rango dinámico compatible con `gaussian_invariants` (r_max ≤ 8.0 ⇒ e^{-32} ≫ 4·ε_mach)
     let tm_cap = (8.0 / la.max(lb).max(1e-6)).clamp(0.2, 20.0);
     let tm = clamp_finite(t_max, 0.2, tm_cap, 2.0_f64.min(tm_cap));
-    let sig_a = gaussian_two_mode_state(0.0, la, ga, nt, 0.0, tm);
-    let inv_a = gaussian_invariants(&sig_a);
+    let inv_a = gaussian_invariants_omega0(la, ga, nt, 0.0, tm);
     let target_pur = inv_a.0;
     if !target_pur.is_finite() || target_pur <= 0.0 {
         return vec![f64::NAN; 9];
@@ -52,8 +51,7 @@ pub fn run_gaussian_same_purity_comparison(lambda_a: f64, lambda_b: f64, gamma_a
     if !gdiff.is_finite() {
         return vec![f64::NAN; 9];
     }
-    let sig_b = gaussian_two_mode_state(0.0, lb, 0.0, 0.0, gdiff, tm);
-    let inv_b = gaussian_invariants(&sig_b);
+    let inv_b = gaussian_invariants_omega0(lb, 0.0, 0.0, gdiff, tm);
     vec![inv_a.0, inv_a.1, inv_a.3, inv_a.4, inv_b.0, inv_b.1, inv_b.3, inv_b.4, gdiff]
 }
 
@@ -77,7 +75,7 @@ impl QuantumSpacetimeUniverse {
             (steps as usize).clamp(20, 4000),
         );
         self.an.out = res;
-        self.an.out.as_ptr()
+        crate::util::slice_ptr_or_null(&self.an.out)
     }
 
     /// Longitud en `f64` de la salida de `gaussian_desqueezing_run`.
@@ -361,16 +359,20 @@ fn gaussian_two_mode_state(omega: f64, lambda_sq: f64, gamma_damp: f64, n_th: f6
         let sm = 0.5 * (am * t).exp() + d_th * t * phi1(am * t);
         return cov_from_coords(0.5 * (sp + sm), 0.5 * (sp - sm), 0.0);
     }
+    // Semejanza diagonal exacta D = diag(1, 1, 1, d_scale): acota |d_th * t / d_scale| <= 1
+    // evitando docenas de elevaciones al cuadrado extra en `expm4` para baños térmicos intensos.
+    let d_t = d_th * t;
+    let d_scale = d_t.abs().max(1.0);
     let m = [
-        -gamma_damp * t, 2.0 * lambda_sq * t, 0.0, d_th * t,
+        -gamma_damp * t, 2.0 * lambda_sq * t, 0.0, d_t / d_scale,
         2.0 * lambda_sq * t, -gamma_damp * t, -2.0 * omega * t, 0.0,
         0.0, 2.0 * omega * t, -gamma_damp * t, 0.0,
         0.0, 0.0, 0.0, 0.0,
     ];
     let e = expm4(&m);
-    let c0 = 0.5 * e[0] + e[3];
-    let c2 = 0.5 * e[4] + e[7];
-    let c3 = 0.5 * e[8] + e[11];
+    let c0 = 0.5 * e[0] + e[3] * d_scale;
+    let c2 = 0.5 * e[4] + e[7] * d_scale;
+    let c3 = 0.5 * e[8] + e[11] * d_scale;
     cov_from_coords(c0, c2, c3)
 }
 

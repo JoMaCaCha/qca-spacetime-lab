@@ -323,6 +323,30 @@ pub fn svd_real_tall(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
         }
         return (u, s, v_tr);
     }
+    if m >= 2 * n && n >= 4 && a[..mn].iter().all(|v| v.is_finite()) {
+        // Prerreducción QR delgada A = Q·R (m×n, n×n) para reducir Jacobi de O(m n² sweeps) a O(n³ sweeps).
+        let (q, r) = qr_thin_core(&a[..mn], m, n);
+        if q.len() == mn && r.len() == n * n && r.iter().all(|v| v.is_finite()) {
+            let (u_r, s, vt) = svd_real_tall(&r, n, n);
+            if s.len() == n && u_r.len() == n * n && vt.len() == n * n && s.iter().all(|v| v.is_finite()) {
+                let mut u = vec![0.0f64; mn];
+                for i in 0..m {
+                    let q_row = &q[i * n..(i + 1) * n];
+                    let u_row = &mut u[i * n..(i + 1) * n];
+                    for k in 0..n {
+                        let qik = q_row[k];
+                        if qik != 0.0 {
+                            let ur_row = &u_r[k * n..(k + 1) * n];
+                            for (dst, &urkj) in u_row.iter_mut().zip(ur_row) {
+                                *dst += qik * urkj;
+                            }
+                        }
+                    }
+                }
+                return (u, s, vt);
+            }
+        }
+    }
     let max_abs = a[..mn]
         .iter()
         .filter(|v| v.is_finite())
@@ -485,6 +509,30 @@ pub fn svd_complex_tall(a: &[C], m: usize, n: usize) -> (Vec<C>, Vec<f64>, Vec<C
             }
         }
         return (u, s, v_dag);
+    }
+    if m >= 2 * n && n >= 4 && a[..mn].iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        // Prerreducción QR compleja delgada A = Q·R para acelerar Jacobi en matrices altas (DMRG/MPS).
+        let (q, r) = qr_thin_core(&a[..mn], m, n);
+        if q.len() == mn && r.len() == n * n && r.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            let (u_r, s, vt) = svd_complex_tall(&r, n, n);
+            if s.len() == n && u_r.len() == n * n && vt.len() == n * n && s.iter().all(|v| v.is_finite()) {
+                let mut u = vec![cz(); mn];
+                for i in 0..m {
+                    let q_row = &q[i * n..(i + 1) * n];
+                    let u_row = &mut u[i * n..(i + 1) * n];
+                    for k in 0..n {
+                        let qik = q_row[k];
+                        if qik.re != 0.0 || qik.im != 0.0 {
+                            let ur_row = &u_r[k * n..(k + 1) * n];
+                            for (dst, &urkj) in u_row.iter_mut().zip(ur_row) {
+                                *dst += qik * urkj;
+                            }
+                        }
+                    }
+                }
+                return (u, s, vt);
+            }
+        }
     }
     let max_abs = a[..mn]
         .iter()

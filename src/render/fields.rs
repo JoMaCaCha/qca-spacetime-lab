@@ -257,6 +257,11 @@ impl QuantumSpacetimeUniverse {
             normalize_volumetric_e_eff(&mut self.e_eff[..self.n], emax, self.e_max);
             return;
         }
+        let ym_gauge = self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0;
+        if ym_gauge {
+            self.refresh_ym_densities_cached();
+        }
+        let has_ym_e = ym_gauge && self.ym.energy_density.len() == self.n;
         if use_mip {
             if !self.render_scratch.ensure_mip_pair(wh) {
                 self.set_message("Memoria insuficiente para el búfer de proyección MIP.");
@@ -272,8 +277,14 @@ impl QuantumSpacetimeUniverse {
                     if e.is_finite() {
                         emax = emax.max(e);
                     }
-                    if e > self.render_scratch.best_e[px] {
-                        self.render_scratch.best_e[px] = e;
+                    let metric = if has_ym_e {
+                        let yme = self.ym.energy_density[c];
+                        if yme.is_finite() { e.max(yme) } else { e }
+                    } else {
+                        e
+                    };
+                    if metric > self.render_scratch.best_e[px] {
+                        self.render_scratch.best_e[px] = metric;
                         self.render_scratch.best_cell[px] = c;
                     }
                 }
@@ -287,9 +298,6 @@ impl QuantumSpacetimeUniverse {
                     emax = emax.max(e);
                 }
             }
-        }
-        if self.ncol > 1 && self.render_mode == 4 && self.em.mode != 0 {
-            self.refresh_ym_densities_cached();
         }
         let want_gauge = self.render_mode == 4 && self.em.mode != 0 && self.ncol == 1;
         let (gauge, bmax) = if want_gauge {
@@ -655,13 +663,22 @@ impl QuantumSpacetimeUniverse {
 
     /// Modo 5: color de la densidad de carga ρ^c (depende del gauge; |ρ| es invariante).
     fn colour_charge_rgb(&self, i: usize, v: f32) -> (f32, f32, f32) {
+        if v <= 0.0 || v.is_nan() {
+            return (0.0, 0.0, 0.0);
+        }
+        let e = if self.sw.active {
+            self.sw_density(i)
+        } else {
+            self.density(i) as f64
+        };
+        if !e.is_finite() {
+            return (v, v, v);
+        }
+        if e <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
         let mut rho = [0.0f64; 8];
         self.colour_density(i, &mut rho);
-        let e = if self.sw.active {
-            self.sw_density(i).max(1e-30)
-        } else {
-            self.density(i).max(1e-30) as f64
-        };
         if self.ncol == 3 {
             let s3 = 1.0 / 3f64.sqrt();
             let w = [(0.5, 0.5 * s3), (-0.5, 0.5 * s3), (0.0, -s3)];

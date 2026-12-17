@@ -706,9 +706,17 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let (tx, ty) = if l.metric_kind == 0 { (l.theta0, l.theta0) } else { l.metric_thetas(l.rounds as f64) };
-        let mut a: Vec<C> = l.psi[..n].to_vec();
-        let mut b: Vec<C> = l.psi[n..].to_vec();
-        let mut fft = FftN::new(w, h, 1);
+        let Some(mut fft) = FftN::try_new(w, h, 1) else {
+            return f64::NAN;
+        };
+        let (Some(mut a), Some(mut b)) = (
+            crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
+            crate::util::try_alloc_vec(n, cx(0.0, 0.0)),
+        ) else {
+            return f64::NAN;
+        };
+        a.copy_from_slice(&l.psi[..n]);
+        b.copy_from_slice(&l.psi[n..]);
         fft.forward(&mut a);
         fft.forward(&mut b);
         let (mut up, mut tot) = (0.0, 0.0);

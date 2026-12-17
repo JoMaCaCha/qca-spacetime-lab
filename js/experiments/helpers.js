@@ -1,6 +1,6 @@
 // Shared helpers used across multiple experiment submodules.
 
-import { $, minImage } from '../utils.js';
+import { $, minImage, unpackVortices } from '../utils.js';
 
 export const MS2 = 2 * Math.tan(0.5);
 export const MS3 = 3 * Math.tan(0.5);
@@ -22,9 +22,20 @@ export function createExperimentHelpers(api) {
     return t;
   }
 
+  function assertAuxAllocated(u) {
+    const uw = u.width();
+    const uh = u.height();
+    if (typeof u.get_image_len === 'function' && u.get_image_len() < uw * uh * 4) {
+      const msg = typeof u.take_message === 'function' ? u.take_message() : '';
+      throw new RangeError(msg || `Insufficient WASM memory for auxiliary ${uw}×${uh} universe`);
+    }
+    return u;
+  }
+
   function auxUniverse(w, h, d, m = 0.5, g = 0.1) {
     const a = new Universe(w, h, d, m, g, 1);
     try {
+      assertAuxAllocated(a);
       a.set_neighbor_coupling(0);
       a.set_capacity(0);
       return a;
@@ -64,6 +75,7 @@ export function createExperimentHelpers(api) {
   function auxScenario(W, H, D, sc, m) {
     const u = new Universe(W, H, D, m, 0, 1);
     try {
+      assertAuxAllocated(u);
       u.set_scenario(sc);
       u.set_mass(m);
       return u;
@@ -75,8 +87,11 @@ export function createExperimentHelpers(api) {
 
   /** Espectro [ω, S] de autocorrelación del universo `u`. */
   function autoSpectrum(u) {
-    const nb = u.autocorrelation_spectrum();
-    return Array.from(api.f32view(u.autocorrelation_spectrum_ptr(), 2 * nb));
+    let nb = u.autocorrelation_spectrum();
+    if (typeof u.autocorrelation_spectrum_len === 'function') {
+      nb = Math.min(nb, Math.floor(u.autocorrelation_spectrum_len() / 2));
+    }
+    return nb > 0 ? Array.from(api.f32view(u.autocorrelation_spectrum_ptr(), 2 * nb)) : [];
   }
 
   /** Picos locales de un espectro [ω, S] por encima de `frac` del máximo dentro de |ω| < wmax. */
@@ -117,6 +132,15 @@ export function createExperimentHelpers(api) {
     }
   }
 
+  /** Lee los vórtices 2D del último `analyze_vortices()` con cota de longitud segura. */
+  function readVortices(u) {
+    let n = u.analyze_vortices();
+    if (typeof u.vortex_data_len === 'function') {
+      n = Math.min(n, Math.floor(u.vortex_data_len() / 3));
+    }
+    return n > 0 ? unpackVortices(api.f32view(u.vortex_data_ptr(), 3 * n), n) : [];
+  }
+
   return {
     tracker,
     auxUniverse,
@@ -129,5 +153,6 @@ export function createExperimentHelpers(api) {
     specPeaks,
     unwrapPeriodic,
     stepChunked,
+    readVortices,
   };
 }

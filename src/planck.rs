@@ -619,7 +619,7 @@ impl QuantumSpacetimeUniverse {
     /// por birrefringencia del fotón autoconjugado (Kislat y Krawczynski); NaN si n = 2.
     pub fn lorentz_violation_coefficients(&mut self, walk: u32) -> *const f64 {
         self.batch.lorentz_lv = lorentz_coefficients(walk.min(5), 2000);
-        self.batch.lorentz_lv.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.lorentz_lv)
     }
 
     /// Longitud en `f64` del resultado de `lorentz_violation_coefficients`.
@@ -637,7 +637,7 @@ impl QuantumSpacetimeUniverse {
             clamp_finite(kz as f64, -PI, PI, 0.1),
         ];
         self.batch.photon_rot = photon_rotation(k, steps.clamp(100, 100_000) as usize).to_vec();
-        self.batch.photon_rot.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.photon_rot)
     }
 
     /// Longitud en `f64` del resultado de `photon_polarization_rotation`.

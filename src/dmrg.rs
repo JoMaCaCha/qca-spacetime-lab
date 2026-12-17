@@ -526,7 +526,18 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
         .and_then(|v| v.checked_mul(chi_max))
         .and_then(|v| v.checked_mul(chi_max))
         .is_some_and(|v| v <= 32_000_000);
-    if !max_env_ok {
+    #[cfg(target_arch = "wasm32")]
+    let max_total_env_bytes: usize = 128 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_total_env_bytes: usize = 1024 * 1024 * 1024;
+    let total_env_ok = l
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(dw))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+        .is_some_and(|b| b <= max_total_env_bytes);
+    if !max_env_ok || !total_env_ok {
         return (f64::NAN, RealMps::initial_neel_perturbed(l, seed));
     }
     let dw_at = |bond: usize| if bond == 0 || bond == l { 1 } else { dw };
@@ -735,13 +746,8 @@ pub fn run_dmrg(mpo: &SparseMpo, chi_max: usize, sweeps: usize, seed: u64) -> (f
     let mut e_var_buf = Vec::with_capacity(1);
     update_right_env_into(&r_envs[1], dw_at(1), mps.dr[0], &mps.a[0], mps.dl[0], &mpo.entries[0], 1, &mut heff_scratch, &mut e_var_buf);
     let e_var = e_var_buf[0];
-    let e_out = if e_var.is_finite() {
-        e_var
-    } else if e_best.is_finite() {
-        e_best
-    } else {
-        f64::NAN
-    };
+    let e_out = if e_var.is_finite() { e_var } else { f64::NAN };
+    let _ = e_best;
     (e_out, mps)
 }
 

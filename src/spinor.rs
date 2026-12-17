@@ -486,16 +486,40 @@ impl QuantumSpacetimeUniverse {
             return;
         }
         let len = len.unwrap_or(0);
-        self.sw.psi = vec![0.0; len];
-        self.sw.tmp = vec![0.0; len];
+        // Liberar primero los búferes previos para no duplicar el pico de RAM al cambiar color/malla.
+        self.sw.psi = Vec::new();
+        self.sw.tmp = Vec::new();
         self.sw.energy_buf.clear();
         self.sw.parts.clear();
         self.sw.part_centers.clear();
         self.sw.mass_kind = 0;
         self.sw.mass_cell.clear();
         self.sw.string_winding = 0;
-        if self.sw.ph.len() != 2 * self.dim * self.n {
-            self.sw.ph = vec![0.0; 2 * self.dim * self.n];
+        let (Some(psi), Some(tmp)) = (
+            crate::util::try_alloc_vec(len, 0.0f64),
+            crate::util::try_alloc_vec(len, 0.0f64),
+        ) else {
+            self.sw = SpinorWalk::new();
+            if self.scenario == 3 || (self.scenario == 2 && self.dim == 3) {
+                self.scenario = 0;
+                self.nc = self.nc_max;
+            }
+            self.set_message("Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.");
+            self.sync_engine();
+            return;
+        };
+        self.sw.psi = psi;
+        self.sw.tmp = tmp;
+        if self.em.mode == 0 {
+            self.sw.ph = Vec::new();
+            self.sw.ph_valid = false;
+        } else if self.sw.ph.len() != 2 * self.dim * self.n {
+            if let Some(ph) = crate::util::try_alloc_vec(2 * self.dim * self.n, 0.0f64) {
+                self.sw.ph = ph;
+            } else {
+                self.sw.ph = Vec::new();
+            }
+            self.sw.ph_valid = false;
         }
     }
 
@@ -1246,10 +1270,23 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let namp = ns * nco;
         let n = self.n;
+        let est_pkt = n
+            .checked_mul(namp)
+            .and_then(|v| v.checked_mul(2 * std::mem::size_of::<C>()));
+        if !self.check_mode_budget(est_pkt, "el paquete de espinores") {
+            return Vec::new();
+        }
         let spinor = self.sw_band_spinor(k0, band);
         let cn: f64 = colour.iter().take(nco).map(|v| v.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let mut comps: Vec<Vec<C>> = vec![vec![cx(0.0, 0.0); n]; namp];
+        let mut comps: Vec<Vec<C>> = Vec::with_capacity(namp);
+        for _ in 0..namp {
+            let Some(buf) = crate::util::try_alloc_vec(n, cx(0.0, 0.0)) else {
+                self.set_message("Memoria insuficiente para construir el paquete de espinores.");
+                return Vec::new();
+            };
+            comps.push(buf);
+        }
         #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             let (x, y, z) = self.coords(i);
@@ -1328,7 +1365,13 @@ impl QuantumSpacetimeUniverse {
         // Con un campo U(1), el paquete se construye en el gauge donde A ≈ 0 junto a r₀ y se lleva
         // al gauge del campo con e^{iq·A(r₀)·(r − r₀)}: así su momento cinético es k₀ (§2.10).
         let qa = self.sw_packet_gauge_phase(c0);
-        let mut out = vec![0.0; n * 2 * namp];
+        let Some(out_len) = n.checked_mul(2).and_then(|v| v.checked_mul(namp)) else {
+            return Vec::new();
+        };
+        let Some(mut out) = crate::util::try_alloc_vec(out_len, 0.0f64) else {
+            self.set_message("Memoria insuficiente para construir el paquete de espinores.");
+            return Vec::new();
+        };
         for i in 0..n {
             let ph = if qa != [0.0; 3] {
                 let (x, y, z) = self.coords(i);
@@ -1397,6 +1440,9 @@ impl QuantumSpacetimeUniverse {
     /// Suma un búfer al estado (y, en el modo por partes, lo guarda como parte propia, hasta 16 partes).
     pub(crate) fn sw_add_buffer(&mut self, b: Vec<f64>, center: [f64; 3]) {
         const MAX_SW_PARTS: usize = 16;
+        if !self.sw.active || self.sw.psi.is_empty() || b.len() != self.sw.psi.len() {
+            return;
+        }
         if self.sw.parts_mode && self.sw.parts.len() >= MAX_SW_PARTS {
             self.set_message("Límite de 16 partes simultáneas en modo espinores alcanzado.");
             return;
@@ -1415,6 +1461,9 @@ impl QuantumSpacetimeUniverse {
     /// Centroide lineal (relativo a `center`, con imagen mínima) de un búfer.
     pub(crate) fn sw_buffer_centroid(&self, b: &[f64], center: [f64; 3]) -> [f64; 4] {
         let st_ = 2 * self.sw_namp();
+        if st_ == 0 || b.len() < self.n.saturating_mul(st_) {
+            return [0.0; 4];
+        }
         let dims = [self.w as f64, self.h as f64, self.d as f64];
         let mut acc = [0.0f64; 3];
         let mut tot = 0.0;

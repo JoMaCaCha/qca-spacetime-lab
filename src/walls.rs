@@ -128,16 +128,24 @@ fn mode_stats(p: &[f64]) -> (f64, f64) {
 /// `near` celdas del centroide] por estado.
 fn strip_modes(masses: &[f64], ky: f64, omega_max: f64, near: f64) -> Vec<f64> {
     let e = strip_eigen(masses, ky);
+    let n_modes = e.values.len().min(e.vectors.len());
     let w = masses.len() as f64;
     let mut out = Vec::new();
-    let mut idx: Vec<usize> = (0..e.values.len()).filter(|&k| omega_of(e.values[k]).abs() < omega_max).collect();
+    let mut idx: Vec<usize> = (0..n_modes).filter(|&k| omega_of(e.values[k]).abs() < omega_max).collect();
     idx.sort_by(|&a, &b| omega_of(e.values[a]).total_cmp(&omega_of(e.values[b])));
     for k in idx {
         let p = mode_profile(&e.vectors[k]);
         let (xc, decay) = mode_stats(&p);
         let tot: f64 = p.iter().sum();
         let close: f64 = p.iter().enumerate().filter(|(x, _)| min_image(*x as f64 - xc, w).abs() <= near).map(|(_, v)| v).sum();
-        out.extend_from_slice(&[omega_of(e.values[k]), xc, decay, close / tot.max(1e-300)]);
+        let frac = if !tot.is_finite() || !close.is_finite() {
+            f64::NAN
+        } else if tot <= 1e-300 {
+            0.0
+        } else {
+            close / tot
+        };
+        out.extend_from_slice(&[omega_of(e.values[k]), xc, decay, frac]);
     }
     out
 }
@@ -577,29 +585,38 @@ impl QuantumSpacetimeUniverse {
         // con el campo U(1), k_y es el momento cinético: la fase lleva además q·A_y de cada columna
         // (en la fila del paquete), como en `packet_gauge_phase`
         let qay: Vec<f64> = (0..self.w).map(|px| if self.em.mode != 0 { self.packet_gauge_phase(px as f64, y as f64).1 } else { 0.0 }).collect();
-        let mut norm = 0.0f64;
-        let mut vals = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64); self.n];
-        for (i, slot) in vals.iter_mut().enumerate() {
-            let (px, py, _) = self.coords(i);
+        let norm_x: f64 = (0..self.w).map(|px| v[2 * px].norm_sqr() + v[2 * px + 1].norm_sqr()).sum();
+        let mut norm_y = 0.0f64;
+        for py in 0..self.h {
+            let dy = min_image(py as f64 - y as f64, hh);
+            let env = (-dy * dy / (2.0 * sig * sig)).exp();
+            if env >= 1e-12 {
+                norm_y += env * env;
+            }
+        }
+        let norm = norm_x * norm_y;
+        if !norm.is_finite() || norm <= 0.0 {
+            return;
+        }
+        let s = 1.0 / norm.sqrt();
+        for py in 0..self.h {
             let dy = min_image(py as f64 - y as f64, hh);
             let env = (-dy * dy / (2.0 * sig * sig)).exp();
             if env < 1e-12 {
                 continue;
             }
-            let ph = C::from_polar(env, (ky as f64 + qay[px]) * dy);
-            let (u, d) = (v[2 * px] * ph, v[2 * px + 1] * ph);
-            *slot = (u.re, u.im, d.re, d.im);
-            norm += u.norm_sqr() + d.norm_sqr();
-        }
-        if !norm.is_finite() || norm <= 0.0 {
-            return;
-        }
-        let s = 1.0 / norm.sqrt();
-        for (i, &(a, b, cc, d)) in vals.iter().enumerate() {
-            self.buffer_read[4 * i] += (a * s) as f32;
-            self.buffer_read[4 * i + 1] += (b * s) as f32;
-            self.buffer_read[4 * i + 2] += (cc * s) as f32;
-            self.buffer_read[4 * i + 3] += (d * s) as f32;
+            let row = py * self.w;
+            let amp = env * s;
+            for (px, &qay_x) in qay.iter().enumerate() {
+                let ph = C::from_polar(amp, (ky as f64 + qay_x) * dy);
+                let u = v[2 * px] * ph;
+                let d = v[2 * px + 1] * ph;
+                let i = row + px;
+                self.buffer_read[4 * i] += u.re as f32;
+                self.buffer_read[4 * i + 1] += u.im as f32;
+                self.buffer_read[4 * i + 2] += d.re as f32;
+                self.buffer_read[4 * i + 3] += d.im as f32;
+            }
         }
     }
 

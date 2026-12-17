@@ -201,9 +201,8 @@ pub fn scan_3d_lightlike_walk_impl(tx: f64, ty: f64, tz: f64, alt: bool, grid_n:
     let ux_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(0, k, tx)).collect();
     let uy_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(1, k, ty)).collect();
     let uz_tab: Vec<M2> = ks_1d.iter().map(|&k| lazy_axis_step(2, k, tz)).collect();
-    for (ix, (&kx, ux)) in ks_1d.iter().zip(&ux_tab).enumerate() {
+    for (&kx, ux) in ks_1d.iter().zip(&ux_tab) {
         let kx2 = kx * kx;
-        let _ = ix;
         for (&ky, uy) in ks_1d.iter().zip(&uy_tab) {
             let kxy2 = kx2 + ky * ky;
             let uy_ux = m2_mul(uy, ux);

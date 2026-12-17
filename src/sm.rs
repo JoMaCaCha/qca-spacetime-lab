@@ -1064,6 +1064,22 @@ impl QuantumSpacetimeUniverse {
         if !self.check_mode_budget(est_sm, "el Modelo Estándar") {
             return;
         }
+        let Some(psi_len) = n.checked_mul(2 * NGF).and_then(|v| v.checked_mul(ng)) else {
+            self.set_message("Dimensiones del Modelo Estándar fuera de rango.");
+            return;
+        };
+        // Reservar todos los búferes pesados de forma falible ANTES de desmontar el escenario activo
+        // para garantizar atomicidad y sincronización de `ActiveEngine` ante OOM.
+        let ym3_cells = if quarks && colour_dynamic { n } else { 0 };
+        let (Some(psi), Some(tmp), Some(ym3), Some(ym2)) = (
+            crate::util::try_alloc_vec(psi_len, 0.0f64),
+            crate::util::try_alloc_vec(psi_len, 0.0f64),
+            YmField::try_new_minimal(3, self.dim, ym3_cells),
+            YmField::try_new_minimal(2, self.dim, n),
+        ) else {
+            self.set_message("Memoria insuficiente para los campos del Modelo Estándar.");
+            return;
+        };
         if self.scenario != 6 {
             // los ajustes comunes del escenario sin asignar el SM por defecto dos veces
             self.set_scenario_core(6, false);
@@ -1077,27 +1093,16 @@ impl QuantumSpacetimeUniverse {
         sm.g = g;
         sm.gp = g_prime;
         sm.gs = g_s;
-        let Some(psi_len) = n.checked_mul(2 * NGF).and_then(|v| v.checked_mul(ng)) else {
-            self.set_message("Dimensiones del Modelo Estándar fuera de rango.");
-            return;
-        };
-        let (Some(psi), Some(tmp)) = (
-            crate::util::try_alloc_vec(psi_len, 0.0f64),
-            crate::util::try_alloc_vec(psi_len, 0.0f64),
-        ) else {
-            self.set_message("Memoria insuficiente para los fermiones del Modelo Estándar.");
-            return;
-        };
         sm.psi = psi;
         sm.tmp = tmp;
         // el campo de SU(3) solo se reserva con color dinámico y en forma mínima (sin búferes duplicados)
-        sm.ym3 = YmField::new_minimal(3, self.dim, if quarks && colour_dynamic { n } else { 0 });
+        sm.ym3 = ym3;
         sm.active = true;
         sm.rebuild();
         self.sm = sm;
         // bosones: el doblete de §2.12 sobre SU(2) (ym, reserva mínima) y U(1)_Y (em)
         self.ncol = 1;
-        self.ym = YmField::new_minimal(2, self.dim, n);
+        self.ym = ym2;
         self.em = crate::em::EmField::new(self.w, self.h, self.d);
         if !self.ensure_em_buffers() {
             self.sm = Sm::new();
@@ -1122,7 +1127,14 @@ impl QuantumSpacetimeUniverse {
         let req_s2 = (self.em.kappa * (self.dim as f64 + mass_coeff)) / 0.95;
         self.em.substeps = req_s2.sqrt().ceil().clamp(2.0, 16.0) as u32;
         self.higgs_enforce_cfl();
-        self.higgs_alloc(4);
+        if !self.higgs_alloc(4) {
+            self.sm = Sm::new();
+            self.ym = YmField::new(1, self.dim, 0);
+            self.em = crate::em::EmField::new(self.w, self.h, self.d);
+            self.higgs = crate::higgs::HiggsField::new();
+            self.sync_engine();
+            return;
+        }
         for i in 0..n {
             self.higgs.phi[4 * i + 2] = 1.0;
         }
@@ -1225,7 +1237,7 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// |V| (9 valores, fila mayor) y J, de las SVD de Y_u e Y_d.
     pub fn ckm_ptr(&self) -> *const f64 {
-        self.sm.ckm.as_ptr()
+        crate::util::slice_ptr_or_null(&self.sm.ckm)
     }
 }
 
@@ -1506,23 +1518,50 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let dim = self.dim;
         let amp = amplitude as f64;
-        let mut rng = SplitMix64::new(seed as u64 ^ 0x6A06E5);
-        let o2: Vec<Mat> = (0..n)
-            .map(|_| self.ym.alg.exp_minus_i(&[amp * rng.gauss(), amp * rng.gauss(), amp * rng.gauss()]))
-            .collect();
         // con el color fijo, los enlaces de SU(3) son la identidad y el salto no los lee: no se giran
         let colour = self.sm.quarks && self.sm.colour_dynamic;
-        let amp3 = if colour { amp } else { 0.0 };
-        let o3: Vec<Mat> = (0..n)
-            .map(|_| {
+        let mat_sz = std::mem::size_of::<Mat>();
+        let est_bytes = n.checked_mul(
+            mat_sz
+                .saturating_mul(if colour { 2 } else { 1 })
+                .saturating_add(std::mem::size_of::<f64>()),
+        );
+        if !self.check_mode_budget(est_bytes, "la transformación gauge del Modelo Estándar") {
+            return;
+        }
+        let Some(mut o2) = crate::util::try_alloc_vec(n, Mat::identity(2)) else {
+            self.set_message("Memoria insuficiente para la transformación gauge del Modelo Estándar.");
+            return;
+        };
+        let mut o3 = if colour {
+            let Some(v) = crate::util::try_alloc_vec(n, Mat::identity(3)) else {
+                self.set_message("Memoria insuficiente para la transformación gauge SU(3) del Modelo Estándar.");
+                return;
+            };
+            v
+        } else {
+            Vec::new()
+        };
+        let Some(mut chi) = crate::util::try_alloc_vec(n, 0.0f64) else {
+            self.set_message("Memoria insuficiente para las fases U(1) del Modelo Estándar.");
+            return;
+        };
+        let mut rng = SplitMix64::new(seed as u64 ^ 0x6A06E5);
+        for slot in &mut o2 {
+            *slot = self.ym.alg.exp_minus_i(&[amp * rng.gauss(), amp * rng.gauss(), amp * rng.gauss()]);
+        }
+        if colour {
+            for slot in &mut o3 {
                 let mut th = [0.0f64; 8];
                 for v in &mut th {
-                    *v = amp3 * rng.gauss();
+                    *v = amp * rng.gauss();
                 }
-                self.sm.ym3.alg.exp_minus_i(&th)
-            })
-            .collect();
-        let chi: Vec<f64> = (0..n).map(|_| amp * rng.gauss()).collect();
+                *slot = self.sm.ym3.alg.exp_minus_i(&th);
+            }
+        }
+        for slot in &mut chi {
+            *slot = amp * rng.gauss();
+        }
         let gp = self.sm.gp;
         let nt = self.sm_nt();
         // fermiones
@@ -1544,7 +1583,7 @@ impl QuantumSpacetimeUniverse {
                                 v[f.nc + c] = r[1];
                             }
                         }
-                        if f.nc == 3 {
+                        if colour && f.nc == 3 {
                             for iso in 0..f.ni {
                                 let r = o3[i].apply(&[v[iso * 3], v[iso * 3 + 1], v[iso * 3 + 2]]);
                                 v[iso * 3..iso * 3 + 3].copy_from_slice(&r);

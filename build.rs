@@ -35,7 +35,17 @@ fn is_own_git_repo() -> bool {
     };
     match (std::fs::canonicalize(&manifest), std::fs::canonicalize(&top)) {
         (Ok(m), Ok(t)) => m == t,
-        _ => Path::new(&manifest) == Path::new(&top),
+        _ => {
+            let m_norm = manifest.replace('\\', "/");
+            let t_norm = top.replace('\\', "/");
+            let m_trim = m_norm.trim_end_matches('/');
+            let t_trim = t_norm.trim_end_matches('/');
+            if cfg!(windows) {
+                m_trim.eq_ignore_ascii_case(t_trim)
+            } else {
+                m_trim == t_trim
+            }
+        }
     }
 }
 

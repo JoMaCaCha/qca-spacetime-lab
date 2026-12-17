@@ -29,8 +29,18 @@ pub fn run_reverse_physics(ctx: &mut CliCtx) {
         );
     }
     let ht = batch::run_reverse_physics_hilbert_topology();
-    let (na, nb) = if ht.len() >= 3 && ht[0].is_finite() && ht[1].is_finite() && ht[0] >= 1.0 && ht[1] >= 1.0 {
-        (ht[0] as usize, ht[1] as usize)
+    let parse_count = |v: f64| -> Option<usize> {
+        if v.is_finite() && (1.0..=1024.0).contains(&v) && v.fract() == 0.0 {
+            Some(v as usize)
+        } else {
+            None
+        }
+    };
+    let (na, nb) = if ht.len() >= 3 {
+        match (parse_count(ht[0]), parse_count(ht[1])) {
+            (Some(a), Some(b)) => (a, b),
+            _ => (0, 0),
+        }
     } else {
         (0, 0)
     };

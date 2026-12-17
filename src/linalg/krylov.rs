@@ -108,6 +108,23 @@ fn lanczos_restart_flat(
     false
 }
 
+fn scaled_norm_real(v: &[f64]) -> f64 {
+    let mut max_a = 0.0f64;
+    for &x in v {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        let a = x.abs();
+        if a > max_a {
+            max_a = a;
+        }
+    }
+    if max_a == 0.0 {
+        return 0.0;
+    }
+    max_a * v.iter().map(|&x| (x / max_a).powi(2)).sum::<f64>().sqrt()
+}
+
 /// Eigensolucionador Lanczos real para el estado fundamental reutilizando un `LanczosWorkspace` plano
 /// (una única reserva contigua `kmax × dim` reutilizada entre enlaces) y escribiendo el autovector en `out`.
 pub fn lanczos_real_ground_into<F>(
@@ -128,13 +145,17 @@ where
     let kmax = max_iter.min(dim).max(1);
     let Some(vs_cap) = kmax.checked_mul(dim) else {
         out.clear();
-        out.resize(dim, f64::NAN);
         return f64::NAN;
     };
-    if ws.vs.len() < vs_cap {
-        ws.vs.resize(vs_cap, 0.0);
+    if ws.vs.len() < vs_cap && !crate::util::try_resize_vec(&mut ws.vs, vs_cap, 0.0) {
+        out.clear();
+        return f64::NAN;
     }
-    ws.w.resize(dim, 0.0);
+    if ws.w.len() < dim && !crate::util::try_resize_vec(&mut ws.w, dim, 0.0) {
+        out.clear();
+        return f64::NAN;
+    }
+    ws.w.truncate(dim);
     ws.alphas.clear();
     ws.betas.clear();
 
@@ -146,13 +167,17 @@ where
     } else {
         v0.fill(0.0);
     }
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if !n0.is_finite() || n0 < 1e-15 {
+    let mut n0 = scaled_norm_real(v0);
+    if !n0.is_finite() || n0 == 0.0 {
         for (i, x) in v0.iter_mut().enumerate() {
             *x = ((i * 7 + 3) % 13) as f64 - 6.0;
         }
+        n0 = scaled_norm_real(v0);
     }
-    let n0 = v0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+    if !n0.is_finite() || n0 == 0.0 {
+        out.clear();
+        return f64::NAN;
+    }
     for x in v0.iter_mut() {
         *x /= n0;
     }
@@ -197,9 +222,9 @@ where
         if j + 1 == kmax {
             break;
         }
-        let tol_beta = 1e-12 * op_scale.max(1e-30);
+        let tol_beta = if op_scale > 0.0 { 1e-12 * op_scale } else { 0.0 };
         let next_off = n_basis * dim;
-        if beta < tol_beta {
+        if beta <= tol_beta {
             if lanczos_restart_flat(dim, j, &ws.vs, n_basis, &mut ws.cand) {
                 ws.betas.push(0.0);
                 ws.vs[next_off..next_off + dim].copy_from_slice(&ws.cand[..dim]);
@@ -264,7 +289,32 @@ where
     (e0, out)
 }
 
-/// Construye la tridiagonal de Krylov real (sin reinicio, DGKS 2-pasadas) a partir de `v0` unitario.
+/// Norma euclidiana compleja escalada por `max(|re|, |im|)` para evitar overflow/underflow.
+#[inline]
+fn scaled_norm_complex(v: &[C]) -> f64 {
+    let mut m = 0.0f64;
+    for z in v {
+        if !(z.re.is_finite() && z.im.is_finite()) {
+            return f64::NAN;
+        }
+        m = m.max(z.re.abs().max(z.im.abs()));
+    }
+    if m == 0.0 {
+        return 0.0;
+    }
+    let inv = 1.0 / m;
+    let s: f64 = v
+        .iter()
+        .map(|z| {
+            let re = z.re * inv;
+            let im = z.im * inv;
+            re * re + im * im
+        })
+        .sum();
+    m * s.sqrt()
+}
+
+/// Construye la tridiagonal de Krylov real (sin reinicio, DGKS 2-pasadas) a partir de `v0` (normalizado internamente).
 pub fn lanczos_real_tridiag<F>(v0: &[f64], max_iter: usize, mut matvec: F) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>)
 where
     F: FnMut(&[f64], &mut [f64]),
@@ -273,9 +323,17 @@ where
     if dim == 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+    let nrm0 = scaled_norm_real(v0);
+    if !nrm0.is_finite() || nrm0 <= 0.0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let v0_unit: Vec<f64> = v0.iter().map(|&x| x / nrm0).collect();
+    if !v0_unit.iter().all(|x| x.is_finite()) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let kmax = max_iter.min(dim).max(1);
     let mut vs: Vec<Vec<f64>> = Vec::with_capacity(kmax);
-    vs.push(v0.to_vec());
+    vs.push(v0_unit);
     let mut alphas = Vec::with_capacity(kmax);
     let mut betas = Vec::with_capacity(kmax);
     let mut w = vec![0.0; dim];
@@ -308,7 +366,8 @@ where
             break;
         }
         op_scale = op_scale.max(b);
-        if b < 1e-12 * op_scale.max(1e-30) || j + 1 == kmax {
+        let tol_b = if op_scale > 0.0 { 1e-12 * op_scale } else { 0.0 };
+        if b <= tol_b || j + 1 == kmax {
             break;
         }
         betas.push(b);
@@ -317,7 +376,7 @@ where
     (alphas, betas, vs)
 }
 
-/// Construye la tridiagonal de Krylov compleja hermítica (sin reinicio, DGKS 2-pasadas) a partir de `v0` unitario.
+/// Construye la tridiagonal de Krylov compleja hermítica (sin reinicio, DGKS 2-pasadas) a partir de `v0` (normalizado internamente).
 pub fn lanczos_complex_tridiag<F>(v0: &[C], max_iter: usize, mut matvec: F) -> (Vec<f64>, Vec<f64>, Vec<Vec<C>>)
 where
     F: FnMut(&[C], &mut [C]),
@@ -326,9 +385,17 @@ where
     if dim == 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+    let nrm0 = scaled_norm_complex(v0);
+    if !nrm0.is_finite() || nrm0 <= 0.0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let v0_unit: Vec<C> = v0.iter().map(|&z| z / nrm0).collect();
+    if !v0_unit.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let kmax = max_iter.min(dim).max(1);
     let mut vs: Vec<Vec<C>> = Vec::with_capacity(kmax);
-    vs.push(v0.to_vec());
+    vs.push(v0_unit);
     let mut alphas = Vec::with_capacity(kmax);
     let mut betas = Vec::with_capacity(kmax);
     let mut w = vec![cz(); dim];
@@ -360,7 +427,8 @@ where
             break;
         }
         op_scale = op_scale.max(b);
-        if b < 1e-12 * op_scale.max(1e-30) || j + 1 == kmax {
+        let tol_b = if op_scale > 0.0 { 1e-12 * op_scale } else { 0.0 };
+        if b <= tol_b || j + 1 == kmax {
             break;
         }
         betas.push(b);

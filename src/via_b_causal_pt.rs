@@ -251,9 +251,10 @@ pub(crate) fn eval_2order_bd_and_sj(
 ) -> Causal2OrderMetrics {
     let n = perm.len();
     if n == 0 || n > 128 || !m_scalar.is_finite() {
+        let invalid = n > 128 || !m_scalar.is_finite();
         return Causal2OrderMetrics {
-            s_bd: if !m_scalar.is_finite() { f64::NAN } else { 0.0 },
-            s_mat: if !m_scalar.is_finite() { f64::NAN } else { 0.0 },
+            s_bd: if invalid { f64::NAN } else { 0.0 },
+            s_mat: if invalid { f64::NAN } else { 0.0 },
             n_rel: 0,
         };
     }
@@ -271,9 +272,11 @@ pub(crate) fn eval_2order_bd_and_sj(
     let gr = &mut sc.gr[..n2_len];
     let d_col = &mut sc.d_col[..n2_len];
     let mat = &mut sc.mat[..n2_len];
-    gr.fill(0.0);
-    d_col.fill(0.0);
     let c_mass = 0.5 * m_scalar * m_scalar;
+    if c_mass != 0.0 {
+        gr.fill(0.0);
+    }
+    d_col.fill(0.0);
 
     let (s_bd, n_rel) = if n <= 64 {
         eval_2order_bd_and_sj_typed::<u64, 64>(perm, c_mass, gr, d_col)
@@ -321,14 +324,33 @@ pub(crate) fn eval_2order_bd_and_sj(
         return Causal2OrderMetrics { s_bd, s_mat: log_det_half, n_rel };
     }
 
-    // M = I + Δ^T Δ (triángulo inferior) y factorización de Cholesky compartida
+    // M = I + Δ^T Δ (triángulo inferior) acotando cada columna a su rango activo no nulo [lo..hi)
+    let mut nz_lo = [0usize; 128];
+    let mut nz_hi = [0usize; 128];
     for i in 0..n {
         let ci = &d_col[(i * n)..((i + 1) * n)];
+        let lo = ci.iter().position(|&v| v != 0.0).unwrap_or(n);
+        let hi = if lo < n {
+            ci.iter().rposition(|&v| v != 0.0).map_or(lo, |p| p + 1)
+        } else {
+            lo
+        };
+        nz_lo[i] = lo;
+        nz_hi[i] = hi;
+    }
+    for i in 0..n {
+        let ci = &d_col[(i * n)..((i + 1) * n)];
+        let lo_i = nz_lo[i];
+        let hi_i = nz_hi[i];
         for j in 0..=i {
             let cj = &d_col[(j * n)..((j + 1) * n)];
+            let lo = lo_i.max(nz_lo[j]);
+            let hi = hi_i.min(nz_hi[j]);
             let mut sum = if i == j { 1.0 } else { 0.0 };
-            for k in 0..n {
-                sum += ci[k] * cj[k];
+            if lo < hi {
+                for (&a, &b) in ci[lo..hi].iter().zip(&cj[lo..hi]) {
+                    sum += a * b;
+                }
             }
             if !sum.is_finite() {
                 let log_det_half = half_log_det_svd(d_col, n);
@@ -533,7 +555,7 @@ pub fn run_parallel_tempering_2d(
             eval_2order_fast_scratch(&p, m_scalar, matter_mode > 0, &mut sc)
         };
         if !(sb.is_finite() && mt.is_finite()) {
-            return pt_nan_result(n, matter_mode, 0);
+            return pt_nan_result(n, matter_mode, 0, 0);
         }
         perms.push(p);
         spins.push(sp);
@@ -577,7 +599,7 @@ pub fn run_parallel_tempering_2d(
             &mut sc,
             &mut rng,
         ) {
-            return pt_nan_result(n, matter_mode, 0);
+            return pt_nan_result(n, matter_mode, 0, 0);
         }
         if sw >= therm {
             for r in 0..m_rep {
@@ -716,7 +738,12 @@ struct PtSweepParams {
 
 /// Construye un `PtRunResult` fallido (campos escalares en `NaN` y sin réplicas) cuando
 /// una evaluación de acción/materia resulta no finita.
-pub(crate) fn pt_nan_result(n_elem: usize, matter_mode: i32, beta_zero_idx: usize) -> PtRunResult {
+pub(crate) fn pt_nan_result(
+    n_elem: usize,
+    matter_mode: i32,
+    beta_zero_idx: usize,
+    checkpoint_io_errors: usize,
+) -> PtRunResult {
     PtRunResult {
         n_elem,
         matter_mode,
@@ -729,7 +756,7 @@ pub(crate) fn pt_nan_result(n_elem: usize, matter_mode: i32, beta_zero_idx: usiz
         binder_min_main: f64::NAN,
         beta_zero_idx,
         replicas: Vec::new(),
-        checkpoint_io_errors: 0,
+        checkpoint_io_errors,
     }
 }
 
@@ -959,6 +986,8 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
     let mut ckpt_io_errors = 0usize;
     #[cfg(target_arch = "wasm32")]
     let resumed = false;
+    #[cfg(target_arch = "wasm32")]
+    let ckpt_io_errors = 0usize;
     let (perms, spins) = {
         #[cfg(not(target_arch = "wasm32"))]
         let state_pair = {
@@ -1057,7 +1086,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             eval_2order_fast_scratch(&perms[r], m_scalar, matter_mode > 0, &mut sc)
         };
         if !(sb.is_finite() && mt.is_finite()) {
-            return pt_nan_result(n, matter_mode, zero_idx);
+            return pt_nan_result(n, matter_mode, zero_idx, ckpt_io_errors);
         }
         s_cur[r] = sb;
         m_cur[r] = mt;
@@ -1105,7 +1134,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
                     &mut sc,
                     &mut rng,
                 ) {
-                    return pt_nan_result(n, matter_mode, zero_idx);
+                    return pt_nan_result(n, matter_mode, zero_idx, ckpt_io_errors);
                 }
             }
             let w_rates: Vec<f64> = w_accs.iter().zip(&w_tries).map(|(&a, &t)| a as f64 / t.max(1) as f64).collect();
@@ -1134,7 +1163,7 @@ pub fn run_parallel_tempering_adaptive_ex(cfg: PtAdaptiveConfig<'_>) -> PtRunRes
             &mut sc,
             &mut rng,
         ) {
-            return pt_nan_result(n, matter_mode, zero_idx);
+            return pt_nan_result(n, matter_mode, zero_idx, ckpt_io_errors);
         }
         if sw >= therm {
             for r in 0..m_rep {
@@ -2094,6 +2123,7 @@ pub fn run_via_b_multichain_rhat(
     seed: u64,
 ) -> Vec<f64> {
     let n = n_elem.clamp(16, 48);
+    let nf = nf.min(64);
     let nc = n_chains.clamp(2, 8);
     let sw = sweeps.clamp(120, 10_000);
     let nan_out = || {

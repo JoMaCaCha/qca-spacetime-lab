@@ -48,6 +48,7 @@ function safePostMessage(msg, transfer = []) {
         id: msg && msg.id !== undefined ? msg.id : null,
         ok: false,
         fatal: Boolean(msg && msg.fatal),
+        bootError: Boolean(msg && msg.bootError),
         error: String(postErr && postErr.message ? postErr.message : postErr),
       });
     } catch (_) { /* worker closing or disconnected */ }

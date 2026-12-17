@@ -2099,3 +2099,114 @@ fn t281_ola4_p3_arch_clean_code_and_edge_cases() {
     let lnf = crate::via_b_causal_pt::run_via_b_large_nf_point(16, 0, 0.80, 24, 55);
     assert!(lnf.iter().all(|v| v.is_finite()), "B-11: run_beta0_mc_chain unificado no finito: {lnf:?}");
 }
+
+#[test]
+fn t285_wave4_p3_clean_code_edges_and_arch() {
+    use crate::linalg::{lanczos_complex_tridiag, lanczos_real_tridiag, solve_linear_dense, C};
+    use crate::research_io::susceptibility_cv_binder;
+    use crate::util::solve_n;
+    use crate::via_b_causal_pt::{
+        eval_2order_bd_and_sj, pt_nan_result, run_via_b_multichain_rhat, OrderEvalScratch,
+    };
+
+    // 1. LOW-02: lanczos_*_tridiag normaliza v0 no unitario y rechaza v0 nulo / NaN
+    let (al_r, be_r, vs_r) = lanczos_real_tridiag(&[3.0, 4.0], 2, |x, y| {
+        y[0] = 2.0 * x[0];
+        y[1] = 5.0 * x[1];
+    });
+    assert_eq!(al_r.len(), 2);
+    assert_eq!(be_r.len(), 1);
+    let n0_r = (vs_r[0][0].powi(2) + vs_r[0][1].powi(2)).sqrt();
+    assert!((n0_r - 1.0).abs() < 1e-12, "LOW-02: lanczos_real_tridiag debe normalizar v0");
+    assert!(lanczos_real_tridiag(&[0.0, 0.0], 2, |_, _| {}).0.is_empty());
+    assert!(lanczos_real_tridiag(&[f64::NAN, 1.0], 2, |_, _| {}).0.is_empty());
+
+    let (al_c, _, vs_c) = lanczos_complex_tridiag(&[C::new(0.0, 3.0), C::new(4.0, 0.0)], 2, |x, y| {
+        y[0] = x[0] * 2.0;
+        y[1] = x[1] * 5.0;
+    });
+    assert_eq!(al_c.len(), 2);
+    let n0_c = (vs_c[0][0].norm_sqr() + vs_c[0][1].norm_sqr()).sqrt();
+    assert!((n0_c - 1.0).abs() < 1e-12, "LOW-02: lanczos_complex_tridiag debe normalizar v0");
+    assert!(lanczos_complex_tridiag(&[C::new(0.0, 0.0); 2], 2, |_, _| {}).0.is_empty());
+
+    // 2. LOW-02: solve_linear_dense y util::solve_n resuelven sistemas bien condicionados a escala 1e-305
+    let s = 1e-305_f64;
+    let x_d = solve_linear_dense(vec![2.0 * s, s, s, 3.0 * s], vec![5.0 * s, 8.0 * s], 0.0)
+        .expect("LOW-02: solve_linear_dense debe escalar sistemas 1e-305");
+    assert!((x_d[0] - 1.4).abs() < 1e-12 && (x_d[1] - 2.2).abs() < 1e-12, "x_d={x_d:?}");
+    let x_n = solve_n([[2.0 * s, s], [s, 3.0 * s]], [5.0 * s, 8.0 * s]);
+    assert!((x_n[0] - 1.4).abs() < 1e-12 && (x_n[1] - 2.2).abs() < 1e-12, "x_n={x_n:?}");
+
+    // 3. LOW-02: density_mode_cos/amplitude propagan NaN, set_mass(PI/2) da cos_m==0, step_n vacío devuelve 0
+    let mut u = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u.set_mass(std::f32::consts::FRAC_PI_2);
+    assert_eq!(u.cos_m, 0.0, "LOW-02: set_mass(PI/2) debe fijar cos_m = 0.0 exacto");
+    assert_eq!(u.sin_m, 1.0);
+    u.buffer_read[0] = f32::NAN;
+    assert!(u.density_mode_cos(1).is_nan(), "LOW-02: density_mode_cos debe propagar NaN");
+    assert!(u.density_mode_amplitude(1).is_nan(), "LOW-02: density_mode_amplitude debe propagar NaN");
+    u.buffer_read.clear();
+    assert_eq!(u.step_n(50), 0, "LOW-02: step_n con buffer_read vacío debe salir con 0 pasos");
+
+    // 4. LOW-02: render_twd no mapea campo eléctrico NaN a azul saturado
+    let mut utwd = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    utwd.set_scenario_twd(0.1, 1.0, 0.3, 0.2, true);
+    utwd.clear();
+    if let Some(twd) = utwd.scenario_state.twd_mut() {
+        twd.e[0] = f64::NAN;
+    }
+    utwd.set_view(1, 0);
+    utwd.render_rgba();
+    assert_eq!(utwd.image[2], 0, "LOW-02: render_twd no debe pintar azul (b={}) para E=NaN", utwd.image[2]);
+
+    // 5. LOW-03: eval_2order_bd_and_sj(n=129) -> NaN, pt_nan_result preserva ckpt_io_errors, nf cap en 64, two_branch_lorentz_p_exc
+    let perm129: Vec<usize> = (0..129).collect();
+    let mut sc = OrderEvalScratch::new(8, true);
+    let m129 = eval_2order_bd_and_sj(&perm129, 0.8, true, &mut sc);
+    assert!(m129.s_bd.is_nan() && m129.s_mat.is_nan(), "LOW-03: n > 128 debe devolver NaN");
+    assert_eq!(pt_nan_result(12, 0, 0, 3).checkpoint_io_errors, 3, "LOW-03: pt_nan_result debe preservar ckpt_io_errors");
+    let rhat_cap = run_via_b_multichain_rhat(16, 200, f64::NAN, 120, 2, 1);
+    assert_eq!(rhat_cap[1], 64.0, "LOW-03: run_via_b_multichain_rhat debe acotar nf a 64");
+    let (p_exc, denom, pf) = crate::open_quantum::two_branch_lorentz_p_exc(0.3, 0.05, 1.0, 1e-12, 0.5, 0.2, 5.0, 1e6);
+    assert!(p_exc.is_finite() && denom.is_finite() && pf.is_finite());
+
+    // 6. LOW-04: susceptibility_cv_binder propaga NaN incluso cuando n < 4
+    let (chi, cv, b4) = susceptibility_cv_binder(&[f64::NAN, 1.0], 0.2, 16);
+    assert!(chi.is_nan() && cv.is_nan() && b4.is_nan(), "LOW-04: susceptibility_cv_binder debe propagar NaN con n < 4");
+
+    // 7. LOW-05: inject_dirac_plane_wave_y, inject_wall_packet, seed_dirac_condensate flux reset y SU(2) bump_rev
+    let mut ud = QuantumSpacetimeUniverse::new(16, 16, 1, 0.1, 0.0, 1.0);
+    ud.set_scenario(2);
+    ud.inject_dirac_plane_wave_y(8.0, 2.0, 0.2, 1);
+    assert!((ud.total_norm() - 1.0).abs() < 1e-5, "LOW-05: inject_dirac_plane_wave_y norma={}", ud.total_norm());
+    ud.clear();
+    ud.set_domain_walls(0.3);
+    ud.inject_wall_packet(8, 8.0, 2.0, 0.0);
+    assert!((ud.total_norm() - 1.0).abs() < 1e-5, "LOW-05: inject_wall_packet norma={}", ud.total_norm());
+
+    let mut upl = QuantumSpacetimeUniverse::new(8, 8, 8, 0.1, 0.0, 1.0);
+    upl.set_scenario(2);
+    upl.sw.flux = [1.0, 2.0, 3.0];
+    upl.sw.part_flux.push([1.0, 0.0, 0.0]);
+    upl.seed_dirac_condensate(0.5, 0.0, 0, 0.0, 7);
+    assert_eq!(upl.sw.flux, [0.0; 3], "LOW-05: seed_dirac_condensate debe limpiar sw.flux");
+    assert!(upl.sw.part_flux.is_empty(), "LOW-05: seed_dirac_condensate debe limpiar sw.part_flux");
+
+    let mut uym = QuantumSpacetimeUniverse::new(4, 4, 1, 0.5, 0.0, 1.0);
+    uym.set_gauge_group(2);
+    uym.set_em(2, 0.3, 0.25);
+    let rev0 = uym.ym.rev;
+    uym.ym.reunit_counter = 99;
+    let n_links = uym.ym.u.len() / 8;
+    uym.ym.reunitarize_periodic(n_links);
+    assert_ne!(uym.ym.rev, rev0, "LOW-05: reunitarize_periodic SU(2) debe incrementar ym.rev");
+
+    // 8. LOW-07: scenario_fsm mantiene invariantes a través de transiciones encadenadas
+    let mut ufsm = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.0, 1.0);
+    for &sc in &[2u32, 4, 5, 8, 9, 0] {
+        ufsm.set_scenario(sc);
+        assert_eq!(ufsm.scenario(), sc);
+        assert!(ufsm.check_engine_invariants(), "LOW-07: invariantes violados en escenario {sc}");
+    }
+}

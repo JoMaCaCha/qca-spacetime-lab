@@ -695,7 +695,7 @@ fn t270_p0_audit_round4_via_b_via_c_and_step_n() {
     };
 
     // 1. pack_via_b_adaptive_fss no hace panic OOB si una corrida PT falló (replicas vacío, beta_zero_idx = 4)
-    let failed_run = pt_nan_result(28, 1, 4);
+    let failed_run = pt_nan_result(28, 1, 4, 0);
     let packed = pack_via_b_adaptive_fss(&[failed_run], &[]);
     assert_eq!(packed.len(), 2 + 8);
     assert_eq!(packed[0], 0.0);
@@ -796,11 +796,11 @@ fn t252_p0_copy_em_from_after_scenario_switch_no_panic() {
     b.copy_em_from(&a);
     assert_eq!(b.em.a, a.em.a);
 
-    // 2. EM dinámico (mode = 2) -> set_scenario_bare(6) -> reset_scenario_subsystems preserva longitudes y copy_em_from no hace pánico
+    // 2. EM dinámico (mode = 2) -> cambio a Dirac 3D (escenario 2) -> reset_scenario_subsystems preserva longitudes y copy_em_from no hace pánico
     let mut c = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
     let mut d = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
     c.set_em(2, 0.2, 0.25);
-    c.set_scenario_bare(6);
+    c.set_scenario(2);
     assert_eq!(c.em.rho_ext.len(), c.n);
     assert_eq!(c.em.j_ext.len(), c.dim * c.n);
     assert_eq!(c.em.absorb.len(), c.n);
@@ -1064,4 +1064,91 @@ fn t278_ola1_p0_io_abi_oom_guards_cap_and_asserts() {
     assert_eq!(eval_2order_bd_only(&[]), (0.0, 0, 0));
     let (s_big, nrel_big, n1_big) = eval_2order_bd_only(&vec![0usize; 129]);
     assert!(s_big.is_nan() && nrel_big == 0 && n1_big == 0);
+}
+
+#[test]
+fn t282_wave1_p0_null_ptrs_self_alias_oob_and_fsm_atomicity() {
+    // 1. CRIT-03: YmField::try_new_minimal rechaza desbordamiento sin pánico y set_scenario_sm
+    //    conserva el escenario y ActiveEngine sincronizados ante rechazos o límites.
+    assert!(crate::yangmills::YmField::try_new_minimal(3, 3, usize::MAX).is_none());
+    let ym_ok = crate::yangmills::YmField::try_new_minimal(2, 3, 8).expect("small try_new_minimal");
+    assert_eq!(ym_ok.u.len(), 3 * 8 * 8);
+    assert_eq!(ym_ok.e.len(), 3 * 8 * 3);
+
+    let mut u_sm = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    u_sm.seed_random_soup(0.3, 19);
+    let n0 = u_sm.total_norm();
+    // 2D rejection preserves previous state
+    let mut u2d = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.1, 1.0);
+    u2d.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    assert_eq!(u2d.scenario(), 0);
+    assert_eq!(u2d.engine, u2d.compute_engine());
+    // Valid SM init initializes higgs.phi[4*i+2] == 1.0 and ActiveEngine::StandardModel
+    u_sm.set_scenario_sm(1, true, true, 0.6, 0.4, 0.8);
+    assert!(n0 > 0.0);
+    assert!(u_sm.sm.active && u_sm.scenario() == 6);
+    assert_eq!(u_sm.engine, crate::ActiveEngine::StandardModel);
+    assert_eq!(u_sm.higgs_phi_len() as usize, 4 * u_sm.n);
+    assert!((u_sm.higgs_phi_at(0, 0, 0, 2) - 1.0).abs() < 1e-12);
+
+    // 2. HIGH-01: todos los getters *_ptr() devuelven NULL (nunca NonNull::dangling 0x1/0x4/0x8)
+    //    cuando el búfer subyacente está vacío.
+    let mut u_empty = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_empty.image.clear();
+    u_empty.e_eff.clear();
+    u_empty.spectrum.clear();
+    u_empty.radial.clear();
+    assert_eq!(u_empty.get_image_len(), 0);
+    assert!(u_empty.get_image_ptr().is_null(), "get_image_ptr() vacío debe ser NULL");
+    assert_eq!(u_empty.e_eff_len(), 0);
+    assert!(u_empty.e_eff_ptr().is_null(), "e_eff_ptr() vacío debe ser NULL");
+    assert!(u_empty.spectrum_ptr().is_null());
+    assert!(u_empty.radial_profile_ptr().is_null());
+    assert!(u_empty.vortex_data_ptr().is_null());
+    assert!(u_empty.higgs_vortices_ptr().is_null());
+    assert!(u_empty.field_energy_density_ptr().is_null());
+    assert!(u_empty.soliton_stats_ptr().is_null());
+    assert!(u_empty.autocorrelation_spectrum_ptr().is_null());
+    assert!(u_empty.hawking_map_ptr().is_null());
+
+    // 3. HIGH-02: add_self_shifted coincide bit a bit con add_field_from(&clon) en 2D/3D con y sin muros.
+    let mut u_self = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_self.inject_wavepacket(5, 6, 0, 2.5, 30.0, 0.2, -0.1, 0.0, 0.3);
+    u_self.add_wall(10, 8, 0, 2, 2, 1);
+    let mut u_ref = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_ref.add_wall(10, 8, 0, 2, 2, 1);
+    u_ref.copy_field_from(&u_self);
+    let mut u_snap = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_snap.copy_field_from(&u_self);
+    u_self.add_self_shifted(4, -3, 0, 0.75);
+    u_ref.add_field_from(&u_snap, 4, -3, 0, 0.75);
+    assert_eq!(u_self.buffer_read, u_ref.buffer_read, "add_self_shifted debe coincidir exactamente con add_field_from");
+    // Fase no finita es no-op
+    let before_nan = u_self.buffer_read.clone();
+    u_self.add_self_shifted(2, 2, 0, f32::NAN);
+    assert_eq!(u_self.buffer_read, before_nan);
+
+    // 4. HIGH-04: sw_add_buffer ignora vectores vacíos o mal dimensionados incluso con parts_mode = true
+    let mut u_w = QuantumSpacetimeUniverse::new(8, 8, 8, 0.0, 0.0, 1.0);
+    u_w.set_scenario(3);
+    u_w.set_packet_parts(true);
+    u_w.sw_add_buffer(Vec::new(), [4.0, 4.0, 4.0]);
+    assert!(u_w.sw.parts.is_empty(), "sw_add_buffer nunca debe insertar búferes vacíos en sw.parts");
+    assert_eq!(u_w.sw_buffer_centroid(&[], [4.0, 4.0, 4.0]), [0.0; 4]);
+    u_w.step_n(2);
+
+    // 5. HIGH-05: add_disk_wall no entra en pánico si self.wall está vacío tras OOM en el constructor
+    let mut u_disk = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, -0.03, 1.0);
+    u_disk.wall.clear();
+    u_disk.has_walls = false;
+    u_disk.add_disk_wall(8.0, 8.0, 5.0);
+    assert!(!u_disk.has_walls, "add_disk_wall con wall vacío no debe marcar has_walls");
+
+    // 6. HIGH-06: skyrme_init conserva invariante de ActiveEngine y funciona con reservas falibles
+    let mut u_sky = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.1, 1.0);
+    u_sky.skyrme_init(1, 0.5, 2.5);
+    assert_eq!(u_sky.scenario(), 8);
+    assert_eq!(u_sky.engine, crate::ActiveEngine::Skyrme);
+    assert_eq!(u_sky.engine, u_sky.compute_engine());
+    assert!(u_sky.skyrme_charge().is_finite());
 }

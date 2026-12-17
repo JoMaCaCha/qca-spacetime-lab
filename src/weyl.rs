@@ -185,11 +185,19 @@ impl QuantumSpacetimeUniverse {
         let Some(spec_len) = plane.checked_mul(namp).and_then(|pn| pn.checked_mul(d)) else {
             return (Vec::new(), 0.0);
         };
+        let est_weyl = spec_len.checked_mul(2 * std::mem::size_of::<C>());
+        if !self.check_mode_budget(est_weyl, "el filtro de rama quiral de Weyl") {
+            return (Vec::new(), 0.0);
+        }
         let Some(mut spec) = crate::util::try_alloc_vec(spec_len, cx(0.0, 0.0)) else {
+            self.set_message("Memoria insuficiente para el filtro de rama quiral de Weyl.");
             return (Vec::new(), 0.0);
         };
         let fft_sc_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
-        let mut fft_sc = vec![cx(0.0, 0.0); fft_sc_len];
+        let Some(mut fft_sc) = crate::util::try_alloc_vec(fft_sc_len, cx(0.0, 0.0)) else {
+            self.set_message("Memoria insuficiente para el filtro de rama quiral de Weyl.");
+            return (Vec::new(), 0.0);
+        };
         for p in 0..plane {
             for c in 0..namp {
                 let base = (p * namp + c) * d;
@@ -201,6 +209,8 @@ impl QuantumSpacetimeUniverse {
                 fwd.process_with_scratch(line, &mut fft_sc);
             }
         }
+        // `raw` ya no se vuelve a leer: liberarlo reduce en ~33 % el pico de RAM del filtro.
+        drop(raw);
         // universo auxiliar 2D (corte con k_z fijo) con el mismo campo
         let mut aux = QuantumSpacetimeUniverse::new(w, h, 1, self.mass, 0.0, 1.0);
         aux.set_scenario(3);
@@ -228,11 +238,18 @@ impl QuantumSpacetimeUniverse {
                 s * 0.5 * (1.0 + (PI * t as f64 / (t_max as f64 + 1.0)).cos())
             })
             .collect();
-        let buf_len = plane * 2 * namp;
-        let mut tmp = vec![0.0f64; buf_len];
-        let mut psi = vec![0.0f64; buf_len];
-        let mut acc = vec![0.0f64; buf_len];
-        let mut f = vec![0.0f64; buf_len];
+        let Some(buf_len) = plane.checked_mul(2 * namp) else {
+            return (Vec::new(), 0.0);
+        };
+        let (Some(mut tmp), Some(mut psi), Some(mut acc), Some(mut f)) = (
+            crate::util::try_alloc_vec(buf_len, 0.0f64),
+            crate::util::try_alloc_vec(buf_len, 0.0f64),
+            crate::util::try_alloc_vec(buf_len, 0.0f64),
+            crate::util::try_alloc_vec(buf_len, 0.0f64),
+        ) else {
+            self.set_message("Memoria insuficiente para el filtro de rama quiral de Weyl.");
+            return (Vec::new(), 0.0);
+        };
         for (j, kz) in (0..d).map(|j| wavenumber(j, d)).enumerate() {
             let eps_c = chirality as f64 * wrap_angle(kz - knode[2]);
             aux.sw.kz = kz;
@@ -278,7 +295,13 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        let mut out = vec![0.0f64; self.n * 2 * namp];
+        let Some(out_len) = self.n.checked_mul(2 * namp) else {
+            return (Vec::new(), 0.0);
+        };
+        let Some(mut out) = crate::util::try_alloc_vec(out_len, 0.0f64) else {
+            self.set_message("Memoria insuficiente para el filtro de rama quiral de Weyl.");
+            return (Vec::new(), 0.0);
+        };
         for p in 0..plane {
             for c in 0..namp {
                 let base = (p * namp + c) * d;
@@ -372,6 +395,9 @@ impl QuantumSpacetimeUniverse {
         let chir = if chirality < 0 { -1 } else { 1 };
         let c0 = [x as f64, y as f64, z as f64];
         let (b, _) = self.weyl_filtered_packet(c0, sigma as f64, [kx as f64, ky as f64, kz as f64], chir, half_width as f64, steps.clamp(8, max_steps) as usize);
+        if b.len() != self.sw.psi.len() {
+            return;
+        }
         self.sw_add_buffer(b, c0);
     }
 
@@ -475,6 +501,10 @@ impl QuantumSpacetimeUniverse {
         let k_lim = 4.0 * std::f64::consts::PI;
         let (k0, k1) = ((kz0 as f64).clamp(-k_lim, k_lim), (kz1 as f64).clamp(-k_lim, k_lim));
         let e = spectrum(self, k0);
+        if e.values.len() != n2 || e.vectors.len() != n2 || e.vectors.iter().any(|v| v.len() != n2) {
+            self.sw.kz = saved;
+            return out;
+        }
         let Some(i0) = (0..n2).min_by(|&i, &j| {
             wrap_angle(-e.values[i].arg() - eps0 as f64)
                 .abs()
@@ -497,6 +527,9 @@ impl QuantumSpacetimeUniverse {
             iters += 1;
             let step = h.min((k1 - kz).abs());
             let e = spectrum(self, kz + dir * step);
+            if e.values.len() != n2 || e.vectors.len() != n2 || e.vectors.iter().any(|v| v.len() != n2) {
+                break;
+            }
             // Agrupar autovalores degenerados antes de elegir la rama de máximo solapamiento
             let mut visited = vec![false; n2];
             let mut best_rep = 0usize;
@@ -571,6 +604,11 @@ impl QuantumSpacetimeUniverse {
             }
         }
         let e = crate::linalg::eig(a, n2);
+        if e.values.len() != n2 || e.vectors.len() != n2 || e.vectors.iter().any(|v| v.len() != n2) {
+            self.sw.kz = saved_kz;
+            self.sw.track_flux = saved_track;
+            return Vec::new();
+        }
         let Some(i0) = (0..n2).min_by(|&i, &j| {
             wrap_angle(-e.values[i].arg() - kz0 as f64)
                 .abs()

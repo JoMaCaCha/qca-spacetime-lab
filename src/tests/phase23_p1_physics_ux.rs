@@ -1595,3 +1595,192 @@ fn t279_ola2_p1_physics_numerics_nan_and_state_machines() {
     assert_eq!(done, 3);
     assert_eq!(u_sky.steps_total, st_before + 3, "M-10: step_n en Skyrme debe actualizar steps_total");
 }
+
+#[test]
+fn t283_wave2_p1_budgets_nan_tdvp_eigen_fftn_and_twd() {
+    use crate::dmrg::{run_dmrg, SparseMpo};
+    use crate::fftn::FftN;
+    use crate::linalg::{eig, eigvals};
+    use crate::mps::Mps;
+    use crate::util::cx;
+    use crate::via_c_schwinger2f::{
+        run_u1_dmrg, schwinger_2f_exact_mpo, tdvp_2site_step, U1Cmps, U1Mpo, U1MpoSite,
+    };
+    use crate::yangmills::YmField;
+
+    // 1. HIGH-07: reservas falibles y presupuestos en módulos físicos
+    assert!(
+        YmField::try_new(3, 3, usize::MAX / 2).is_none(),
+        "HIGH-07: YmField::try_new debe rechazar desbordamiento con None"
+    );
+    let mut u_sm = QuantumSpacetimeUniverse::new(4, 4, 4, 0.5, 0.0, 1.0);
+    u_sm.set_scenario_sm(1, false, false, 0.6, 0.4, 0.8);
+    u_sm.inject_sm_packet(0, 2.0, 2.0, 2.0, 1.2, 0.1, 0.0, 0.0, 0);
+    let n_before = u_sm.total_norm();
+    u_sm.sm_random_gauge(0.3, 42);
+    let n_after = u_sm.total_norm();
+    assert!(
+        (n_before - n_after).abs() < 1e-10,
+        "HIGH-07: sm_random_gauge sin color debe preservar densidad ({n_before} vs {n_after})"
+    );
+    let mut u_g = QuantumSpacetimeUniverse::new(16, 16, 1, 0.5, 0.1, 1.0);
+    u_g.set_gravity(1, 0.05);
+    assert_eq!(u_g.grav.mode, 1);
+    u_g.inject_wavepacket(8, 8, 0, 2.0, 10.0, 0.0, 0.0, 0.0, 0.0);
+    u_g.imaginary_time_relax(2, 0.05);
+    assert!(u_g.total_norm().is_finite() && u_g.total_norm() > 0.0);
+
+    // 2. HIGH-08: presupuestos totales de entornos DMRG/U1-DMRG/TDVP sin OOM/panic
+    let huge_dmrg_mpo = SparseMpo {
+        l: 512,
+        d_bond: 64,
+        entries: vec![Vec::new(); 512],
+    };
+    let (e_huge_dmrg, _) = run_dmrg(&huge_dmrg_mpo, 256, 1, 7);
+    assert!(e_huge_dmrg.is_nan(), "HIGH-08: run_dmrg debe rechazar entornos > presupuesto con NaN");
+
+    let huge_u1_mpo = U1Mpo {
+        sites: (0..1024)
+            .map(|i| U1MpoSite {
+                dl: if i == 0 { 1 } else { 64 },
+                dr: if i + 1 == 1024 { 1 } else { 64 },
+                terms: Vec::new(),
+            })
+            .collect(),
+    };
+    let (e_huge_u1, _) = run_u1_dmrg(&huge_u1_mpo, 256, 1);
+    assert!(e_huge_u1.is_nan(), "HIGH-08: run_u1_dmrg debe rechazar entornos > presupuesto con NaN");
+
+    // 3. HIGH-09: apply_schwinger_electric_mpo_theta y U1Cmps propagan NaN (incl. C::new(NaN, 0.0))
+    let mut mps_e = Mps::neel_vacuum(4);
+    let _ = mps_e.apply_schwinger_electric_mpo_theta(cx(f64::NAN, 0.0), &[0; 4], 0.0, 4, 8, 1e-10);
+    assert!(
+        mps_e.a.iter().all(|t| t.iter().all(|z| z.re.is_nan())),
+        "HIGH-09: alpha=NaN en MPO eléctrico debe envenenar tensores con NaN"
+    );
+    let mut mps_poison = Mps::neel_vacuum(4);
+    mps_poison.a[1][0] = cx(f64::NAN, 0.0);
+    let _ = mps_poison.apply_schwinger_electric_mpo_theta(cx(0.0, 0.1), &[0; 4], 0.0, 4, 8, 1e-10);
+    assert!(
+        mps_poison.a.iter().all(|t| t.iter().all(|z| z.re.is_nan())),
+        "HIGH-09: tensor con C(NaN, 0) en MPO eléctrico no debe borrarse a cero finito"
+    );
+
+    let mpo_c = schwinger_2f_exact_mpo(3, 1.0, 0.45, 0.5);
+    let (_, gs_r) = run_u1_dmrg(&mpo_c, 12, 4);
+    let mut gs_nan = U1Cmps::from_real(&gs_r);
+    gs_nan.tensors[1][0] = cx(f64::NAN, 0.0);
+    let n_nan = gs_nan.right_canonicalize();
+    assert!(
+        n_nan.is_nan(),
+        "HIGH-09: right_canonicalize debe detectar C(NaN, 0.0) sin dejarlo pasar por abs_max: {n_nan}"
+    );
+
+    // 4. HIGH-10: tdvp_2site_step rechaza |dt| > 10.0 y limpia espectros obsoletos bond_s[2..]/center_s
+    let mut gs_tdvp = U1Cmps::from_real(&gs_r);
+    let l = gs_tdvp.l;
+    let mut l_env: Vec<Vec<Complex<f64>>> = vec![Vec::new(); l + 1];
+    let mut r_env: Vec<Vec<Complex<f64>>> = vec![Vec::new(); l + 1];
+    l_env[0] = vec![cx(1.0, 0.0)];
+    r_env[l] = vec![cx(1.0, 0.0)];
+    for i in (0..l).rev() {
+        let dli = gs_tdvp.q_bonds[i].len();
+        let dri = gs_tdvp.q_bonds[i + 1].len();
+        let w = &mpo_c.sites[i];
+        let a = &gs_tdvp.tensors[i];
+        let rnext = &r_env[i + 1];
+        let mut rn = vec![cx(0.0, 0.0); dli * w.dl * dli];
+        for t in &w.terms {
+            for s0 in 0..2 {
+                for s1 in 0..2 {
+                    let c = t.c * t.op[s0][s1];
+                    if c == 0.0 {
+                        continue;
+                    }
+                    for al in 0..dli {
+                        for bl in 0..dli {
+                            let mut sum = cx(0.0, 0.0);
+                            for ar in 0..dri {
+                                let av = a[(s0 * dli + al) * dri + ar].conj();
+                                for br in 0..dri {
+                                    sum += av * rnext[(ar * w.dr + t.r) * dri + br] * a[(s1 * dli + bl) * dri + br];
+                                }
+                            }
+                            rn[(al * w.dl + t.l) * dli + bl] += sum * c;
+                        }
+                    }
+                }
+            }
+        }
+        r_env[i] = rn;
+    }
+    let snap_t = gs_tdvp.tensors.clone();
+    assert!(
+        !tdvp_2site_step(&mut gs_tdvp, &mpo_c, &mut l_env, &mut r_env, 15.0, 12),
+        "HIGH-10: tdvp_2site_step debe rechazar |dt| > 10.0 sin clampear silenciosamente"
+    );
+    assert_eq!(gs_tdvp.tensors, snap_t, "HIGH-10: rechazo de |dt| > 10.0 debe preservar el MPS");
+    assert!(
+        tdvp_2site_step(&mut gs_tdvp, &mpo_c, &mut l_env, &mut r_env, 0.1, 12),
+        "HIGH-10: paso TDVP válido debe devolver true"
+    );
+    assert!(
+        gs_tdvp.center_s.is_empty() && gs_tdvp.bond_s.iter().skip(2).all(|b| b.is_empty()),
+        "HIGH-10: tdvp_2site_step debe invalidar bond_s[2..] y center_s obsoletos"
+    );
+    assert!(
+        !gs_tdvp.bond_s[1].is_empty(),
+        "HIGH-10: el último enlace del barrido RL (bond_s[1]) sigue siendo exacto"
+    );
+    let n_rc = gs_tdvp.right_canonicalize();
+    assert!((n_rc - 1.0).abs() < 1e-6 && !gs_tdvp.center_s.is_empty());
+
+    // 5. HIGH-11: linalg::eig/eigvals converge sin zona muerta en bloques 1e-305 ni corromper autovalores 1.0
+    let mixed = vec![
+        cx(1.0, 0.0), cx(0.0, 0.0), cx(0.0, 0.0),
+        cx(0.0, 0.0), cx(0.0, 0.0), cx(1e-305, 0.0),
+        cx(0.0, 0.0), cx(1e-305, 0.0), cx(0.0, 0.0),
+    ];
+    let evs = eigvals(mixed.clone(), 3);
+    assert!(
+        evs.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
+        "HIGH-11: bloque 1e-305 no debe envenenar el espectro con NaN: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|z| (z.re - 1.0).abs() < 1e-12 && z.im.abs() < 1e-12),
+        "HIGH-11: debe preservar el autovalor 1.0: {evs:?}"
+    );
+    let eg = eig(mixed, 3);
+    assert!(
+        eg.values.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+            && eg.vectors.iter().all(|v| v.iter().all(|z| z.re.is_finite() && z.im.is_finite())),
+        "HIGH-11: eig debe devolver autovectores finitos para bloque 1e-305"
+    );
+
+    // 6. HIGH-12: FftN::try_new rechaza ejes extremos antes de llamar a rustfft::FftPlanner
+    assert!(
+        FftN::try_new(usize::MAX / 2, 1, 1).is_none(),
+        "HIGH-12: FftN::try_new(usize::MAX/2, 1, 1) debe devolver None sin panic"
+    );
+    let dummy_fft = FftN::new(usize::MAX / 2, 1, 1);
+    assert_eq!(dummy_fft.len(), 0, "HIGH-12: FftN::new extremo debe caer en plan vacío sin panic");
+
+    // 7. HIGH-13a: set_scenario_twd devuelve bool (true con aviso en dt > 0.5; false en malla 2D)
+    let mut u2d = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    assert!(
+        !u2d.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false),
+        "HIGH-13: set_scenario_twd en 2D debe devolver false"
+    );
+    assert!(!u2d.take_message().is_empty());
+
+    let mut u3d = QuantumSpacetimeUniverse::new(6, 6, 6, 0.5, 0.0, 1.0);
+    assert!(
+        u3d.set_scenario_twd(0.1, 1.0, 0.65, 0.0, false),
+        "HIGH-13: set_scenario_twd con dt=0.65 en 3D válido debe devolver true pese al aviso"
+    );
+    let warn_msg = u3d.take_message();
+    assert!(
+        warn_msg.contains("dt > 0,5"),
+        "HIGH-13: dt=0.65 debe emitir aviso informativo: {warn_msg:?}"
+    );
+}

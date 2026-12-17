@@ -603,7 +603,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     matter_mode: i32,
     m_rep: usize,
 ) -> Option<LoadedPtCheckpoint> {
-    if n_elem == 0 || m_rep == 0 {
+    if n_elem == 0 || n_elem > 128 || m_rep == 0 || m_rep > 64 {
         return None;
     }
     let expected_n = i64::try_from(n_elem).ok()?;
@@ -675,7 +675,7 @@ pub(crate) fn parse_pt_checkpoint_json(
     let betas = betas?;
     if betas.len() != m_rep
         || !betas.iter().all(|b| b.is_finite() && (-10.0..=10.0).contains(b))
-        || !betas.windows(2).all(|w| w[0] <= w[1])
+        || !betas.windows(2).all(|w| w[1] - w[0] > 1e-12)
     {
         return None;
     }

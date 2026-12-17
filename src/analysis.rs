@@ -129,9 +129,12 @@ impl SolitonAnalyzer {
         }
     }
 
-    pub fn ensure_buffers(&mut self, n: usize) {
+    pub fn ensure_buffers(&mut self, n: usize) -> bool {
         if self.labels.len() != n {
-            self.labels = vec![-1; n];
+            let Some(v) = crate::util::try_alloc_vec(n, -1i32) else {
+                return false;
+            };
+            self.labels = v;
             self.stack.clear();
             if self.stack.capacity() > 4096 {
                 self.stack.shrink_to_fit();
@@ -154,6 +157,7 @@ impl SolitonAnalyzer {
             self.taken = vec![false; MAX_SOLITONS];
             self.bucket_next = vec![-1; MAX_SOLITONS];
         }
+        true
     }
 
     pub fn reset(&mut self) {
@@ -412,7 +416,11 @@ impl QuantumSpacetimeUniverse {
     /// empareja con el análisis anterior. Los búferes se reservan en el primer análisis.
     pub(crate) fn run_soliton_analysis(&mut self) -> usize {
         let n = self.n;
-        self.sol.ensure_buffers(n);
+        if !self.sol.ensure_buffers(n) {
+            self.set_message("Memoria insuficiente para el análisis de solitones.");
+            self.sol.count = 0;
+            return 0;
+        }
         let thr = DETECT_FACTOR * self.mean_density() as f32;
         if !thr.is_finite() || thr <= 0.0 {
             self.sol.count = 0;
@@ -840,38 +848,56 @@ impl QuantumSpacetimeUniverse {
             return 0.0;
         }
         let namp = self.nc * self.ncol;
+        if namp == 0 {
+            return 0.0;
+        }
         let stride = self.stride();
         let k_tab: Vec<f64> = (0..k_len).map(|i| wavenumber(i, k_len)).collect();
         let fft = crate::fftn::plan_fft_forward_f64(k_len);
-        let mut line = vec![Complex::new(0.0f64, 0.0); k_len];
+        let Some(total_slots) = namp.checked_mul(k_len) else {
+            return f64::NAN;
+        };
+        let mut lines = Vec::new();
+        if lines.try_reserve_exact(total_slots).is_err() {
+            return f64::NAN;
+        }
+        lines.resize(total_slots, Complex::new(0.0f64, 0.0));
+        let mut non_zero = vec![false; namp];
         let mut scratch = vec![Complex::new(0.0f64, 0.0); fft.get_inplace_scratch_len()];
         let buf = &self.buffer_read;
+        let ch_len = 2 * namp;
         let mut total = 0.0f64;
+        let mut process_fiber = |lines: &mut [Complex<f64>], non_zero: &[bool]| {
+            for (k, &nz) in non_zero.iter().enumerate() {
+                if !nz {
+                    continue;
+                }
+                let slot = &mut lines[k * k_len..(k + 1) * k_len];
+                fft.process_with_scratch(slot, &mut scratch);
+                for (&kk, v) in k_tab.iter().zip(slot.iter()) {
+                    total += kk * v.norm_sqr();
+                }
+            }
+        };
         match a {
             0 => {
                 for z in 0..d {
                     for y in 0..h {
                         let row = (z * h + y) * w;
-                        for k in 0..namp {
-                            let ch_off = 2 * k;
-                            let mut non_zero = false;
-                            for (x, slot) in line.iter_mut().enumerate() {
-                                let base = (row + x) * stride + ch_off;
-                                let re = buf[base] as f64;
-                                let im = buf[base + 1] as f64;
-                                *slot = Complex::new(re, im);
+                        non_zero.fill(false);
+                        for x in 0..w {
+                            let cell_base = (row + x) * stride;
+                            let cell = &buf[cell_base..cell_base + ch_len];
+                            for k in 0..namp {
+                                let re = cell[2 * k] as f64;
+                                let im = cell[2 * k + 1] as f64;
+                                lines[k * k_len + x] = Complex::new(re, im);
                                 if re != 0.0 || im != 0.0 {
-                                    non_zero = true;
+                                    non_zero[k] = true;
                                 }
                             }
-                            if !non_zero {
-                                continue;
-                            }
-                            fft.process_with_scratch(&mut line, &mut scratch);
-                            for (&kk, v) in k_tab.iter().zip(&line) {
-                                total += kk * v.norm_sqr();
-                            }
                         }
+                        process_fiber(&mut lines, &non_zero);
                     }
                 }
             }
@@ -879,26 +905,20 @@ impl QuantumSpacetimeUniverse {
                 for z in 0..d {
                     let plane = z * h * w;
                     for x in 0..w {
-                        for k in 0..namp {
-                            let ch_off = 2 * k;
-                            let mut non_zero = false;
-                            for (y, slot) in line.iter_mut().enumerate() {
-                                let base = (plane + y * w + x) * stride + ch_off;
-                                let re = buf[base] as f64;
-                                let im = buf[base + 1] as f64;
-                                *slot = Complex::new(re, im);
+                        non_zero.fill(false);
+                        for y in 0..h {
+                            let cell_base = (plane + y * w + x) * stride;
+                            let cell = &buf[cell_base..cell_base + ch_len];
+                            for k in 0..namp {
+                                let re = cell[2 * k] as f64;
+                                let im = cell[2 * k + 1] as f64;
+                                lines[k * k_len + y] = Complex::new(re, im);
                                 if re != 0.0 || im != 0.0 {
-                                    non_zero = true;
+                                    non_zero[k] = true;
                                 }
                             }
-                            if !non_zero {
-                                continue;
-                            }
-                            fft.process_with_scratch(&mut line, &mut scratch);
-                            for (&kk, v) in k_tab.iter().zip(&line) {
-                                total += kk * v.norm_sqr();
-                            }
                         }
+                        process_fiber(&mut lines, &non_zero);
                     }
                 }
             }
@@ -908,26 +928,20 @@ impl QuantumSpacetimeUniverse {
                     let row = y * w;
                     for x in 0..w {
                         let col = row + x;
-                        for k in 0..namp {
-                            let ch_off = 2 * k;
-                            let mut non_zero = false;
-                            for (z, slot) in line.iter_mut().enumerate() {
-                                let base = (z * plane_stride + col) * stride + ch_off;
-                                let re = buf[base] as f64;
-                                let im = buf[base + 1] as f64;
-                                *slot = Complex::new(re, im);
+                        non_zero.fill(false);
+                        for z in 0..d {
+                            let cell_base = (z * plane_stride + col) * stride;
+                            let cell = &buf[cell_base..cell_base + ch_len];
+                            for k in 0..namp {
+                                let re = cell[2 * k] as f64;
+                                let im = cell[2 * k + 1] as f64;
+                                lines[k * k_len + z] = Complex::new(re, im);
                                 if re != 0.0 || im != 0.0 {
-                                    non_zero = true;
+                                    non_zero[k] = true;
                                 }
                             }
-                            if !non_zero {
-                                continue;
-                            }
-                            fft.process_with_scratch(&mut line, &mut scratch);
-                            for (&kk, v) in k_tab.iter().zip(&line) {
-                                total += kk * v.norm_sqr();
-                            }
                         }
+                        process_fiber(&mut lines, &non_zero);
                     }
                 }
             }
@@ -951,7 +965,7 @@ impl QuantumSpacetimeUniverse {
 
     /// n × 12 floats: [id, N, cx, cy, cz, vx, vy, vz, radio de giro, E pico, ω, tipo].
     pub fn soliton_stats_ptr(&self) -> *const f32 {
-        self.sol.stats.as_ptr()
+        crate::util::slice_ptr_or_null(&self.sol.stats)
     }
 
     /// Longitud en `f32` de la porción activa de `soliton_stats_ptr` (`12 * soliton_count()`).
@@ -983,9 +997,15 @@ impl QuantumSpacetimeUniverse {
         }
         let inv = 1.0 / mean;
         if self.cbuf.len() != self.n {
-            self.cbuf.resize(self.n, Complex::new(0.0, 0.0));
+            if !crate::util::try_resize_vec(&mut self.cbuf, self.n, Complex::new(0.0, 0.0)) {
+                self.set_message("Memoria insuficiente para el espectro de potencias.");
+                return;
+            }
+            self.cbuf.truncate(self.n);
         }
-        self.ensure_fft();
+        if !self.ensure_fft() {
+            return;
+        }
         let mut buf = std::mem::take(&mut self.cbuf);
         for (i, slot) in buf.iter_mut().enumerate().take(self.n) {
             *slot = Complex::new(self.density(i) as f64 * inv - 1.0, 0.0);
@@ -1028,7 +1048,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn spectrum_ptr(&self) -> *const f32 {
-        self.spectrum.as_ptr()
+        crate::util::slice_ptr_or_null(&self.spectrum)
     }
 
     pub fn spectrum_len(&self) -> usize {
@@ -1166,7 +1186,9 @@ impl QuantumSpacetimeUniverse {
         let mean = sum_e / n.max(1) as f64;
         let thr = ((4.0 * mean) as f32).max(peak_e * 1e-4);
         let dims = [self.w as f64, self.h as f64, self.d as f64];
-        let mut visited = vec![false; n];
+        let Some(mut visited) = crate::util::try_alloc_vec(n, false) else {
+            return vec![f64::NAN; 7];
+        };
         let mut stack: Vec<usize> = Vec::with_capacity(256);
         let mut comp_cells: Vec<usize> = Vec::with_capacity(256);
         let mut comp_radial: Vec<(f64, f64)> = Vec::with_capacity(256);

@@ -348,6 +348,11 @@ class TestOla4ProvenanceAndDocs(unittest.TestCase):
             self.assertEqual(payload.get("crate_version"), cargo_ver, f"{jf.name} missing crate_version={cargo_ver}")
             git_sha = payload.get("git_sha")
             self.assertTrue(isinstance(git_sha, str) and len(git_sha) >= 7, f"{jf.name} missing git_sha")
+            rustc_ver = payload.get("rustc_version")
+            self.assertTrue(
+                isinstance(rustc_ver, str) and rustc_ver.strip() and rustc_ver.strip().lower() != "unknown",
+                f"{jf.name} missing valid rustc_version: {rustc_ver!r}",
+            )
 
     def test_docs_and_citation_in_sync(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -489,8 +494,11 @@ class TestOla4AuditWave4(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "Duplicate mode"):
                 vvb.verify_fss_datasets(td_p)
 
+    @unittest.skipIf(vpc is None, "videos_divulgacion/ is not present in this checkout")
     def test_b11_video_wait_wasm_ready_detects_fatal_banner(self) -> None:
-        from videos_divulgacion import video_pipeline_common as vpc
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
 
         class FakePage:
             def __init__(self, fatal_msg: str) -> None:
@@ -504,12 +512,256 @@ class TestOla4AuditWave4(unittest.TestCase):
                 return self._fatal
 
         ok_page = FakePage("")
-        vpc.wait_wasm_ready(ok_page)
+        mod.wait_wasm_ready(ok_page)
         self.assertTrue(ok_page.waited)
 
         bad_page = FakePage("WASM init crashed")
         with self.assertRaisesRegex(RuntimeError, "fatal-banner"):
-            vpc.wait_wasm_ready(bad_page)
+            mod.wait_wasm_ready(bad_page)
+
+    def test_wave1_crit01_no_unguarded_video_imports(self) -> None:
+        """CRIT-01: test_scripts.py must never import untracked videos_divulgacion unconditionally."""
+        import ast
+
+        src = pathlib.Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=__file__)
+        guarded_nodes: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                catches_import = any(
+                    (
+                        h.type is None
+                        or (isinstance(h.type, ast.Name) and h.type.id in {"ImportError", "ModuleNotFoundError"})
+                        or (
+                            isinstance(h.type, ast.Tuple)
+                            and any(
+                                isinstance(el, ast.Name) and el.id in {"ImportError", "ModuleNotFoundError"}
+                                for el in h.type.elts
+                            )
+                        )
+                    )
+                    for h in node.handlers
+                )
+                if catches_import:
+                    for sub in node.body:
+                        for inner in ast.walk(sub):
+                            guarded_nodes.add(id(inner))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "video_pipeline_common" or alias.name.startswith("videos_divulgacion"):
+                        self.assertIn(
+                            id(node),
+                            guarded_nodes,
+                            f"Unguarded import of {alias.name!r} at line {node.lineno} breaks CI checkouts",
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = node.module or ""
+                if mod_name == "video_pipeline_common" or mod_name.startswith("videos_divulgacion"):
+                    self.assertIn(
+                        id(node),
+                        guarded_nodes,
+                        f"Unguarded from-import of {mod_name!r} at line {node.lineno} breaks CI checkouts",
+                    )
+
+        # Also verify test_b11_video_wait_wasm_ready_detects_fatal_banner skips cleanly when vpc is None
+        orig_vpc = globals()["vpc"]
+        try:
+            globals()["vpc"] = None
+            with self.assertRaises(unittest.SkipTest):
+                self.test_b11_video_wait_wasm_ready_detects_fatal_banner()
+        finally:
+            globals()["vpc"] = orig_vpc
+
+    def test_wave2_high14_via_c_primary_and_cft_duplicates(self) -> None:
+        """HIGH-14a: verify_via_c_schwinger_exact must validate via_c_schwinger2f.csv, via_c_resumen.json, and reject duplicate N_r."""
+        # 1. Committed repository artifacts must pass both helpers cleanly
+        data_dir = ROOT / "datos_investigacion"
+        n_rows, max_err = via_c.verify_cft_scaling_csv(data_dir / "via_c_cft_scaling.csv")
+        self.assertGreaterEqual(n_rows, 4)
+        self.assertLess(max_err, 1e-5)
+        via_c.verify_via_c_primary_artifacts(data_dir)
+
+        # 2. Duplicate N_r in via_c_cft_scaling.csv must be rejected
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            cft_lines = (data_dir / "via_c_cft_scaling.csv").read_text(encoding="utf-8").strip().splitlines()
+            dup_csv = td_p / "via_c_cft_scaling.csv"
+            dup_csv.write_text("\n".join(cft_lines + [cft_lines[1]]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "Duplicate N_r"):
+                via_c.verify_cft_scaling_csv(dup_csv)
+
+        # 3. Missing via_c_schwinger2f.csv or via_c_resumen.json must be rejected
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            with self.assertRaisesRegex(AssertionError, "via_c_schwinger2f.csv"):
+                via_c.verify_via_c_primary_artifacts(td_p)
+
+            (td_p / "via_c_schwinger2f.csv").write_text(
+                (data_dir / "via_c_schwinger2f.csv").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "via_c_resumen.json"):
+                via_c.verify_via_c_primary_artifacts(td_p)
+
+    @unittest.skipIf(vpc is None, "videos_divulgacion/ is not present in this checkout")
+    def test_wave2_high14_favicon_exact_route(self) -> None:
+        """HIGH-14b: /favicon.svg must resolve to favicon.svg, not index.html."""
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            (td_p / "index.html").write_text("<html></html>", encoding="utf-8")
+            (td_p / "favicon.svg").write_text("<svg></svg>", encoding="utf-8")
+            handler = object.__new__(mod._AllowlistedLabHandler)
+            handler.directory = str(td_p)
+            fav_path = handler._resolve_allowed_fs_path("/favicon.svg")
+            idx_path = handler._resolve_allowed_fs_path("/")
+            self.assertIsNotNone(fav_path)
+            self.assertIsNotNone(idx_path)
+            if fav_path is None or idx_path is None:
+                self.fail("Expected non-None resolved paths for /favicon.svg and /")
+            self.assertEqual(fav_path.name, "favicon.svg")
+            self.assertEqual(idx_path.name, "index.html")
+
+    def test_wave3_med01_rejects_directory_and_junction_targets(self) -> None:
+        """MED-01: _reject_symlink_target_and_parent must reject directories and NTFS junctions."""
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            sub_dir = td_p / "existing_dir"
+            sub_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "directory"):
+                common._reject_symlink_target_and_parent(sub_dir)
+
+            f_path = td_p / "ok.txt"
+            f_path.write_text("ok", encoding="utf-8")
+            # Simulate a junction via _is_symlink_or_junction returning True on parent
+            orig_fn = common._is_symlink_or_junction
+            with mock.patch.object(
+                common,
+                "_is_symlink_or_junction",
+                side_effect=lambda p: p == td_p or orig_fn(p),
+            ):
+                with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                    common._reject_symlink_target_and_parent(f_path)
+
+    def test_wave3_med19_via_b_mandatory_companions_and_numeric_dedup(self) -> None:
+        """MED-19: verify_wl_and_large_nf must require companion CSVs and deduplicate numeric beta keys."""
+        data_dir = ROOT / "datos_investigacion"
+        # Full committed repository must pass cleanly
+        via_b.verify_wl_and_large_nf(data_dir)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            # Copy all required files except one mandatory companion CSV
+            required = [
+                "via_b_wl_multiseed.csv",
+                "via_b_large_nf_fss.csv",
+                "via_b_wl_multicanonical.csv",
+                "via_b_matter_mass_nf.csv",
+                "via_b_fss_20rep_full.csv",
+                "via_b_causal_pt_scaling.csv",
+                "via_b_causal_pt_full.csv",
+            ]
+            for name in required[:-1]:
+                (td_p / name).write_text((data_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "Missing mandatory Pathway B companion dataset"):
+                via_b.verify_wl_and_large_nf(td_p)
+
+            # Now copy the last companion CSV with a numerically duplicate beta ("0.0" vs "0.00000")
+            lines = (data_dir / required[-1]).read_text(encoding="utf-8").strip().splitlines()
+            hdr = lines[0].split(",")
+            beta_idx = hdr.index("beta")
+            dup_cols = lines[1].split(",")
+            dup_cols[beta_idx] = f"{float(dup_cols[beta_idx]):.6f}"
+            (td_p / required[-1]).write_text("\n".join(lines + [",".join(dup_cols)]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "Duplicate key"):
+                via_b.verify_wl_and_large_nf(td_p)
+
+    @unittest.skipIf(vpc is None, "videos_divulgacion/ is not present in this checkout")
+    def test_wave3_med05_video_pipeline_guards_and_mime_map(self) -> None:
+        """MED-05: video_pipeline_common enforces strict timeline/graph/ffmpeg guards and JS/WASM MIME types."""
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
+
+        # 1. Explicit MIME map covers JS/MJS/WASM/SVG on Windows registries
+        self.assertIn("javascript", mod._AllowlistedLabHandler.extensions_map[".js"])
+        self.assertIn("javascript", mod._AllowlistedLabHandler.extensions_map[".mjs"])
+        self.assertEqual(mod._AllowlistedLabHandler.extensions_map[".wasm"], "application/wasm")
+        self.assertEqual(mod._AllowlistedLabHandler.extensions_map[".svg"], "image/svg+xml")
+
+        # 2. compute_timeline rejects overlapping interior xfade (2*transicion >= dur[1]) and NaN on 1 seg
+        segs3 = [{"id": "s1"}, {"id": "s2"}, {"id": "s3"}]
+        tiempos3 = {"s1": {"duracion": 3.0}, "s2": {"duracion": 1.0}, "s3": {"duracion": 3.0}}
+        with self.assertRaisesRegex(ValueError, "interior|solapa"):
+            mod.compute_timeline(segs3, tiempos3, transicion=0.5)
+        with self.assertRaises(ValueError):
+            mod.compute_timeline([{"id": "s1"}], {"s1": {"duracion": 2.0}}, transicion=float("nan"))
+
+        # 3. build_xfade_graph and build_audio_mix_graph reject empty lists and bad segment IDs
+        with self.assertRaises(ValueError):
+            mod.build_xfade_graph([], [], 0.5, 5.0)
+        with self.assertRaises(ValueError):
+            mod.build_xfade_graph([{"id": "../evil"}], [0.0], 0.5, 5.0)
+        with self.assertRaises(ValueError):
+            mod.build_audio_mix_graph([], {}, [], 5.0, con_musica=False)
+        with self.assertRaises(ValueError):
+            mod.build_audio_mix_graph(
+                [{"id": "../evil"}], {"../evil": {"entrada": 0.0}}, [0.0], 5.0, con_musica=False,
+            )
+
+        # 4. ffmpeg_mjpeg_pipe validates fps/crf/preset before launching ffmpeg
+        with tempfile.TemporaryDirectory() as td:
+            out_mp4 = pathlib.Path(td) / "out.mp4"
+            with self.assertRaises(ValueError):
+                with mod.ffmpeg_mjpeg_pipe(out_mp4, fps=0):
+                    pass
+            with self.assertRaises(ValueError):
+                with mod.ffmpeg_mjpeg_pipe(out_mp4, fps=30, preset="evil;rm"):
+                    pass
+            with self.assertRaises(ValueError):
+                with mod.ffmpeg_mjpeg_pipe(out_mp4, fps=30, crf=99):
+                    pass
+
+    def test_wave4_low04_csv_empty_header_and_lin_fit_extreme_bool(self) -> None:
+        """LOW-04: load_csv rejects empty/whitespace headers; lin_fit_r2 rejects bools and scales 1e308 safely."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            p_empty = td_p / "empty_hdr.csv"
+            p_empty.write_text("a,,b\n1,2,3\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate or empty CSV header"):
+                common.load_csv(p_empty)
+
+            p_ws = td_p / "ws_hdr.csv"
+            p_ws.write_text("a,   ,b\n1,2,3\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate or empty CSV header"):
+                common.load_csv(p_ws)
+
+        a_b, b_b, r2_b = common.lin_fit_r2([True, False], [1.0, 2.0])
+        self.assertTrue(math.isnan(a_b) and math.isnan(b_b) and math.isnan(r2_b))
+
+        # Extreme 1e308 values (sum = 2.5e308 > DBL_MAX) must not overflow mean computation
+        a_hi, b_hi, r2_hi = common.lin_fit_r2([1.0e308, 1.5e308], [0.5e308, 0.75e308])
+        self.assertTrue(math.isfinite(a_hi) and math.isfinite(b_hi) and math.isfinite(r2_hi))
+        self.assertAlmostEqual(b_hi, 0.5, places=9)
+        self.assertAlmostEqual(r2_hi, 1.0, places=9)
+
+    @unittest.skipIf(vpc is None, "videos_divulgacion/ is not present in this checkout")
+    def test_wave4_low06_dividir_subtitulo_no_sentinel_and_strict_len(self) -> None:
+        """LOW-06: dividir_subtitulo_seguro has no in-band sentinel collision and enforces max_len."""
+        mod = vpc
+        if mod is None:
+            raise unittest.SkipTest("videos_divulgacion/ is not present in this checkout")
+        tricky = " ".join(["\x00DONE\x00texto"] * 12)
+        lines = mod.dividir_subtitulo_seguro(tricky, max_len=40)
+        self.assertGreaterEqual(len(lines), 3)
+        self.assertEqual(" ".join(lines), tricky)
+        self.assertTrue(all(len(ln) <= 40 for ln in lines), f"Line exceeded max_len=40: {lines}")
 
 
 if __name__ == "__main__":

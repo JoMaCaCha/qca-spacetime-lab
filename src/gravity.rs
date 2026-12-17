@@ -80,22 +80,46 @@ impl Gravity {
 
 impl QuantumSpacetimeUniverse {
     /// Reserva únicamente el búfer de potencial externo `phi_ext` (sin asignar campos dinámicos).
-    pub(crate) fn ensure_ext_gravity_buffer(&mut self) {
+    pub(crate) fn ensure_ext_gravity_buffer(&mut self) -> bool {
         let n = self.n;
         if self.grav.phi_ext.len() != n {
-            self.grav.phi_ext.resize(n, 0.0);
+            if !self.check_mode_budget(n.checked_mul(std::mem::size_of::<f32>()), "el potencial gravitatorio externo") {
+                return false;
+            }
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para asignar el potencial gravitatorio externo.");
+                return false;
+            };
+            self.grav.phi_ext = v;
         }
+        true
     }
 
     /// Reserva los búferes de Poisson (`gbuf` y `poisson_kernel`) bajo demanda.
-    pub(crate) fn ensure_poisson_buffers(&mut self) {
+    pub(crate) fn ensure_poisson_buffers(&mut self) -> bool {
         let n = self.n;
-        if self.grav.gbuf.len() != n {
-            self.grav.gbuf.resize(n, Complex::new(0.0, 0.0));
+        let need_gbuf = self.grav.gbuf.len() != n;
+        let need_kern = self.grav.poisson_kernel.len() != n;
+        if need_gbuf || need_kern {
+            let per_cell = (if need_gbuf { std::mem::size_of::<Complex<f64>>() } else { 0 })
+                + (if need_kern { std::mem::size_of::<f32>() } else { 0 });
+            if !self.check_mode_budget(n.checked_mul(per_cell), "el solucionador gravitatorio de Poisson") {
+                return false;
+            }
         }
-        if self.grav.poisson_kernel.len() != n {
+        if need_gbuf {
+            let Some(v) = crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)) else {
+                self.set_message("Memoria insuficiente para asignar el búfer FFT de gravedad.");
+                return false;
+            };
+            self.grav.gbuf = v;
+        }
+        if need_kern {
             let (w, h, d) = (self.w, self.h, self.d);
-            let mut kernel = vec![0.0f32; n];
+            let Some(mut kernel) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para asignar el núcleo de Poisson.");
+                return false;
+            };
             for z in 0..d {
                 for y in 0..h {
                     for x in 0..w {
@@ -111,18 +135,36 @@ impl QuantumSpacetimeUniverse {
             }
             self.grav.poisson_kernel = kernel;
         }
+        true
     }
 
     /// Reserva de forma diferida los búferes del modo gravedad dinámico (`phi`, `phi_prev`) y Poisson.
-    pub(crate) fn ensure_gravity_buffers(&mut self) {
+    pub(crate) fn ensure_gravity_buffers(&mut self) -> bool {
         let n = self.n;
-        if self.grav.phi.len() != n {
-            self.grav.phi.resize(n, 0.0);
+        let need_phi = self.grav.phi.len() != n;
+        let need_prev = self.grav.phi_prev.len() != n;
+        if need_phi || need_prev {
+            let per_cell = (if need_phi { std::mem::size_of::<f32>() } else { 0 })
+                + (if need_prev { std::mem::size_of::<f32>() } else { 0 });
+            if !self.check_mode_budget(n.checked_mul(per_cell), "los búferes de gravedad") {
+                return false;
+            }
         }
-        if self.grav.phi_prev.len() != n {
-            self.grav.phi_prev.resize(n, 0.0);
+        if need_phi {
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para asignar el campo gravitatorio.");
+                return false;
+            };
+            self.grav.phi = v;
         }
-        self.ensure_poisson_buffers();
+        if need_prev {
+            let Some(v) = crate::util::try_alloc_vec(n, 0.0f32) else {
+                self.set_message("Memoria insuficiente para asignar el historial gravitatorio.");
+                return false;
+            };
+            self.grav.phi_prev = v;
+        }
+        self.ensure_poisson_buffers()
     }
 
     pub(crate) fn update_phi_minmax(&mut self) {
@@ -175,10 +217,14 @@ impl QuantumSpacetimeUniverse {
     /// Resuelve −∇²_red Φ = 4π(ρ − ⟨ρ⟩) por FFT para la densidad `rho` (N_celdas) y deja Φ en `out`.
     pub(crate) fn poisson_solve(&mut self, rho_source: PoissonSource, out_ext: bool) {
         if out_ext {
-            self.ensure_ext_gravity_buffer();
-            self.ensure_poisson_buffers();
-        } else {
-            self.ensure_gravity_buffers();
+            if !self.ensure_ext_gravity_buffer() || !self.ensure_poisson_buffers() {
+                return;
+            }
+        } else if !self.ensure_gravity_buffers() {
+            return;
+        }
+        if !self.ensure_fft() {
+            return;
         }
         let n = self.n;
         let mut buf = std::mem::take(&mut self.grav.gbuf);
@@ -213,7 +259,6 @@ impl QuantumSpacetimeUniverse {
                 }
             }
         }
-        self.ensure_fft();
         if let Some(fft) = self.fft.as_mut() {
             fft.forward(&mut buf);
         }
@@ -304,7 +349,9 @@ impl QuantumSpacetimeUniverse {
     /// El esquema `(1 + η/2)·Φ_{t+1} = 2·Φ_t − (1 − η/2)·Φ_{t-1} + c_g²·(∇²Φ_t + 4π(ρ_t − ρ̄))`
     /// conserva exactamente el límite CFL `c_g < 1/√dim` para todo `η ≥ 0`.
     fn gravity_wave_step(&mut self) {
-        self.ensure_gravity_buffers();
+        if !self.ensure_gravity_buffers() {
+            return;
+        }
         let (w, h, d) = (self.w, self.h, self.d);
         let mean = self.gravity_mean_density();
         let c2 = self.grav.cg * self.grav.cg;
@@ -366,25 +413,39 @@ impl QuantumSpacetimeUniverse {
         }
         let m_star = self.band_mass().max(1e-6);
         let inv_sqrt = 1.0 / (namp as f64).sqrt();
+        let use_grav = self.grav.mode != 0 || self.grav.has_ext;
+        if self.grav.mode != 0 {
+            if !self.ensure_gravity_buffers() {
+                return;
+            }
+        } else if self.grav.has_ext && !self.ensure_ext_gravity_buffer() {
+            return;
+        }
+        // Presupuesto para phi (16B) + prev_phi (16B) + kin (8B) + exp_half (8B) = 48 B/celda;
+        // `rho` reutiliza `self.grav.gbuf` cuando `grav.mode != 0` para ahorrar 16 B/celda adicionales.
+        let est_relax = n.checked_mul(2 * std::mem::size_of::<Complex<f64>>() + 2 * std::mem::size_of::<f64>());
+        if !self.check_mode_budget(est_relax, "la relajación en tiempo imaginario") {
+            return;
+        }
+        let (Some(mut phi), Some(mut prev_phi), Some(mut kin), Some(mut exp_half)) = (
+            crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)),
+            crate::util::try_alloc_vec(n, Complex::new(0.0, 0.0)),
+            crate::util::try_alloc_vec(n, 0.0f64),
+            crate::util::try_alloc_vec(n, 1.0f64),
+        ) else {
+            self.set_message("Memoria insuficiente para la relajación en tiempo imaginario.");
+            return;
+        };
         // φ = Σψ/√(n_c·N) en un búfer complejo f64 propio (solo se usa aquí, fuera de step)
-        let mut phi: Vec<Complex<f64>> = (0..n)
-            .map(|i| {
-                let (sr, si) = self.sum_psi_at(i);
-                Complex::new(sr as f64 * inv_sqrt, si as f64 * inv_sqrt)
-            })
-            .collect();
+        for (i, slot) in phi.iter_mut().enumerate().take(n) {
+            let (sr, si) = self.sum_psi_at(i);
+            *slot = Complex::new(sr as f64 * inv_sqrt, si as f64 * inv_sqrt);
+        }
         let norm0: f64 = phi.iter().map(|v| v.norm_sqr()).sum();
         if norm0 <= 0.0 || !norm0.is_finite() {
             return;
         }
-        let use_grav = self.grav.mode != 0 || self.grav.has_ext;
-        if self.grav.mode != 0 {
-            self.ensure_gravity_buffers();
-        } else if self.grav.has_ext {
-            self.ensure_ext_gravity_buffer();
-        }
         let mut fft = self.em_fft();
-        let mut kin = vec![0.0f64; n];
         for (i, k) in kin.iter_mut().enumerate() {
             let (x, y, z) = self.coords(i);
             let kx = crate::fftn::wavenumber(x, self.w);
@@ -393,9 +454,11 @@ impl QuantumSpacetimeUniverse {
             *k = (-dtau * (kx * kx + ky * ky + kz * kz) / (2.0 * m_star)).exp();
         }
         let gamma = self.grav.gamma_eff() as f64;
-        let mut exp_half = vec![1.0f64; n];
-        let mut rho = vec![Complex::new(0.0, 0.0); n];
-        let mut prev_phi = phi.clone();
+        let mut rho = if use_grav && self.grav.mode != 0 {
+            std::mem::take(&mut self.grav.gbuf)
+        } else {
+            Vec::new()
+        };
         let g = self.g as f64;
         let emax = self.e_max as f64;
         for _ in 0..iterations {
@@ -444,6 +507,9 @@ impl QuantumSpacetimeUniverse {
             for v in phi.iter_mut() {
                 *v *= s;
             }
+        }
+        if use_grav && self.grav.mode != 0 {
+            self.grav.gbuf = rho;
         }
         self.em.fft = Some(fft);
         if !phi.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
@@ -497,9 +563,12 @@ impl QuantumSpacetimeUniverse {
         let was = self.grav.mode;
         self.grav.mode = mode;
         if mode != 0 && (was == 0 || was != mode) {
-            self.ensure_gravity_buffers();
+            if !self.ensure_gravity_buffers() {
+                self.grav.mode = was;
+                return;
+            }
             self.poisson_solve(PoissonSource::Matter, false);
-            if mode == 2 {
+            if mode == 2 && self.grav.phi_prev.len() == self.grav.phi.len() {
                 self.grav.phi_prev.copy_from_slice(&self.grav.phi);
             }
             self.update_phi_minmax();
@@ -640,7 +709,9 @@ impl QuantumSpacetimeUniverse {
             self.clear_external_gravity();
             return;
         }
-        self.ensure_ext_gravity_buffer();
+        if !self.ensure_ext_gravity_buffer() {
+            return;
+        }
         let amp = (amplitude as f64).clamp(-1e6, 1e6);
         let w = self.w as f64;
         for (i, dst) in self.grav.phi_ext.iter_mut().enumerate().take(self.n) {
@@ -762,7 +833,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Pares [⟨E⟩ de la capa, número de celdas] de `compute_radial_profile`.
     pub fn radial_profile_ptr(&self) -> *const f64 {
-        self.radial.as_ptr()
+        crate::util::slice_ptr_or_null(&self.radial)
     }
 
     /// Longitud total en `f64` del búfer `radial_profile_ptr`.

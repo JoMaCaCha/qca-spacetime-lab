@@ -210,6 +210,93 @@ def verify_schrieffer_wolff_xxz(v_a: float, v_b: float, j_large: float = 50.0) -
     return delta_num, delta_exact, abs(delta_num - delta_exact)
 
 
+def verify_cft_scaling_csv(csv_cft: pathlib.Path) -> tuple[int, float]:
+    """Validate via_c_cft_scaling.csv against exact Peschel entropy, rejecting duplicate N_r rows."""
+    check(csv_cft.exists(), f"Missing mandatory CFT scaling dataset: {csv_cft}")
+    max_peschel_err = 0.0
+    seen_nr_cft: set[int] = set()
+    for row in load_csv(csv_cft):
+        nr_cft = parse_int(row["N_r"], "cft.N_r")
+        check(nr_cft not in seen_nr_cft, f"Duplicate N_r={nr_cft} in {csv_cft}")
+        seen_nr_cft.add(nr_cft)
+        l_sites = parse_int(row["L_sites"], f"cft(N_r={nr_cft}).L_sites")
+        check(l_sites == 2 * nr_cft and l_sites > 0, f"Inconsistent L_sites={l_sites} for N_r={nr_cft}")
+        s_rust = require_finite(row["S_J0_exact"], f"cft(N_r={nr_cft}).S_J0_exact")
+        s_j25_sym = require_finite(row["S_J25_sym_c1"], f"cft(N_r={nr_cft}).S_J25_sym_c1")
+        s_j1_asym = require_finite(row["S_J1_asym"], f"cft(N_r={nr_cft}).S_J1_asym")
+        s_j25_neel = require_finite(row["S_J25_asym_neel"], f"cft(N_r={nr_cft}).S_J25_asym_neel")
+        check(
+            s_rust > s_j1_asym > s_j25_sym > 0.0 and s_j25_neel > 0.0,
+            f"Unexpected CFT entropy ordering at N_r={nr_cft}: {row}",
+        )
+        s_py = exact_peschel_free_entropy(nr_cft)
+        check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
+        err_s = abs(s_py - s_rust)
+        max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
+        print(f"  N_r={nr_cft:2d} (L={l_sites:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
+    check(len(seen_nr_cft) >= 4, f"Expected at least 4 unique N_r rows in {csv_cft}, got {len(seen_nr_cft)}")
+    check(
+        math.isfinite(max_peschel_err) and max_peschel_err < 1e-5,
+        f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}",
+    )
+    return len(seen_nr_cft), max_peschel_err
+
+
+def verify_via_c_primary_artifacts(data_dir: pathlib.Path, v_a: float = 1.0, v_b: float = 0.45) -> None:
+    """Validate mandatory primary Pathway C artifacts: via_c_schwinger2f.csv and via_c_resumen.json."""
+    v_geom = math.sqrt(v_a * v_b)
+    csv_primary = data_dir / "via_c_schwinger2f.csv"
+    check(csv_primary.exists(), f"Missing primary Schwinger 2f dataset: {csv_primary}")
+    rows = load_csv(csv_primary)
+    check(len(rows) >= 5, f"Expected >= 5 rows in {csv_primary}, got {len(rows)}")
+    seen_j: set[float] = set()
+    parsed_rows: list[tuple[float, float, float, float, float, float]] = []
+    for row in rows:
+        jg = require_finite(row["J"], "schwinger2f.J")
+        va = require_finite(row["vA_IR"], f"schwinger2f(J={jg}).vA_IR")
+        vb = require_finite(row["vB_IR"], f"schwinger2f(J={jg}).vB_IR")
+        mis = require_finite(row["mismatch"], f"schwinger2f(J={jg}).mismatch")
+        om = require_finite(row["omega_sym"], f"schwinger2f(J={jg}).omega_sym")
+        e0 = require_finite(row["E0"], f"schwinger2f(J={jg}).E0")
+        j_key = round(jg, 6)
+        check(j_key not in seen_j, f"Duplicate J={jg} in {csv_primary}")
+        seen_j.add(j_key)
+        check(jg >= 0.0 and va > 0.0 and vb > 0.0 and om > 0.0 and e0 < 0.0,
+              f"Invalid physical bounds at J={jg} in {csv_primary}: {row}")
+        if abs(jg) < 1e-9:
+            check(abs(va - v_a) < 1e-5 and abs(vb - v_b) < 1e-5,
+                  f"Free-limit mismatch in {csv_primary}: vA={va}, vB={vb}")
+            check(mis > 0.5, f"Expected large free-limit mismatch at J=0 in {csv_primary}: {mis}")
+        else:
+            check(0.0 <= mis < 1e-2, f"Expected IR synchronization (mismatch < 1e-2) at J={jg} in {csv_primary}: {mis}")
+        parsed_rows.append((jg, va, vb, mis, om, e0))
+    check(0.0 in seen_j, f"Missing J=0.0 baseline row in {csv_primary}")
+    parsed_rows.sort(key=lambda r: r[0])
+    for prev, nxt in zip(parsed_rows, parsed_rows[1:]):
+        check(nxt[5] > prev[5], f"Expected E0 strictly increasing with J in {csv_primary}: {prev} -> {nxt}")
+
+    json_primary = data_dir / "via_c_resumen.json"
+    check(json_primary.exists(), f"Missing primary Pathway C summary JSON: {json_primary}")
+    doc = load_json(json_primary)
+    for str_key in ("schema_version", "crate_version", "git_sha"):
+        val = doc.get(str_key)
+        check(isinstance(val, str) and len(val.strip()) > 0, f"Invalid {str_key} in {json_primary}: {val!r}")
+    check(doc.get("via") == "C", f"Unexpected via tag in {json_primary}: {doc.get('via')!r}")
+    nr_ex = parse_int(doc["n_rungs_exact"], "via_c_resumen.n_rungs_exact")
+    check(nr_ex == 10, f"Unexpected n_rungs_exact in {json_primary}: {nr_ex}")
+    va_j = require_finite(doc["v_a"], "via_c_resumen.v_a")
+    vb_j = require_finite(doc["v_b"], "via_c_resumen.v_b")
+    vg_j = require_finite(doc["v_geom_pred"], "via_c_resumen.v_geom_pred")
+    xxz_e = require_finite(doc["u1_dmrg_xxz_e"], "via_c_resumen.u1_dmrg_xxz_e")
+    mpo_err = require_finite(doc["mpo6_exact_err"], "via_c_resumen.mpo6_exact_err")
+    c_j0 = require_finite(doc["c_eff_j0"], "via_c_resumen.c_eff_j0")
+    c_j10 = require_finite(doc["c_eff_j10"], "via_c_resumen.c_eff_j10")
+    check(abs(va_j - v_a) < 1e-6 and abs(vb_j - v_b) < 1e-6, f"Bare velocities mismatch in {json_primary}: ({va_j}, {vb_j})")
+    check(abs(vg_j - v_geom) < 1e-5, f"v_geom_pred mismatch in {json_primary}: {vg_j} vs {v_geom}")
+    check(xxz_e < 0.0 and 0.0 <= mpo_err < 1e-12, f"Invalid DMRG/MPO metrics in {json_primary}: xxz={xxz_e}, mpo_err={mpo_err}")
+    check(c_j0 > c_j10 > 0.0, f"Expected central-charge drop c_eff(J=0) > c_eff(J=1) > 0 in {json_primary}: {c_j0} vs {c_j10}")
+
+
 def main() -> int:
     data_dir = DATA_DIR
     v_a, v_b = 1.0, 0.45
@@ -275,33 +362,8 @@ def main() -> int:
 
     # 1b. Independent exact Peschel free-fermion entanglement cross-check against via_c_cft_scaling.csv (mandatory)
     csv_cft = data_dir / "via_c_cft_scaling.csv"
-    check(csv_cft.exists(), f"Missing mandatory CFT scaling dataset: {csv_cft}")
     print("\n[1b] Exact Peschel free-fermion half-chain entropy S(J=0) vs via_c_cft_scaling.csv:")
-    max_peschel_err = 0.0
-    peschel_rows = 0
-    for row in load_csv(csv_cft):
-        nr_cft = parse_int(row["N_r"], "cft.N_r")
-        l_sites = parse_int(row["L_sites"], f"cft(N_r={nr_cft}).L_sites")
-        check(l_sites == 2 * nr_cft and l_sites > 0, f"Inconsistent L_sites={l_sites} for N_r={nr_cft}")
-        s_rust = require_finite(row["S_J0_exact"], f"cft(N_r={nr_cft}).S_J0_exact")
-        s_j25_sym = require_finite(row["S_J25_sym_c1"], f"cft(N_r={nr_cft}).S_J25_sym_c1")
-        s_j1_asym = require_finite(row["S_J1_asym"], f"cft(N_r={nr_cft}).S_J1_asym")
-        s_j25_neel = require_finite(row["S_J25_asym_neel"], f"cft(N_r={nr_cft}).S_J25_asym_neel")
-        check(
-            s_rust > s_j1_asym > s_j25_sym > 0.0 and s_j25_neel > 0.0,
-            f"Unexpected CFT entropy ordering at N_r={nr_cft}: {row}",
-        )
-        s_py = exact_peschel_free_entropy(nr_cft)
-        check(math.isfinite(s_py), f"Non-finite Peschel S_Py at N_r={nr_cft}: {s_py!r}")
-        err_s = abs(s_py - s_rust)
-        max_peschel_err = max_propagating_nan(max_peschel_err, err_s)
-        peschel_rows += 1
-        print(f"  N_r={nr_cft:2d} (L={l_sites:2d}): S_Py={s_py:.6f} vs S_Rust={s_rust:.6f} (diff={err_s:.2e})")
-    check(peschel_rows >= 4, f"Expected at least 4 rows in {csv_cft}, got {peschel_rows}")
-    check(
-        math.isfinite(max_peschel_err) and max_peschel_err < 1e-5,
-        f"Peschel S_J0_exact mismatch exceeded 1e-5: {max_peschel_err}",
-    )
+    verify_cft_scaling_csv(csv_cft)
 
     # 2. Full J sweep at N_r = 8 (dim = 4,900) verifying J = 0 -> J = 1.0 synchronization and E_0
     print("\n[2] Exact J-sweep at N_r = 8 (dim = 4,900, U(1)_A x U(1)_B exact):")
@@ -351,6 +413,11 @@ def main() -> int:
         sc_mis_uv > 0.0 and sc_mis_3d > 0.65 * sc_mis_uv and 0.0 <= sc_mis_1d < 1e-3,
         f"3+1D vs 1+1D IR contrast failed in {json_sc}",
     )
+
+    # 4b. Cross-check primary Pathway C artifacts (via_c_schwinger2f.csv & via_c_resumen.json)
+    print("\n[4b] Cross-checking primary Pathway C artifacts (via_c_schwinger2f.csv & via_c_resumen.json):")
+    verify_via_c_primary_artifacts(data_dir, v_a=v_a, v_b=v_b)
+    print("  via_c_schwinger2f.csv & via_c_resumen.json [OK]")
 
     # 5. Cross-check TDVP BKT phase-diagram CSV and bond-dimension chi-convergence CSV
     csv_bkt = data_dir / "via_c_tdvp_bkt.csv"

@@ -395,6 +395,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         std::mem::swap(&mut self.em.e, &mut e_new);
+        e_new.fill(0.0);
         self.em.j = e_new;
         self.higgs.plaq_buf = plaq;
         let mut phi = phi;
@@ -539,6 +540,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         std::mem::swap(&mut self.em.e, &mut e_b);
+        e_b.fill(0.0);
         self.em.j = e_b;
         self.higgs.plaq_buf = plaq;
         self.higgs.work_buf = w_cache;
@@ -1145,28 +1147,23 @@ impl QuantumSpacetimeUniverse {
             return 0;
         }
         let z = if self.dim == 3 { self.slice } else { 0 };
-        let mut count = 0u32;
         for y in 0..self.h {
             for x in 0..self.w {
                 let i = self.idx(x, y, z);
                 let w = self.higgs_winding(i);
-                if w != 0 {
-                    count += 1;
-                    if self.higgs.vortices.len() < 3 * 4096 {
-                        self.higgs.vortices.push(x as f32 + 0.5);
-                        self.higgs.vortices.push(y as f32 + 0.5);
-                        self.higgs.vortices.push(w as f32);
-                    }
+                if w != 0 && self.higgs.vortices.len() < 3 * 4096 {
+                    self.higgs.vortices.push(x as f32 + 0.5);
+                    self.higgs.vortices.push(y as f32 + 0.5);
+                    self.higgs.vortices.push(w as f32);
                 }
             }
         }
-        let _ = count;
         (self.higgs.vortices.len() / 3) as u32
     }
 
     /// n × 3 floats: [x, y, devanado] del último `higgs_vortex_count`.
     pub fn higgs_vortices_ptr(&self) -> *const f32 {
-        self.higgs.vortices.as_ptr()
+        crate::util::slice_ptr_or_null(&self.higgs.vortices)
     }
 
     pub fn higgs_vortices_len(&self) -> u32 {
@@ -1206,7 +1203,7 @@ impl QuantumSpacetimeUniverse {
 
 impl QuantumSpacetimeUniverse {
     pub fn higgs_energy_density_ptr(&self) -> *const f32 {
-        self.higgs.energy_density.as_ptr()
+        crate::util::slice_ptr_or_null(&self.higgs.energy_density)
     }
 
     pub fn higgs_energy_density_len(&self) -> u32 {
@@ -1736,11 +1733,9 @@ impl QuantumSpacetimeUniverse {
         }
         let n = self.n;
         let (g, v) = (self.higgs.g, self.higgs.v);
-        let dims = [self.w as f64, self.h as f64, self.d as f64];
         let p1 = [x as f64, y as f64, z as f64 + 0.5 * d as f64];
         let p2 = [x as f64, y as f64, z as f64 - 0.5 * d as f64];
         let mw = self.higgs_c2().sqrt() * g * v;
-        let _ = dims;
         // Desplazamientos sin imagen mínima (el par está centrado en la caja): en las costuras
         // φ̂ = ẑ por los dos lados. El giro se amortigua lejos del eje, Θ·exp(−ρ²/2σ²) con σ = d/2,
         // para que la cola dipolar no deje un salto en las costuras x e y del toro; cerca de los
@@ -1954,7 +1949,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Puntero a φ (f64, nf por celda) y a π.
     pub fn higgs_phi_ptr(&self) -> *const f64 {
-        self.higgs.phi.as_ptr()
+        crate::util::slice_ptr_or_null(&self.higgs.phi)
     }
 
     pub fn higgs_phi_len(&self) -> u32 {
@@ -1962,7 +1957,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn higgs_pi_ptr(&self) -> *const f64 {
-        self.higgs.pi.as_ptr()
+        crate::util::slice_ptr_or_null(&self.higgs.pi)
     }
 
     pub fn higgs_pi_len(&self) -> u32 {

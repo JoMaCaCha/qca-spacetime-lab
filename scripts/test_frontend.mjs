@@ -4728,3 +4728,635 @@ test('Audit Wave 4 (P3): rAF spectrumPending/paused flush, idempotent binders, a
     globalThis.requestAnimationFrame = prevRaf;
   }
 });
+
+test('Audit 2026 Wave 1 (P0): null empty WASM ptrs, soft-OOM fallback, self-alias FFI guards & Exp 94 finally', async () => {
+  const { patchWasmSelfAliasGuards } = await import('./build_wasm.mjs');
+  const stateMod = await import('../js/state.js');
+  const universeMod = await import('../js/universe.js');
+
+  // 1. HIGH-02: patchWasmSelfAliasGuards patches all 4 cross-Universe methods idempotently and fails loudly if missing
+  const syntheticGlue = [
+    'class QuantumSpacetimeUniverse {',
+    '    add_field_from(other, dx, dy, dz, phase) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_add_field_from(this.__wbg_ptr, other.__wbg_ptr, dx, dy, dz, phase);',
+    '    }',
+    '    copy_em_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_em_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '    copy_field_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_field_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '    copy_gauge_from(other) {',
+    '        _assertClass(other, QuantumSpacetimeUniverse);',
+    '        wasm.quantumspacetimeuniverse_copy_gauge_from(this.__wbg_ptr, other.__wbg_ptr);',
+    '    }',
+    '}',
+  ].join('\n');
+  const patched1 = patchWasmSelfAliasGuards(syntheticGlue);
+  assert.ok(patched1.includes('quantumspacetimeuniverse_add_self_shifted'));
+  assert.equal((patched1.match(/other\.__wbg_ptr === this\.__wbg_ptr/g) || []).length, 4);
+  assert.equal(patchWasmSelfAliasGuards(patched1), patched1, 'patchWasmSelfAliasGuards must be idempotent');
+  assert.throws(() => patchWasmSelfAliasGuards('class QuantumSpacetimeUniverse {}'), /Could not locate wasm-bindgen shim/);
+
+  // Runtime prototype guard defense-in-depth (e.g. raw wasm-pack build without build_wasm.mjs)
+  let selfShiftedArgs = null;
+  let crossCopyCalls = 0;
+  class FakeRawUniverse {
+    constructor(ptr) { this.__wbg_ptr = ptr; }
+    copy_field_from(other) { if (other === this) throw new Error('recursive use'); crossCopyCalls += 1; }
+    copy_em_from(other) { if (other === this) throw new Error('recursive use'); crossCopyCalls += 1; }
+    copy_gauge_from(other) { if (other === this) throw new Error('recursive use'); crossCopyCalls += 1; }
+    add_field_from(other) { if (other === this) throw new Error('recursive use'); crossCopyCalls += 1; }
+    add_self_shifted(dx, dy, dz, phase) { selfShiftedArgs = [dx, dy, dz, phase]; }
+  }
+  stateMod.hardenUniversePrototype(FakeRawUniverse);
+  const f1 = new FakeRawUniverse(101);
+  const f2 = new FakeRawUniverse(202);
+  f1.copy_field_from(f1);
+  f1.copy_em_from(f1);
+  f1.copy_gauge_from(f1);
+  f1.add_field_from(f1, 3, -2, 0, 0.5);
+  assert.deepEqual(selfShiftedArgs, [3, -2, 0, 0.5]);
+  f1.copy_field_from(f2);
+  assert.equal(crossCopyCalls, 1);
+
+  // 2. HIGH-01: Soft OOM in Universe::new (get_image_len() === 0, ptr === 1 or 0) triggers 2d-128 fallback & ensureViews guard
+  const prevS = { ...stateMod.S };
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevWasm = stateMod.getWasm();
+  const prevImageData = globalThis.ImageData;
+  const { doc: mockDoc } = createMockDocument({ autoCreate: true });
+  globalThis.document = mockDoc;
+  globalThis.window = { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} };
+  globalThis.ImageData = class FakeImageData { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } };
+  let freedOom = 0;
+  const makeMockUniverse = (w, h, dep, imgLenOverride = null) => ({
+    width: () => w,
+    height: () => h,
+    depth: () => dep,
+    dim: () => (dep > 1 ? 3 : 2),
+    channels: () => (dep > 1 ? 6 : 4),
+    scenario: () => 0,
+    gauge_group: () => 1,
+    higgs_mode: () => 0,
+    em_mode: () => 0,
+    em_q: () => 0.004,
+    em_kappa: () => 0.25,
+    field_substeps: () => 1,
+    mass: () => 0.5,
+    g: () => 0.1,
+    e_max: () => 1,
+    alpha: () => 0.5,
+    capacity: () => 20,
+    gravity_mode: () => 0,
+    gravity_gamma: () => 1e-6,
+    get_image_ptr: () => (imgLenOverride === 0 ? 1 : 64),
+    get_image_len: () => (imgLenOverride !== null ? imgLenOverride : w * h * 4),
+    set_view() {},
+    set_render_mode() {},
+    set_g() {},
+    set_e_max() {},
+    set_mass() {},
+    set_neighbor_coupling() {},
+    set_capacity() {},
+    set_brightness_gamma() {},
+    set_field_substeps() {},
+    set_em() {},
+    set_gravity() {},
+    set_higgs() {},
+    take_message: () => (imgLenOverride === 0 ? 'Memoria insuficiente para asignar los búferes de materia.' : ''),
+    free: () => { if (imgLenOverride === 0) freedOom += 1; },
+  });
+  try {
+    stateMod.S.u = null;
+    stateMod.S.crashed = false;
+    stateMod.S.busy = false;
+    stateMod.S.labRunning = false;
+    stateMod.setWasm({ memory: { buffer: new ArrayBuffer(128 * 128 * 4 + 1024) } });
+
+    // Non-strict soft OOM on 2d-512 must free the empty-image Universe and fall back cleanly to 2d-128
+    universeMod.createUniverse('2d-512', {
+      factory: (w, h, dep) => makeMockUniverse(w, h, dep, w === 512 ? 0 : null),
+    });
+    assert.equal(freedOom, 1, 'HIGH-01: soft-OOM Universe must be freed before fallback');
+    assert.equal(stateMod.S.grid, '2d-128', 'HIGH-01: soft OOM must trigger 2d-128 fallback');
+    assert.equal(stateMod.S.crashed, false, 'HIGH-01: soft OOM fallback must not crash the app');
+
+    // Strict soft OOM must throw RangeError and still restore a healthy 2d-128 fallback
+    assert.throws(
+      () => universeMod.createUniverse('2d-512', {
+        strict: true,
+        factory: (w, h, dep) => makeMockUniverse(w, h, dep, w === 512 ? 0 : null),
+      }),
+      RangeError,
+    );
+    assert.equal(freedOom, 2);
+    assert.equal(stateMod.S.grid, '2d-128');
+
+    // ensureViews() must refuse truncated/empty image buffer instead of reading WASM byte 0x1
+    stateMod.S.W = 8;
+    stateMod.S.H = 8;
+    stateMod.S.u = makeMockUniverse(8, 8, 1, 0);
+    assert.throws(() => stateMod.ensureViews(), RangeError, 'HIGH-01: ensureViews must reject get_image_len() === 0');
+
+    // 3. HIGH-03: Exp 94 finally block must NOT call stop_w_condensate_record on a freed Universe after mid-run OOM
+    const { registerSmPairs } = await import('../js/experiments/sm-pairs.js');
+    const expMap = new Map();
+    const apiStub = {
+      S: stateMod.S,
+      addExperiment: (exp) => expMap.set(exp.id, exp),
+      f64view: () => new Float64Array(4),
+      runInWorker: async () => 0,
+      decayRate: async () => 0,
+      nodeLabel: () => '0',
+      nodeOdd: () => false,
+      SM_SPECIES: [],
+      plLab: () => ({}),
+      yieldFrame: async () => {},
+      scenarioUniverse: () => makeMockUniverse(8, 8, 1),
+      colourDir: () => new Float32Array(8),
+      cubicInv: () => 0,
+      schPred: () => 1,
+      higgsPred: () => 1,
+      wPred: () => 1,
+      zPred: () => 1,
+      shellPower: () => [],
+      resonantShells: () => ({ w: { mu: 0, k2: 0 }, z: { mu: 0, k2: 0 } }),
+    };
+    registerSmPairs(apiStub, { auxScenario: () => makeMockUniverse(8, 8, 1) });
+    const exp94 = expMap.get(94);
+    assert.ok(exp94, 'Exp 94 must be registered');
+    let createCalls = 0;
+    let freedStopCalls = 0;
+    const makeEwStub = () => {
+      let freed = false;
+      const stub = {
+        set_field_substeps() {},
+        set_em() {},
+        set_electroweak_couplings() {},
+        set_higgs() {},
+        set_w_condensate() {},
+        w_condensate_rates: () => [0.001, 0.001],
+        w_condensate_series: () => [2, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 0, 0, 0],
+        stop_w_condensate_record() {
+          if (freed) {
+            freedStopCalls += 1;
+            throw new Error('use-after-free on freed Universe');
+          }
+        },
+        _markFreed() { freed = true; },
+      };
+      return stub;
+    };
+    let activeStub = null;
+    await assert.rejects(
+      exp94.run({
+        universe() {
+          createCalls += 1;
+          if (activeStub) activeStub._markFreed();
+          if (createCalls === 2) {
+            stateMod.S.u = null;
+            throw new RangeError('simulated OOM on 2nd ew()');
+          }
+          activeStub = makeEwStub();
+          stateMod.S.u = activeStub;
+          return activeStub;
+        },
+        async run() {},
+        progress() {},
+      }),
+      /simulated OOM on 2nd ew/,
+    );
+    assert.equal(freedStopCalls, 0, 'HIGH-03: Exp 94 finally must not call stop_w_condensate_record on freed Universe');
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    stateMod.setWasm(prevWasm);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.ImageData = prevImageData;
+  }
+
+  // 4. Real WASM SIMD128 verification: null ptr on released e_eff & live self-aliasing safety directly on pkg/
+  if (!SKIP_WASM) {
+    const { mod: wasmExports } = await ensureWasmInit();
+    const { QuantumSpacetimeUniverse } = wasmExports;
+    const u = new QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
+    const refU = new QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
+    const snapU = new QuantumSpacetimeUniverse(16, 16, 1, 0.5, 0.1, 1.0);
+    try {
+      u.inject_wavepacket(6, 7, 0, 2.5, 25, 0.15, -0.05, 0, 0.2);
+      const norm0 = u.total_norm();
+      // Self-copy calls must be safe no-ops and MUST NOT brick `u`
+      u.copy_field_from(u);
+      u.copy_em_from(u);
+      u.copy_gauge_from(u);
+      assert.ok(Math.abs(u.total_norm() - norm0) < 1e-9, 'HIGH-02: self copy_*_from must keep handle alive and norm intact');
+
+      // Self-superposition add_field_from(u, ...) must match ref.add_field_from(snap, ...) without bricking `u`
+      refU.copy_field_from(u);
+      snapU.copy_field_from(u);
+      u.add_field_from(u, 4, -2, 0, 0.6);
+      refU.add_field_from(snapU, 4, -2, 0, 0.6);
+      assert.ok(
+        Math.abs(u.total_norm() - refU.total_norm()) < 1e-6,
+        `HIGH-02: self add_field_from must match cross-instance superposition (${u.total_norm()} vs ${refU.total_norm()})`,
+      );
+      u.step();
+      assert.ok(Number.isFinite(u.total_norm()), 'HIGH-02: handle must remain fully usable after self-aliasing calls');
+
+      // HIGH-01: switching to Light releases e_eff; e_eff_ptr() must be 0 (null), never dangling 0x4
+      u.set_scenario(4);
+      assert.equal(u.e_eff_len(), 0);
+      assert.equal(u.e_eff_ptr(), 0, 'HIGH-01: released e_eff must export null pointer (0), never dangling 0x4');
+    } finally {
+      u.free();
+      refU.free();
+      snapU.free();
+    }
+  }
+});
+
+test('Audit 2026 Wave 2 (P1): TWD advisory dt>0.5 continuation and setBusy higgsUI reset', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevImageData = globalThis.ImageData;
+  const { doc: mockDoc, getEl } = createMockDocument({ autoCreate: true });
+  globalThis.document = mockDoc;
+  globalThis.window = { devicePixelRatio: 1, location: { search: '' } };
+  globalThis.ImageData = class MockImageData {
+    constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
+  };
+
+  const stateMod = await import('../js/state.js');
+  const twdMod = await import('../js/phases/twd-skyrme-floquet.js');
+  const uniMod = await import('../js/universe.js');
+  const prevS = { ...stateMod.S };
+  try {
+    // 1. HIGH-13a: twdConfigure() with dt=0.65 (warning message, ok=true) MUST continue to inject packet & update S.twdCfg
+    getEl('s-twm').value = '0.15';
+    getEl('s-twdt').value = '0.65';
+    getEl('s-twq').value = '0';
+    getEl('twd-dyn').checked = false;
+    let injectedCalls = 0;
+    stateMod.S.W = 8; stateMod.S.H = 8; stateMod.S.D = 8;
+    stateMod.S.twdCfg = null;
+    stateMod.S.dirty = false;
+    stateMod.S.u = {
+      set_scenario_twd: () => true,
+      take_message: () => 'dt > 0,5: aviso informativo',
+      inject_twd_packet: () => { injectedCalls += 1; },
+    };
+    twdMod.twdConfigure();
+    assert.equal(injectedCalls, 1, 'HIGH-13a: advisory dt>0.5 warning with ok=true must still inject TWD packet');
+    assert.ok(stateMod.S.twdCfg && Math.abs(stateMod.S.twdCfg.dt - 0.65) < 1e-6, 'HIGH-13a: S.twdCfg must update on ok=true');
+
+    // Conversely, when set_scenario_twd returns false (hard error, e.g., 2D grid), twdConfigure() must stop before injecting
+    injectedCalls = 0;
+    stateMod.S.twdCfg = null;
+    stateMod.S.u = {
+      set_scenario_twd: () => false,
+      take_message: () => 'El motor sin dobladores necesita una malla 3D con lados pares (§2.25).',
+      inject_twd_packet: () => { injectedCalls += 1; },
+    };
+    twdMod.twdConfigure();
+    assert.equal(injectedCalls, 0, 'HIGH-13a: hard error (ok=false) must abort before injecting TWD packet');
+    assert.equal(stateMod.S.twdCfg, null, 'HIGH-13a: S.twdCfg must stay unchanged on ok=false');
+
+    // 2. HIGH-13b: setBusy(false) after transitioning from Higgs (scenario 0) to Dirac (scenario 2) must re-enable #s-q
+    stateMod.S.crashed = false;
+    stateMod.S.scenario = 0;
+    stateMod.S.u = {
+      gauge_group: () => 1,
+      higgs_mode: () => 2,
+    };
+    uniMod.higgsUI(2);
+    assert.equal(getEl('s-q').disabled, true, 'precondition: Higgs mode disables #s-q');
+    uniMod.setBusy(true, 'lab');
+    stateMod.S.scenario = 2; // Experiment switched to Dirac
+    uniMod.setBusy(false, 'lab');
+    assert.equal(
+      getEl('s-q').disabled,
+      false,
+      'HIGH-13b: setBusy(false) in non-0 scenario must call higgsUI(0) and re-enable #s-q',
+    );
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.ImageData = prevImageData;
+  }
+
+  // 3. Real WASM check for set_scenario_twd boolean contract
+  if (!SKIP_WASM) {
+    const { mod: wasmExports } = await ensureWasmInit();
+    const { QuantumSpacetimeUniverse } = wasmExports;
+    const u2d = new QuantumSpacetimeUniverse(8, 8, 1, 0.5, 0.0, 1.0);
+    const u3d = new QuantumSpacetimeUniverse(6, 6, 6, 0.5, 0.0, 1.0);
+    try {
+      assert.equal(u2d.set_scenario_twd(0.1, 1.0, 0.3, 0.0, false), false, 'WASM set_scenario_twd(2D) must return false');
+      assert.equal(u3d.set_scenario_twd(0.1, 1.0, 0.65, 0.0, false), true, 'WASM set_scenario_twd(3D, dt=0.65) must return true');
+      assert.ok(u3d.take_message().includes('dt > 0,5'), 'WASM set_scenario_twd(3D, dt=0.65) must emit advisory warning');
+    } finally {
+      u2d.free();
+      u3d.free();
+    }
+  }
+});
+
+test('Audit 2026 Wave 3 (P2): build_wasm allowlist, worker-client stateless freeFn, UI sync & JS numerics', async () => {
+  // 1. MED-02: strict wasm-opt flag allowlist rejects dangerous binaryen flags while accepting valid ones
+  const { validateWasmOptFlags } = await import('../scripts/build_wasm.mjs');
+  assert.deepEqual(
+    validateWasmOptFlags(['-Os', '--enable-simd', '--shrink-level=2', '--strip-debug']),
+    ['-Os', '--enable-simd', '--shrink-level=2', '--strip-debug'],
+  );
+  for (const badFlag of [
+    '--output-source-map=evil.map',
+    '--input-source-map=in.map',
+    '--emit-js-wrapper=pwn.js',
+    '-ism=in.map',
+    '-ifoo',
+    '-ffoo',
+    '-oout.wasm',
+    '--unknown-flag',
+  ]) {
+    assert.throws(
+      () => validateWasmOptFlags(['-Os', badFlag]),
+      /Disallowed wasm-opt flag/i,
+      `MED-02: flag ${badFlag} must be rejected by strict allowlist`,
+    );
+  }
+
+  // 2. MED-14: createWorkerClient main-thread fallback passes freeExports without allocating plLab,
+  //    rejects cleanly when wasm is uninitialized, and tracks hasLiveBuffers on keepBuffers dispatch
+  const { createWorkerClient } = await import('../js/worker-client.js');
+  {
+    let plLabCalls = 0;
+    let resetCalls = 0;
+    let freeCalledArgs = null;
+    const clientNoWorker = createWorkerClient({
+      WorkerCtor: null,
+      getWasm: () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+      getWasmExports: () => ({
+        batch_discover_envelope_equation: (...a) => {
+          freeCalledArgs = a;
+          return new Float64Array([1.25, 2.5]);
+        },
+      }),
+      getPlLab: () => {
+        plLabCalls += 1;
+        return {};
+      },
+      resetPlLabBuffers: () => { resetCalls += 1; },
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+    });
+    const out = await clientNoWorker.runInWorker('discover_envelope_equation', [0.5, 0.08, 0.5, 0]);
+    assert.deepEqual(Array.from(out), [1.25, 2.5]);
+    assert.deepEqual(freeCalledArgs, [0.5, 0.08, 0.5, 0]);
+    assert.equal(plLabCalls, 0, 'MED-14: stateless freeFn fallback must NOT allocate plLab');
+    assert.equal(resetCalls, 0, 'MED-14: stateless freeFn fallback must NOT call resetPlLabBuffers');
+
+    const uninitClient = createWorkerClient({
+      WorkerCtor: null,
+      getWasm: () => null,
+      getPlLab: () => ({}),
+      resetPlLabBuffers: () => {},
+      isCancelled: () => false,
+      getCancelMessage: () => 'cancelled',
+    });
+    await assert.rejects(
+      uninitClient.runInWorker('pair_rate_decay_window', [0.1]),
+      /WebAssembly runtime is not initialized/,
+    );
+  }
+
+  // 3. MED-18: resonantShells NaN on empty shells, peakFreq strict finiteness/bounds, sinFitDrift centering
+  const { sinFitDrift, peakFreq } = await import('../js/utils.js');
+  const { resonantShells } = await import('../js/pair-lab.js');
+  assert.ok(Number.isNaN(peakFreq([1, 2, 3], 0, Number.POSITIVE_INFINITY)), 'MED-18: peakFreq must reject Infinity upper bound');
+  assert.ok(Number.isNaN(peakFreq([1, Number.NaN, 2], 0, 1)), 'MED-18: peakFreq must reject NaN samples');
+  assert.ok(Number.isNaN(peakFreq([1, 2, 3], 2, 1)), 'MED-18: peakFreq must reject inverted [lo, hi]');
+
+  // sinFitDrift with large t0 = 1e6 must avoid catastrophic normal-equation cancellation
+  const t0 = 1e6;
+  const wTrue = 0.25;
+  const ampTrue = 1.5;
+  const driftTrue = 0.002;
+  const ts = [];
+  const ys = [];
+  for (let i = 0; i < 80; i++) {
+    const dt = i * 0.5;
+    ts.push(t0 + dt);
+    ys.push(10.0 + driftTrue * dt + ampTrue * Math.cos(wTrue * dt - 0.3));
+  }
+  const fit = sinFitDrift(ts, ys, 0.15, 0.35);
+  assert.ok(Math.abs(fit.w - wTrue) < 1e-3, `MED-18: sinFitDrift w error with t0=1e6: ${fit.w}`);
+  assert.ok(Math.abs(fit.amp - ampTrue) < 1e-4, `MED-18: sinFitDrift amp error with t0=1e6: ${fit.amp}`);
+  assert.ok(Math.abs(fit.drift - driftTrue) < 1e-5, `MED-18: sinFitDrift drift error with t0=1e6: ${fit.drift}`);
+
+  // resonantShells on empty shell array returns { mu: NaN, k2: NaN }, and preserves negative exponents
+  const rsEmpty = resonantShells({ floquet_exponent: () => Number.NaN }, []);
+  assert.ok(Number.isNaN(rsEmpty.w.mu) && Number.isNaN(rsEmpty.z.mu), 'MED-18: empty resonantShells must return NaN');
+  const rsNeg = resonantShells({ floquet_exponent: () => -0.25 }, [{ k2: 0.1 }]);
+  assert.equal(rsNeg.w.mu, -0.25, 'MED-18: resonantShells must preserve finite negative Floquet exponents');
+  assert.equal(rsNeg.w.k2, 0.1);
+
+  // 4. MED-17: HUD 3D breather warning gated to scenario 0, slider defaultMin/Max restore, stepSimulation relaxLeft
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevImageData = globalThis.ImageData;
+  const { doc: mockDoc, getEl } = createMockDocument({ autoCreate: true });
+  globalThis.document = mockDoc;
+  globalThis.window = { devicePixelRatio: 1, location: { search: '' } };
+  globalThis.ImageData = class MockImageData {
+    constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
+  };
+  const stateMod = await import('../js/state.js');
+  const hudMod = await import('../js/hud.js');
+  const uniMod = await import('../js/universe.js');
+  const renderMod = await import('../js/render.js');
+  const prevS = { ...stateMod.S };
+  try {
+    // 4a. 3D breather warning must NOT appear in Dirac 3D (scenario 2)
+    stateMod.S.crashed = false;
+    stateMod.S.scenario = 2;
+    stateMod.S.dim = 3;
+    stateMod.S.W = 8; stateMod.S.H = 8; stateMod.S.D = 8;
+    stateMod.S.u = {
+      gauge_group: () => 1, higgs_mode: () => 0, width: () => 8, height: () => 8, depth: () => 8,
+      dim: () => 3, channels: () => 4, scenario: () => 2, time_step: () => 5, mass: () => 0.1,
+      g: () => 0.5, e_max: () => 1.0, capacity: () => 0, total_norm: () => 1, max_density: () => 0.1,
+      capacity_activity: () => 0, effective_mass: () => 0.1, ipr: () => 1, em_mode: () => 0,
+      gravity_mode: () => 0, expansion_stopped: () => false, spinor_norm: () => 1,
+      spinor_chirality: () => 0, dirac_band_population: () => 0.5,
+      dirac_order_fixed: () => false, spinor_spin: () => 0, part_centroid: () => 4,
+      take_message: () => '',
+    };
+    hudMod.updateHUD();
+    const warnText = getEl('warnings').textContent || '';
+    assert.ok(!warnText.includes('respirador') && !warnText.includes('breather'), `MED-17: 3D breather warning leaked into scenario 2: ${warnText}`);
+
+    // 4b. syncControlsFromUniverse preserves & restores dataset.defaultMin / defaultMax
+    const sM = getEl('s-m');
+    sM.min = '0';
+    sM.max = '1.5';
+    delete sM.dataset.defaultMin;
+    delete sM.dataset.defaultMax;
+    let curMass = 3.0;
+    stateMod.S.u.mass = () => curMass;
+    uniMod.syncControlsFromUniverse();
+    assert.equal(sM.max, '3', 'slider temporarily expands max for value=3');
+    assert.equal(sM.dataset.defaultMax, '1.5', 'slider snapshots defaultMax');
+    curMass = 0.5;
+    uniMod.syncControlsFromUniverse();
+    assert.equal(sM.max, '1.5', 'MED-17: slider restores defaultMax when value returns inside range');
+
+    // 4c. stepSimulation decrements relaxLeft and calls set_relaxation(0) at 0
+    let relaxOffCalled = 0;
+    let stepped = 0;
+    stateMod.S.scenario = 0;
+    stateMod.S.relaxLeft = 2;
+    stateMod.S.u = {
+      step: () => { stepped += 1; },
+      step_n: (k) => { stepped += k; },
+      set_relaxation: (on) => { if (!on) relaxOffCalled += 1; },
+    };
+    renderMod.stepSimulation(1);
+    assert.equal(stepped, 1);
+    assert.equal(stateMod.S.relaxLeft, 1);
+    assert.equal(relaxOffCalled, 0);
+    renderMod.stepSimulation(1);
+    assert.equal(stepped, 2);
+    assert.equal(stateMod.S.relaxLeft, 0);
+    assert.equal(relaxOffCalled, 1, 'MED-17: stepSimulation must disable relaxation when relaxLeft reaches 0');
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.ImageData = prevImageData;
+  }
+});
+
+test('Audit 2026 Wave 4 (P3): WASM_MSG_EN 100% parity, lockUiAfterCrash, resetUiCaches, slider steps & WASM budget', async () => {
+  // 1. LOW-01: automated parity between EVERY Rust set_message / init_msg / check_mode_budget literal and translateWasmMessage('en')
+  const { setLangState, translateWasmMessage } = await import('../js/i18n.js');
+  const prevLang = setLangState('en');
+  try {
+    const srcRoot = path.join(ROOT, 'src');
+    const rsFiles = [];
+    const walkRs = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (ent.name !== 'tests' && ent.name !== 'bin') walkRs(full);
+        } else if (ent.isFile() && ent.name.endsWith('.rs')) {
+          rsFiles.push(full);
+        }
+      }
+    };
+    walkRs(srcRoot);
+    const missingStatic = [];
+    const missingBudget = [];
+    for (const filePath of rsFiles) {
+      const txt = fs.readFileSync(filePath, 'utf8');
+      for (const m of txt.matchAll(/(?:set_message\s*\(\s*|init_msg\s*=\s*|self\.message\s*=\s*)"([^"]+)"/g)) {
+        const msg = m[1];
+        const trMsg = translateWasmMessage(msg);
+        if (trMsg === msg) {
+          missingStatic.push(`${path.relative(ROOT, filePath)}: ${msg}`);
+        }
+      }
+      for (const m of txt.matchAll(/check_mode_budget\s*\([^;]*?"([^"]+)"\s*\)/g)) {
+        const rawLabel = m[1];
+        const label = rawLabel.replace(/\{[a-z_]+\}/g, '3');
+        const sample = `Malla demasiado grande para ${label} (excede el presupuesto de memoria de 512 MiB).`;
+        const trMsg = translateWasmMessage(sample);
+        const keepSameLabel = /^SU\(\d+\)$/.test(label);
+        if (trMsg === sample || (!keepSameLabel && trMsg.includes(label))) {
+          missingBudget.push(`${path.relative(ROOT, filePath)}: ${rawLabel}`);
+        }
+      }
+    }
+    assert.deepEqual(missingStatic, [], `LOW-01: untranslated Rust static set_message strings:\n${missingStatic.join('\n')}`);
+    assert.deepEqual(missingBudget, [], `LOW-01: untranslated check_mode_budget labels:\n${missingBudget.join('\n')}`);
+    // Dynamic supersonic notices must handle negative flow velocity v < 0 as well
+    assert.equal(
+      translateWasmMessage('La región central no es supersónica: v = -0.3587 y c_s = 0.4100.'),
+      'Central region is not supersonic: v = -0.3587 and c_s = 0.4100.',
+    );
+    assert.equal(
+      translateWasmMessage('Malla demasiado grande para SU(3) (excede el presupuesto de memoria de 512 MiB).'),
+      'Grid too large for SU(3) (exceeds the 512 MiB memory budget).',
+    );
+  } finally {
+    setLangState(prevLang === 'en' ? 'es' : prevLang);
+  }
+
+  // 2. LOW-06: HTML slider step alignment on #s-kz, #s-phi, #s-ctheta
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  for (const id of ['s-kz', 's-phi', 's-ctheta']) {
+    const tagMatch = new RegExp(`<input[^>]*id="${id}"[^>]*>`).exec(indexHtml);
+    assert.ok(tagMatch, `index.html missing #${id}`);
+    const tag = tagMatch[0];
+    const min = Number(/min="([^"]+)"/.exec(tag)?.[1]);
+    const max = Number(/max="([^"]+)"/.exec(tag)?.[1]);
+    const step = Number(/step="([^"]+)"/.exec(tag)?.[1]);
+    const val = Number(/value="([^"]+)"/.exec(tag)?.[1]);
+    const stepsVal = (val - min) / step;
+    const stepsMax = (max - min) / step;
+    assert.ok(
+      Math.abs(stepsVal - Math.round(stepsVal)) < 1e-6 && Math.abs(stepsMax - Math.round(stepsMax)) < 1e-6,
+      `LOW-06: #${id} value/max not aligned to step (min=${min}, max=${max}, step=${step}, value=${val})`,
+    );
+  }
+
+  // 3. LOW-06 & LOW-07: lockUiAfterCrash disables #btn-jump-research/#exp-search, resetUiCaches clears all HUD caches
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const { doc: mockDoc, getEl } = createMockDocument({ autoCreate: true });
+  globalThis.document = mockDoc;
+  globalThis.window = { devicePixelRatio: 1, location: { search: '' } };
+  const stateMod = await import('../js/state.js');
+  const prevS = { ...stateMod.S };
+  try {
+    stateMod.S.adjHiggsKey = 'stale';
+    stateMod.S.diracBandPopStep = 42;
+    stateMod.S.skyB = 1.0;
+    stateMod.S.bandPop = 0.9;
+    stateMod.S.lastHudText = 'old hud';
+    stateMod.resetUiCaches();
+    assert.equal(stateMod.S.adjHiggsKey, '');
+    assert.equal(stateMod.S.diracBandPopStep, -1);
+    assert.equal(stateMod.S.skyB, undefined);
+    assert.equal(stateMod.S.bandPop, undefined);
+    assert.equal(stateMod.S.lastHudText, '');
+
+    const jumpBtn = getEl('btn-jump-research');
+    const searchInput = getEl('exp-search');
+    jumpBtn.disabled = false;
+    searchInput.disabled = false;
+    stateMod.haltWithFatalError(new Error('wave4 synthetic crash'));
+    assert.equal(jumpBtn.disabled, true, 'LOW-06: lockUiAfterCrash must disable #btn-jump-research');
+    assert.equal(searchInput.disabled, true, 'LOW-06: lockUiAfterCrash must disable #exp-search');
+  } finally {
+    Object.assign(stateMod.S, prevS);
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  // 4. LOW-07: WASM size budget constant exported and respected by built binary
+  const { MAX_WASM_BUDGET_BYTES } = await import('../scripts/build_wasm.mjs');
+  assert.ok(Number.isInteger(MAX_WASM_BUDGET_BYTES) && MAX_WASM_BUDGET_BYTES > 0);
+  if (!SKIP_WASM && fs.existsSync(WASM_PATH)) {
+    const wasmSize = fs.statSync(WASM_PATH).size;
+    assert.ok(
+      wasmSize <= MAX_WASM_BUDGET_BYTES,
+      `WASM binary (${wasmSize} B) exceeds MAX_WASM_BUDGET_BYTES (${MAX_WASM_BUDGET_BYTES} B)`,
+    );
+  }
+});

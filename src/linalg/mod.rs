@@ -46,17 +46,7 @@ pub(super) fn cz() -> C {
     Complex::new(0.0, 0.0)
 }
 
-/// Par `(inv_scale, scale_back)` con potencia exacta de 2 (0 ULP) cuando `max_abs` está en escala
-/// extrema (`< 1e-50` o `> 1e50`) para evitar *overflow*/*underflow* en normas cuadradas.
-#[inline]
-pub(super) fn pow2_scale(max_abs: f64) -> (f64, f64) {
-    if max_abs > 0.0 && max_abs.is_finite() && !(1e-50..=1e50).contains(&max_abs) {
-        let exp = (((max_abs.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-900, 900);
-        (2.0f64.powi(-exp), 2.0f64.powi(exp))
-    } else {
-        (1.0, 1.0)
-    }
-}
+pub(super) use crate::util::pow2_scale;
 
 /// División compleja escalada (algoritmo de Smith) que evita *overflow*/*underflow* de `|den|^2`.
 #[inline]
@@ -367,7 +357,20 @@ pub fn solve_linear_dense(mut g: Vec<f64>, mut h: Vec<f64>, ridge: f64) -> Optio
     if scale <= 0.0 || !scale.is_finite() {
         return None;
     }
-    let piv_tol = (scale * 1e-13).max(1e-300);
+    let (inv_s, _) = pow2_scale(scale);
+    if inv_s != 1.0 {
+        for v in &mut g[..n2] {
+            *v *= inv_s;
+        }
+        for v in &mut h {
+            *v *= inv_s;
+        }
+        if !h.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        scale *= inv_s;
+    }
+    let piv_tol = scale * 1e-13;
     for c in 0..n {
         let mut p = c;
         let mut p_abs = g[c * n + c].abs();

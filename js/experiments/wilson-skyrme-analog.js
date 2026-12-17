@@ -186,7 +186,8 @@ async function hawkingMap(u, eng, ramp, t, stride, ctx, p0, p1) {
       await nextFrame();
     }
     const n = u.hawking_map_size();
-    return { n, rows: Array.from(u.hawking_rows()), g: Float64Array.from(f64view(u.hawking_map_ptr(), n * n)), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
+    const mapLen = typeof u.hawking_map_len === 'function' ? Math.min(n * n, u.hawking_map_len()) : n * n;
+    return { n, rows: Array.from(u.hawking_rows()), g: mapLen > 0 ? Float64Array.from(f64view(u.hawking_map_ptr(), mapLen)) : new Float64Array(0), vac: Array.from(u.hawking_vacuum_info()), lobe: Array.from(u.hawking_lobe(0.0061, 0.0015, 0.005, 0.0001)) };
   } finally {
     if (typeof u.hawking_cancel === 'function') {
       try { u.hawking_cancel(); } catch (_) { /* ignore */ }

@@ -19,12 +19,15 @@ struct CachedPlans {
 struct BoundedPlannerF64 {
     /// Orden LRU: el menos reciente está en `0` y el más reciente al final.
     entries: Vec<CachedPlans>,
+    /// Planificador persistente reutilizado en los *cache misses* para aprovechar factores twiddle.
+    planner: FftPlanner<f64>,
 }
 
 impl BoundedPlannerF64 {
     fn new() -> Self {
         Self {
             entries: Vec::with_capacity(16),
+            planner: FftPlanner::<f64>::new(),
         }
     }
 
@@ -38,11 +41,10 @@ impl BoundedPlannerF64 {
             if let Some(existing) = slot.as_ref() {
                 return Arc::clone(existing);
             }
-            let mut planner = FftPlanner::<f64>::new();
             let built = if inverse {
-                planner.plan_fft_inverse(len)
+                self.planner.plan_fft_inverse(len)
             } else {
-                planner.plan_fft_forward(len)
+                self.planner.plan_fft_forward(len)
             };
             *slot = Some(Arc::clone(&built));
             return built;
@@ -50,11 +52,10 @@ impl BoundedPlannerF64 {
         if self.entries.len() >= MAX_CACHED_PLANS {
             self.entries.remove(0);
         }
-        let mut planner = FftPlanner::<f64>::new();
         let built = if inverse {
-            planner.plan_fft_inverse(len)
+            self.planner.plan_fft_inverse(len)
         } else {
-            planner.plan_fft_forward(len)
+            self.planner.plan_fft_forward(len)
         };
         let (fwd, inv) = if inverse {
             (None, Some(Arc::clone(&built)))
@@ -103,13 +104,15 @@ pub(crate) fn cached_plan_count() -> usize {
 #[inline(always)]
 fn padded_tile_stride(len: usize) -> usize {
     if len >= 16 && len.is_power_of_two() {
-        len + 1
+        len.saturating_add(1)
     } else {
         len
     }
 }
 
 const TILE: usize = 16;
+const MAX_FFT_AXIS: usize = 1 << 20;
+const MAX_FFT_TOTAL: usize = 64 * 1024 * 1024;
 
 pub struct FftN {
     pub w: usize,
@@ -126,86 +129,62 @@ pub struct FftN {
 }
 
 impl FftN {
-    pub fn new(w: usize, h: usize, d: usize) -> Self {
-        let valid_total = w
-            .checked_mul(h)
-            .and_then(|wh| wh.checked_mul(d))
-            .filter(|&t| t > 0);
+    fn empty_dummy() -> Self {
+        let zero = Complex::new(0.0f64, 0.0f64);
+        let f1 = plan_fft_forward_f64(1);
+        let i1 = plan_fft_inverse_f64(1);
+        FftN {
+            w: 0,
+            h: 0,
+            d: 0,
+            fx: Arc::clone(&f1),
+            ix: Arc::clone(&i1),
+            fy: Arc::clone(&f1),
+            iy: Arc::clone(&i1),
+            fz: f1,
+            iz: i1,
+            scratch: vec![zero; 1],
+            tile_buf: Vec::new(),
+        }
+    }
+
+    /// Construye un planificador FFT N-D de forma falible, validando límites por eje antes de
+    /// invocar a `rustfft::FftPlanner` para evitar OOM/panic ante dimensiones extremas.
+    pub fn try_new(w: usize, h: usize, d: usize) -> Option<Self> {
+        if w == 0 || h == 0 || d == 0 || w > MAX_FFT_AXIS || h > MAX_FFT_AXIS || d > MAX_FFT_AXIS {
+            return None;
+        }
+        let total = w.checked_mul(h)?.checked_mul(d)?;
+        if total == 0 || total > MAX_FFT_TOTAL {
+            return None;
+        }
         let need_tile = h > 1 || d > 1;
-        let max_stride = padded_tile_stride(h).max(padded_tile_stride(d));
+        let max_stride = padded_tile_stride(w)
+            .max(padded_tile_stride(h))
+            .max(padded_tile_stride(d));
         let tile_len = if need_tile {
-            valid_total.and_then(|_| max_stride.checked_mul(TILE))
+            max_stride.checked_mul(TILE)?
         } else {
-            valid_total.map(|_| 0usize)
+            0usize
         };
         let zero = Complex::new(0.0f64, 0.0f64);
-        let Some(tile_len) = tile_len else {
-            let f1 = plan_fft_forward_f64(1);
-            let i1 = plan_fft_inverse_f64(1);
-            return FftN {
-                w: 0,
-                h: 0,
-                d: 0,
-                fx: Arc::clone(&f1),
-                ix: Arc::clone(&i1),
-                fy: Arc::clone(&f1),
-                iy: Arc::clone(&i1),
-                fz: f1,
-                iz: i1,
-                scratch: vec![zero; 1],
-                tile_buf: Vec::new(),
-            };
-        };
         let fx = plan_fft_forward_f64(w);
         let ix = plan_fft_inverse_f64(w);
         let fy = plan_fft_forward_f64(h);
         let iy = plan_fft_inverse_f64(h);
         let fz = plan_fft_forward_f64(d);
         let iz = plan_fft_inverse_f64(d);
-        let mut s = 0;
+        let mut s = 0usize;
         for f in [&fx, &ix, &fy, &iy, &fz, &iz] {
             s = s.max(f.get_inplace_scratch_len());
         }
-        let Some(scratch) = crate::util::try_alloc_vec(s.max(1), zero) else {
-            let f1 = plan_fft_forward_f64(1);
-            let i1 = plan_fft_inverse_f64(1);
-            return FftN {
-                w: 0,
-                h: 0,
-                d: 0,
-                fx: Arc::clone(&f1),
-                ix: Arc::clone(&i1),
-                fy: Arc::clone(&f1),
-                iy: Arc::clone(&i1),
-                fz: f1,
-                iz: i1,
-                scratch: Vec::new(),
-                tile_buf: Vec::new(),
-            };
-        };
+        let scratch = crate::util::try_alloc_vec(s.max(1), zero)?;
         let tile_buf = if tile_len > 0 {
-            let Some(tb) = crate::util::try_alloc_vec(tile_len, zero) else {
-                let f1 = plan_fft_forward_f64(1);
-                let i1 = plan_fft_inverse_f64(1);
-                return FftN {
-                    w: 0,
-                    h: 0,
-                    d: 0,
-                    fx: Arc::clone(&f1),
-                    ix: Arc::clone(&i1),
-                    fy: Arc::clone(&f1),
-                    iy: Arc::clone(&i1),
-                    fz: f1,
-                    iz: i1,
-                    scratch: Vec::new(),
-                    tile_buf: Vec::new(),
-                };
-            };
-            tb
+            crate::util::try_alloc_vec(tile_len, zero)?
         } else {
             Vec::new()
         };
-        FftN {
+        Some(FftN {
             w,
             h,
             d,
@@ -217,8 +196,13 @@ impl FftN {
             iz,
             scratch,
             tile_buf,
-        }
+        })
     }
+
+    pub fn new(w: usize, h: usize, d: usize) -> Self {
+        Self::try_new(w, h, d).unwrap_or_else(Self::empty_dummy)
+    }
+
     pub fn len(&self) -> usize {
         self.w
             .checked_mul(self.h)

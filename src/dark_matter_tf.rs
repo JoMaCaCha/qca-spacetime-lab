@@ -266,7 +266,7 @@ impl QuantumSpacetimeUniverse {
     pub fn thomas_fermi_radial(&mut self, g: f32, gamma: f32, mass_eff: f32, rho0: f32) -> *const f64 {
         let (res, ..) = thomas_fermi_profiles(g as f64, gamma as f64, mass_eff as f64, rho0 as f64, self.e_max as f64);
         self.batch.tf_radial = res;
-        self.batch.tf_radial.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.tf_radial)
     }
 
     /// Longitud en `f64` del resultado de `thomas_fermi_radial`.
@@ -298,6 +298,7 @@ impl QuantumSpacetimeUniverse {
     pub fn seed_thomas_fermi(&mut self, rho0: f32) -> Vec<f64> {
         let gamma = self.grav.gamma_eff() as f64;
         if self.dim != 3
+            || self.engine != crate::ActiveEngine::Grover
             || !rho0.is_finite()
             || rho0 <= 0.0
             || !gamma.is_finite()
@@ -346,6 +347,7 @@ impl QuantumSpacetimeUniverse {
         let stride = self.stride();
         let (cx, cy, cz) = (self.w as f64 / 2.0 - 0.5, self.h as f64 / 2.0 - 0.5, self.d as f64 / 2.0 - 0.5);
         let rmax = *tr.last().unwrap_or(&0.0);
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
         for i in 0..self.n {
             let (x, y, z) = self.coords(i);
             let (dx, dy, dz) = (x as f64 - cx, y as f64 - cy, if self.dim == 3 { z as f64 - cz } else { 0.0 });
@@ -361,7 +363,7 @@ impl QuantumSpacetimeUniverse {
             for k in 0..stride {
                 self.buffer_read[i * stride + k] = 0.0;
             }
-            if self.has_walls && self.wall[i] != 0 {
+            if has_walls && self.wall[i] != 0 {
                 continue;
             }
             let a = (rho / nc as f64).sqrt() as f32;

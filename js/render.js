@@ -288,6 +288,25 @@ export function scheduleFrame() {
 
 registerFrameWake(scheduleFrame);
 
+/** Advances the simulation by `steps` steps, updating relaxation countdown and phase frame hooks. */
+export function stepSimulation(steps = 1) {
+  if (!S.u || S.crashed) return false;
+  const n = Math.max(1, Math.floor(steps));
+  const r = typeof S.u.step_n === 'function' ? S.u.step_n(n) : (S.u.step(), 1);
+  const ran = (typeof r === 'number' && Number.isFinite(r) && r >= 0) ? r : n;
+  const advanced = ran > 0;
+  if (S.relaxLeft > 0 && ran > 0) {
+    S.relaxLeft -= ran;
+    if (S.relaxLeft <= 0) {
+      S.relaxLeft = 0;
+      if (typeof S.u.set_relaxation === 'function') S.u.set_relaxation(0);
+    }
+  }
+  phase7Frame(advanced);
+  phase9Frame();
+  return advanced;
+}
+
 export function frame(now) {
   S.rafId = null;
   if (S.crashed) return;
@@ -300,19 +319,11 @@ export function frame(now) {
     if (!isBusy()) {
       if (applyPointer()) markLiveDirty();
       if (!S.paused) {
-        const r = S.u.step_n(S.spf);
-        const ran = (typeof r === 'number' && Number.isFinite(r) && r >= 0) ? r : S.spf;
-        advanced = ran > 0;
-        if (S.relaxLeft > 0 && ran > 0) {
-          S.relaxLeft -= ran;
-          if (S.relaxLeft <= 0) {
-            S.relaxLeft = 0;
-            S.u.set_relaxation(0);
-          }
-        }
+        advanced = stepSimulation(S.spf);
+      } else {
+        phase7Frame(false);
+        phase9Frame();
       }
-      phase7Frame(advanced);
-      phase9Frame();
     }
 
     if (advanced && dt >= 0 && dt < 2000) {

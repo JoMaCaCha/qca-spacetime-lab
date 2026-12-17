@@ -447,43 +447,61 @@ impl QuantumSpacetimeUniverse {
                 dst[o] = re * c - im * sn;
                 dst[o + 1] = re * sn + im * c;
             };
+            let cap_hi = cap * (1.0 + crate::walk::CAP_TOLERANCE);
+            let check_cap = cap > 0.0 && cap_hi.is_finite() && self.cap_flag.len() >= n;
+            let has_walls = self.has_walls && self.wall.len() >= n;
             for z in 0..d {
                 let zm = if z == 0 { d - 1 } else { z - 1 };
                 let zp = if z + 1 == d { 0 } else { z + 1 };
+                let z_base = z * h;
+                let zm_base = zm * h;
+                let zp_base = zp * h;
                 for y in 0..h {
                     let ym = if y == 0 { h - 1 } else { y - 1 };
                     let yp = if y + 1 == h { 0 } else { y + 1 };
-                    for x in 0..w {
-                        let xm = if x == 0 { w - 1 } else { x - 1 };
-                        let xp = if x + 1 == w { 0 } else { x + 1 };
-                        let i = (z * h + y) * w + x;
+                    let row = (z_base + y) * w;
+                    let row_yp = (z_base + yp) * w;
+                    let row_ym = (z_base + ym) * w;
+                    let row_zp = (zp_base + y) * w;
+                    let row_zm = (zm_base + y) * w;
+                    let mut step_cell = |x: usize, xm: usize, xp: usize| {
+                        let i = row + x;
                         let b = i * stride;
                         // N(0) ← (x, y+1) con e^{−iqA_y(r)}
-                        let l = n + i;
-                        mul(dst, b, src, ((z * h + yp) * w + x) * stride, ph[2 * l], -ph[2 * l + 1]);
+                        let ly = n + i;
+                        mul(dst, b, src, (row_yp + x) * stride, ph[2 * ly], -ph[2 * ly + 1]);
                         // S(1) ← (x, y−1) con e^{+iqA_y(x, y−1)}
-                        let l = n + (z * h + ym) * w + x;
-                        mul(dst, b + 2, src, ((z * h + ym) * w + x) * stride + 2, ph[2 * l], ph[2 * l + 1]);
+                        let i_ym = row_ym + x;
+                        let l_ym = n + i_ym;
+                        mul(dst, b + 2, src, i_ym * stride + 2, ph[2 * l_ym], ph[2 * l_ym + 1]);
                         // W(2) ← (x+1, y) con e^{−iqA_x(r)}
-                        let l = i;
-                        mul(dst, b + 4, src, ((z * h + y) * w + xp) * stride + 4, ph[2 * l], -ph[2 * l + 1]);
+                        mul(dst, b + 4, src, (row + xp) * stride + 4, ph[2 * i], -ph[2 * i + 1]);
                         // E(3) ← (x−1, y) con e^{+iqA_x(x−1, y)}
-                        let l = (z * h + y) * w + xm;
-                        mul(dst, b + 6, src, l * stride + 6, ph[2 * l], ph[2 * l + 1]);
+                        let i_xm = row + xm;
+                        mul(dst, b + 6, src, i_xm * stride + 6, ph[2 * i_xm], ph[2 * i_xm + 1]);
                         if NC == 6 {
-                            let l = 2 * n + i;
-                            mul(dst, b + 8, src, ((zp * h + y) * w + x) * stride + 8, ph[2 * l], -ph[2 * l + 1]);
-                            let l = 2 * n + (zm * h + y) * w + x;
-                            mul(dst, b + 10, src, ((zm * h + y) * w + x) * stride + 10, ph[2 * l], ph[2 * l + 1]);
+                            let lz = 2 * n + i;
+                            mul(dst, b + 8, src, (row_zp + x) * stride + 8, ph[2 * lz], -ph[2 * lz + 1]);
+                            let i_zm = row_zm + x;
+                            let l_zm = 2 * n + i_zm;
+                            mul(dst, b + 10, src, i_zm * stride + 10, ph[2 * l_zm], ph[2 * l_zm + 1]);
                         }
-                        let cap_hi = cap * (1.0 + crate::walk::CAP_TOLERANCE);
-                        if cap > 0.0 && cap_hi.is_finite() && self.cap_flag.len() >= n && !(self.has_walls && self.wall[i] != 0) {
+                        if check_cap && !(has_walls && self.wall[i] != 0) {
                             let e = crate::walk::pair_sum_sq::<NC>(&dst[b..b + stride]);
                             if e > cap_hi {
                                 self.cap_stack.push_back(i as u32);
                                 self.cap_flag[i] = 1;
                             }
                         }
+                    };
+                    if w == 1 {
+                        step_cell(0, 0, 0);
+                    } else {
+                        step_cell(0, w - 1, 1);
+                        for x in 1..(w - 1) {
+                            step_cell(x, x - 1, x + 1);
+                        }
+                        step_cell(w - 1, w - 2, 0);
                     }
                 }
             }
@@ -653,6 +671,8 @@ impl QuantumSpacetimeUniverse {
         let s = self.em.substeps.max(s_cfl);
         let dt = 1.0 / s as f64;
         let ks = self.em.kappa * dt;
+        let q = self.em.q;
+        let compact = self.em.compact && q.abs() >= 1e-15;
         let mut force_v = std::mem::take(&mut self.em.j);
         let mut force_d = std::mem::take(&mut self.em.dp_force);
         force_v.resize(links, 0.0);
@@ -670,22 +690,24 @@ impl QuantumSpacetimeUniverse {
                         let ib = self.nb(i, b, 1);
                         let bv = self.em.a[a_off + i] + self.em.a[b_off + ia] - self.em.a[a_off + ib] - self.em.a[b_off + i];
                         let bd = self.em.dp_a[a_off + i] + self.em.dp_a[b_off + ia] - self.em.dp_a[a_off + ib] - self.em.dp_a[b_off + i];
-                        force_v[a_off + i] += bv;
-                        force_v[b_off + ia] += bv;
-                        force_v[a_off + ib] -= bv;
-                        force_v[b_off + i] -= bv;
-                        force_d[a_off + i] += bd;
-                        force_d[b_off + ia] += bd;
-                        force_d[a_off + ib] -= bd;
-                        force_d[b_off + i] -= bd;
+                        // Acción visible compacta (1 - cos(q B_v))/q² cuando `compact` está activo + mezcla lineal ε B_v B_D
+                        let pv = if compact { (q * bv).sin() / q } else { bv };
+                        let fv_p = pv + eps * bd;
+                        let fd_p = bd + eps * bv;
+                        force_v[a_off + i] += fv_p;
+                        force_v[b_off + ia] += fv_p;
+                        force_v[a_off + ib] -= fv_p;
+                        force_v[b_off + i] -= fv_p;
+                        force_d[a_off + i] += fd_p;
+                        force_d[b_off + ia] += fd_p;
+                        force_d[a_off + ib] -= fd_p;
+                        force_d[b_off + i] -= fd_p;
                     }
                 }
             }
             for l in 0..links {
-                let fv = force_v[l];
-                let fd = force_d[l];
-                self.em.e[l] = (self.em.e[l] + ks * (fv + eps * fd)) * damp;
-                self.em.dp_e[l] = (self.em.dp_e[l] + ks * (fd + eps * fv) + dt * m2 * self.em.dp_a[l]) * damp;
+                self.em.e[l] = (self.em.e[l] + ks * force_v[l]) * damp;
+                self.em.dp_e[l] = (self.em.dp_e[l] + ks * force_d[l] + dt * m2 * self.em.dp_a[l]) * damp;
             }
             if self.em.has_absorb {
                 for a in 0..dim {
@@ -1376,9 +1398,9 @@ impl QuantumSpacetimeUniverse {
 
     pub fn field_energy_density_ptr(&self) -> *const f32 {
         if self.ncol > 1 {
-            return self.ym.energy_density.as_ptr();
+            return crate::util::slice_ptr_or_null(&self.ym.energy_density);
         }
-        self.em.energy_density.as_ptr()
+        crate::util::slice_ptr_or_null(&self.em.energy_density)
     }
 
     pub fn field_energy_density_len(&self) -> u32 {
@@ -1699,7 +1721,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Marcadores de tubos de flujo y cargas externas: n × 3 floats [x, y, tipo].
     pub fn em_markers_ptr(&self) -> *const f32 {
-        self.em.markers.as_ptr()
+        crate::util::slice_ptr_or_null(&self.em.markers)
     }
 
     pub fn em_markers_len(&self) -> u32 {
@@ -1761,12 +1783,15 @@ impl QuantumSpacetimeUniverse {
         }
         let kap = self.em.kappa;
         if !self.em.dp_active {
+            let q = self.em.q;
+            let compact = self.em.compact && q.abs() >= 1e-15;
+            let q2 = q * q;
             let mut ev: f64 = self.em.e.iter().take(links).map(|&e| 0.5 * e * e).sum();
             for i in 0..n {
                 for a in 0..dim {
                     for b in (a + 1)..dim {
                         let bb = self.plaquette_b(i, a, b);
-                        ev += 0.5 * kap * bb * bb;
+                        ev += if compact { kap * (1.0 - (q * bb).cos()) / q2 } else { 0.5 * kap * bb * bb };
                     }
                 }
             }
@@ -1789,12 +1814,15 @@ impl QuantumSpacetimeUniverse {
             ed_m += 0.5 * m2 * ad * ad;
         }
         let (mut ev_b, mut ed_b, mut emix_b) = (0.0, 0.0, 0.0);
+        let q = self.em.q;
+        let compact = self.em.compact && q.abs() >= 1e-15;
+        let q2 = q * q;
         for i in 0..n {
             for a in 0..dim {
                 for b in (a + 1)..dim {
                     let bv = self.plaquette_b_from(&self.em.a, i, a, b);
                     let bd = self.plaquette_b_from(&self.em.dp_a, i, a, b);
-                    ev_b += 0.5 * kap * bv * bv;
+                    ev_b += if compact { kap * (1.0 - (q * bv).cos()) / q2 } else { 0.5 * kap * bv * bv };
                     ed_b += 0.5 * kap * bd * bd;
                     emix_b += kap * eps * bv * bd;
                 }

@@ -117,7 +117,7 @@ export function setBusy(on, source = null) {
       if ($('s-emax')) $('s-emax').disabled = sc >= 2;
       if ($('s-alpha')) $('s-alpha').disabled = sc >= 2;
       if ($('s-cap')) $('s-cap').disabled = S.u.gauge_group() > 1 && sc === 0;
-      if (sc === 0) higgsUI(S.u.higgs_mode());
+      higgsUI(sc === 0 ? S.u.higgs_mode() : 0);
     } catch (err) {
       if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
         haltWithFatalError(err);
@@ -184,11 +184,22 @@ export function createUniverse(grid, opts = {}) {
   const makeUniverse = typeof opts.factory === 'function'
     ? opts.factory
     : (w, h, dep, m, g, e) => new Universe(w, h, dep, m, g, e);
+  const checkAllocated = (u) => {
+    const uw = u.width();
+    const uh = u.height();
+    const needImg = uw * uh * 4;
+    if (typeof u.get_image_len === 'function' && u.get_image_len() < needImg) {
+      const msg = typeof u.take_message === 'function' ? u.take_message() : '';
+      try { u.free(); } catch (_) { /* ignore */ }
+      throw new RangeError(msg || `Insufficient WASM memory for ${uw}×${uh} image buffer`);
+    }
+    return u;
+  };
   const restoreFallback = () => {
     try {
       clearAnalogTimer();
       const fb = DEF[2];
-      S.u = makeUniverse(128, 128, 1, fb.m, fb.g, fb.emax);
+      S.u = checkAllocated(makeUniverse(128, 128, 1, fb.m, fb.g, fb.emax));
       Object.assign(S, {
         W: S.u.width(),
         H: S.u.height(),
@@ -224,7 +235,7 @@ export function createUniverse(grid, opts = {}) {
   let d = DEF[activeDim];
   let fellBack = false;
   try {
-    S.u = makeUniverse(reqW, reqH, reqD, d.m, d.g, d.emax);
+    S.u = checkAllocated(makeUniverse(reqW, reqH, reqD, d.m, d.g, d.emax));
   } catch (err) {
     console.error(`Failed to allocate Universe(${reqW}x${reqH}x${reqD}):`, err);
     const isTrap = typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError;
@@ -243,7 +254,7 @@ export function createUniverse(grid, opts = {}) {
         activeGrid = '2d-128';
         activeDim = 2;
         d = DEF[2];
-        S.u = makeUniverse(128, 128, 1, d.m, d.g, d.emax);
+        S.u = checkAllocated(makeUniverse(128, 128, 1, d.m, d.g, d.emax));
         fellBack = true;
       } catch (fallbackErr) {
         haltWithFatalError(fallbackErr);
@@ -401,6 +412,12 @@ export function emKappa() {
 function setSliderDisplay(id, val, digits) {
   const el = $(id);
   if (!el || !Number.isFinite(val)) return;
+  if (el.dataset) {
+    if (el.dataset.defaultMin === undefined && el.min !== undefined) el.dataset.defaultMin = String(el.min);
+    if (el.dataset.defaultMax === undefined && el.max !== undefined) el.dataset.defaultMax = String(el.max);
+    if (el.dataset.defaultMin !== undefined) el.min = el.dataset.defaultMin;
+    if (el.dataset.defaultMax !== undefined) el.max = el.dataset.defaultMax;
+  }
   const lo = parseFloat(el.min);
   const hi = parseFloat(el.max);
   if (Number.isFinite(lo) && val < lo) el.min = String(val);
@@ -774,6 +791,10 @@ export function syncControlsFromUniverse() {
     if (Number.isFinite(gm)) {
       const sl = $('s-gamma-g');
       if (sl) {
+        if (sl.dataset) {
+          if (sl.dataset.defaultMax === undefined) sl.dataset.defaultMax = sl.max || '5e-6';
+          sl.max = sl.dataset.defaultMax;
+        }
         if (gm > Number(sl.max || 5e-6)) sl.max = String(gm);
         sl.value = String(gm);
       }

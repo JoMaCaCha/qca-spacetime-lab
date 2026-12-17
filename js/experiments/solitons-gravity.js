@@ -389,7 +389,7 @@ addExperiment({
     const u = ctx.universe('3d-64'); u.set_g(0); sliderSet('s-g', 0);
     u.inject_energy_blob(32, 32, 32, 16, 400); u.set_gravity(1, 6e-4); setGravUI(1, 6e-4);
     for (let i = 0; i < 30; i++) { u.relax_imaginary_time(20, 6); ctx.progress(0.4 * (i + 1) / 30, 'tiempo imaginario'); await nextFrame(); }
-    const fitAt = () => { const p = u.peak_cell(), x = p % 64, y = Math.floor(p / 64) % 64, z = Math.floor(p / 4096); const nb = u.compute_radial_profile(x, y, z); const pr = f64view(u.radial_profile_ptr(), 2 * nb); const prof = []; for (let b = 0; b < nb; b++) prof.push([b, pr[2 * b]]); return fitSchive(prof); };
+    const fitAt = () => { const p = u.peak_cell(), x = p % 64, y = Math.floor(p / 64) % 64, z = Math.floor(p / 4096); let nb = u.compute_radial_profile(x, y, z); if (typeof u.radial_profile_len === 'function') nb = Math.min(nb, Math.floor(u.radial_profile_len() / 2)); const pr = nb > 0 ? f64view(u.radial_profile_ptr(), 2 * nb) : new Float64Array(0); const prof = []; for (let b = 0; b < nb; b++) prof.push([b, pr[2 * b]]); return fitSchive(prof); };
     const f0 = fitAt(); const hist = [[0, f0.rc, f0.rho0]];
     for (let k = 1; k <= 4; k++) { await ctx.run(250, 3, d => ctx.progress(0.4 + 0.15 * (k - 1 + d / 250), 'caminata')); const f = fitAt(); hist.push([250 * k, f.rc, f.rho0]); }
     const fl = hist[hist.length - 1];
@@ -493,7 +493,7 @@ addExperiment({
       const ts = [], ps = [];
       await ctx.run(8400, 12, d => { if (d % 100 === 0) { ts.push(d); ps.push(u.max_density() / (u.total_norm() / (n * n * n))); } ctx.progress(0.5 * j + 0.5 * d / 8400, grav ? 'con gravedad' : 'control'); });
       out[j] = { ts, ps };
-      if (grav) { const p = u.peak_cell(), x = p % n, y = Math.floor(p / n) % n, z = Math.floor(p / (n * n)); const nb = u.compute_radial_profile(x, y, z); const pr = f64view(u.radial_profile_ptr(), 2 * nb); const prof = []; for (let b = 0; b < nb; b++) prof.push([b, pr[2 * b]]); out.fit = fitSchive(prof); }
+      if (grav) { const p = u.peak_cell(), x = p % n, y = Math.floor(p / n) % n, z = Math.floor(p / (n * n)); let nb = u.compute_radial_profile(x, y, z); if (typeof u.radial_profile_len === 'function') nb = Math.min(nb, Math.floor(u.radial_profile_len() / 2)); const pr = nb > 0 ? f64view(u.radial_profile_ptr(), 2 * nb) : new Float64Array(0); const prof = []; for (let b = 0; b < nb; b++) prof.push([b, pr[2 * b]]); out.fit = fitSchive(prof); }
     }
     const pmax = Math.max(...out[0].ps), cmax = Math.max(...out[1].ps);
     const tNuc = out[0].ts[out[0].ps.findIndex(p => p > 30)];

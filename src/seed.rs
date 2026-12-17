@@ -236,30 +236,31 @@ impl QuantumSpacetimeUniverse {
         let nco = self.ncol;
         let stride = 2 * nc * nco;
         let inv = 1.0 / (nc as f64).sqrt();
-        self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
         // Con color: φ·χ(r)/√n_c sin reservar 2·n·ncol floats extra (reutiliza `field[2n..4n]`
         // si `buffer_write` está disponible y almacena χ temporalmente en el canal k=0 de `buffer_read`).
-        if nco > 1 {
-            let can_reuse_tail = had_write && field.len() >= 4 * n;
-            let mut owned_tmp = if can_reuse_tail {
-                Vec::new()
-            } else {
-                let bytes = n.checked_mul(2).and_then(|v| v.checked_mul(std::mem::size_of::<f32>()));
-                if !self.check_mode_budget(bytes, "sopa SU(N)") {
-                    if had_write {
-                        self.buffer_write = field;
-                    }
-                    return;
+        // Reservar `owned_tmp` ANTES de limpiar `buffer_read` para preservar el campo previo ante OOM.
+        let can_reuse_tail = nco > 1 && had_write && field.len() >= 4 * n;
+        let mut owned_tmp = if nco > 1 && !can_reuse_tail {
+            let bytes = n.checked_mul(2).and_then(|v| v.checked_mul(std::mem::size_of::<f32>()));
+            if !self.check_mode_budget(bytes, "sopa SU(N)") {
+                if had_write {
+                    self.buffer_write = field;
                 }
-                let Some(v) = crate::util::try_alloc_vec(2 * n, 0.0f32) else {
-                    if had_write {
-                        self.buffer_write = field;
-                    }
-                    self.set_message("Memoria insuficiente para asignar la sopa SU(N).");
-                    return;
-                };
-                v
+                return;
+            }
+            let Some(v) = crate::util::try_alloc_vec(2 * n, 0.0f32) else {
+                if had_write {
+                    self.buffer_write = field;
+                }
+                self.set_message("Memoria insuficiente para asignar la sopa SU(N).");
+                return;
             };
+            v
+        } else {
+            Vec::new()
+        };
+        self.buffer_read.iter_mut().for_each(|v| *v = 0.0);
+        if nco > 1 {
             for a in 0..nco {
                 let tmp: &mut [f32] = if can_reuse_tail {
                     &mut field[2 * n..4 * n]
@@ -617,22 +618,9 @@ impl QuantumSpacetimeUniverse {
             }
             self.t = other.t;
             self.theta_ref = other.theta_ref;
-            self.sol.reset();
             self.render_scratch.ym_dens_key = None;
             self.ym.bump_rev();
-            self.autocorr.active = false;
-            self.autocorr.count = 0;
-            self.autocorr.spec_count = 0;
-            self.autocorr.bins = 0;
-            self.autocorr.psi0.clear();
-            self.modes.frames.clear();
-            if self.em.mode == 2 {
-                if self.ncol > 1 {
-                    self.ym_init_gauss();
-                } else {
-                    self.em_init_gauss();
-                }
-            }
+            self.reset_derived_state_after_field_change();
         }
     }
 
@@ -668,20 +656,83 @@ impl QuantumSpacetimeUniverse {
         }
         self.sol.reset();
     }
-    /// Reinicia contadores temporales, registros de autocorrelación/modos y resincroniza Gauss
-    /// cuando un sembrador reemplaza el campo de materia completo (`seed_random_soup`,
-    /// `seed_gaussian_gas`, `seed_density_mode`).
-    pub(crate) fn reset_after_field_replace(&mut self) {
-        self.t = 0;
-        self.theta_ref = 0.0;
+
+    /// Superposición segura del propio campo consigo mismo desplazado `(dx, dy, dz)` y rotado `phase`.
+    /// Evita el auto-aliasing `&mut self` + `&Self` en `wasm-bindgen` (que bloquea `WasmRefCell` bajo `panic = "abort"`).
+    pub fn add_self_shifted(&mut self, dx: i32, dy: i32, dz: i32, phase: f32) {
+        if !phase.is_finite() || !self.is_matter_buffer_engine() {
+            return;
+        }
+        let stride = self.stride();
+        let expected = self.n.saturating_mul(stride);
+        if self.buffer_read.len() < expected || expected == 0 {
+            return;
+        }
+        let namp = self.namp();
+        let dx_w = wrap_i(dx, self.w) as i32;
+        let dy_w = wrap_i(dy, self.h) as i32;
+        let dz_w = if self.dim == 3 { wrap_i(dz, self.d) as i32 } else { 0 };
+        let (c, s) = (phase.cos(), phase.sin());
+        let has_walls = self.has_walls && self.wall.len() >= self.n;
+        if self.buffer_write.len() == self.buffer_read.len() {
+            self.buffer_write.copy_from_slice(&self.buffer_read);
+            for i in 0..self.n {
+                let (x, y, z) = self.coords(i);
+                let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
+                if has_walls && self.wall[j] != 0 {
+                    continue;
+                }
+                for k in 0..namp {
+                    let re = self.buffer_read[i * stride + 2 * k];
+                    let im = self.buffer_read[i * stride + 2 * k + 1];
+                    self.buffer_write[j * stride + 2 * k] += re * c - im * s;
+                    self.buffer_write[j * stride + 2 * k + 1] += re * s + im * c;
+                }
+            }
+            std::mem::swap(&mut self.buffer_read, &mut self.buffer_write);
+        } else {
+            let Some(snap) = crate::util::try_clone_slice(&self.buffer_read) else {
+                self.set_message("Memoria insuficiente para superponer el campo sobre sí mismo.");
+                return;
+            };
+            for i in 0..self.n {
+                let (x, y, z) = self.coords(i);
+                let j = self.wrap_cell(x as i32 + dx_w, y as i32 + dy_w, z as i32 + dz_w);
+                if has_walls && self.wall[j] != 0 {
+                    continue;
+                }
+                for k in 0..namp {
+                    let re = snap[i * stride + 2 * k];
+                    let im = snap[i * stride + 2 * k + 1];
+                    self.buffer_read[j * stride + 2 * k] += re * c - im * s;
+                    self.buffer_read[j * stride + 2 * k + 1] += re * s + im * c;
+                }
+            }
+        }
         self.sol.reset();
-        self.reset_capacity_stats();
+    }
+    /// Limpia diagnósticos derivados, vórtices, potencial gravitacional dinámico y registros
+    /// de condensado/autocorrelación tras reemplazar o copiar el campo de materia, resincronizando Gauss.
+    pub(crate) fn reset_derived_state_after_field_change(&mut self) {
+        self.sol.reset();
+        self.vort.count = 0;
+        self.vort.charge = 0;
+        self.vort.imprinted = 0;
         self.autocorr.active = false;
         self.autocorr.count = 0;
         self.autocorr.spec_count = 0;
         self.autocorr.bins = 0;
         self.autocorr.psi0.clear();
         self.modes.frames.clear();
+        self.bos.rec_chalf.clear();
+        self.bos.rec_phi.clear();
+        self.bos.rec_amp.clear();
+        if self.grav.mode != 0 {
+            self.grav.phi.fill(0.0);
+            self.grav.phi_prev.fill(0.0);
+            self.grav.phi_min = 0.0;
+            self.grav.phi_max = 0.0;
+        }
         if self.em.mode == 2 {
             if self.ncol > 1 {
                 if self.ym.e.len() >= self.dim * self.n * self.ym.ng {
@@ -691,6 +742,16 @@ impl QuantumSpacetimeUniverse {
                 self.em_init_gauss();
             }
         }
+    }
+
+    /// Reinicia contadores temporales, registros de autocorrelación/modos y resincroniza Gauss
+    /// cuando un sembrador reemplaza el campo de materia completo (`seed_random_soup`,
+    /// `seed_gaussian_gas`, `seed_density_mode`).
+    pub(crate) fn reset_after_field_replace(&mut self) {
+        self.t = 0;
+        self.theta_ref = 0.0;
+        self.reset_capacity_stats();
+        self.reset_derived_state_after_field_change();
     }
 }
 
@@ -707,6 +768,9 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let mut rng = SplitMix64::new(seed as u64 ^ 0xB05E_57A2);
         let k0 = (k0 as f64).max(1e-6);
+        if !self.ensure_fft() {
+            return;
+        }
         if self.cbuf.len() < n && !crate::util::try_resize_vec(&mut self.cbuf, n, rustfft::num_complex::Complex::new(0.0, 0.0)) {
             self.set_message("Memoria insuficiente para sembrar el gas gaussiano.");
             return;
@@ -721,7 +785,6 @@ impl QuantumSpacetimeUniverse {
             let th = 2.0 * std::f64::consts::PI * rng.next_f64();
             *v = rustfft::num_complex::Complex::new(amp * th.cos(), amp * th.sin());
         }
-        self.ensure_fft();
         if let Some(fft) = self.fft.as_mut() {
             fft.inverse(&mut buf);
         }
@@ -817,7 +880,9 @@ impl QuantumSpacetimeUniverse {
                 tot += e;
             }
         }
-        if tot > 0.0 {
+        if !(c.is_finite() && tot.is_finite()) {
+            f64::NAN
+        } else if tot > 0.0 {
             2.0 * c / tot
         } else {
             0.0
@@ -845,8 +910,10 @@ impl QuantumSpacetimeUniverse {
                 tot += e;
             }
         }
-        if tot > 0.0 {
-            2.0 * (c * c + s * s).sqrt() / tot
+        if !(c.is_finite() && s.is_finite() && tot.is_finite()) {
+            f64::NAN
+        } else if tot > 0.0 {
+            2.0 * c.hypot(s) / tot
         } else {
             0.0
         }

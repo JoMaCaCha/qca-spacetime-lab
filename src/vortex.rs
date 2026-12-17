@@ -204,7 +204,7 @@ impl QuantumSpacetimeUniverse {
 
     /// n × 3 floats: [x, y, carga].
     pub fn vortex_data_ptr(&self) -> *const f32 {
-        self.vort.data.as_ptr()
+        crate::util::slice_ptr_or_null(&self.vort.data)
     }
 
     /// Longitud en `f32` de la porción activa de `vortex_data_ptr` (`3 * vortex_stored_count()`).

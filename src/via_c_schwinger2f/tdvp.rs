@@ -179,8 +179,11 @@ where
             return v0.to_vec();
         }
         let max_a = v0.iter().fold(0.0f64, |acc, &z| {
-            let a = z.re.abs().max(z.im.abs());
-            if !acc.is_finite() || !a.is_finite() { f64::NAN } else { acc.max(a) }
+            if !acc.is_finite() || !z.re.is_finite() || !z.im.is_finite() {
+                f64::NAN
+            } else {
+                acc.max(z.re.abs().max(z.im.abs()))
+            }
         });
         if !max_a.is_finite() {
             return vec![cx(f64::NAN, f64::NAN); n];
@@ -361,16 +364,41 @@ pub(crate) fn tdvp_2site_step_ws(
     for i in 0..l {
         let dl = mps.q_bonds[i].len();
         let dr = mps.q_bonds[i + 1].len();
-        if dl == 0 || dr == 0 || mps.tensors[i].len() != 2 * dl * dr {
+        let Some(expected_t) = 2usize.checked_mul(dl).and_then(|v| v.checked_mul(dr)) else {
+            return false;
+        };
+        if dl == 0 || dr == 0 || mps.tensors[i].len() != expected_t {
             return false;
         }
-        let expected_r = dr * mpo.sites[i].dr * dr;
+        let Some(expected_r) = dr
+            .checked_mul(mpo.sites[i].dr)
+            .and_then(|v| v.checked_mul(dr))
+        else {
+            return false;
+        };
         if r_env[i + 1].len() < expected_r {
             return false;
         }
     }
+    if dt.abs() > 10.0 {
+        return false;
+    }
     let chi_max = chi_max.clamp(1, 256);
-    let dt = dt.clamp(-10.0, 10.0);
+    let max_dw = mpo.sites.iter().map(|s| s.dl.max(s.dr)).max().unwrap_or(1);
+    #[cfg(target_arch = "wasm32")]
+    let max_total_env_bytes: usize = 128 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_total_env_bytes: usize = 1024 * 1024 * 1024;
+    let env_budget_ok = l
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(max_dw))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(std::mem::size_of::<C>()))
+        .is_some_and(|b| b <= max_total_env_bytes);
+    if !env_budget_ok {
+        return false;
+    }
     let n_sub = if dt.abs() > 0.5 { (dt.abs() / 0.5).ceil() as usize } else { 1 };
     let half_dt = 0.5 * (dt / n_sub as f64);
 
@@ -549,7 +577,7 @@ pub(crate) fn tdvp_2site_step_ws(
             if !psi_next.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
                 return false;
             }
-            let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
+            let Some((new_q, new_a, new_b, s_vec)) = u1_svd_split_two_site(
                 &mps_w.q_bonds[i],
                 &mps_w.q_bonds[i + 2],
                 &ctx.valid,
@@ -557,17 +585,21 @@ pub(crate) fn tdvp_2site_step_ws(
                 chi_max,
                 going_right,
                 &mut scratch.theta_full,
-            );
+            ) else {
+                return false;
+            };
             let k_new = new_q.len();
             mps_w.q_bonds[i + 1] = new_q;
             mps_w.tensors[i] = new_a;
             mps_w.tensors[i + 1] = new_b;
-            if i + 1 < mps_w.bond_s.len() {
-                mps_w.bond_s[i + 1].clear();
-                mps_w.bond_s[i + 1].extend_from_slice(&s_vec);
-            }
-            if i + 1 == l / 2 {
-                mps_w.center_s = s_vec;
+            if !going_right && i == 0 {
+                if 1 < mps_w.bond_s.len() {
+                    mps_w.bond_s[1].clear();
+                    mps_w.bond_s[1].extend_from_slice(&s_vec);
+                }
+                if l / 2 == 1 {
+                    mps_w.center_s = s_vec;
+                }
             }
 
             if going_right {
@@ -611,6 +643,15 @@ pub(crate) fn tdvp_2site_step_ws(
             }
         }
     }
+    // Solo el enlace 1 (último corte del barrido RL sin `evolve_1site_back` posterior) conserva
+    // el espectro de Schmidt exacto del estado final; los enlaces >= 2 (y `center_s` si l/2 >= 2)
+    // se limpian para no exponer espectros obsoletos de mitad de barrido (llamar `right_canonicalize()`).
+    for bs in mps_w.bond_s.iter_mut().skip(2) {
+        bs.clear();
+    }
+    if l / 2 >= 2 {
+        mps_w.center_s.clear();
+    }
     std::mem::swap(mps, mps_w);
     l_env[..=l].swap_with_slice(&mut l_w[..=l]);
     r_env[..=l].swap_with_slice(&mut r_w[..=l]);
@@ -629,9 +670,15 @@ fn measure_tdvp_front_speed(
     dt: f64,
 ) -> (f64, f64) {
     let mpo = schwinger_2f_exact_mpo(n_rungs, c.v_a, c.v_b, c.j_gauge);
-    let (_, gs_real) = run_u1_dmrg(&mpo, chi, 5);
+    let (e_gs, gs_real) = run_u1_dmrg(&mpo, chi, 5);
+    if !e_gs.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     let mut gs_c = U1Cmps::from_real(&gs_real);
     let occ0 = gs_c.local_occupations_right_canonical();
+    if occ0.len() < 2 * n_rungs || occ0.iter().any(|v| !v.is_finite()) {
+        return (f64::NAN, f64::NAN);
+    }
 
     // Proyección estrictamente local de ocupación n_{leg, center} |GS⟩ / ‖·‖:
     // - conserva EXACTAMENTE U(1)_A × U(1)_B (n es diagonal en la base de ocupación!);
@@ -651,6 +698,9 @@ fn measure_tdvp_front_speed(
         }
     }
     gs_c.right_canonicalize();
+    if gs_c.tensors.iter().any(|t| t.iter().any(|z| !z.re.is_finite() || !z.im.is_finite())) {
+        return (f64::NAN, f64::NAN);
+    }
 
     let l = gs_c.l;
     let mut l_env = vec![Vec::new(); l + 1];
@@ -666,6 +716,9 @@ fn measure_tdvp_front_speed(
     }
     // Energía inicial del estado excitado (reutiliza r_env[0] recién contraído arriba)
     let e_init = r_env[0][0].re;
+    if !e_init.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
 
     let mut ts = Vec::with_capacity(n_steps + 1);
     let mut r_rms = Vec::with_capacity(n_steps + 1);
@@ -677,6 +730,9 @@ fn measure_tdvp_front_speed(
             return (f64::NAN, f64::NAN);
         }
         let occ = gs_c.local_occupations_right_canonical();
+        if occ.len() < 2 * n_rungs || occ.iter().any(|v| !v.is_finite()) {
+            return (f64::NAN, f64::NAN);
+        }
         // Exceso positivo de densidad en cada peldaño (aísla el paquete balístico +0,5·J_d(v t)² sin hueco estático!)
         let mut w_sum = 0.0;
         let mut r2_sum = 0.0;

@@ -427,6 +427,34 @@ impl QuantumSpacetimeUniverse {
         };
         let m = gates.m;
         let dt = gates.dt;
+        // Preasignar búferes de Maxwell antes de mutar `psi`/`e` para no dejar el paso a medias ante OOM.
+        let mut plaq_pre = Vec::new();
+        let mut force_pre = Vec::new();
+        if twd.dynamic {
+            plaq_pre = std::mem::take(&mut twd.plaq_buf);
+            if plaq_pre.len() != 3 * n {
+                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
+                    twd.psi = psi;
+                    twd.ph_buf = ph;
+                    twd.j = cur;
+                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
+                    return;
+                };
+                plaq_pre = v;
+            }
+            force_pre = std::mem::take(&mut twd.force_buf);
+            if force_pre.len() != 3 * n {
+                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
+                    twd.plaq_buf = plaq_pre;
+                    twd.psi = psi;
+                    twd.ph_buf = ph;
+                    twd.j = cur;
+                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
+                    return;
+                };
+                force_pre = v;
+            }
+        }
         twd_step(&mut psi, &bx, gates, m, ph_slice, if twd.dynamic { Some(&mut cur) } else { None });
         twd.psi = psi;
         twd.ph_buf = ph;
@@ -437,25 +465,8 @@ impl QuantumSpacetimeUniverse {
             // Subpasos de Maxwell estrictamente dentro de la condición CFL 3D: dt_sub < 1/√3
             let s = ((dt * 3.0_f64.sqrt()).floor() as usize + 1).max(1);
             let dt_sub = dt / s as f64;
-            let mut plaq = std::mem::take(&mut twd.plaq_buf);
-            if plaq.len() != 3 * n {
-                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
-                    twd.j = cur;
-                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
-                    return;
-                };
-                plaq = v;
-            }
-            let mut force = std::mem::take(&mut twd.force_buf);
-            if force.len() != 3 * n {
-                let Some(v) = crate::util::try_alloc_vec(3 * n, 0.0f64) else {
-                    twd.plaq_buf = plaq;
-                    twd.j = cur;
-                    self.set_message("Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.");
-                    return;
-                };
-                force = v;
-            }
+            let mut plaq = plaq_pre;
+            let mut force = force_pre;
             for _ in 0..s {
                 // Una sola pasada de plaquetas por coordenadas (z, y, x) sin divisiones enteras:
                 // 0 → B_01 (xy), 1 → B_12 (yz), 2 → B_20 (zx)
@@ -542,16 +553,16 @@ impl QuantumSpacetimeUniverse {
     /// admite hasta 1 con un aviso, para ver cómo aparecen los pseudo-dobladores).
     /// Con q ≠ 0 y `field_dynamic`, el U(1) es dinámico (Maxwell con c = 1); con q ≠ 0 y sin él, A es un
     /// fondo fijo. La malla tiene que ser 3D con lados pares.
-    pub fn set_scenario_twd(&mut self, m: f32, r: f32, dt: f32, q: f32, field_dynamic: bool) {
+    pub fn set_scenario_twd(&mut self, m: f32, r: f32, dt: f32, q: f32, field_dynamic: bool) -> bool {
         self.message.clear();
         if self.dim != 3 || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) || !self.d.is_multiple_of(2) {
             self.set_message("El motor sin dobladores necesita una malla 3D con lados pares (§2.25).");
-            return;
+            return false;
         }
         #[cfg(target_arch = "wasm32")]
         if self.n > 262_144 {
             self.set_message("En WebAssembly el escenario sin dobladores admite hasta 64³ celdas para evitar desbordar memoria.");
-            return;
+            return false;
         }
         let m = clamp_finite(m as f64, -10.0, 10.0, 0.1);
         let r = clamp_finite(r as f64, 0.0, 10.0, 1.0);
@@ -567,7 +578,7 @@ impl QuantumSpacetimeUniverse {
             + if dynamic { 6 * std::mem::size_of::<f64>() } else { 0 };
         let est_twd = self.n.checked_mul(bytes_per_cell);
         if !self.check_mode_budget(est_twd, "el escenario Wilson–Dirac 3D") {
-            return;
+            return false;
         }
         let n = self.n;
         let (Some(psi), Some(e), Some(a), Some(j), Some(g_ref)) = (
@@ -578,7 +589,7 @@ impl QuantumSpacetimeUniverse {
             crate::util::try_alloc_vec(n, 0.0f64),
         ) else {
             self.set_message("Memoria insuficiente para asignar el escenario Wilson–Dirac 3D.");
-            return;
+            return false;
         };
         if self.scenario != 7 {
             self.set_scenario_core(7, false);
@@ -599,6 +610,7 @@ impl QuantumSpacetimeUniverse {
         self.scenario_state = crate::ScenarioState::WilsonDirac3d(Box::new(twd));
         self.t = 0;
         self.sync_engine();
+        true
     }
 
     /// Paquete gaussiano de la banda positiva del Wilson–Dirac continuo en k₀ (P₊ aplicado a (1, 0, 0,
@@ -928,7 +940,7 @@ impl QuantumSpacetimeUniverse {
                     let (eps, vecs) = unitary_eigen(box_step_matrix(&bx, &gates, m, &[], false), 32);
                     if eps.len() < 32 || vecs.len() < 32 || eps.iter().any(|v| !v.is_finite()) {
                         self.batch.twd_out = vec![0.0];
-                        return self.batch.twd_out.as_ptr();
+                        return crate::util::slice_ptr_or_null(&self.batch.twd_out);
                     }
                     let occ: Vec<Vec<C>> = (0..32).filter(|&i| eps[i] < 0.0).map(|i| vecs[i].clone()).collect();
                     sectors.push((bx, occ));
@@ -984,7 +996,7 @@ impl QuantumSpacetimeUniverse {
         out.extend_from_slice(&es);
         out.extend_from_slice(&en);
         self.batch.twd_out = out;
-        self.batch.twd_out.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.twd_out)
     }
 
     /// Longitud en `f64` del resultado de `twd_homogeneous_run`.

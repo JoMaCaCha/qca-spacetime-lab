@@ -17,8 +17,38 @@ const PKG_JS = path.join(ROOT, 'pkg', 'qca_spacetime_lab.js');
 
 const VALID_MODES = new Set(['no-install', 'normal', 'force']);
 const MIN_WASM_OPT_VERSION = 117;
-const SAFE_WASM_OPT_FLAG_RE = /^--?[A-Za-z0-9][A-Za-z0-9._=-]*$/;
-const FORBIDDEN_WASM_OPT_FLAGS = new Set(['-o', '--output', '-i', '--input', '-f', '--file']);
+export const MAX_WASM_BUDGET_BYTES = 2600 * 1024; // 2.54 MiB soft/CI size budget for optimized SIMD128 binary
+const ALLOWED_OPT_LEVEL_RE = /^-O[0-4sz]?$/;
+const ALLOWED_FEATURE_FLAG_RE = /^--(?:enable|disable)-[a-z0-9-]+$/;
+const ALLOWED_NUMERIC_TUNING_RE = /^--(?:shrink-level|optimize-level)=[0-4]$/;
+const ALLOWED_WASM_OPT_FLAGS = new Set([
+  '--strip-debug',
+  '--strip-dwarf',
+  '--strip-producers',
+  '--strip-target-features',
+  '--vacuum',
+  '--dce',
+  '--inlining',
+  '--inlining-optimizing',
+  '--converge',
+  '--low-memory-unused',
+  '--zero-filled-memory',
+  '--fast-math',
+  '--traps-never-happen',
+  '--debuginfo',
+  '-g',
+  '--all-features',
+  '--mvp-features',
+]);
+const PKG_OUTPUT_FILES = [
+  'qca_spacetime_lab_bg.wasm',
+  'qca_spacetime_lab.js',
+  'qca_spacetime_lab.d.ts',
+  'qca_spacetime_lab_bg.wasm.d.ts',
+  'package.json',
+  'README.md',
+  'LICENSE',
+];
 
 function parseArgs(argv) {
   let mode = null;
@@ -79,16 +109,15 @@ export function validateWasmOptFlags(flags) {
     throw new Error('Empty wasm-opt flag list in Cargo.toml');
   }
   for (const flag of flags) {
-    if (typeof flag !== 'string' || !SAFE_WASM_OPT_FLAG_RE.test(flag)) {
+    if (typeof flag !== 'string' || flag.length === 0) {
       throw new Error(`Invalid wasm-opt flag in Cargo.toml: ${JSON.stringify(flag)}`);
     }
-    const flagName = flag.split('=', 1)[0];
-    if (
-      FORBIDDEN_WASM_OPT_FLAGS.has(flagName)
-      || FORBIDDEN_WASM_OPT_FLAGS.has(flagName.toLowerCase()) && flagName.startsWith('--')
-      || flag.startsWith('-o')
-    ) {
-      throw new Error(`Disallowed I/O wasm-opt flag in Cargo.toml: ${JSON.stringify(flag)}`);
+    const allowed = ALLOWED_OPT_LEVEL_RE.test(flag)
+      || ALLOWED_FEATURE_FLAG_RE.test(flag)
+      || ALLOWED_NUMERIC_TUNING_RE.test(flag)
+      || ALLOWED_WASM_OPT_FLAGS.has(flag);
+    if (!allowed) {
+      throw new Error(`Disallowed wasm-opt flag in Cargo.toml (not in allowlist): ${JSON.stringify(flag)}`);
     }
   }
   return flags;
@@ -133,7 +162,7 @@ function readWasmOptFlags() {
 }
 
 function probeWasmOptVersion(bin) {
-  const res = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const res = spawnSync(bin, ['--version'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (res.status !== 0) return null;
   const m = String(res.stdout || '').match(/version[_\s]+(\d+)/i);
   return m ? Number(m[1]) : 0;
@@ -245,6 +274,60 @@ function renameWithRetry(src, dst) {
   }
 }
 
+function writeAtomicText(targetPath, content) {
+  assertNotSymlink(targetPath);
+  const tmpDir = fs.mkdtempSync(path.join(path.dirname(targetPath), '.wasm-js-'));
+  const tmpOut = path.join(tmpDir, path.basename(targetPath));
+  try {
+    fs.writeFileSync(tmpOut, content, 'utf8');
+    renameWithRetry(tmpOut, targetPath);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  }
+}
+
+/**
+ * Injects deterministic self-aliasing guards into wasm-bindgen's generated JS glue for
+ * `copy_field_from`, `copy_em_from`, `copy_gauge_from`, and `add_field_from`.
+ * Prevents `WasmRefCell::borrow_mut()` + `borrow()` from permanently bricking the handle
+ * under `panic = "abort"` when JS passes the same `QuantumSpacetimeUniverse` as `this` and `other`.
+ */
+export function patchWasmSelfAliasGuards(jsSrc) {
+  if (typeof jsSrc !== 'string' || !jsSrc.length) {
+    throw new Error('Empty wasm-bindgen JS glue source');
+  }
+  let out = jsSrc;
+  const noopMethods = ['copy_field_from', 'copy_em_from', 'copy_gauge_from'];
+  for (const name of noopMethods) {
+    const re = new RegExp(
+      `(${name}\\(other\\) \\{\\r?\\n)(\\s*)_assertClass\\(other, QuantumSpacetimeUniverse\\);(\\r?\\n)(\\s*wasm\\.quantumspacetimeuniverse_${name}\\(this\\.__wbg_ptr, other\\.__wbg_ptr\\);)`,
+    );
+    const guardMarker = `if (this.__wbg_ptr !== 0 && (other === this || other.__wbg_ptr === this.__wbg_ptr)) return;`;
+    if (out.includes(`${name}(other)`) && out.includes(guardMarker)) {
+      // Check if this specific method is already guarded
+      const alreadyRe = new RegExp(`${name}\\(other\\)[\\s\\S]{0,220}other\\.__wbg_ptr === this\\.__wbg_ptr`);
+      if (alreadyRe.test(out)) continue;
+    }
+    if (!re.test(out)) {
+      throw new Error(`Could not locate wasm-bindgen shim for ${name} to inject self-alias guard`);
+    }
+    out = out.replace(re, `$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2${guardMarker}$3$4`);
+  }
+
+  const addRe = /(add_field_from\(other, dx, dy, dz, phase\) \{\r?\n)(\s*)_assertClass\(other, QuantumSpacetimeUniverse\);(\r?\n)(\s*wasm\.quantumspacetimeuniverse_add_field_from\(this\.__wbg_ptr, other\.__wbg_ptr, dx, dy, dz, phase\);)/;
+  const alreadyAddRe = /add_field_from\(other, dx, dy, dz, phase\)[\s\S]{0,260}quantumspacetimeuniverse_add_self_shifted/;
+  if (!alreadyAddRe.test(out)) {
+    if (!addRe.test(out)) {
+      throw new Error('Could not locate wasm-bindgen shim for add_field_from to inject self-alias guard');
+    }
+    out = out.replace(
+      addRe,
+      '$1$2_assertClass(other, QuantumSpacetimeUniverse);$3$2if (this.__wbg_ptr !== 0 && (other === this || other.__wbg_ptr === this.__wbg_ptr)) {$3$2    wasm.quantumspacetimeuniverse_add_self_shifted(this.__wbg_ptr, dx, dy, dz, phase);$3$2    return;$3$2}$3$4',
+    );
+  }
+  return out;
+}
+
 function runStep(cmd, args) {
   const res = spawnSync(cmd, args, { cwd: ROOT, stdio: 'inherit' });
   if (res.error) {
@@ -272,13 +355,21 @@ function main() {
     if (mode) wpArgs.push('--mode', mode);
     wpArgs.push('--', '--locked');
 
-    // Refuse symlink destinations BEFORE invoking wasm-pack so output files cannot escape pkg/
+    // Refuse symlink/junction destinations BEFORE invoking wasm-pack so no output file can escape pkg/
     assertNotSymlink(path.dirname(PKG_WASM));
-    assertNotSymlink(PKG_WASM);
-    assertNotSymlink(PKG_JS);
+    const pkgDir = path.dirname(PKG_WASM);
+    for (const fileName of PKG_OUTPUT_FILES) {
+      assertNotSymlink(path.join(pkgDir, fileName));
+    }
 
     console.log(`[build_wasm] wasm-pack ${wpArgs.join(' ')}`);
     runStep('wasm-pack', wpArgs);
+
+    const rawJs = fs.readFileSync(PKG_JS, 'utf8');
+    const patchedJs = patchWasmSelfAliasGuards(rawJs);
+    if (patchedJs !== rawJs) {
+      writeAtomicText(PKG_JS, patchedJs);
+    }
 
     const wasmOptFlags = readWasmOptFlags();
     const wasmOptInfo = findWasmOpt();
@@ -311,7 +402,16 @@ function main() {
       err.exitCode = 1;
       throw err;
     }
-    console.log(`[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} KiB, valid=true)`);
+    if (requireWasmOpt && wasmBytes.length > MAX_WASM_BUDGET_BYTES) {
+      const err = new Error(
+        `[build_wasm] ERROR: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} KiB) exceeds size budget (${(MAX_WASM_BUDGET_BYTES / 1024).toFixed(1)} KiB)`,
+      );
+      err.exitCode = 1;
+      throw err;
+    }
+    console.log(
+      `[build_wasm] OK: ${path.relative(ROOT, PKG_WASM)} (${(wasmBytes.length / 1024).toFixed(1)} / ${(MAX_WASM_BUDGET_BYTES / 1024).toFixed(1)} KiB budget, valid=true)`,
+    );
   } catch (err) {
     if (!err || !err.quiet) {
       console.error(err && err.message ? err.message : err);

@@ -309,16 +309,27 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     for r in wl_rows:
         n = parse_int(r["N"], "WL.N")
         nf = parse_int(r["Nf"], "WL.Nf")
+        n_seeds = parse_int(r["n_seeds"], f"WL(N={n},Nf={nf}).n_seeds")
         check((n, nf) not in seen_wl_ms, f"Duplicate (N={n}, Nf={nf}) in {wl_ms_path}")
         seen_wl_ms.add((n, nf))
         bc = require_finite(r["beta_c_mean"], f"WL(N={n},Nf={nf}).beta_c_mean")
+        bc_sem = require_finite(r["beta_c_sem"], f"WL(N={n},Nf={nf}).beta_c_sem")
+        chi_m = require_finite(r["chi_mean"], f"WL(N={n},Nf={nf}).chi_mean")
+        chi_sem = require_finite(r["chi_sem"], f"WL(N={n},Nf={nf}).chi_sem")
         ds = require_finite(r["ds_mean"], f"WL(N={n},Nf={nf}).ds_mean")
+        ds_sem = require_finite(r["ds_sem"], f"WL(N={n},Nf={nf}).ds_sem")
         df = require_finite(r["df_mean"], f"WL(N={n},Nf={nf}).df_mean")
+        df_sem = require_finite(r["df_sem"], f"WL(N={n},Nf={nf}).df_sem")
         dmm0 = require_finite(r["dmm0_mean"], f"WL(N={n},Nf={nf}).dmm0_mean")
-        check(0.05 < bc < 0.20, f"WL N={n} Nf={nf}: unexpected beta_c={bc}")
-        check(ds > 4.0, f"WL N={n} Nf={nf}: expected positive latent heat Delta S > 4, got {ds}")
-        check(df > 0.5, f"WL N={n} Nf={nf}: expected positive barrier Delta F > 0.5, got {df}")
-        check(1.90 < dmm0 < 2.10, f"WL N={n} Nf={nf}: expected dmm0 near 2.0, got {dmm0}")
+        dmm0_sem = require_finite(r["dmm0_sem"], f"WL(N={n},Nf={nf}).dmm0_sem")
+        vis = require_finite(r["vis_mean"], f"WL(N={n},Nf={nf}).vis_mean")
+        check(n_seeds >= 3, f"WL N={n} Nf={nf}: expected n_seeds >= 3, got {n_seeds}")
+        check(0.05 < bc < 0.20 and bc_sem >= 0.0, f"WL N={n} Nf={nf}: unexpected beta_c={bc} +/- {bc_sem}")
+        check(chi_m > 0.0 and chi_sem >= 0.0, f"WL N={n} Nf={nf}: invalid chi={chi_m} +/- {chi_sem}")
+        check(ds > 4.0 and ds_sem >= 0.0, f"WL N={n} Nf={nf}: expected positive latent heat Delta S > 4, got {ds}")
+        check(df > 0.5 and df_sem >= 0.0, f"WL N={n} Nf={nf}: expected positive barrier Delta F > 0.5, got {df}")
+        check(1.90 < dmm0 < 2.10 and dmm0_sem >= 0.0, f"WL N={n} Nf={nf}: expected dmm0 near 2.0, got {dmm0}")
+        check(0.5 < vis <= 1.0 + 1e-9, f"WL N={n} Nf={nf}: invalid vis_mean={vis}")
 
     # Verify ALL rows of via_b_large_nf_fss.csv (Nf in {0, 2, 4, 6, 8}) and monotone screening at Nf = 8
     large_nf_rows = load_csv(large_nf_path)
@@ -404,20 +415,27 @@ def verify_wl_and_large_nf(data_dir: pathlib.Path) -> None:
     print(f"  Matter mass/Nf ({len(mn_rows)} rows): Nf=0 ({dmm_by_nf[0]:.3f}), Nf=1 ({dmm_by_nf[1]:.3f}), Nf=8 ({dmm_by_nf[8]:.3f}) [OK]")
     print(f"  Large-Nf=8 FSS screening: N=24 ({nf8[24]:.3f}) > N=36 ({nf8[36]:.3f}) > N=48 ({nf8[48]:.3f}) [OK]")
 
-    # Cross-check companion full/scaling PT datasets when present (B-9)
+    # Cross-check mandatory companion full/scaling PT datasets (MED-19)
     for fname, min_rows, key_cols in (
         ("via_b_fss_20rep_full.csv", 400, ("N", "matter_mode", "beta")),
         ("via_b_causal_pt_scaling.csv", 16, ("N", "matter_mode")),
         ("via_b_causal_pt_full.csv", 192, ("N", "matter_mode", "beta")),
     ):
         p = data_dir / fname
-        if not p.exists():
-            continue
+        check(p.exists(), f"Missing mandatory Pathway B companion dataset: {p}")
         rows_extra = load_csv(p)
         check(len(rows_extra) >= min_rows, f"Expected >= {min_rows} rows in {p}, got {len(rows_extra)}")
-        seen_keys: set[tuple[str, ...]] = set()
+        seen_keys: set[tuple[object, ...]] = set()
         for r in rows_extra:
-            k = tuple(r[c] for c in key_cols)
+            norm_key: list[object] = []
+            for c in key_cols:
+                if c == "N":
+                    norm_key.append(parse_int(r[c], f"{fname}.N"))
+                elif c == "matter_mode":
+                    norm_key.append(r[c].strip())
+                else:
+                    norm_key.append(round(require_finite(r[c], f"{fname}.{c}"), 6))
+            k = tuple(norm_key)
             check(k not in seen_keys, f"Duplicate key {k} in {p}")
             seen_keys.add(k)
             for col, val in r.items():

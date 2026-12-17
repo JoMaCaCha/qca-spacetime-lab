@@ -9,7 +9,7 @@
 //!   tortuga, x* = r + 2M·ln(r/2M − 1), con Ω² = 1 − 2M/r(x*). Es solo la parte radial; Φ es un
 //!   campo externo fijo y no se resuelven las ecuaciones de Einstein.
 
-use crate::dirac2d::{c, dirac2d_matrix, su2_band};
+use crate::dirac2d::{dirac2d_matrix, su2_band};
 use crate::util::min_image;
 use crate::QuantumSpacetimeUniverse;
 use std::f64::consts::PI;
@@ -215,30 +215,44 @@ impl QuantumSpacetimeUniverse {
         if self.buffer_read.len() < n * stride {
             return;
         }
-        let mut norm = 0.0;
-        let mut vals = vec![c(0.0, 0.0); n];
-        for (i, val) in vals.iter_mut().enumerate() {
-            if self.has_walls && self.wall[i] != 0 {
-                continue;
+        let has_walls = self.has_walls && self.wall.len() >= n;
+        let env_x: Vec<f64> = (0..self.w)
+            .map(|px| {
+                let dx = min_image(px as f64 - x0, self.w as f64);
+                (-dx * dx / (2.0 * s * s)).exp()
+            })
+            .collect();
+        let phase_y: Vec<crate::dirac2d::C64> = (0..self.h)
+            .map(|py| crate::dirac2d::C64::from_polar(1.0, ky * py as f64))
+            .collect();
+        let mut norm = 0.0f64;
+        for py in 0..self.h {
+            let row = py * self.w;
+            for (px, &e) in env_x.iter().enumerate() {
+                if has_walls && self.wall[row + px] != 0 {
+                    continue;
+                }
+                norm += e * e;
             }
-            let dx = min_image((i % self.w) as f64 - x0, self.w as f64);
-            let e = (-dx * dx / (2.0 * s * s)).exp();
-            *val = crate::dirac2d::C64::from_polar(e, ky * (i / self.w) as f64);
-            norm += e * e;
         }
         if !norm.is_finite() || norm <= 0.0 {
             return;
         }
         let a = 1.0 / norm.sqrt();
-        for (i, &val) in vals.iter().enumerate() {
-            if self.has_walls && self.wall[i] != 0 {
-                continue;
-            }
-            for (comp, &sp_c) in sp.iter().enumerate() {
-                let v = val * sp_c * a;
-                let o = i * stride + 2 * (comp * nco);
-                self.buffer_read[o] += v.re as f32;
-                self.buffer_read[o + 1] += v.im as f32;
+        for (py, &ph) in phase_y.iter().enumerate() {
+            let row = py * self.w;
+            for (px, &e) in env_x.iter().enumerate() {
+                let i = row + px;
+                if has_walls && self.wall[i] != 0 {
+                    continue;
+                }
+                let val = ph * (e * a);
+                for (comp, &sp_c) in sp.iter().enumerate() {
+                    let v = val * sp_c;
+                    let o = i * stride + 2 * (comp * nco);
+                    self.buffer_read[o] += v.re as f32;
+                    self.buffer_read[o + 1] += v.im as f32;
+                }
             }
         }
     }

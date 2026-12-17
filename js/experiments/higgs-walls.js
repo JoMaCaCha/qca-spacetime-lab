@@ -33,8 +33,9 @@ export function registerHiggsWalls(api, helpers) {
 function gaugeUniverse(ctx, grid, q, s = 1) { const u = ctx.universe(grid); u.set_field_substeps(s); u.set_em(2, q, 0.25); return u; }
 function higgsVortices(u) {
   if (typeof readHiggsVortices === 'function') return readHiggsVortices(u);
-  const n = u.higgs_vortex_count();
-  return unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n);
+  let n = Math.min(u.higgs_vortex_count(), 4096);
+  if (typeof u.higgs_vortices_len === 'function') n = Math.min(n, Math.floor(u.higgs_vortices_len() / 3));
+  return n > 0 ? unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n) : [];
 }
 const BPS_UNIT = 2 * Math.PI * 0.25;
 /** n cuantos de flujo uniforme relajados (q, energía compacta, η = 0,02). */
@@ -453,7 +454,33 @@ addExperiment({
 addExperiment({
   id: 63, title: 'Red de Abrikosov', desc: '96², q = 0,15 (λ_L = 4,71), 24 cuantos de flujo con energía compacta: ruido 0,3, 2000 pasos libres y 18 000 de relajación (η = 0,02). Tipo II (m_H/m_γ = 2): 24 vórtices con 6 vecinos y |ψ₆| alto. Tipo I (0,5): sin red.',
   async run(ctx) {
-    const psi6 = (vs) => { let acc = 0; const dd = []; vs.forEach((a, k) => { const nb = vs.filter((_, j) => j !== k).map(b => { const dx = minImage(b[0] - a[0], 96), dy = minImage(b[1] - a[1], 96); return [Math.hypot(dx, dy), dx, dy]; }).sort((p, q) => p[0] - q[0]).slice(0, 6); let re = 0, im = 0; nb.forEach(n => { re += Math.cos(6 * Math.atan2(n[2], n[1])); im += Math.sin(6 * Math.atan2(n[2], n[1])); dd.push(n[0]); }); acc += Math.hypot(re, im) / 6; }); const m = dd.reduce((a, b) => a + b, 0) / dd.length; return [acc / Math.max(1, vs.length), m, Math.sqrt(dd.reduce((a, b) => a + (b - m) ** 2, 0) / dd.length)]; };
+    const psi6 = (vs) => {
+      if (vs.length < 2) return [0, NaN, NaN];
+      let acc = 0;
+      const dd = [];
+      vs.forEach((a, k) => {
+        const nb = vs
+          .filter((_, j) => j !== k)
+          .map((b) => {
+            const dx = minImage(b[0] - a[0], 96);
+            const dy = minImage(b[1] - a[1], 96);
+            return [Math.hypot(dx, dy), dx, dy];
+          })
+          .sort((p, q) => p[0] - q[0])
+          .slice(0, 6);
+        let re = 0;
+        let im = 0;
+        nb.forEach((n) => {
+          re += Math.cos(6 * Math.atan2(n[2], n[1]));
+          im += Math.sin(6 * Math.atan2(n[2], n[1]));
+          dd.push(n[0]);
+        });
+        acc += nb.length > 0 ? Math.hypot(re, im) / nb.length : 0;
+      });
+      if (dd.length === 0) return [acc / vs.length, NaN, NaN];
+      const m = dd.reduce((a, b) => a + b, 0) / dd.length;
+      return [acc / vs.length, m, Math.sqrt(dd.reduce((a, b) => a + (b - m) ** 2, 0) / dd.length)];
+    };
     const out = {};
     for (const [j, lam, lab] of [[0, 0.01125, 'tipo II'], [1, 0.0007, 'tipo I']]) {
       const u = await relaxedFlux(ctx, '2d-96', 0.15, lam, 24, 20000, j / 2, (j + 1) / 2, lab, 0.3, 2000);

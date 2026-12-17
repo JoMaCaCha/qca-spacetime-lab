@@ -215,32 +215,44 @@ export function quad3(ts, ys) {
   return { c0: f.a, c1: f.b, c2: f.c };
 }
 
-/** Fit y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoid with linear drift). */
+/** Fit y ≈ c + d·t + a·cos(Ωt) + b·sin(Ωt) (sinusoid with linear drift, centered in t and y). */
 export function sinFitDrift(ts, ys, wlo, whi) {
   const n = Math.min(ts ? ts.length : 0, ys ? ys.length : 0);
   if (n < 4 || !Number.isFinite(wlo) || !Number.isFinite(whi) || !(whi > wlo)) {
     return { w: NaN, amp: NaN, drift: NaN };
   }
+  let tSum = 0;
+  let ySum = 0;
   for (let i = 0; i < n; i++) {
     if (!Number.isFinite(ts[i]) || !Number.isFinite(ys[i])) {
       return { w: NaN, amp: NaN, drift: NaN };
     }
+    tSum += ts[i];
+    ySum += ys[i];
+  }
+  const t0 = tSum / n;
+  const y0 = ySum / n;
+  const dt = new Float64Array(n);
+  const dy = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    dt[i] = ts[i] - t0;
+    dy[i] = ys[i] - y0;
   }
   const fit = (w) => {
     const M = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
     const r = [0, 0, 0, 0];
     for (let i = 0; i < n; i++) {
-      const f = [1, ts[i], Math.cos(w * ts[i]), Math.sin(w * ts[i])];
+      const f = [1, dt[i], Math.cos(w * dt[i]), Math.sin(w * dt[i])];
       for (let a = 0; a < 4; a++) {
         for (let b = 0; b < 4; b++) M[a][b] += f[a] * f[b];
-        r[a] += f[a] * ys[i];
+        r[a] += f[a] * dy[i];
       }
     }
     const p = solveN(M, r);
     if (!p.every(Number.isFinite)) return { s: Infinity, p };
     let s2 = 0;
     for (let i = 0; i < n; i++) {
-      const e = ys[i] - (p[0] + p[1] * ts[i] + p[2] * Math.cos(w * ts[i]) + p[3] * Math.sin(w * ts[i]));
+      const e = dy[i] - (p[0] + p[1] * dt[i] + p[2] * Math.cos(w * dt[i]) + p[3] * Math.sin(w * dt[i]));
       s2 += e * e;
     }
     return { s: s2, p };
@@ -319,9 +331,14 @@ export function sinFit(ts, ys, wlo, whi) {
 
 /** Hann window + fine sweep + golden section: peak frequency of `ys` in [lo, hi]. */
 export function peakFreq(ys, lo, hi) {
-  const n = ys.length;
-  if (n < 2) return NaN;
-  const mean = ys.reduce((a, b) => a + b, 0) / n;
+  const n = ys ? ys.length : 0;
+  if (n < 2 || !Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return NaN;
+  let sum = 0;
+  for (let t = 0; t < n; t++) {
+    if (!Number.isFinite(ys[t])) return NaN;
+    sum += ys[t];
+  }
+  const mean = sum / n;
   const wy = new Float64Array(n);
   const invNm1 = (2 * Math.PI) / (n - 1);
   for (let t = 0; t < n; t++) {
@@ -337,12 +354,16 @@ export function peakFreq(ys, lo, hi) {
     }
     return re * re + im * im;
   };
-  const step = Math.PI / (4 * n);
+  const baseStep = Math.PI / (4 * n);
+  const steps = Math.min(Math.max(1, Math.ceil((hi - lo) / baseStep)), 200_000);
+  const step = (hi - lo) / steps;
   let best = [-Infinity, lo];
-  for (let w = lo; w <= hi; w += step) {
+  for (let k = 0; k <= steps; k++) {
+    const w = lo + k * step;
     const p = pw(w);
     if (p > best[0]) best = [p, w];
   }
+  if (!Number.isFinite(best[0])) return NaN;
   let a = Math.max(lo, best[1] - step);
   let b = Math.min(hi, best[1] + step);
   const g = 0.6180339887;

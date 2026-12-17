@@ -892,7 +892,7 @@ impl QuantumSpacetimeUniverse {
             out[steps + t] = e;
         }
         self.batch.pairs.sea_run = out;
-        self.batch.pairs.sea_run.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.pairs.sea_run)
     }
 
     /// Longitud en `f64` del resultado de `homogeneous_sea_run`.
@@ -956,7 +956,7 @@ impl QuantumSpacetimeUniverse {
             }
         }
         self.string_breaking_refresh();
-        self.batch.pairs.out.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.pairs.out)
     }
 
     /// Longitud en `f64` del resultado de `string_breaking_step`.
@@ -966,7 +966,7 @@ impl QuantumSpacetimeUniverse {
 
     /// E(x) y n(x) − 1 del anillo (2N valores) para dibujarlos.
     pub fn string_breaking_profiles_ptr(&self) -> *const f64 {
-        self.batch.pairs.profiles.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.pairs.profiles)
     }
 
     /// Longitud en `f64` del búfer `string_breaking_profiles_ptr`.
@@ -1010,7 +1010,7 @@ impl QuantumSpacetimeUniverse {
     /// Fracciones del Z a nivel árbol: [invisible, hadrones, leptones cargados, Γ(νν̄)/Γ(ℓ⁺ℓ⁻)].
     pub fn z_branching_ptr(&mut self, s2w: f32) -> *const f64 {
         self.batch.pairs.z_branch = z_branching(clamp_finite(s2w as f64, 0.0, 1.0, 0.231)).to_vec();
-        self.batch.pairs.z_branch.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.pairs.z_branch)
     }
 
     /// Longitud en `f64` del resultado de `z_branching_ptr`.

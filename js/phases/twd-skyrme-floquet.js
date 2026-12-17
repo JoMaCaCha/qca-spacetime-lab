@@ -24,9 +24,10 @@ export function twdConfigure() {
   const dt = readFinite('s-twdt', 0.3, 0.01, 0.8);
   const q = readFinite('s-twq', 0, 0, 2);
   const dyn = $('twd-dyn').checked && q > 0;
-  u.set_scenario_twd(m, 1, dt, q, dyn);
+  const ok = u.set_scenario_twd(m, 1, dt, q, dyn);
   const msg = u.take_message();
-  if (msg) { showToast(msg, 'w-warn'); return; }
+  if (msg) showToast(msg, 'w-warn');
+  if (ok === false) return;
   S.twdCfg = { m, dt, q, dyn };
   u.inject_twd_packet(S.W / 2, S.H / 2, S.D / 2, 2.5, 0.4, 0, 0, 1);
   markDirty();

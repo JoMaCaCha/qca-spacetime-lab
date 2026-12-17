@@ -119,6 +119,10 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
     }
     // 2) QR con desplazamiento sobre el bloque activo [lo, hi]
     let eps = 1e-15;
+    let norm_a = a[..n2]
+        .iter()
+        .fold(0.0f64, |acc, v| acc.max(v.re.hypot(v.im)));
+    let tiny = (eps * eps * norm_a).max(1e-290);
     let mut unconverged_hi: Option<usize> = None;
     if n > 1 {
         let mut hi = n - 1;
@@ -137,7 +141,7 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
                     break;
                 }
                 let s = d0.re.hypot(d0.im) + d1.re.hypot(d1.im);
-                if sub.re.hypot(sub.im) <= eps * s.max(1e-300) {
+                if sub.re.hypot(sub.im) <= (eps * s).max(tiny) {
                     a[idx(lo, lo - 1)] = cz();
                     break;
                 }
@@ -156,7 +160,7 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
             // desplazamiento de Wilkinson escalado (excepcional complejo cada 10 iteraciones para romper ciclos reales)
             let (p, q, r, s) = (a[idx(hi - 1, hi - 1)], a[idx(hi - 1, hi)], a[idx(hi, hi - 1)], a[idx(hi, hi)]);
             let sc2 = p.re.hypot(p.im).max(q.re.hypot(q.im)).max(r.re.hypot(r.im)).max(s.re.hypot(s.im));
-            let mu = if sc2 <= 1e-300 || !sc2.is_finite() {
+            let mu = if sc2 == 0.0 || !sc2.is_finite() {
                 s
             } else if iter.is_multiple_of(10) {
                 s + Complex::new(0.75, 0.4375) * r.re.hypot(r.im)
@@ -182,13 +186,19 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
             for k in lo..hi {
                 let x = a[idx(k, k)];
                 let y = a[idx(k + 1, k)];
-                let rr = x.re.hypot(x.im).hypot(y.re.hypot(y.im));
-                if rr < 1e-300 || !rr.is_finite() {
+                let sc = x.re.hypot(x.im).max(y.re.hypot(y.im));
+                if sc == 0.0 || !sc.is_finite() {
+                    rots.push((Complex::new(1.0, 0.0), cz()));
+                    continue;
+                }
+                let (xs, ys) = (x / sc, y / sc);
+                let rr = xs.re.hypot(xs.im).hypot(ys.re.hypot(ys.im));
+                if rr == 0.0 || !rr.is_finite() {
                     rots.push((Complex::new(1.0, 0.0), cz()));
                     continue;
                 }
                 let inv_r = 1.0 / rr;
-                let (cx_n, cy_n) = (x * inv_r, y * inv_r);
+                let (cx_n, cy_n) = (xs * inv_r, ys * inv_r);
                 rots.push((cx_n, cy_n));
                 let col_end = if want_vectors { n } else { hi + 1 };
                 for j in k..col_end {
@@ -244,7 +254,7 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
         .map(|v| v.re.hypot(v.im))
         .filter(|v| v.is_finite())
         .fold(0.0f64, f64::max);
-    let floor_den = (1e-13 * scale).max(1e-290);
+    let smin = (f64::EPSILON * scale).max(1e-290);
     let mut vectors = Vec::with_capacity(n);
     let mut y = vec![cz(); n];
     for k in 0..n {
@@ -290,12 +300,16 @@ fn schur_eig(mut a: Vec<C>, n: usize, want_vectors: bool) -> Eigen {
             }
             let den = a[idx(i, i)] - values[k];
             let den_n = den.re.hypot(den.im);
-            let eff_den = if den_n < floor_den {
-                if s_n <= 1e-11 * scale * y_max {
+            let eff_den = if den_n < smin {
+                if s_n <= f64::EPSILON * smin * y_max {
                     y[i] = cz();
                     continue;
                 }
-                Complex::new(floor_den, 0.0)
+                if den_n > 0.0 && den_n.is_finite() {
+                    (den / den_n) * smin
+                } else {
+                    Complex::new(smin, 0.0)
+                }
             } else {
                 den
             };
@@ -707,16 +721,27 @@ pub fn jacobi_symmetric(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     d[0] = 0.0;
     e[n - 1] = 0.0;
 
-    // 2) Acumular la matriz ortogonal Q en `a` (fila mayor) y extraer diagonal `d` de T
+    // 2) Acumular la matriz ortogonal Q en `a` (fila mayor contigua: bucles internos sobre j)
     for i in 0..n {
         if d[i] != 0.0 {
-            for j in 0..i {
-                let mut g = 0.0f64;
-                for k in 0..i {
-                    g += a[i * n + k] * a[k * n + j];
+            p_vec[..i].fill(0.0);
+            let row_i = i * n;
+            for k in 0..i {
+                let aik = a[row_i + k];
+                if aik != 0.0 {
+                    let row_k = k * n;
+                    for (pj, &akj) in p_vec[..i].iter_mut().zip(&a[row_k..row_k + i]) {
+                        *pj += aik * akj;
+                    }
                 }
-                for k in 0..i {
-                    a[k * n + j] -= g * a[k * n + i];
+            }
+            for k in 0..i {
+                let aki = a[k * n + i];
+                if aki != 0.0 {
+                    let row_k = k * n;
+                    for (akj, &pj) in a[row_k..row_k + i].iter_mut().zip(&p_vec[..i]) {
+                        *akj -= aki * pj;
+                    }
                 }
             }
         }

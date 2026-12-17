@@ -13,7 +13,6 @@ import {
   fmt,
   e3,
   pct,
-  unpackVortices,
 } from '../utils.js';
 
 export function registerVorticesDiracEm(api, helpers) {
@@ -24,10 +23,9 @@ export function registerVorticesDiracEm(api, helpers) {
     scenarioUniverse,
     f32view,
   } = api;
-  const { tracker, auxUniverse, MS2, MS3, setEMUI, emOn } = helpers;
+  const { tracker, auxUniverse, MS2, MS3, setEMUI, emOn, autoSpectrum, specPeaks, readVortices } = helpers;
 
 // ---------------------------------------------------------------- experimentos "hacia el modelo estándar" (§3.5)
-function readVortices(u) { const n = u.analyze_vortices(); return unpackVortices(f32view(u.vortex_data_ptr(), 3 * n), n); }
 function vortexPair(d, grid = '2d-256') {
   const u = scenarioUniverse(grid, 1); u.seed_uniform_background(0.5, 1e-3, 11);
   u.imprint_vortex(S.W / 2 - d / 2, S.H / 2, 1); u.imprint_vortex(S.W / 2 + d / 2, S.H / 2, -1); return u;
@@ -324,7 +322,7 @@ addExperiment({
     const u = scenarioUniverse('2d-48', 2); u.set_mass(0.1); sliderSet('s-m', 0.1); emOn(u, 1, 1, 1, 2); u.set_uniform_magnetic_field(12);
     const qb = u.uniform_field_b(12); u.start_autocorrelation(42);
     await ctx.run(4095, 64, d => ctx.progress(0.5 * d / 4095, 'Dirac'));
-    const peaks = (uu, frac) => { const nb = uu.autocorrelation_spectrum(); const sp = f32view(uu.autocorrelation_spectrum_ptr(), 2 * nb); let mx = 0; for (let j = 0; j < nb; j++) mx = Math.max(mx, sp[2 * j + 1]); const out = []; for (let j = 1; j < nb - 1; j++) { const s = sp[2 * j + 1]; if (s > frac * mx && s >= sp[2 * j - 1] && s > sp[2 * j + 3]) out.push(sp[2 * j]); } return { out }; };
+    const peaks = (uu, frac) => ({ out: specPeaks(autoSpectrum(uu), frac) });
     const pd = peaks(u, 0.02); const near = (e) => pd.out.reduce((b, p) => Math.abs(p - e) < Math.abs(b - e) ? p : b, Infinity);
     const rows = [];
     for (let n = 1; n <= 3; n++) { const e = Math.sqrt(0.01 + 2 * n * qb); const a = near(e), b = near(-e); rows.push({ label: `Dirac n = ${n}`, pred: `±${fmt(e, 4)} ± 1,5 %`, meas: `${fmt(a, 4)} / ${fmt(b, 4)}`, ok: Math.abs(a / e - 1) < 0.015 && Math.abs(b / -e - 1) < 0.015 }); }
@@ -513,7 +511,9 @@ addExperiment({
       let px = 200 + 0.95 * 360, py = 256 - 0.0946 * 360;
       for (let it = 0; it < 3; it++) { const nx = u.centroid_window(0, px, py, 0, 40, 2), ny = u.centroid_window(1, px, py, 0, 40, 2); px = nx; py = ny; }
       const W = u.width(), H = u.height();
-      const ed = f32view(u.field_energy_density_ptr(), W * H);
+      const edLen = typeof u.field_energy_density_len === 'function' ? Math.min(W * H, u.field_energy_density_len()) : W * H;
+      if (edLen < W * H) throw new RangeError(`Field energy density buffer unallocated (${edLen} < ${W * H})`);
+      const ed = f32view(u.field_energy_density_ptr(), edLen);
       const bins = new Float64Array(72); let back = 0, front = 0;
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const dx = minImage(x - px, W), dy = minImage(y - py, H), r = Math.hypot(dx, dy); if (r < 60 || r > 200) continue; const e = ed[y * W + x]; const ang = Math.atan2(dy, dx); bins[Math.floor((ang + Math.PI) / (2 * Math.PI) * 72) % 72] += e; const deg = Math.abs(ang) * 180 / Math.PI; if (deg > 120) back += e; else if (deg < 60) front += e; }
       let best = [0, 0]; for (let b = 0; b < 72; b++) { const ang = -180 + (b + 0.5) * 5; if (ang > 0 && bins[b] > best[0]) best = [bins[b], ang]; }

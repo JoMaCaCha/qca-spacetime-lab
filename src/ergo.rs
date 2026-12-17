@@ -299,7 +299,11 @@ pub(crate) fn radial_bdg(charge: u32, rd_over_xi: f64, ell: u32, emax: f64) -> (
     let kappa = charge as f64;
     let f = rad.profile(kappa);
     let re = ergo_radius(&rad, &f, kappa);
-    let rate = bdg_rate(&rad, &f, kappa, ell as f64, 0.25, 24000);
+    #[cfg(target_arch = "wasm32")]
+    let bdg_steps = 16_000usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bdg_steps = 24_000usize;
+    let rate = bdg_rate(&rad, &f, kappa, ell as f64, 0.25, bdg_steps);
     (re, rate)
 }
 
@@ -406,22 +410,25 @@ fn bilinear_zero(f00: C, f10: C, f01: C, f11: C) -> (f64, f64) {
     let q2 = (c * d.conj()).im;
     let q1 = (a * d.conj() + c * b.conj()).im;
     let q0 = (a * b.conj()).im;
-    let mut roots = Vec::new();
+    let mut roots = [0.0f64; 2];
+    let mut n_roots = 0usize;
     if q2.abs() < 1e-14 * (q1.abs() + q0.abs()).max(1e-300) {
         if q1.abs() > 1e-300 {
-            roots.push(-q0 / q1);
+            roots[0] = -q0 / q1;
+            n_roots = 1;
         }
     } else {
         let disc = q1 * q1 - 4.0 * q2 * q0;
         if disc >= 0.0 {
             let sq = disc.sqrt();
-            roots.push((-q1 + sq) / (2.0 * q2));
-            roots.push((-q1 - sq) / (2.0 * q2));
+            roots[0] = (-q1 + sq) / (2.0 * q2);
+            roots[1] = (-q1 - sq) / (2.0 * q2);
+            n_roots = 2;
         }
     }
     let mut best = (0.5, 0.5);
     let mut bd = f64::INFINITY;
-    for t in roots {
+    for &t in &roots[..n_roots] {
         let den = b + d * t;
         if den.norm_sqr() < 1e-300 {
             continue;
@@ -449,7 +456,7 @@ impl QuantumSpacetimeUniverse {
     /// 3D). Además multiplica el campo por el perfil de la capa de curación junto a la pared (κ = 0,
     /// por Newton radial), para que el fondo empiece estacionario con ρ̄ en el interior.
     pub fn add_disk_wall(&mut self, cx: f32, cy: f32, radius: f32) {
-        if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) || radius <= 1.0 {
+        if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) || radius <= 1.0 || self.wall.len() < self.n {
             return;
         }
         let max_rad = (self.w.max(self.h) as f64 * 2.0).max(2.0);
@@ -531,7 +538,7 @@ impl QuantumSpacetimeUniverse {
         let rd = clamp_finite(rd_over_xi as f64, 2.0, max_rd, 10.0);
         let (re, rate) = radial_bdg(charge.clamp(1, 4), rd, l.clamp(1, 64), self.e_max as f64);
         self.batch.vortex_bdg = vec![re, rate];
-        self.batch.vortex_bdg.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.vortex_bdg)
     }
 
     /// Longitud en `f64` del resultado de `vortex_radial_bdg`.
@@ -617,12 +624,26 @@ impl QuantumSpacetimeUniverse {
         }
         let (w, h, d) = (self.w, self.h, self.d);
         let n = self.n;
-        let sum: Vec<C> = (0..n).map(|i| self.sum_psi64(i)).collect();
-        let phase: Vec<f64> = sum.iter().map(|s| s.im.atan2(s.re)).collect();
+        let est_vl = n.checked_mul(std::mem::size_of::<C>() + std::mem::size_of::<f64>() + std::mem::size_of::<u32>());
+        if !self.check_mode_budget(est_vl, "el análisis de líneas de vórtice 3D") {
+            return f64::NAN;
+        }
+        let (Some(mut sum), Some(mut phase), Some(mut cube_first)) = (
+            crate::util::try_alloc_vec(n, crate::util::cx(0.0, 0.0)),
+            crate::util::try_alloc_vec(n, 0.0f64),
+            crate::util::try_alloc_vec(n, u32::MAX),
+        ) else {
+            self.set_message("Memoria insuficiente para el análisis de líneas de vórtice 3D.");
+            return f64::NAN;
+        };
+        for i in 0..n {
+            let s = self.sum_psi64(i);
+            sum[i] = s;
+            phase[i] = s.im.atan2(s.re);
+        }
         let at = |x: usize, y: usize, z: usize| (z * h + y) * w + x;
         // plaquetas: id = 3·celda + orientación (0: xy, 1: yz, 2: zx)
         let mut pts: Vec<[f64; 3]> = Vec::new();
-        let mut cube_first = vec![u32::MAX; n];
         let mut parent: Vec<u32> = Vec::new();
         for z in 0..d {
             let zp = (z + 1) % d;
@@ -819,7 +840,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Puntero de lectura directa (cero copias por fotograma) a `an.line_pts`.
     pub fn vortex_line_points_ptr(&self) -> *const f32 {
-        self.an.line_pts.as_ptr()
+        crate::util::slice_ptr_or_null(&self.an.line_pts)
     }
 
     /// Longitud en elementos `f32` de `an.line_pts`.

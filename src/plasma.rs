@@ -134,6 +134,8 @@ impl QuantumSpacetimeUniverse {
         }
         self.sw.parts.clear();
         self.sw.part_centers.clear();
+        self.sw.part_flux.clear();
+        self.sw.flux = [0.0; 3];
         self.sw.center = [0.5 * self.w as f64, 0.5 * self.h as f64, 0.5 * self.d as f64];
         self.sw_mirror();
     }

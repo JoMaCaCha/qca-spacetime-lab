@@ -2,6 +2,7 @@
   "schema_version": "1.1",
   "crate_version": "1.1.2",
   "git_sha": "bae5beb",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "via": "C-TDVP-BKT",
   "nr_tdvp": 16,
   "l_sites": 32,

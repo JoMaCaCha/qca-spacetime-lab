@@ -564,16 +564,132 @@ const WASM_MSG_EN = Object.freeze({
   'Desbordamiento de tamaño de búfer en resize_colour.': 'Buffer size overflow in resize_colour.',
   'El grupo gauge solo se elige en el escenario materia (en Dirac, con set_dirac_colour).': 'The gauge group can only be selected in Matter (for Dirac, use set_dirac_colour).',
   'set_dirac_colour solo actúa en el escenario Dirac.': 'set_dirac_colour only applies in the Dirac scenario.',
+  'La masa de Dirac variable con paredes es del escenario Dirac 2D sin espinores (§2.13).': 'Spatially varying Dirac mass with walls requires the 2D non-spinor Dirac scenario (§2.13).',
+  'Las paredes de dominio de masa son del escenario Dirac 2D sin espinores (§2.13).': 'Mass domain walls require the 2D non-spinor Dirac scenario (§2.13).',
+  'Las formas de masa de Dirac son del escenario Dirac 2D sin espinores (§2.13).': 'Dirac mass shapes require the 2D non-spinor Dirac scenario (§2.13).',
+  'Dimensiones del Modelo Estándar fuera de rango.': 'Standard Model dimensions out of range.',
+  'Malla demasiado grande para el tope de capacidad.': 'Grid too large for the energy capacity cap.',
+  'Memoria insuficiente para asignar el cálculo de Hawking.': 'Insufficient memory to allocate the Hawking calculation.',
+  'Memoria insuficiente para ensamblar el mapa de correlación de Hawking.': 'Insufficient memory to assemble the Hawking correlation map.',
+  'Memoria insuficiente para el análisis de solitones.': 'Insufficient memory for soliton analysis.',
+  'Memoria insuficiente para el espectro de potencias.': 'Insufficient memory for the power spectrum.',
+  'Memoria insuficiente para capturar una instantánea del campo.': 'Insufficient memory to capture a field snapshot.',
+  'Memoria insuficiente para asignar las tablas de vecinos del campo EM.': 'Insufficient memory to allocate EM neighbor tables.',
+  'Memoria insuficiente para asignar el campo electromagnético U(1).': 'Insufficient memory to allocate the U(1) electromagnetic field.',
+  'Memoria insuficiente para asignar las fases del campo U(1).': 'Insufficient memory to allocate U(1) field phases.',
+  'Memoria insuficiente para asignar la densidad de energía U(1).': 'Insufficient memory to allocate U(1) energy density.',
+  'Memoria insuficiente para asignar los búferes dinámicos de U(1).': 'Insufficient memory to allocate dynamic U(1) buffers.',
+  'Memoria insuficiente para resolver la ley de Gauss.': 'Insufficient memory to solve Gauss\'s law.',
+  'Memoria insuficiente para asignar el perfil de carga externa.': 'Insufficient memory to allocate the external charge profile.',
+  'Memoria insuficiente para la transformación gauge.': 'Insufficient memory for the gauge transformation.',
+  'Memoria insuficiente para copiar el campo de fotón oscuro.': 'Insufficient memory to copy the dark photon field.',
+  'Memoria insuficiente para asignar el campo de fotón oscuro.': 'Insufficient memory to allocate the dark photon field.',
+  'Memoria insuficiente para el análisis de líneas de vórtice 3D.': 'Insufficient memory for 3D vortex line analysis.',
+  'Memoria insuficiente para asignar el escenario Floquet anómalo.': 'Insufficient memory to allocate the anomalous Floquet scenario.',
+  'Memoria insuficiente para asignar el desorden del escenario Floquet anómalo.': 'Insufficient memory to allocate disorder for the anomalous Floquet scenario.',
+  'Memoria insuficiente para asignar el potencial gravitatorio externo.': 'Insufficient memory to allocate the external gravitational potential.',
+  'Memoria insuficiente para asignar el búfer FFT de gravedad.': 'Insufficient memory to allocate the gravity FFT buffer.',
+  'Memoria insuficiente para asignar el núcleo de Poisson.': 'Insufficient memory to allocate the Poisson kernel.',
+  'Memoria insuficiente para asignar el campo gravitatorio.': 'Insufficient memory to allocate the gravitational field.',
+  'Memoria insuficiente para asignar el historial gravitatorio.': 'Insufficient memory to allocate gravitational history.',
+  'Memoria insuficiente para la relajación en tiempo imaginario.': 'Insufficient memory for imaginary-time relaxation.',
+  'Memoria insuficiente al reservar las fases del campo de Higgs.': 'Insufficient memory while allocating Higgs field phases.',
+  'Memoria insuficiente al asignar los búferes del campo de Higgs.': 'Insufficient memory while allocating Higgs field buffers.',
+  'Memoria insuficiente para inicializar el planificador FFT.': 'Insufficient memory to initialize the FFT planner.',
+  'Memoria insuficiente para asignar los búferes de materia.': 'Insufficient memory to allocate matter buffers.',
+  'Memoria insuficiente para asignar el búfer E_eff.': 'Insufficient memory to allocate the E_eff buffer.',
+  'Memoria insuficiente para asignar el espectro de potencias.': 'Insufficient memory to allocate the power spectrum.',
+  'Memoria insuficiente para asignar el escenario de luz.': 'Insufficient memory to allocate the Light scenario.',
+  'Memoria insuficiente para asignar el potencial conforme.': 'Insufficient memory to allocate the conformal potential.',
+  'Memoria insuficiente para el renderizado volumétrico 3D.': 'Insufficient memory for 3D volumetric rendering.',
+  'Memoria insuficiente para el búfer de proyección MIP.': 'Insufficient memory for the MIP projection buffer.',
+  'Memoria insuficiente para el búfer de proyección del Modelo Estándar.': 'Insufficient memory for the Standard Model projection buffer.',
+  'Memoria insuficiente para renderizar el campo de Higgs.': 'Insufficient memory to render the Higgs field.',
+  'Memoria insuficiente para el búfer de proyección MIP 3D.': 'Insufficient memory for the 3D MIP projection buffer.',
+  'Memoria insuficiente para el búfer de proyección Wilson-Dirac.': 'Insufficient memory for the Wilson-Dirac projection buffer.',
+  'Memoria insuficiente para renderizar el campo de Skyrme.': 'Insufficient memory to render the Skyrme field.',
+  'Memoria insuficiente para renderizar el escenario Floquet.': 'Insufficient memory to render the Floquet scenario.',
+  'Memoria insuficiente para renderizar el escenario Kaplan.': 'Insufficient memory to render the Kaplan scenario.',
+  'Memoria insuficiente para asignar la sopa SU(N).': 'Insufficient memory to allocate the SU(N) soup.',
+  'Memoria insuficiente para desplazar el campo.': 'Insufficient memory to shift the field.',
+  'Memoria insuficiente para superponer el campo sobre sí mismo.': 'Insufficient memory to superpose the field onto itself.',
+  'Memoria insuficiente para sembrar el gas gaussiano.': 'Insufficient memory to seed the Gaussian gas.',
+  'Memoria insuficiente para asignar el modelo de Skyrme.': 'Insufficient memory to allocate the Skyrme model.',
+  'Memoria insuficiente para los campos del Modelo Estándar.': 'Insufficient memory for Standard Model fields.',
+  'Memoria insuficiente para la transformación gauge del Modelo Estándar.': 'Insufficient memory for the Standard Model gauge transformation.',
+  'Memoria insuficiente para la transformación gauge SU(3) del Modelo Estándar.': 'Insufficient memory for the Standard Model SU(3) gauge transformation.',
+  'Memoria insuficiente para las fases U(1) del Modelo Estándar.': 'Insufficient memory for Standard Model U(1) phases.',
+  'Memoria insuficiente para iniciar la autocorrelación.': 'Insufficient memory to start autocorrelation.',
+  'Memoria insuficiente para asignar los búferes de espinores 3D/Weyl.': 'Insufficient memory to allocate 3D/Weyl spinor buffers.',
+  'Memoria insuficiente para las fases gauge del espinor.': 'Insufficient memory for spinor gauge phases.',
+  'Memoria insuficiente para construir el paquete de espinores.': 'Insufficient memory to construct the spinor wavepacket.',
+  'Memoria insuficiente para asignar el fondo de monopolos.': 'Insufficient memory to allocate the monopole background.',
+  'Memoria insuficiente para asignar el paquete sobre la cuerda.': 'Insufficient memory to allocate the string wavepacket.',
+  'Memoria insuficiente en las fases de Wilson–Dirac 3D.': 'Insufficient memory for 3D Wilson–Dirac phases.',
+  'Memoria insuficiente en el paso de Maxwell de Wilson–Dirac 3D.': 'Insufficient memory in the 3D Wilson–Dirac Maxwell step.',
+  'Memoria insuficiente para asignar el escenario Wilson–Dirac 3D.': 'Insufficient memory to allocate the 3D Wilson–Dirac scenario.',
+  'Memoria insuficiente para asignar los búferes del tope de capacidad.': 'Insufficient memory to allocate capacity cap buffers.',
+  'Memoria insuficiente para asignar la sombra del tope de capacidad.': 'Insufficient memory to allocate the capacity cap shadow buffer.',
+  'Memoria insuficiente para el filtro de rama quiral de Weyl.': 'Insufficient memory for the Weyl chiral branch filter.',
+  'Memoria insuficiente para los búferes de materia en resize_colour.': 'Insufficient memory for matter buffers in resize_colour.',
+  'Memoria insuficiente para asignar el campo de Yang–Mills.': 'Insufficient memory to allocate the Yang–Mills field.',
+  'Memoria insuficiente para asignar el baño de gluones.': 'Insufficient memory to allocate the gluon bath.',
+  'Memoria insuficiente para perturbar el campo gauge.': 'Insufficient memory to perturb the gauge field.',
+  'Memoria insuficiente para la transformación gauge SU(N).': 'Insufficient memory for the SU(N) gauge transformation.',
+});
+
+const WASM_BUDGET_LABEL_EN = Object.freeze({
+  'las instantáneas del campo': 'field snapshots',
+  'el campo electromagnético U(1)': 'the U(1) electromagnetic field',
+  'el campo electromagnético U(1) dinámico': 'the dynamic U(1) electromagnetic field',
+  'el fotón oscuro U(1)_D': 'the U(1)_D dark photon',
+  'el análisis de líneas de vórtice 3D': '3D vortex line analysis',
+  'la mezcla de sabores': 'flavor mixing',
+  'el escenario Floquet anómalo': 'the anomalous Floquet scenario',
+  'el potencial gravitatorio externo': 'the external gravitational potential',
+  'el solucionador gravitatorio de Poisson': 'the gravitational Poisson solver',
+  'los búferes de gravedad': 'gravity buffers',
+  'la relajación en tiempo imaginario': 'imaginary-time relaxation',
+  'Higgs abeliano': 'Abelian Higgs',
+  'Higgs doblete SU(2)×U(1)': 'SU(2)×U(1) doublet Higgs',
+  'Higgs adjunto SU(2)': 'SU(2) adjoint Higgs',
+  'los búferes de materia': 'matter buffers',
+  'el escenario de luz y horizonte': 'the Light and horizon scenario',
+  'sopa SU(N)': 'SU(N) soup',
+  'el modelo de Skyrme': 'the Skyrme model',
+  'el Modelo Estándar': 'the Standard Model',
+  'la transformación gauge del Modelo Estándar': 'the Standard Model gauge transformation',
+  'la autocorrelación': 'autocorrelation',
+  'la autocorrelación de espinores': 'spinor autocorrelation',
+  'espinores 3D/Weyl': '3D/Weyl spinors',
+  'el paquete de espinores': 'the spinor wavepacket',
+  'la cuerda de Higgs': 'the Higgs string',
+  'el fondo de monopolos': 'the monopole background',
+  'el paquete sobre la cuerda': 'the string wavepacket',
+  'el escenario Wilson–Dirac 3D': 'the 3D Wilson–Dirac scenario',
+  'el tope de capacidad': 'the energy capacity cap',
+  'la masa variable de Dirac': 'spatially varying Dirac mass',
+  'el filtro de rama quiral de Weyl': 'the Weyl chiral branch filter',
+  'el baño de gluones': 'the gluon bath',
+  'la transformación gauge SU(N)': 'the SU(N) gauge transformation',
 });
 
 export function translateWasmMessage(msg) {
   if (!msg || currentLang !== 'en') return msg;
   if (hasOwn(WASM_MSG_EN, msg)) return WASM_MSG_EN[msg];
-  let m = /^La región central no es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);
+  let m = /^La región central no es supersónica: v = ([^ ]+) y c_s = ([^ ]+)\.$/.exec(msg);
   if (m) return `Central region is not supersonic: v = ${m[1]} and c_s = ${m[2]}.`;
-  m = /^La región exterior ya es supersónica: v = ([0-9.]+) y c_s = ([0-9.]+)\.$/.exec(msg);
+  m = /^La región exterior ya es supersónica: v = ([^ ]+) y c_s = ([^ ]+)\.$/.exec(msg);
   if (m) return `Outer region is already supersonic: v = ${m[1]} and c_s = ${m[2]}.`;
   m = /^El escenario (\d+) aún no existe en esta versión\.$/.exec(msg);
   if (m) return `Scenario ${m[1]} does not exist in this version.`;
+  m = /^Malla demasiado grande para (.+) \(excede el presupuesto de memoria de (\d+) MiB\)\.$/.exec(msg);
+  if (m) {
+    const rawLabel = m[1];
+    const enLabel = hasOwn(WASM_BUDGET_LABEL_EN, rawLabel)
+      ? WASM_BUDGET_LABEL_EN[rawLabel]
+      : (/^SU\(\d+\)$/.test(rawLabel) ? rawLabel : rawLabel);
+    return `Grid too large for ${enLabel} (exceeds the ${m[2]} MiB memory budget).`;
+  }
   return msg;
 }

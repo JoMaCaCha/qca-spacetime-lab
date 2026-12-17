@@ -522,7 +522,7 @@ impl QuantumSpacetimeUniverse {
         if nt < 4 {
             return Vec::new();
         }
-        let l = 4 * nt;
+        let l = (4 * nt).next_power_of_two();
         let mut buf = vec![cx(0.0, 0.0); l];
         for (t, dst) in buf.iter_mut().enumerate().take(nt) {
             let wv = 0.5 * (1.0 - (2.0 * PI * t as f64 / (nt - 1) as f64).cos());

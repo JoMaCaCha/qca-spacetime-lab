@@ -703,7 +703,7 @@ pub struct HawkingJob {
 }
 
 impl HawkingJob {
-    pub fn new(st: &Strip, engine: u32, ramp: u32, t: u32, row_stride: usize) -> HawkingJob {
+    pub fn try_new(st: &Strip, engine: u32, ramp: u32, t: u32, row_stride: usize) -> Option<HawkingJob> {
         let w = st.w;
         let fp = st.fprime();
         let fwd = plan_fft_forward_f64(w);
@@ -720,12 +720,18 @@ impl HawkingJob {
             nch = 4;
             let coin = coin_matrix(st.mass, 4);
             let th = st.g_sub * fp;
+            let base = bogoliubov_base(&coin, &st.u, st.omega0, th);
             let h = 1.0 / 2f64.sqrt();
             // base reducida: (N + S)/√2, E, W (la banda plana N − S no se acopla ni pesa en δn)
             let basis: [[f64; 4]; 3] = [[h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             for j in 0..w {
                 let q = 2.0 * PI * j as f64 / w as f64;
-                let blk = bogoliubov_block(&coin, &st.u, st.omega0, th, [st.k0 + q, 0.0, 0.0], [st.k0 - q, 0.0, 0.0], 1);
+                let sp = shift_phases([st.k0 + q, 0.0, 0.0], 1);
+                let sm_conj: Vec<C> = shift_phases([st.k0 - q, 0.0, 0.0], 1)
+                    .into_iter()
+                    .map(|z| z.conj())
+                    .collect();
+                let blk = bogoliubov_apply_shifts(&base, &sp, &sm_conj, 4);
                 let mut red = vec![cz(); 36];
                 for r in 0..6 {
                     for c in 0..6 {
@@ -802,14 +808,17 @@ impl HawkingJob {
         }
         let m = st.mass;
         let ka: Vec<C> = (0..w).map(|j| cis(-(st.band[(n + j) % w] - st.band[n]))).collect();
-        HawkingJob {
+        let total = rows.len().checked_mul(nm)?;
+        let cre = crate::util::try_alloc_vec(total, 0.0)?;
+        let cim = crate::util::try_alloc_vec(total, 0.0)?;
+        Some(HawkingJob {
             engine,
             ramp,
             t,
             next: 0,
             w,
-            cre: vec![0.0; rows.len() * nm],
-            cim: vec![0.0; rows.len() * nm],
+            cre,
+            cim,
             rows,
             mode_q,
             mode_a,
@@ -830,7 +839,7 @@ impl HawkingJob {
             xi: st.xi(st.g_sub),
             tr_sigma: tr_sigma / (2.0 * (nch * w) as f64),
             n_modes: nm,
-        }
+        })
     }
 
     /// Propaga hacia atrás la fila x (caminata) y devuelve Â′(q, canal) = Σ_x α̂(x)·e^{iqx}
@@ -941,12 +950,13 @@ impl HawkingJob {
         self.next >= self.rows.len()
     }
 
-    /// Mapa ξ_sub·G/ρ̄ (filas × filas calculadas).
-    pub fn map(&self) -> Vec<f64> {
+    /// Mapa ξ_sub·G/ρ̄ (filas × filas calculadas), con reserva falible.
+    pub fn try_map(&self) -> Option<Vec<f64>> {
         let nr = self.rows.len();
         let nm = self.n_modes;
         let scale = self.xi / self.rho;
-        let mut g = vec![0.0; nr * nr];
+        let cells = nr.checked_mul(nr)?;
+        let mut g = crate::util::try_alloc_vec(cells, 0.0)?;
         for r1 in 0..nr {
             let (a1, b1) = (&self.cre[r1 * nm..(r1 + 1) * nm], &self.cim[r1 * nm..(r1 + 1) * nm]);
             for r2 in r1..nr {
@@ -959,7 +969,7 @@ impl HawkingJob {
                 g[r2 * nr + r1] = s * scale;
             }
         }
-        g
+        Some(g)
     }
 }
 
@@ -1197,7 +1207,11 @@ impl QuantumSpacetimeUniverse {
         #[cfg(not(target_arch = "wasm32"))]
         let min_stride = st.w.div_ceil(1024).max(1);
         let stride = (row_stride.max(1) as usize).max(min_stride);
-        self.an.job = Some(HawkingJob::new(st, engine.min(1), ramp, t, stride));
+        let Some(job) = HawkingJob::try_new(st, engine.min(1), ramp, t, stride) else {
+            self.set_message("Memoria insuficiente para asignar el cálculo de Hawking.");
+            return false;
+        };
+        self.an.job = Some(job);
         true
     }
 
@@ -1208,8 +1222,14 @@ impl QuantumSpacetimeUniverse {
         };
         let f = job.advance(rows.max(1) as usize);
         if job.done() {
-            self.an.map = job.map();
-            self.an.map_n = job.rows.len();
+            if let Some(m) = job.try_map() {
+                self.an.map_n = job.rows.len();
+                self.an.map = m;
+            } else {
+                self.an.map.clear();
+                self.an.map_n = 0;
+                self.set_message("Memoria insuficiente para ensamblar el mapa de correlación de Hawking.");
+            }
         }
         f
     }
@@ -1225,7 +1245,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn hawking_map_ptr(&self) -> *const f64 {
-        self.an.map.as_ptr()
+        crate::util::slice_ptr_or_null(&self.an.map)
     }
 
     /// Longitud total en `f64` del búfer `hawking_map_ptr`.
@@ -1357,7 +1377,7 @@ impl QuantumSpacetimeUniverse {
             let rows = self.an.job.as_ref().map(|j| j.rows.len()).unwrap_or(0) as u32;
             self.hawking_advance(rows);
         }
-        self.an.map.as_ptr()
+        crate::util::slice_ptr_or_null(&self.an.map)
     }
 
     pub fn analog_setup(&self) -> u32 {

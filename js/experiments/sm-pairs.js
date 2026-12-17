@@ -321,7 +321,12 @@ addExperiment({
       rows.push({ label: `nodo ${nodeLabel(n)}`, pred: `M²φ₀²/(48π) = ${e3(p)} para L y para R (ref. 1,009)`, meas: `L ${fmt(l, 4)}, R ${fmt(r, 4)}`, ok: Math.abs(l - 1) < 0.03 && Math.abs(r - 1) < 0.03 });
       ctx.progress((j + 1) / nodes.length); await nextFrame();
     }
-    const b = Array.from(f64view(u.z_branching_ptr(0.2312), 4)), bl = Array.from(f64view(u.z_branching_ptr(0.16 / 0.52), 4));
+    const readZBranch = (s2w) => {
+      const ptr = u.z_branching_ptr(s2w);
+      const len = typeof u.z_branching_len === 'function' ? Math.min(4, u.z_branching_len()) : 4;
+      return len > 0 ? Array.from(f64view(ptr, len)) : [];
+    };
+    const b = readZBranch(0.2312), bl = readZBranch(0.16 / 0.52);
     rows.push({ label: 'invisible (3 neutrinos), s² = 0,2312', pred: 'PDG 20,00 %', meas: `${fmt(100 * b[0], 2)} %`, ok: Math.abs(b[0] - 0.2054) < 1e-3 });
     rows.push({ label: 'hadrones (sin el top), s² = 0,2312', pred: 'PDG 69,91 %', meas: `${fmt(100 * b[1], 2)} %`, ok: Math.abs(b[1] - 0.6913) < 1e-3 });
     rows.push({ label: 'leptones cargados, s² = 0,2312', pred: 'PDG 3 × 3,366 % = 10,10 %', meas: `${fmt(100 * b[2], 2)} %; Γ(νν̄)/Γ(ℓ⁺ℓ⁻) = ${fmt(b[3], 3)} (ref. 1,99)`, ok: Math.abs(b[2] - 0.1033) < 1e-3 });
@@ -485,21 +490,26 @@ addExperiment({
       const r = u.w_condensate_rates(200, 3800); s = series(u);
       rows.push({ label: 'modo resonante (k = 3·2π/64, ω₀ ≈ M_W)', pred: `la integración lineal con la serie de la red: ${fmt(r[1], 5)} ± 10 % (ref. 0,00105 frente a 0,00104 medido)`, meas: fmt(r[0], 5), ok: Math.abs(r[0] / r[1] - 1) < 0.1 });
       u.stop_w_condensate_record();
+      u = null;
       u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.15, 5, 1e-7);
       await ctx.run(4000, 50, d => ctx.progress(0.45 + 0.2 * d / 4000, 'k = 5·2π/64'));
       const s5 = series(u), g5 = Math.max(...s5.lat) / s5.lat[0];
       rows.push({ label: 'control fuera de resonancia (k = 5·2π/64)', pred: 'no crece (crece menos de 2 veces)', meas: `${fmt(g5, 3)} veces`, ok: g5 < 2 });
       u.stop_w_condensate_record();
+      u = null;
       u = ew(0.25 * 0.25 / 4); u.set_w_condensate(0.15, 3, 1e-7);
       await ctx.run(4000, 50, d => ctx.progress(0.65 + 0.2 * d / 4000, 'm_H = 0,25'));
       const sh = series(u), gh = Math.max(...sh.lat) / sh.lat[0];
       rows.push({ label: 'control con m_H = 0,25 > M_W', pred: 'sin resonancia: no crece', meas: `${fmt(gh, 3)} veces`, ok: gh < 2 });
       u.stop_w_condensate_record();
+      u = null;
       u = ew(0.15 * 0.15 / 4); u.set_w_condensate(0.6, 3, 1e-7); let pmin = Infinity;
       await ctx.run(1500, 50, d => { pmin = Math.min(pmin, u.higgs_phi_at(0, 0, 0, 2)); ctx.progress(0.85 + 0.15 * d / 1500, 'θ₀ = 0,6'); });
       rows.push({ label: 'θ₀ = 0,6 (κθ₀²/4 = 0,0225 frente a 2λ = 0,011)', pred: 'la energía del condensado restaura la simetría: φ cruza 0', meas: `φ mínimo ${fmt(pmin, 3)}`, ok: pmin < 0 });
     } finally {
-      if (u && typeof u.stop_w_condensate_record === 'function') u.stop_w_condensate_record();
+      if (u && S.u === u && typeof u.stop_w_condensate_record === 'function') {
+        try { u.stop_w_condensate_record(); } catch (_) { /* ignore */ }
+      }
     }
     const xs = s.lat.map((_, i) => i).filter(i => i % 10 === 0);
     return {

@@ -2,6 +2,7 @@
   "schema_version": "1.1",
   "crate_version": "1.1.2",
   "git_sha": "bae5beb",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "via": "B-FSS",
   "replicas": 20,
   "sizes": [20, 28, 36, 48, 64],

@@ -92,8 +92,14 @@ impl QuantumSpacetimeUniverse {
                 };
                 if has_dyn_e {
                     let e2: f64 = (0..3).map(|a| twd.e[a * n + cell].powi(2)).sum();
-                    let t = ((e2.sqrt() * 4.0) as f32).min(1.0) * 0.4;
-                    rgb = (rgb.0, rgb.1 + 0.3 * t * (1.0 - v), rgb.2 + t * (1.0 - v));
+                    let t = if e2.is_finite() && e2 > 0.0 {
+                        ((e2.sqrt() * 4.0) as f32).min(1.0) * 0.4
+                    } else {
+                        0.0
+                    };
+                    if t > 0.0 {
+                        rgb = (rgb.0, rgb.1 + 0.3 * t * (1.0 - v), rgb.2 + t * (1.0 - v));
+                    }
                 }
                 put_pixel_in(img, px, rgb);
             }
@@ -240,14 +246,20 @@ impl QuantumSpacetimeUniverse {
             }
             return;
         }
+        let sx_map: Vec<usize> = (0..w).map(|x| x * sw / w).collect();
+        let tint_row: Vec<f32> = sx_map
+            .iter()
+            .map(|&sx| 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32)
+            .collect();
         for y in 0..h {
             let hist_row = (y * rows / h) * sw;
+            let row_off = y * w;
             for x in 0..w {
-                let sx = x * sw / w;
+                let sx = sx_map[x];
                 let v = st.hist[hist_row + sx] / scale;
                 let (r, g, b) = diverging(v);
-                let t = 0.12 * (1.0 - st.g[sx].abs() / gsub) as f32;
-                let o = 4 * (y * w + x);
+                let t = tint_row[x];
+                let o = 4 * (row_off + x);
                 img[o] = ((r + t).clamp(0.0, 1.0) * 255.0) as u8;
                 img[o + 1] = ((g + t).clamp(0.0, 1.0) * 255.0) as u8;
                 img[o + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;

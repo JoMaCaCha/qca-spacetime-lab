@@ -340,7 +340,7 @@ impl QuantumSpacetimeUniverse {
 
 impl QuantumSpacetimeUniverse {
     pub fn flavour_norms_ptr(&self) -> *const f64 {
-        self.fl.norms.as_ptr()
+        crate::util::slice_ptr_or_null(&self.fl.norms)
     }
 }
 

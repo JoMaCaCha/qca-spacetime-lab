@@ -35,6 +35,21 @@ pub struct YmField {
 }
 
 impl YmField {
+    /// Reserva completa falible de Yang–Mills (`u`, `e`, `j`, `force`, `rho_ext`, `g_ref` y densidades).
+    pub fn try_new(n: usize, dim: usize, cells: usize) -> Option<Self> {
+        let mut ym = Self::try_new_minimal(n, dim, cells)?;
+        let ng = ym.ng;
+        let links_ng = dim.checked_mul(cells)?.checked_mul(ng)?;
+        let cells_ng = cells.checked_mul(ng)?;
+        ym.j = crate::util::try_alloc_vec(links_ng, 0.0f64)?;
+        ym.rho_ext = crate::util::try_alloc_vec(cells_ng, 0.0f64)?;
+        ym.g_ref = crate::util::try_alloc_vec(cells_ng, 0.0f64)?;
+        ym.energy_density = crate::util::try_alloc_vec(cells, 0.0f32)?;
+        ym.elec_density = crate::util::try_alloc_vec(cells, 0.0f32)?;
+        ym.mag_density = crate::util::try_alloc_vec(cells, 0.0f32)?;
+        Some(ym)
+    }
+
     pub fn new(n: usize, dim: usize, cells: usize) -> Self {
         let mut ym = Self::new_minimal(n, dim, cells);
         let ng = ym.ng;
@@ -45,6 +60,41 @@ impl YmField {
         ym.elec_density = vec![0.0; cells];
         ym.mag_density = vec![0.0; cells];
         ym
+    }
+
+    /// Reserva mínima falible de Yang–Mills (solo `u`, `e` y `force`) usando `try_alloc_vec`.
+    pub fn try_new_minimal(n: usize, dim: usize, cells: usize) -> Option<Self> {
+        let alg = Algebra::new(n);
+        let ng = alg.ng;
+        let m2 = 2usize.checked_mul(n)?.checked_mul(n)?;
+        let links = dim.checked_mul(cells)?;
+        let u_len = links.checked_mul(m2)?;
+        let e_len = links.checked_mul(ng)?;
+        let mut u = crate::util::try_alloc_vec(u_len, 0.0f64)?;
+        let e = crate::util::try_alloc_vec(e_len, 0.0f64)?;
+        let force = crate::util::try_alloc_vec(e_len, 0.0f64)?;
+        for l in 0..links {
+            for i in 0..n {
+                u[l * m2 + 2 * (i * n + i)] = 1.0;
+            }
+        }
+        Some(YmField {
+            n,
+            ng,
+            alg,
+            u,
+            e,
+            j: Vec::new(),
+            force,
+            rho_ext: Vec::new(),
+            g_ref: Vec::new(),
+            energy_density: Vec::new(),
+            elec_density: Vec::new(),
+            mag_density: Vec::new(),
+            sol_colour: Vec::new(),
+            reunit_counter: 0,
+            rev: 0,
+        })
     }
 
     /// Reserva mínima de Yang–Mills (solo `u`, `e` y `force`): evita duplicar `j`, `rho_ext`,
@@ -133,6 +183,9 @@ impl YmField {
                 let mut q = quat_load(m);
                 quat_reunitarize(&mut q);
                 quat_store(&q, m);
+            }
+            if links > 0 {
+                self.bump_rev();
             }
         } else {
             for l in 0..links {
@@ -847,6 +900,15 @@ impl QuantumSpacetimeUniverse {
                 };
                 Some(v)
             };
+            let new_ym = if ncol > 1 {
+                let Some(ym) = YmField::try_new(ncol, self.dim, self.n) else {
+                    self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                    return false;
+                };
+                ym
+            } else {
+                YmField::new_minimal(1, self.dim, 0)
+            };
             self.ncol = ncol;
             if let Some(v) = new_read {
                 self.buffer_read = v;
@@ -860,17 +922,28 @@ impl QuantumSpacetimeUniverse {
             } else {
                 self.buffer_write.fill(0.0);
             }
+            if ncol > 1 {
+                self.ensure_nb_tables();
+            }
+            self.ym = new_ym;
         } else {
+            let new_ym = if ncol > 1 {
+                let Some(ym) = YmField::try_new(ncol, self.dim, self.n) else {
+                    self.set_message("Memoria insuficiente para asignar el campo de Yang–Mills.");
+                    return false;
+                };
+                ym
+            } else {
+                YmField::new_minimal(1, self.dim, 0)
+            };
             self.ncol = ncol;
             self.buffer_read = Vec::new();
             self.buffer_write = Vec::new();
             self.e_eff = Vec::new();
-        }
-        if ncol > 1 {
-            self.ensure_nb_tables();
-            self.ym = YmField::new(ncol, self.dim, self.n);
-        } else {
-            self.ym = YmField::new_minimal(1, self.dim, 0);
+            if ncol > 1 {
+                self.ensure_nb_tables();
+            }
+            self.ym = new_ym;
         }
         self.em.mode = 0;
         if alloc_matter && self.sw.active {
@@ -1485,7 +1558,7 @@ impl QuantumSpacetimeUniverse {
 impl QuantumSpacetimeUniverse {
     /// n × (N² − 1) floats: carga de color de cada solitón por unidad de norma (depende del gauge).
     pub fn soliton_colour_ptr(&self) -> *const f32 {
-        self.ym.sol_colour.as_ptr()
+        crate::util::slice_ptr_or_null(&self.ym.sol_colour)
     }
 
     /// Número de f32 en `soliton_colour_ptr`.
@@ -1527,7 +1600,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn colour_electric_density_ptr(&self) -> *const f32 {
-        self.ym.elec_density.as_ptr()
+        crate::util::slice_ptr_or_null(&self.ym.elec_density)
     }
 
     /// Número de f32 en `colour_electric_density_ptr`.
@@ -1601,16 +1674,22 @@ impl QuantumSpacetimeUniverse {
         let n = self.n;
         let ng = self.ym.ng;
         let nco = self.ncol;
+        let est_bytes = n.checked_mul(std::mem::size_of::<Mat>());
+        if !self.check_mode_budget(est_bytes, "la transformación gauge SU(N)") {
+            return;
+        }
+        let Some(mut omegas) = crate::util::try_alloc_vec(n, Mat::identity(nco)) else {
+            self.set_message("Memoria insuficiente para la transformación gauge SU(N).");
+            return;
+        };
         let mut rng = crate::rng::SplitMix64::new(seed as u64 ^ 0x5u64 << 40);
-        let omegas: Vec<Mat> = (0..n)
-            .map(|_| {
-                let mut th = [0.0f64; 8];
-                for v in th.iter_mut().take(ng) {
-                    *v = -(amplitude as f64) * rng.gauss();
-                }
-                self.ym.alg.exp_minus_i(&th[..ng])
-            })
-            .collect();
+        for slot in &mut omegas {
+            let mut th = [0.0f64; 8];
+            for v in th.iter_mut().take(ng) {
+                *v = -(amplitude as f64) * rng.gauss();
+            }
+            *slot = self.ym.alg.exp_minus_i(&th[..ng]);
+        }
         // materia (con el motor de espinores, su estado en f64 y sus partes)
         if self.sw.active {
             let ns = self.sw.ns;
@@ -1760,9 +1839,9 @@ impl QuantumSpacetimeUniverse {
     /// Puntero al campo eléctrico de los enlaces (f64): Ẽ de SU(N) (dim·N_celdas·(N² − 1)) o E de U(1).
     pub fn gauge_e_ptr(&self) -> *const f64 {
         if self.ncol > 1 {
-            self.ym.e.as_ptr()
+            crate::util::slice_ptr_or_null(&self.ym.e)
         } else {
-            self.em.e.as_ptr()
+            crate::util::slice_ptr_or_null(&self.em.e)
         }
     }
 

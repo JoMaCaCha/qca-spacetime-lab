@@ -101,13 +101,14 @@ export function analogConfigure() {
   S.spf = AN_SPF[st];
   $('s-spf').value = String(Math.min(64, AN_SPF[st]));
   $('o-spf').textContent = String(AN_SPF[st]);
-  const mm = st <= 1 ? u.strip_info()[12] : u.mass();
+  const si = st <= 1 ? u.strip_info() : null;
+  const mm = (st <= 1 && si && si.length > 12) ? si[12] : u.mass();
   const gg = st <= 1 ? NaN : u.g();
-  $('s-m').value = String(mm);
-  $('o-m').textContent = mm.toFixed(3);
+  if (Number.isFinite(mm)) $('s-m').value = String(mm);
+  $('o-m').textContent = fmt(mm, 3);
   if (Number.isFinite(gg)) {
     $('s-g').value = String(gg);
-    $('o-g').textContent = gg.toFixed(5);
+    $('o-g').textContent = fmt(gg, 5);
   } else {
     $('o-g').textContent = bi('perfil g(x)', 'g(x) profile');
   }

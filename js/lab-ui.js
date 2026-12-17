@@ -34,6 +34,7 @@ import {
   isBusy,
   haltWithFatalError,
   resetPlLabBuffers,
+  resetUiCaches,
   plLab,
   f32view,
   f64view,
@@ -354,10 +355,18 @@ export async function runExperiment(id) {
     S.activeExpId = null;
     try {
       if (!S.crashed) {
-        if (S.u && typeof S.u.set_relaxation === 'function') {
-          S.u.set_relaxation(0);
+        if (S.u) {
+          if (typeof S.u.set_relaxation === 'function') S.u.set_relaxation(0);
+          if (typeof S.u.stop_autocorrelation === 'function') S.u.stop_autocorrelation();
+          if (typeof S.u.clear_higgs_pins === 'function') S.u.clear_higgs_pins();
+          if (typeof S.u.set_higgs_bias === 'function') S.u.set_higgs_bias(0);
+          if (typeof S.u.set_dark_photon === 'function') S.u.set_dark_photon(false, 0, 0);
+          if (typeof S.u.set_absorbing_layer === 'function') S.u.set_absorbing_layer(0, 0);
+          if (typeof S.u.set_current_ramp === 'function') S.u.set_current_ramp(0);
+          if (typeof S.u.stop_w_condensate_record === 'function') S.u.stop_w_condensate_record();
         }
         S.relaxLeft = 0;
+        resetUiCaches();
         resetPlLabBuffers();
         syncControlsFromUniverse();
       }

@@ -201,6 +201,7 @@ pub trait MpsScalar: Copy + PartialEq + Add<Output = Self> + AddAssign + Sub<Out
     fn scale_real(self, s: f64) -> Self;
     fn div_real(self, s: f64) -> Self;
     fn real_part(self) -> f64;
+    fn is_finite(self) -> bool;
     fn abs_max(self) -> f64;
     fn norm_sqr(self) -> f64;
     fn svd_tall(mat: &[Self], m: usize, n: usize) -> (Vec<Self>, Vec<f64>, Vec<Self>);
@@ -235,6 +236,10 @@ impl MpsScalar for f64 {
     #[inline(always)]
     fn real_part(self) -> f64 {
         self
+    }
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
     }
     #[inline(always)]
     fn abs_max(self) -> f64 {
@@ -280,6 +285,10 @@ impl MpsScalar for C {
     #[inline(always)]
     fn real_part(self) -> f64 {
         self.re
+    }
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        self.re.is_finite() && self.im.is_finite()
     }
     #[inline(always)]
     fn abs_max(self) -> f64 {
@@ -1032,13 +1041,17 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     chi_max: usize,
     going_right: bool,
     theta_full: &mut Vec<T>,
-) -> (Vec<i32>, Vec<T>, Vec<T>, Vec<f64>) {
+) -> Option<(Vec<i32>, Vec<T>, Vec<T>, Vec<f64>)> {
+    if psi_sub.len() < valid.len() || psi_sub[..valid.len()].iter().any(|z| !z.is_finite()) {
+        return None;
+    }
     let dl = ql.len();
     let dr = qr.len();
     let mut left_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dl);
     for (s1, &q1) in PHYS_Q.iter().enumerate() {
         for (a, &qla) in ql.iter().enumerate() {
-            left_entries.push((qla + q1, s1, a));
+            let q = qla.checked_add(q1)?;
+            left_entries.push((q, s1, a));
         }
     }
     left_entries.sort_by_key(|&(q, _, _)| q);
@@ -1046,7 +1059,8 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     let mut right_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dr);
     for (s2, &q2) in PHYS_Q.iter().enumerate() {
         for (b, &qrb) in qr.iter().enumerate() {
-            right_entries.push((qrb - q2, s2, b));
+            let q = qrb.checked_sub(q2)?;
+            right_entries.push((q, s2, b));
         }
     }
     right_entries.sort_by_key(|&(q, _, _)| q);
@@ -1113,8 +1127,14 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
             }
         }
         let (u, s, vh) = T::svd_tall(&mat, bm, bn);
+        if !s.iter().all(|v| v.is_finite())
+            || !u.iter().all(|z| z.is_finite())
+            || !vh.iter().all(|z| z.is_finite())
+        {
+            return None;
+        }
         if let Some(&s0) = s.first() {
-            if s0.is_finite() && s0 > s_max_global {
+            if s0 > s_max_global {
                 s_max_global = s0;
             }
         }
@@ -1127,8 +1147,8 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     let mut fallback: Option<SvdPick> = None;
     for (sec_idx, sec) in sector_svds.iter().enumerate() {
         for (col_idx, &sc) in sec.s.iter().enumerate() {
-            if !sc.is_finite() || sc < tol_abs {
-                if col_idx == 0 && sc.is_finite() && fallback.is_none_or(|fb| sc > fb.sig) {
+            if sc < tol_abs {
+                if col_idx == 0 && fallback.is_none_or(|fb| sc > fb.sig) {
                     fallback = Some(SvdPick { sig: sc, q: sec.q_mid, sec_idx, col_idx: 0 });
                 }
                 continue;
@@ -1137,23 +1157,8 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
         }
     }
     if entries.is_empty() {
-        if let Some(fb) = fallback {
-            entries.push(fb);
-        } else {
-            let mut new_a = vec![T::zero(); 2 * dl];
-            let mut new_b = vec![T::zero(); 2 * dr];
-            if going_right && !new_a.is_empty() {
-                new_a[0] = T::one();
-            } else if !going_right && !new_b.is_empty() {
-                new_b[0] = T::one();
-            }
-            let q_iso = if going_right {
-                ql.first().copied().unwrap_or(0).saturating_add(PHYS_Q[0])
-            } else {
-                qr.first().copied().unwrap_or(0).saturating_sub(PHYS_Q[0])
-            };
-            return (vec![q_iso], new_a, new_b, vec![0.0]);
-        }
+        let fb = fallback?;
+        entries.push(fb);
     }
     entries.sort_by(|a, b| b.sig.total_cmp(&a.sig));
     if entries.len() > chi_max {
@@ -1166,17 +1171,16 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
     } else {
         0.0
     };
-    let s_vec: Vec<f64> = if s_norm > 0.0 && s_norm.is_finite() {
-        entries.iter().map(|e| e.sig / s_norm).collect()
-    } else {
-        vec![0.0; k_new]
-    };
+    if !(s_norm > 0.0 && s_norm.is_finite()) {
+        return None;
+    }
+    let s_vec: Vec<f64> = entries.iter().map(|e| e.sig / s_norm).collect();
     let mut new_q = Vec::with_capacity(k_new);
     let mut new_a = vec![T::zero(); 2 * dl * k_new];
     let mut new_b = vec![T::zero(); 2 * k_new * dr];
     for (c, e) in entries.iter().enumerate() {
         new_q.push(e.q);
-        let sn = if s_norm > 0.0 && s_norm.is_finite() { e.sig / s_norm } else { 0.0 };
+        let sn = e.sig / s_norm;
         let sec = &sector_svds[e.sec_idx];
         let kk = sec.s.len();
         let bn = sec.r_list.len();
@@ -1190,17 +1194,17 @@ pub(super) fn u1_svd_split_two_site<T: MpsScalar>(
             new_b[s2 * k_new * dr + c * dr + b] = if going_right { vval.scale_real(sn) } else { vval };
         }
     }
-    (new_q, new_a, new_b, s_vec)
+    Some((new_q, new_a, new_b, s_vec))
 }
 
 /// Norma Euclídea escalada de un slice `MpsScalar`, propagando `NaN` sin overflow ni underflow.
 fn slice_norm_scaled<T: MpsScalar>(v: &[T]) -> f64 {
     let mut max_a = 0.0f64;
     for &z in v {
-        let a = z.abs_max();
-        if !a.is_finite() {
+        if !z.is_finite() {
             return f64::NAN;
         }
+        let a = z.abs_max();
         if a > max_a {
             max_a = a;
         }
@@ -1230,7 +1234,7 @@ impl<T: MpsScalar> U1MpsGen<T> {
             || dl_prev == 0
             || self.tensors[i].len() < 2 * dl * dr
             || self.tensors[i - 1].len() < 2 * dl_prev * dl
-            || self.tensors[i].iter().any(|z| !z.abs_max().is_finite())
+            || self.tensors[i].iter().any(|z| !z.is_finite())
         {
             return false;
         }
@@ -1243,7 +1247,10 @@ impl<T: MpsScalar> U1MpsGen<T> {
         let mut right_entries: Vec<(i32, usize, usize)> = Vec::with_capacity(2 * dr);
         for (s, &pq) in PHYS_Q.iter().enumerate() {
             for (b, &qb) in self.q_bonds[i + 1].iter().enumerate() {
-                right_entries.push((qb - pq, s, b));
+                let Some(q) = qb.checked_sub(pq) else {
+                    return false;
+                };
+                right_entries.push((q, s, b));
             }
         }
         right_entries.sort_by_key(|&(q, _, _)| q);
@@ -1306,7 +1313,11 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 }
                 let (l_mat, q_mat) = T::lq_thin(&mat, bm, bn);
                 let k = bm.min(bn);
-                if l_mat.len() != bm * k || q_mat.len() != k * bn {
+                if l_mat.len() != bm * k
+                    || q_mat.len() != k * bn
+                    || !l_mat.iter().all(|z| z.is_finite())
+                    || !q_mat.iter().all(|z| z.is_finite())
+                {
                     return false;
                 }
                 sector_lqs.push(BondSectorLq { q: ql_cur, l_idx, r_idx, l_mat, q_mat, k });
@@ -1417,8 +1428,14 @@ impl<T: MpsScalar> U1MpsGen<T> {
                 }
             }
             let (u, svals, vh) = T::svd_tall(&mat, bm, bn);
+            if !svals.iter().all(|v| v.is_finite())
+                || !u.iter().all(|z| z.is_finite())
+                || !vh.iter().all(|z| z.is_finite())
+            {
+                return false;
+            }
             if let Some(&s0) = svals.first() {
-                if s0.is_finite() && s0 > s_max_global {
+                if s0 > s_max_global {
                     s_max_global = s0;
                 }
             }
@@ -1522,26 +1539,66 @@ impl<T: MpsScalar> U1MpsGen<T> {
         true
     }
 
+    /// Verifica los invariantes de forma (`q_bonds` y `tensors`) antes de contraer el MPS.
+    pub fn validate_shapes(&self) -> bool {
+        if self.l == 0
+            || self.tensors.len() != self.l
+            || self.q_bonds.len() != self.l + 1
+            || self.q_bonds[0].len() != 1
+            || self.q_bonds[self.l].len() != 1
+        {
+            return false;
+        }
+        for i in 0..self.l {
+            let dl = self.q_bonds[i].len();
+            let dr = self.q_bonds[i + 1].len();
+            let Some(expected) = 2usize.checked_mul(dl).and_then(|v| v.checked_mul(dr)) else {
+                return false;
+            };
+            if dl == 0 || dr == 0 || self.tensors[i].len() != expected {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Ortogonaliza a la derecha (forma canónica derecha con centro en el sitio 0) y devuelve la norma.
+    /// Renormaliza por enlace acumulando `log_norm` para evitar subdesbordamiento/desbordamiento en cadenas largas.
     pub fn right_canonicalize(&mut self) -> f64 {
-        if self.l == 0 || self.tensors.len() < self.l || self.q_bonds.len() <= self.l {
+        if self.l == 0 {
             return 0.0;
         }
+        if !self.validate_shapes() {
+            return f64::NAN;
+        }
+        let mut log_norm = 0.0f64;
         for i in (1..self.l).rev() {
             if !self.right_canonicalize_bond(i, false, true) {
                 return f64::NAN;
             }
+            let step_nrm = slice_norm_scaled(&self.tensors[i - 1]);
+            if !step_nrm.is_finite() {
+                return f64::NAN;
+            }
+            if step_nrm == 0.0 {
+                return 0.0;
+            }
+            for z in &mut self.tensors[i - 1] {
+                *z = z.div_real(step_nrm);
+            }
+            log_norm += step_nrm.ln();
         }
         let nrm = slice_norm_scaled(&self.tensors[0]);
         if !nrm.is_finite() {
             return f64::NAN;
         }
-        if nrm > 0.0 {
-            for z in &mut self.tensors[0] {
-                *z = z.div_real(nrm);
-            }
+        if nrm == 0.0 {
+            return 0.0;
         }
-        nrm
+        for z in &mut self.tensors[0] {
+            *z = z.div_real(nrm);
+        }
+        (log_norm + nrm.ln()).exp()
     }
 
     /// Entornos de identidad derechos `r_id[stop..=L]` para observadores locales y correladores.
@@ -1624,6 +1681,9 @@ impl<T: MpsScalar> U1MpsGen<T> {
         if l == 0 {
             return Vec::new();
         }
+        if !self.validate_shapes() {
+            return vec![f64::NAN; l];
+        }
         let mut l_id = vec![T::one()];
         let mut next_l: Vec<T> = Vec::new();
         let mut tmp: Vec<T> = Vec::new();
@@ -1681,7 +1741,14 @@ impl<T: MpsScalar> U1MpsGen<T> {
                     }
                 }
             }
-            *occ_slot = tr[0] / (tr[0] + tr[1]).max(1e-30);
+            let denom = tr[0] + tr[1];
+            *occ_slot = if !tr[0].is_finite() || !denom.is_finite() {
+                f64::NAN
+            } else if denom <= 1e-30 {
+                0.0
+            } else {
+                tr[0] / denom
+            };
             if need_next {
                 std::mem::swap(&mut l_id, &mut next_l);
             }
@@ -1695,6 +1762,9 @@ impl<T: MpsScalar> U1MpsGen<T> {
         if l == 0 {
             return Vec::new();
         }
+        if !self.validate_shapes() {
+            return vec![f64::NAN; l];
+        }
         let r_id = self.build_right_id_envs(0);
         let mut l_id = vec![T::one()];
         let mut occ = vec![0.0; l];
@@ -1705,7 +1775,14 @@ impl<T: MpsScalar> U1MpsGen<T> {
             let rn = &r_id[i + 1];
             let tr0: f64 = m0.iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
             let tr1: f64 = m1.iter().zip(rn).map(|(&x, &y)| (x * y).real_part()).sum();
-            *occ_slot = tr0 / (tr0 + tr1).max(1e-30);
+            let denom = tr0 + tr1;
+            *occ_slot = if !tr0.is_finite() || !denom.is_finite() {
+                f64::NAN
+            } else if denom <= 1e-30 {
+                0.0
+            } else {
+                tr0 / denom
+            };
             l_id = m0.iter().zip(&m1).map(|(&x, &y)| x + y).collect();
         }
         occ
@@ -1722,6 +1799,9 @@ impl<T: MpsScalar> U1MpsGen<T> {
         };
         if self.l < 2 || end_site >= self.l {
             return 0.0;
+        }
+        if !self.validate_shapes() {
+            return f64::NAN;
         }
         let contract = |l_mat: &[T], r_mat: &[T]| -> f64 {
             l_mat.iter().zip(r_mat).map(|(&lv, &rv)| (lv * rv).real_part()).sum()
@@ -1745,6 +1825,9 @@ impl<T: MpsScalar> U1MpsGen<T> {
         let (om0, om1) = Self::step_left_channels(&l_o1, &self.tensors[i0b], self.q_bonds[i0b].len(), self.q_bonds[i0b + 1].len());
         let l_id2: Vec<T> = im0.iter().zip(&im1).map(|(&x, &y)| x + y).collect();
         let norm2 = contract(&l_id2, &r_id[r_stop]);
+        if !norm2.is_finite() {
+            return f64::NAN;
+        }
         if norm2.abs() <= 1e-30 {
             return 0.0;
         }
@@ -1922,6 +2005,21 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
         return (f64::NAN, U1Mps::seed_u1(0, 0));
     }
     let chi_max = chi_max.clamp(1, 256);
+    let max_dw = mpo.sites.iter().map(|s| s.dl.max(s.dr)).max().unwrap_or(1);
+    #[cfg(target_arch = "wasm32")]
+    let max_total_env_bytes: usize = 128 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    let max_total_env_bytes: usize = 1024 * 1024 * 1024;
+    let env_budget_ok = l
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(max_dw))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(chi_max))
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+        .is_some_and(|b| b <= max_total_env_bytes);
+    if !env_budget_ok {
+        return (f64::NAN, U1Mps::seed_u1(0, 0));
+    }
     let total_sweeps = sweeps.clamp(1, 64);
     let mut mps = U1Mps::seed_u1(l, 0x18C0_4242 ^ (l as u64 * 131));
 
@@ -1979,7 +2077,7 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
             if e_bond < e_best {
                 e_best = e_bond;
             }
-            let (new_q, new_a, new_b, s_vec) = u1_svd_split_two_site(
+            let Some((new_q, new_a, new_b, s_vec)) = u1_svd_split_two_site(
                 &mps.q_bonds[i],
                 &mps.q_bonds[i + 2],
                 &ctx.valid,
@@ -1987,7 +2085,9 @@ pub fn run_u1_dmrg(mpo: &U1Mpo, chi_max: usize, sweeps: usize) -> (f64, U1Mps) {
                 chi_max,
                 going_right,
                 &mut scratch.theta_full,
-            );
+            ) else {
+                return (f64::NAN, mps);
+            };
             let k_new = new_q.len();
             mps.bond_s[i + 1] = s_vec.clone();
             if i + 1 == center_bond {

@@ -293,7 +293,16 @@ impl QuantumSpacetimeUniverse {
         let sz = clamp_finite(sigma_z as f64, 0.3, 1e4, 4.0);
         let nco = self.ncol;
         let st = 2 * 4 * nco;
-        let mut b = vec![0.0f64; self.n * st];
+        let Some(b_len) = self.n.checked_mul(st) else {
+            return;
+        };
+        if !self.check_mode_budget(b_len.checked_mul(std::mem::size_of::<f64>()), "el paquete sobre la cuerda") {
+            return;
+        }
+        let Some(mut b) = crate::util::try_alloc_vec(b_len, 0.0f64) else {
+            self.set_message("Memoria insuficiente para asignar el paquete sobre la cuerda.");
+            return;
+        };
         let mut norm = 0.0;
         for i in 0..self.n {
             let (x, y, zz) = self.coords(i);

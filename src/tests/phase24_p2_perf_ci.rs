@@ -1531,3 +1531,242 @@ fn t280_ola3_p2_tdvp_workspace_mps_memory_and_hot_loops() {
         assert_eq!(slice, pts_vec.as_slice(), "M-12: vista ptr/len debe coincidir bit a bit con Vec");
     }
 }
+
+#[test]
+fn t284_wave3_p2_security_linalg_numerics_and_perf() {
+    use crate::dmrg::{run_dmrg, SparseMpo};
+    use crate::gaussian_open::run_gaussian_same_purity_comparison;
+    use crate::linalg::{
+        eig, lanczos_real_ground_into, svd_complex_tall, svd_real_tall, LanczosWorkspace,
+    };
+    use crate::mps::Mps;
+    use crate::noncubic_pheno::FlrwModel;
+    use crate::util::{circular_mean_trig, von_neumann_entropy_from_sv};
+    use crate::via_c_schwinger2f::{run_u1_dmrg, schwinger_2f_exact_mpo};
+    use rustfft::num_complex::Complex;
+
+    let cx = |re: f64, im: f64| Complex::new(re, im);
+
+    // 1. MED-03: ABI POSIX flags para powerpc/mips/sparc/dragonfly/ios + round-trip E/S seguro en tempdir
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::research_io::{
+            read_research_file_in_dir, unix_open_nofollow_nonblock_flags_for,
+            write_research_file_in_dir,
+        };
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "powerpc64"), 0x8000 | 0x0800);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "mips64"), 0x20000 | 0x0080);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("linux", "sparc64"), 0x20000 | 0x4000);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("dragonfly", "x86_64"), 0x0100 | 0x0004);
+        assert_eq!(unix_open_nofollow_nonblock_flags_for("ios", "aarch64"), 0x0100 | 0x0004);
+
+        let dir = std::env::temp_dir().join(format!(
+            "qca_wave3_io_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp research dir");
+        write_research_file_in_dir(&dir, "sub/med03.txt", "wave3_ok").expect("write_research_file_in_dir");
+        let got = read_research_file_in_dir(&dir, "sub/med03.txt").expect("read_research_file_in_dir");
+        assert_eq!(got, "wave3_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. MED-04: cotas tempranas y betas estrictamente crecientes en parse_pt_checkpoint_json
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::via_b_checkpoint_json::parse_pt_checkpoint_json;
+        let ok_json = r#"{"n_elem":2,"matter_mode":0,"betas":[0.1,0.2],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(parse_pt_checkpoint_json(ok_json, 2, 0, 2).is_some(), "MED-04: checkpoint válido debe parsear");
+        let dup_betas = r#"{"n_elem":2,"matter_mode":0,"betas":[0.1,0.1],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(parse_pt_checkpoint_json(dup_betas, 2, 0, 2).is_none(), "MED-04: betas duplicados deben rechazarse");
+        let near_dup = r#"{"n_elem":2,"matter_mode":0,"betas":[0.1,0.10000000000005],"perms":[[0,1],[1,0]],"spins":[[1,-1],[-1,1]]}"#;
+        assert!(parse_pt_checkpoint_json(near_dup, 2, 0, 2).is_none(), "MED-04: betas casi iguales deben rechazarse");
+        assert!(parse_pt_checkpoint_json(ok_json, 129, 0, 2).is_none(), "MED-04: n_elem > 128 debe rechazarse");
+        assert!(parse_pt_checkpoint_json(ok_json, 2, 0, 65).is_none(), "MED-04: m_rep > 64 debe rechazarse");
+    }
+
+    // 3. MED-06: Schur eig back-substitution en matriz casi defectuosa [[1, 5e-12], [0, 1 + 1e-14]]
+    let near_def = vec![cx(1.0, 0.0), cx(5e-12, 0.0), cx(0.0, 0.0), cx(1.0 + 1e-14, 0.0)];
+    let ev = eig(near_def, 2);
+    assert_eq!(ev.values.len(), 2);
+    assert_eq!(ev.vectors.len(), 2);
+    let idx_hi = if ev.values[0].re >= ev.values[1].re { 0 } else { 1 };
+    let v_hi = &ev.vectors[idx_hi];
+    // Autovector exacto para λ = 1 + 1e-14 es proporcional a (500, 1): |v0/v1 - 500| pequeño
+    assert!(v_hi[1].norm() > 1e-5, "MED-06: componente v[1] colapsó erróneamente: {:?}", v_hi);
+    let ratio = (v_hi[0] / v_hi[1]).re;
+    assert!((ratio - 500.0).abs() < 25.0, "MED-06: autovector casi defectuoso erróneo, ratio={ratio}");
+
+    // 4. MED-07: Lanczos invariante a escala (1e-45 y 1e160) y limpieza de `out` ante overflow
+    {
+        let mut ws = LanczosWorkspace::new();
+        let mut out = vec![1.0, 2.0, 3.0];
+        let e_tiny = lanczos_real_ground_into(3, &[1.0, 1.0, 1.0], 6, &mut ws, &mut out, |x, y| {
+            y[0] = -2e-45 * x[0];
+            y[1] = 1e-45 * x[1];
+            y[2] = 3e-45 * x[2];
+        });
+        assert!(
+            e_tiny.is_finite() && ((e_tiny + 2e-45) / 2e-45).abs() < 1e-10,
+            "MED-07: Lanczos falló en escala 1e-45: {e_tiny:e}"
+        );
+        let e_huge_init = lanczos_real_ground_into(3, &[1e160, -2e160, 1e160], 6, &mut ws, &mut out, |x, y| {
+            y[0] = -3.0 * x[0];
+            y[1] = 2.0 * x[1];
+            y[2] = 5.0 * x[2];
+        });
+        assert!(
+            e_huge_init.is_finite() && (e_huge_init + 3.0).abs() < 1e-11,
+            "MED-07: Lanczos hizo overflow con init 1e160: {e_huge_init}"
+        );
+        let e_ovf = lanczos_real_ground_into(usize::MAX / 2, &[], 4, &mut ws, &mut out, |_, _| {});
+        assert!(e_ovf.is_nan() && out.is_empty(), "MED-07: overflow de kmax*dim debe retornar NaN y vaciar out");
+    }
+
+    // 5. MED-08: gaussian_open con n_th = 1e6, t = 20 permanece finito y preciso (semejanza diagonal)
+    let gp = run_gaussian_same_purity_comparison(0.5, 0.2, 1.0, 1e6, 20.0);
+    assert_eq!(gp.len(), 9);
+    assert!(gp.iter().all(|v| v.is_finite()), "MED-08: gaussian_same_purity_comparison produjo NaN/Inf: {gp:?}");
+    assert!(gp[0] > 0.0 && gp[0] <= 1.0 && (gp[0] - gp[4]).abs() < 1e-9 * gp[0].max(1e-15));
+
+    // 6. MED-09: FlrwModel::Lcdm no tiene cruce fantasma (NaN), CPL sí tiene cruce finito
+    assert!(FlrwModel::planck_lcdm().find_phantom_crossing_z().is_nan(), "MED-09: ΛCDM no debe cruzar w=-1");
+    assert!(FlrwModel::desi_lcdm().find_phantom_crossing_z().is_nan(), "MED-09: DESI ΛCDM no debe cruzar w=-1");
+    let z_cpl = FlrwModel::desi_w0wa().find_phantom_crossing_z();
+    assert!(z_cpl.is_finite() && (z_cpl - 0.35).abs() < 0.1, "MED-09: CPL debe cruzar w=-1 cerca de z~0.35, got {z_cpl}");
+
+    // 7. MED-11: propagación explícita de NaN en Mps, U1Mps, DMRG y renormalización de cadena larga en U1Mps
+    let mut mps_nan = Mps::neel_vacuum(4);
+    mps_nan.a[0][0] = cx(f64::NAN, 0.0);
+    let sz_nan = mps_nan.expect_sz();
+    assert!(sz_nan.iter().all(|v| v.is_nan()), "MED-11: Mps::expect_sz debe propagar NaN: {sz_nan:?}");
+    let (e_nan_mps, ef_nan_mps) = mps_nan.schwinger_energy(1.0, 0.2, 0.5, &[0; 4]);
+    assert!(e_nan_mps.is_nan() && ef_nan_mps.iter().all(|v| v.is_nan()), "MED-11: schwinger_energy debe propagar NaN");
+
+    let mpo4 = schwinger_2f_exact_mpo(4, 1.0, 0.45, 0.5);
+    let (_, mut u1_scaled) = run_u1_dmrg(&mpo4, 12, 2);
+    for t in &mut u1_scaled.tensors {
+        for v in t {
+            *v *= 1e40; // (1e40)^8 = 1e320 > f64::MAX sin renormalización por enlace
+        }
+    }
+    u1_scaled.right_canonicalize();
+    let occ_sc = u1_scaled.local_occupations_right_canonical();
+    assert!(occ_sc.iter().all(|v| v.is_finite() && (-1e-9..=1.0 + 1e-9).contains(v)), "MED-11: right_canonicalize debe evitar overflow: {occ_sc:?}");
+    u1_scaled.tensors[0][0] = f64::NAN;
+    let occ_nan = u1_scaled.local_occupations_right_canonical();
+    assert!(occ_nan.iter().all(|v| v.is_nan()), "MED-11: U1Mps debe propagar NaN: {occ_nan:?}");
+
+    let mut bad_mpo = SparseMpo::xxz(4, 1.0, 1.0);
+    bad_mpo.entries[1].push((0, 0, 0, 0, f64::NAN));
+    let (e_dmrg_nan, _) = run_dmrg(&bad_mpo, 8, 2, 7);
+    assert!(e_dmrg_nan.is_nan(), "MED-11: run_dmrg debe propagar NaN y no devolver e_best obsoleto: {e_dmrg_nan}");
+
+    // 8. MED-12: fotón oscuro compacto conserva energía + seed_thomas_fermi rechazado en Dirac 3D
+    let mut udp = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    udp.set_em(2, 0.6, 0.25);
+    udp.em.compact = true;
+    udp.set_field_substeps(4);
+    udp.set_dark_photon(true, 0.15, 0.2);
+    udp.em.a[0] = 2.0; // q*B = 1.2 rad (régimen compacto no lineal)
+    udp.em.e[0] = 0.5;
+    let e_dp0 = udp.dark_photon_energy()[0];
+    udp.step_n(20);
+    let e_dp1 = udp.dark_photon_energy()[0];
+    assert!(
+        e_dp0.is_finite() && e_dp1.is_finite() && (e_dp1 - e_dp0).abs() < 0.05 * e_dp0.abs().max(1.0),
+        "MED-12: fotón oscuro compacto debe conservar energía simpléctica: {e_dp0} -> {e_dp1}"
+    );
+
+    let mut u_dir3 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, -0.1, 1.0);
+    u_dir3.set_scenario(2);
+    u_dir3.set_gravity(1, 0.05);
+    u_dir3.inject_dirac_packet_3d(4.0, 4.0, 4.0, 1.5, 0.1, 0.0, 0.0, 1, 0);
+    let n_dir_before = u_dir3.spinor_norm();
+    let tf_bad = u_dir3.seed_thomas_fermi(0.5);
+    assert!(tf_bad.iter().all(|v| v.is_nan()), "MED-12: seed_thomas_fermi debe rechazarse en Dirac 3D");
+    assert!((u_dir3.spinor_norm() - n_dir_before).abs() < 1e-12, "MED-12: seed_thomas_fermi no debe alterar Dirac 3D");
+
+    // 9. MED-13: circular_mean_trig en [0, period) y entropía von Neumann invariante a escala 1e-100
+    let cm = circular_mean_trig(-1e-17, 1.0, 16.0);
+    assert!((0.0..16.0).contains(&cm), "MED-13: circular_mean_trig debe quedar en [0, 16), got {cm}");
+    let s_tiny = von_neumann_entropy_from_sv(&[1e-100, 1e-100], true);
+    assert!((s_tiny - std::f64::consts::LN_2).abs() < 1e-12, "MED-13: entropía 1e-100 debe ser ln(2), got {s_tiny}");
+
+    // 10. MED-15: MIP 3D de render_spinor en modo gauge YM (modo 4) muestra energía YM en z=5 aunque ψ=0
+    let mut u_ym_mip = QuantumSpacetimeUniverse::new(8, 8, 8, 0.2, 0.0, 1.0);
+    u_ym_mip.set_scenario(2);
+    u_ym_mip.set_dirac_colour(2);
+    u_ym_mip.set_em(2, 0.5, 0.25);
+    assert!(!u_ym_mip.ym.e.is_empty(), "MED-15: SU(2) en Dirac 3D debe asignar ym.e");
+    let cell_z5 = u_ym_mip.idx(2, 1, 5);
+    let ng = u_ym_mip.ym.ng;
+    u_ym_mip.ym.e[cell_z5 * ng] = 1.5;
+    u_ym_mip.ym.rev = u_ym_mip.ym.rev.wrapping_add(1);
+    u_ym_mip.set_render_mode(4);
+    u_ym_mip.set_view(0, 0); // MIP
+    u_ym_mip.render_rgba();
+    let px = 8 + 2; // (x=2, y=1)
+    assert!(
+        u_ym_mip.image[4 * px] > 0 || u_ym_mip.image[4 * px + 1] > 0 || u_ym_mip.image[4 * px + 2] > 0,
+        "MED-15: render_spinor MIP modo 4 debe proyectar energía Yang–Mills en z=5 aunque ψ=0"
+    );
+
+    // 11. MED-16: escenario 5 limpia e_cap y escenario 6 (bare) desactiva EM
+    let mut u_sc = QuantumSpacetimeUniverse::new(8, 8, 1, 0.5, 0.0, 1.0);
+    u_sc.set_capacity(2.0);
+    u_sc.set_scenario(5);
+    assert_eq!(u_sc.capacity(), 0.0, "MED-16: escenario 5 debe limpiar e_cap");
+    let mut u_sc6 = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_sc6.set_em(2, 0.5, 0.25);
+    u_sc6.set_scenario_bare(6);
+    assert_eq!(u_sc6.em_mode(), 0, "MED-16: set_scenario_bare(6) debe desactivar EM");
+
+    // 12. MED-21: QR pre-reduction en svd_real_tall / svd_complex_tall (m=48, n=8) y total_momentum 3D SU(2)
+    let mut rng = SplitMix64::new(0x57_4156_4533);
+    let (m_tall, n_tall) = (48usize, 8usize);
+    let mut ar = vec![0.0f64; m_tall * n_tall];
+    for v in &mut ar {
+        *v = rng.gauss();
+    }
+    let (ur, sr, vtr) = svd_real_tall(&ar, m_tall, n_tall);
+    for i in 0..m_tall {
+        for j in 0..n_tall {
+            let rec: f64 = (0..n_tall).map(|k| ur[i * n_tall + k] * sr[k] * vtr[k * n_tall + j]).sum();
+            assert!((rec - ar[i * n_tall + j]).abs() < 1e-11, "MED-21: QR+SVD real mismatch");
+        }
+    }
+    for j1 in 0..n_tall {
+        for j2 in 0..n_tall {
+            let dot: f64 = (0..m_tall).map(|i| ur[i * n_tall + j1] * ur[i * n_tall + j2]).sum();
+            let exp = if j1 == j2 { 1.0 } else { 0.0 };
+            assert!((dot - exp).abs() < 1e-11, "MED-21: U real no ortonormal");
+        }
+    }
+    let mut ac = vec![cx(0.0, 0.0); m_tall * n_tall];
+    for z in &mut ac {
+        *z = cx(rng.gauss(), rng.gauss());
+    }
+    let (uc, sc, vhc) = svd_complex_tall(&ac, m_tall, n_tall);
+    for i in 0..m_tall {
+        for j in 0..n_tall {
+            let rec: Complex<f64> = (0..n_tall).map(|k| uc[i * n_tall + k] * sc[k] * vhc[k * n_tall + j]).sum();
+            assert!((rec - ac[i * n_tall + j]).norm() < 1e-11, "MED-21: QR+SVD compleja mismatch");
+        }
+    }
+
+    let mut u_mom = QuantumSpacetimeUniverse::new(8, 8, 8, 0.5, 0.0, 1.0);
+    u_mom.set_gauge_group(2);
+    u_mom.inject_wavepacket(4, 4, 4, 1.5, 10.0, 0.35, -0.25, 0.15, 0.0);
+    let norm = u_mom.total_norm();
+    let px = u_mom.total_momentum(0);
+    let py = u_mom.total_momentum(1);
+    let pz = u_mom.total_momentum(2);
+    assert!(norm > 0.0 && px > 0.0 && py < 0.0 && pz > 0.0, "MED-21: total_momentum 3D SU(2) signo erróneo: ({px}, {py}, {pz})");
+    assert!((px / norm - 0.35).abs() < 0.05, "MED-21: px/N inesperado: {}", px / norm);
+    assert!((py / norm + 0.25).abs() < 0.05, "MED-21: py/N inesperado: {}", py / norm);
+    assert!((pz / norm - 0.15).abs() < 0.05, "MED-21: pz/N inesperado: {}", pz / norm);
+}

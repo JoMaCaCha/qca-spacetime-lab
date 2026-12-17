@@ -72,7 +72,7 @@ function heatmapRgb(raw, vmax) {
 
 export function drawPlot(c, plot) {
   if (!c || !plot) return;
-  const r = c.getBoundingClientRect();
+  const r = getCanvasCssRect(c);
   if (!(r.width > 0 && r.height > 0)) return;
   const dpr = safeDpr();
   const cw = Math.max(100, Math.round(r.width * dpr));

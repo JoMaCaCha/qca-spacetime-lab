@@ -304,7 +304,7 @@ impl QuantumSpacetimeUniverse {
             || self.n == 0
         {
             self.bos.shell = vec![0.0];
-            return self.bos.shell.as_ptr();
+            return crate::util::slice_ptr_or_null(&self.bos.shell);
         }
         let (w, h, d, n, dim) = (self.w, self.h, self.d, self.n, self.dim);
         let mut fft = self.em_fft();
@@ -338,7 +338,7 @@ impl QuantumSpacetimeUniverse {
             out.extend_from_slice(&v);
         }
         self.bos.shell = out;
-        self.bos.shell.as_ptr()
+        crate::util::slice_ptr_or_null(&self.bos.shell)
     }
 
     /// Longitud en `f64` del resultado de `gauge_shell_power_ptr`.

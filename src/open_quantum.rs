@@ -508,6 +508,10 @@ impl CptpLindbladStepper {
         } else {
             other
         };
+        // Invalidar la ranura destino antes de sobrescribir sus búferes para impedir falsos
+        // *cache hits* con operadores de Kraus híbridos si el paso falla a mitad de `prepare`.
+        self.slots[dst].cached_h = -1.0;
+        self.slots[dst].is_diag = false;
         #[cfg(test)]
         {
             self.prepare_recomputes += 1;
@@ -957,6 +961,8 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
     let mut max_tr_err = 0.0f64;
 
     let mut prev_rho = rho.clone();
+    let mut failed_nan = false;
+    let mut t_elapsed = 0.0f64;
     for step in 1..=min_steps {
         prev_rho.copy_from_slice(&rho);
         for (r, &hp) in rho.iter_mut().zip(&half_phase) {
@@ -985,20 +991,28 @@ pub fn run_false_vacuum_lockdown(cfg: DoubleWellConfig) -> Vec<f64> {
         }
         if !rho.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
             rho.copy_from_slice(&prev_rho);
+            failed_nan = true;
             break;
         }
         let (pt, pur, terr) = measure(&rho);
-        pt_max = pt_max.max(pt);
+        pt_max = crate::util::max_propagating_nan(pt_max, pt);
         pt_int += pt * dt;
-        max_tr_err = max_tr_err.max(terr);
+        t_elapsed = step as f64 * dt;
+        max_tr_err = crate::util::max_propagating_nan(max_tr_err, terr);
         if step.is_multiple_of(sample_every) || step == min_steps {
-            series.extend_from_slice(&[step as f64 * dt, pt, pur]);
+            series.extend_from_slice(&[t_elapsed, pt, pur]);
         }
     }
 
-    let (pt_final, pur_final, _) = measure(&rho);
-    let e_final: f64 = (0..m).map(|a| rho[a * m + a].re * evals[a]).sum();
-    let p_mean = pt_int / t_max.max(1e-12);
+    let (pt_final, pur_final, p_mean, e_final) = if failed_nan {
+        max_tr_err = f64::NAN;
+        (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+    } else {
+        let (pf, purf, _) = measure(&rho);
+        let ef: f64 = (0..m).map(|a| rho[a * m + a].re * evals[a]).sum();
+        let pm = if t_elapsed > 0.0 { pt_int / t_elapsed } else { pf };
+        (pf, purf, pm, ef)
+    };
     let n_pts = (series.len() / 3) as f64;
     // Cabecera de 10 valores:
     // [0] p_true_final, [1] p_true_max, [2] p_true_mean, [3] purity_final,
@@ -1566,7 +1580,7 @@ pub fn run_wigner_open_oscillator(cfg: WignerOscConfig) -> (Vec<f64>, Vec<f64>) 
                     truncated = true;
                     break;
                 }
-                h *= 0.5;
+                h = 0.5 * step_h;
             }
         }
         if truncated {
@@ -1683,7 +1697,7 @@ pub fn run_reverse_physics_high_entropy_limit(alpha0: f64, gamma_th: f64, n_th: 
                         failed = true;
                         break;
                     }
-                    h *= 0.5;
+                    h = 0.5 * step_h;
                 }
             }
             t_cur = t_target;
@@ -2143,7 +2157,7 @@ impl QuantumSpacetimeUniverse {
 
     /// Puntero a la última rejilla 2D de W(q, p) (grid_n × grid_n, filas en p y columnas en q).
     pub fn wigner_grid_ptr(&self) -> *const f64 {
-        self.batch.oq.wigner.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.oq.wigner)
     }
 
     /// Lado N de la rejilla N × N de W(q, p).
@@ -2242,12 +2256,12 @@ pub(crate) fn two_branch_lorentz_p_exc(
         0.5 * (a1 + a2) + 0.5 * k_amp * (a1 - a2)
     };
     let num = num_amp * num_amp;
-    // Solapamiento entre ramas para N átomos: Re A_N(2δt) = A(2δt)^N = (1 − ε)^N
+    // Solapamiento entre ramas para N átomos: 1 − (1 − ε)^N = −expm1(N · ln1p(−ε)), sin cancelación
     let eps = lorentz_cutoff_one_minus_a(2.0 * delta * t_run, gamma, lambda).clamp(0.0, 1.0);
-    let one_minus_a_n = if n_atoms * eps < 1.0e-5 {
-        -(-n_atoms * eps).exp_m1()
+    let one_minus_a_n = if eps >= 1.0 {
+        if n_atoms > 0.0 { 1.0 } else { 0.0 }
     } else {
-        1.0 - (1.0 - eps).powf(n_atoms)
+        -(n_atoms * (-eps).ln_1p()).exp_m1()
     };
     let denom = (1.0 + 0.5 * (k_amp * k_amp - 1.0) * one_minus_a_n).max(1e-30);
     let p_exc = (num / denom).clamp(0.0, 1.0);
@@ -2511,5 +2525,90 @@ mod ola1_matmul_tests {
         mat_mul_into(&a, &b, 2, &mut out);
         mat_mul_dag_hermitian_into(&a, &b, 2, &mut out);
         assert_eq!(out[0], cx(2.0, 0.0));
+    }
+
+    #[test]
+    fn cptp_prepare_failure_invalidates_overwritten_slot_cache() {
+        // CRIT-02: tras poblar ambas ranuras LRU con h1 y h2, un fallo en prepare(h3)
+        // sobre la ranura `other` debe invalidar `cached_h` para evitar falsos *cache hits*
+        // con operadores de Kraus híbridos al reutilizar h2.
+        let nf = 6usize;
+        let nf2 = nf * nf;
+        let mut h_diag = vec![cx(0.0, 0.0); nf2];
+        for i in 0..nf {
+            h_diag[i * nf + i] = cx(i as f64 + 0.5, 0.0);
+        }
+        let mut ldag_a = vec![cx(0.0, 0.0); nf2];
+        let mut ldag_ad = vec![cx(0.0, 0.0); nf2];
+        for i in 0..nf {
+            ldag_a[i * nf + i] = cx(i as f64, 0.0);
+            if i + 1 < nf {
+                ldag_ad[i * nf + i] = cx((i + 1) as f64, 0.0);
+            }
+        }
+        let jumps_diag = [
+            LindbladJump { kind: JumpKind::Annihilate, rate: 0.4, ldag_l: &ldag_a },
+            LindbladJump { kind: JumpKind::Create, rate: 0.15, ldag_l: &ldag_ad },
+        ];
+        let mut sc = LindbladScratch::new(nf);
+        let mut stepper = CptpLindbladStepper::new(nf);
+        assert!(stepper.prepare(0.01, Some(&h_diag), &jumps_diag, &mut sc));
+        assert!(stepper.prepare(0.02, Some(&h_diag), &jumps_diag, &mut sc));
+        assert!(stepper.prepare(0.01, Some(&h_diag), &jumps_diag, &mut sc));
+        // Ahora active=0 (h=0.01) y other=1 (h=0.02); h3=5.0 sobrescribe slot 1 y falla en r_ii.
+        let recomputes_before = stepper.prepare_recomputes;
+        assert!(!stepper.prepare(5.0, Some(&h_diag), &jumps_diag, &mut sc));
+        assert!(
+            stepper.slots[1].cached_h <= 0.0,
+            "la ranura sobrescrita debe quedar invalidada tras fallo de prepare"
+        );
+        // Al pedir de nuevo h2=0.02 DEBE recomputar (no usar caché corrupto) y coincidir con un stepper fresco.
+        assert!(stepper.prepare(0.02, Some(&h_diag), &jumps_diag, &mut sc));
+        assert_eq!(stepper.prepare_recomputes, recomputes_before + 2);
+
+        let mut rho = vec![cx(0.0, 0.0); nf2];
+        rho[2 * nf + 2] = cx(0.6, 0.0);
+        rho[3 * nf + 3] = cx(0.4, 0.0);
+        rho[2 * nf + 3] = cx(0.2, -0.1);
+        rho[3 * nf + 2] = cx(0.2, 0.1);
+        let mut out_cached = vec![cx(0.0, 0.0); nf2];
+        let mut out_fresh = vec![cx(0.0, 0.0); nf2];
+        stepper.step(&rho, &mut out_cached, 0.02, &jumps_diag, &mut sc);
+
+        let mut fresh = CptpLindbladStepper::new(nf);
+        assert!(fresh.prepare(0.02, Some(&h_diag), &jumps_diag, &mut sc));
+        fresh.step(&rho, &mut out_fresh, 0.02, &jumps_diag, &mut sc);
+
+        let tr: f64 = (0..nf).map(|i| out_cached[i * nf + i].re).sum();
+        assert!((tr - 1.0).abs() < 1e-12, "CPTP trace drift: {tr}");
+        let max_diff = out_cached
+            .iter()
+            .zip(&out_fresh)
+            .map(|(a, b)| (*a - *b).norm())
+            .fold(0.0f64, f64::max);
+        assert!(max_diff < 1e-12, "cached Kraus diverged from fresh stepper: {max_diff}");
+
+        // También verificar la ruta no diagonal (PositionQ + H no diagonal)
+        let mut q2 = vec![cx(0.0, 0.0); nf2];
+        for i in 0..nf {
+            q2[i * nf + i] = cx(i as f64 + 0.5, 0.0);
+            if i + 2 < nf {
+                let c = 0.5 * (((i + 1) * (i + 2)) as f64).sqrt();
+                q2[i * nf + (i + 2)] = cx(c, 0.0);
+                q2[(i + 2) * nf + i] = cx(c, 0.0);
+            }
+        }
+        let jumps_nd = [LindbladJump { kind: JumpKind::PositionQ, rate: 0.3, ldag_l: &q2 }];
+        let mut st_nd = CptpLindbladStepper::new(nf);
+        assert!(st_nd.prepare(0.005, Some(&h_diag), &jumps_nd, &mut sc));
+        assert!(st_nd.prepare(0.01, Some(&h_diag), &jumps_nd, &mut sc));
+        assert!(st_nd.prepare(0.005, Some(&h_diag), &jumps_nd, &mut sc));
+        assert!(!st_nd.prepare(10.0, Some(&h_diag), &jumps_nd, &mut sc));
+        assert!(st_nd.slots[1].cached_h <= 0.0);
+        assert!(st_nd.prepare(0.01, Some(&h_diag), &jumps_nd, &mut sc));
+        let mut nd_out = vec![cx(0.0, 0.0); nf2];
+        st_nd.step(&rho, &mut nd_out, 0.01, &jumps_nd, &mut sc);
+        let tr_nd: f64 = (0..nf).map(|i| nd_out[i * nf + i].re).sum();
+        assert!((tr_nd - 1.0).abs() < 1e-12, "non-diag CPTP trace drift: {tr_nd}");
     }
 }

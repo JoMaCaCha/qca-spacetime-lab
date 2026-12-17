@@ -37,6 +37,7 @@ import {
   U,
   unitsHint,
   resetHistory,
+  resetUiCaches,
   requestRenderFrame,
 } from './state.js';
 import {
@@ -92,6 +93,9 @@ import {
   updateInspector,
   updatePopulation,
 } from './hud.js';
+import {
+  stepSimulation,
+} from './render.js';
 import {
   redrawVisibleExperimentPlots,
   applyExperimentFilter,
@@ -533,6 +537,7 @@ function bindHiggsAndWallsControls() {
   $('btn-hedgehog').addEventListener('click', () => {
     if (!S.u || S.crashed || isBusy()) return;
     S.u.seed_thooft_polyakov(S.W / 2 - 0.5, S.H / 2 - 0.5, S.D / 2 - 0.5);
+    S.adjHiggsKey = '';
     markDirty();
     showToast(bi(
       'Erizo con una capa de borde congelada en los campos asintóticos. Relaja ~300 pasos.',
@@ -666,7 +671,8 @@ function bindGravityAndSimControls() {
     if (!S.u || S.crashed || isBusy()) return;
     S.paused = true;
     updatePauseLabel();
-    S.u.step();
+    stepSimulation(1);
+    resetUiCaches();
     markDirty();
   });
   $('btn-clear').addEventListener('click', () => { if (!S.u || S.crashed || isBusy()) return; S.u.clear(); S.diagSeries = null; resetHistory(); });
@@ -676,6 +682,7 @@ function bindGravityAndSimControls() {
   $('color-mode').addEventListener('change', (e) => {
     if (!S.u || S.crashed) return;
     S.u.set_render_mode(parseInt(e.target.value, 10));
+    S.lastHudText = '';
     markRenderDirty();
   });
   $('units').addEventListener('change', (e) => {
@@ -971,6 +978,7 @@ function bindPhase9To11Controls() {
     if (!S.u || S.crashed || isBusy() || S.scenario !== 8) return;
     S.u.skyrme_set_centered(e.target.checked);
     S.skyCentered = e.target.checked;
+    S.skyB = undefined;
     markDirty();
   });
   bindBusyButton({
@@ -1037,7 +1045,9 @@ function bindPhase9To11Controls() {
         setup: [['acoustic_strip_init', [512, 16, -0.02, -0.0025, 10, 1.4]]],
       });
       const a = S.an;
-      const i = a.a.map((v, k) => [a.t[k], v]).filter(([, v]) => v >= 1e-4 && v <= 1e-2);
+      const i = (a && Array.isArray(a.a) && Array.isArray(a.t))
+        ? a.a.map((v, k) => [a.t[k], v]).filter(([, v]) => v >= 1e-4 && v <= 1e-2)
+        : [];
       let slope = NaN;
       if (i.length > 5) slope = linFit(i.map((p) => p[0]), i.map((p) => Math.log(p[1]))).b;
       statusEl.textContent = bi(
@@ -1101,8 +1111,9 @@ function bindPhase9To11Controls() {
       );
       markDirty();
     },
-    onFinally: ({ u }) => {
-      if (!S.crashed && S.u === u && u && typeof u.hawking_cancel === 'function') {
+    onFinally: (ctx) => {
+      const u = ctx && ctx.u;
+      if (!S.crashed && u && S.u === u && typeof u.hawking_cancel === 'function') {
         try { u.hawking_cancel(); } catch (_) { /* ignore */ }
       }
       if (S.an) S.an.busy = false;

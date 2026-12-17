@@ -481,7 +481,7 @@ impl QuantumSpacetimeUniverse {
     }
 
     pub fn autocorrelation_spectrum_ptr(&self) -> *const f32 {
-        self.autocorr.spec.as_ptr()
+        crate::util::slice_ptr_or_null(&self.autocorr.spec)
     }
 
     /// Número de f32 en `autocorrelation_spectrum_ptr` (2·bins pares [ω, S(ω)]).

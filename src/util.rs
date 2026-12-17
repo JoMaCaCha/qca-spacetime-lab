@@ -11,6 +11,17 @@ pub const fn cx(re: f64, im: f64) -> Complex<f64> {
     Complex::new(re, im)
 }
 
+/// Devuelve `std::ptr::null()` si el corte está vacío (en lugar de `NonNull::dangling()` = `0x1`/`0x4`/`0x8`),
+/// impidiendo lecturas fuera de límites sobre memoria lineal WASM ante OOM o búferes no inicializados.
+#[inline(always)]
+pub(crate) fn slice_ptr_or_null<T>(s: &[T]) -> *const T {
+    if s.is_empty() {
+        std::ptr::null()
+    } else {
+        s.as_ptr()
+    }
+}
+
 /// Reserva falible de un `Vec<T>` inicializado a `value`, evitando abortos OOM bajo `panic = "abort"`.
 pub(crate) fn try_alloc_vec<T: Clone>(count: usize, value: T) -> Option<Vec<T>> {
     let mut v = Vec::new();
@@ -73,7 +84,7 @@ pub(crate) fn von_neumann_entropy_from_sv(svs: &[f64], normalize: bool) -> f64 {
         if !n.is_finite() {
             return f64::NAN;
         }
-        if n <= 1e-15 {
+        if n == 0.0 {
             return 0.0;
         }
         n
@@ -159,7 +170,8 @@ pub fn circular_mean_trig(sn: f64, cs: f64, period: f64) -> f64 {
     if !sn.is_finite() || !cs.is_finite() || !period.is_finite() || period <= 0.0 || (sn == 0.0 && cs == 0.0) {
         return f64::NAN;
     }
-    (sn.atan2(cs) * (period / (2.0 * PI))).rem_euclid(period)
+    let r = (sn.atan2(cs) * (period / (2.0 * PI))).rem_euclid(period);
+    if r >= period { 0.0 } else { r }
 }
 
 /// Centroide circular en `[0, marg.len())` a partir de un perfil marginal 1D `marg[k]`.
@@ -885,8 +897,20 @@ pub fn fit_sinusoid_drift(ts: &[f64], ys: &[f64], w_lo: f64, w_hi: f64) -> (f64,
     (w, p[2].hypot(p[3]), p[1])
 }
 
-/// Eliminación de Gauss con pivoteo parcial para un sistema N×N con comprobación de finitud y pivote relativo.
-/// Devuelve `[f64::NAN; N]` si la matriz es singular, no finita o produce resultados no finitos.
+/// Par `(inv_scale, scale_back)` con potencia exacta de 2 (0 ULP) cuando `max_abs` está en escala
+/// extrema (`< 1e-50` o `> 1e50`) para evitar *overflow*/*underflow* sin error de redondeo.
+#[inline]
+pub(crate) fn pow2_scale(max_abs: f64) -> (f64, f64) {
+    if max_abs > 0.0 && max_abs.is_finite() && !(1e-50..=1e50).contains(&max_abs) {
+        let exp = (((max_abs.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-900, 900);
+        (2.0f64.powi(-exp), 2.0f64.powi(exp))
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Eliminación de Gauss con pivoteo parcial para un sistema N×N con escalado exacto potencia-de-2,
+/// comprobación de finitud y pivote relativo. Devuelve `[f64::NAN; N]` si la matriz es singular o no finita.
 pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N] {
     let mut scale = 0.0f64;
     for row in &m {
@@ -900,7 +924,22 @@ pub fn solve_n<const N: usize>(mut m: [[f64; N]; N], mut r: [f64; N]) -> [f64; N
     if !r.iter().all(|v| v.is_finite()) || scale <= 0.0 {
         return [f64::NAN; N];
     }
-    let piv_tol = (scale * 1e-13).max(1e-300);
+    let (inv_s, _) = pow2_scale(scale);
+    if inv_s != 1.0 {
+        for row in &mut m {
+            for v in row {
+                *v *= inv_s;
+            }
+        }
+        for v in &mut r {
+            *v *= inv_s;
+        }
+        if !r.iter().all(|v| v.is_finite()) {
+            return [f64::NAN; N];
+        }
+        scale *= inv_s;
+    }
+    let piv_tol = scale * 1e-13;
     for col in 0..N {
         let mut piv = col;
         let mut piv_abs = m[col][col].abs();

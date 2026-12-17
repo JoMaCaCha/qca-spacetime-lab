@@ -295,7 +295,7 @@ impl QuantumSpacetimeUniverse {
     pub fn unruh_occupations(&mut self, ell: u32, dt: f32) -> *const f64 {
         let dt = clamp_finite(dt as f64, 0.0, 1.5, 0.0);
         self.batch.unruh_occ = unruh_levels(ell as usize, dt, 10);
-        self.batch.unruh_occ.as_ptr()
+        crate::util::slice_ptr_or_null(&self.batch.unruh_occ)
     }
 
     /// Longitud en `f64` del resultado de `unruh_occupations`.

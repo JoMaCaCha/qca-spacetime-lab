@@ -102,9 +102,12 @@ export function refreshAnalysis(force = false) {
     return true;
   }
   const prevCount = S.solCount;
-  const n = S.u.analyze_solitons();
+  let n = S.u.analyze_solitons();
+  if (typeof S.u.soliton_stats_len === 'function') {
+    n = Math.min(n, Math.floor(S.u.soliton_stats_len() / 12));
+  }
   S.solCount = n;
-  const st = f32view(S.u.soliton_stats_ptr(), n * 12);
+  const st = n > 0 ? f32view(S.u.soliton_stats_ptr(), n * 12) : new Float32Array(0);
   S.sol = [];
   for (let i = 0; i < n; i++) {
     const o = i * 12;
@@ -162,17 +165,17 @@ export function updateHUD() {
   const normStr = U.norm(totalNorm);
   const maxEStr = fmt(maxDens, 3);
   const capStr = cap > 0 ? fmt(cap, 1) : tr('no_cap');
-  const capPct = (100 * capAct).toFixed(1);
+  const capPct = fmt(100 * capAct, 1);
   const effMassStr = fmt(effMass, 3);
   const lines = [
-    `${S.dim}D  ${S.dim === 3 ? `${S.W}×${S.H}×${S.D}` : `${S.W}×${S.H}`}   ${S.paused ? '—' : S.fps.toFixed(0)} FPS   t = ${U.time(curStep)}   ${S.paused ? tr('paused_tag') : ''}`,
+    `${S.dim}D  ${S.dim === 3 ? `${S.W}×${S.H}×${S.D}` : `${S.W}×${S.H}`}   ${S.paused ? '—' : fmt(S.fps, 0)} FPS   t = ${U.time(curStep)}   ${S.paused ? tr('paused_tag') : ''}`,
     bi(
       `norma 𝒩 = ${normStr}   E máx = ${maxEStr}   E_cap = ${capStr}   tope activo en ${capPct} % de los pasos`,
       `norm 𝒩 = ${normStr}   max E = ${maxEStr}   E_cap = ${capStr}   cap active in ${capPct}% of steps`,
     ),
     bi(
-      `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${iprInf.toFixed(2)})`,
-      `solitons = ${S.solCount}   IPR = ${fmt(ipr, 2)} (infinite-temperature noise: ${iprInf.toFixed(2)})`,
+      `solitones = ${S.solCount}   IPR = ${fmt(ipr, 2)} (ruido de temperatura infinita: ${fmt(iprInf, 2)})`,
+      `solitons = ${S.solCount}   IPR = ${fmt(ipr, 2)} (infinite-temperature noise: ${fmt(iprInf, 2)})`,
     ),
     bi(
       `m = ${U.energy(m)} (masa ${U.mass(m)})   m* = ${effMassStr}   g·E_max/m = ${fmt(ratio, 3)}   vida media orientativa t½ ≈ ${Number.isFinite(thalf) ? U.time(Math.round(thalf)) : '—'} (estimación 2D, modelo base)`,
@@ -298,7 +301,7 @@ export function updateHUD() {
       `U(1) ${emKind}: q = ${emQ}   c_γ = ${emCg} c   s = ${emSubs}   Gauss residual = ${e3(res)}   field energy = ${emEnergyStr}   E rms = ${e3(rms)}`,
     );
     if (S.scenario === 2 && S.dim === 2 && gg === 1) {
-      if (S.diracBandPopStep < 0 && typeof u.dirac_band_population === 'function') {
+      if (S.diracBandPopStep !== curStep && typeof u.dirac_band_population === 'function') {
         S.diracBandPop = u.dirac_band_population();
         S.diracBandPopStep = curStep;
       }
@@ -363,29 +366,29 @@ export function updateHUD() {
       'Expansion halted: scale factor a reached its limit or γ_eff·(max Φ − min Φ) is no longer small compared to m.',
     )]);
   }
-  if (S.scenario === 0 && Number.isFinite(ratio) && ratio > 0.4) {
+  if (S.scenario === 0 && hm === 0 && Number.isFinite(ratio) && ratio > 0.4) {
     warn.push(['w-warn', bi(
-      `Zona de calentamiento: g·E_max/m = ${ratio.toFixed(2)} > 0,4. Los solitones se forman y se funden; con ≳ 0,9 todo vuelve al ruido (§3, punto 1).`,
-      `Heating regime: g·E_max/m = ${ratio.toFixed(2)} > 0.4. Solitons form and melt; above ~0.9 everything dissolves into noise (§3, point 1).`,
+      `Zona de calentamiento: g·E_max/m = ${fmt(ratio, 2)} > 0,4. Los solitones se forman y se funden; con ≳ 0,9 todo vuelve al ruido (§3, punto 1).`,
+      `Heating regime: g·E_max/m = ${fmt(ratio, 2)} > 0.4. Solitons form and melt; above ~0.9 everything dissolves into noise (§3, point 1).`,
     )]);
   }
   const emaxVal = typeof u.e_max === 'function' ? u.e_max() : 0;
   const capRatio = (typeof u.capacity === 'function' && emaxVal > 0)
     ? (u.capacity() / emaxVal)
     : readFinite('s-cap', 20, 0, 60);
-  if (S.scenario === 0 && u.gauge_group() === 1 && capRatio > 0 && capRatio < 15) {
+  if (S.scenario === 0 && hm === 0 && u.gauge_group() === 1 && capRatio > 0 && capRatio < 15) {
     warn.push(['w-warn', bi(
       'Tope demasiado bajo: destruye la emergencia (E_cap/E_max < 15, §2.5).',
       'Cap too low: suppresses soliton emergence (E_cap/E_max < 15, §2.5).',
     )]);
   }
-  if (S.dim === 3 && ipr > 5 && S.solCount === 0) {
+  if (S.scenario === 0 && hm === 0 && S.dim === 3 && ipr > 5 && S.solCount === 0) {
     warn.push(['w-warn', bi(
       'IPR alto sin solitones: en 3D la norma acaba en miles de picos de una celda ("breathers" de larga vida, §3.1). Cuenta solitones, no te fíes del IPR.',
       'High IPR with zero solitons: in 3D norm concentrates into single-cell peaks (long-lived breathers, §3.1). Count solitons instead of relying on IPR.',
     )]);
   }
-  if (S.scenario === 0 && ipr > 0 && ipr < iprInf + 0.15 && curStep > 500) {
+  if (S.scenario === 0 && hm === 0 && ipr > 0 && ipr < iprInf + 0.15 && curStep > 500) {
     warn.push(['w-info', bi(
       'El IPR está en el valor de temperatura infinita: el sistema se ha termalizado.',
       'IPR is at the infinite-temperature value: the system has thermalized.',
@@ -501,7 +504,7 @@ export function updateInspector() {
   const rows = [
     [tr('insp_id'), String(Math.round(s.id))],
     [tr('insp_mass'), U.norm(s.N)],
-    [tr('insp_pos'), `(${s.x.toFixed(1)}, ${s.y.toFixed(1)}${S.dim === 3 ? ', ' + s.z.toFixed(1) : ''}) ${tr('units_cells')}`],
+    [tr('insp_pos'), `(${fmt(s.x, 1)}, ${fmt(s.y, 1)}${S.dim === 3 ? ', ' + fmt(s.z, 1) : ''}) ${tr('units_cells')}`],
     [tr('insp_vel'), U.vel(v)],
     [tr('insp_rg'), U.len(s.rg)],
     [tr('insp_peak'), `${fmt(s.peak, 3)} ${cap > 0 ? `(E_cap = ${fmt(cap, 1)})` : `(${tr('no_cap')})`}`],

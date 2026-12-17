@@ -9,6 +9,7 @@ const IDLE_TERMINATE_MS = 60_000;
 export function createWorkerClient({
   getWasm,
   getWasmModule,
+  getWasmExports,
   getPlLab,
   resetPlLabBuffers,
   isCancelled,
@@ -174,7 +175,10 @@ export function createWorkerClient({
         }
         if (ok) {
           workerBooted = true;
-          if (!entry) return;
+          if (!entry) {
+            scheduleIdleTermination();
+            return;
+          }
           workerPending.delete(id);
           hasLiveBuffers = taskKeepsBuffers(entry.method);
           entry.resolve(result);
@@ -191,7 +195,10 @@ export function createWorkerClient({
           return;
         }
         if (bootError === false) workerBooted = true;
-        if (!entry) return;
+        if (!entry) {
+          scheduleIdleTermination();
+          return;
+        }
         workerPending.delete(id);
         hasLiveBuffers = false;
         entry.reject(new Error(error || 'Worker error'));
@@ -290,11 +297,22 @@ export function createWorkerClient({
 
   function runOnMainThread(method, args = [], opts = {}) {
     const wasm = getWasm();
-    const u = getPlLab();
+    if (!wasm || !wasm.memory) {
+      throw new Error('WebAssembly runtime is not initialized');
+    }
+    const freeExports = typeof getWasmExports === 'function' ? getWasmExports() : null;
+    const freeFnName = hasOwn(ALLOWED_TASKS, method) ? ALLOWED_TASKS[method].freeFn : null;
+    const isStatelessFree = Boolean(
+      freeFnName
+      && freeExports
+      && typeof freeExports[freeFnName] === 'function'
+      && (!opts || opts.setup === undefined),
+    );
+    const u = isStatelessFree ? null : getPlLab();
     let fatal = false;
     let keepBuffers = false;
     try {
-      const { out, keepBuffers: keep } = executeAllowedTask(u, wasm.memory, method, args, opts);
+      const { out, keepBuffers: keep } = executeAllowedTask(u, wasm.memory, method, args, opts, freeExports);
       keepBuffers = Boolean(keep);
       return out;
     } catch (err) {
@@ -306,7 +324,7 @@ export function createWorkerClient({
     } finally {
       if (!fatal && !keepBuffers) {
         hasLiveBuffers = false;
-        resetPlLabBuffers();
+        if (!isStatelessFree) resetPlLabBuffers();
       } else {
         hasLiveBuffers = !fatal && keepBuffers;
       }
@@ -328,6 +346,10 @@ export function createWorkerClient({
     clearIdleTimer();
     const id = ++workerSeq;
     const workerOpts = opts && opts.setup !== undefined ? { setup: opts.setup } : {};
+    const prevLiveBuffers = hasLiveBuffers;
+    if (taskKeepsBuffers(method)) {
+      hasLiveBuffers = true;
+    }
     const result = await new Promise((resolve, reject) => {
       workerPending.set(id, {
         resolve,
@@ -343,6 +365,7 @@ export function createWorkerClient({
         w.postMessage({ id, method, args, opts: workerOpts });
       } catch (err) {
         workerPending.delete(id);
+        hasLiveBuffers = prevLiveBuffers || Array.from(workerPending.values()).some((e) => taskKeepsBuffers(e.method));
         scheduleIdleTermination();
         reject(err);
       }

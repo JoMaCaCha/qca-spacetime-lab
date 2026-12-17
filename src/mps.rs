@@ -29,10 +29,10 @@ type C = Complex<f64>;
 fn vec_complex_norm(v: &[C]) -> f64 {
     let mut scale = 0.0f64;
     for &z in v {
-        let a = z.re.abs().max(z.im.abs());
-        if !a.is_finite() {
+        if !z.re.is_finite() || !z.im.is_finite() {
             return f64::NAN;
         }
+        let a = z.re.abs().max(z.im.abs());
         if a > scale {
             scale = a;
         }
@@ -602,7 +602,20 @@ impl Mps {
         chi_max: usize,
         tol: f64,
     ) -> usize {
-        if self.l == 0 || q_ext.len() < self.l || chi_max == 0 || !theta.is_finite() {
+        if self.l == 0 || q_ext.len() < self.l || chi_max == 0 {
+            return 0;
+        }
+        let poison_mps = |mps: &mut Mps| {
+            for t in &mut mps.a {
+                t.fill(cx(f64::NAN, f64::NAN));
+            }
+            for bs in &mut mps.bond_s {
+                bs.fill(f64::NAN);
+            }
+            mps.right_canonical = false;
+        };
+        if !alpha.re.is_finite() || !alpha.im.is_finite() || !theta.is_finite() {
+            poison_mps(self);
             return 0;
         }
         let theta_shift = theta / (2.0 * std::f64::consts::PI);
@@ -627,17 +640,48 @@ impl Mps {
         self.scratch.flux_buf.push(0);
 
         let is_imag = alpha.re != 0.0;
+        let mut next_flux: Vec<i32> = Vec::with_capacity(d_flux);
         for (i, &qe) in q_ext.iter().enumerate().take(self.l) {
             let chi_old = self.dl[i];
             let chi_next = self.dr[i];
             let is_last = i + 1 == self.l;
-            let d_right = if is_last { 1 } else { d_flux };
+            let stag = if i.is_multiple_of(2) { 1i32 } else { -1i32 };
+            let mut flux_map = [usize::MAX; 17];
+            let d_right = if is_last {
+                1usize
+            } else {
+                // Compacta sectores de flujo alcanzables en este enlace (evita columnas nulas en SVD).
+                next_flux.clear();
+                for s in 0..2usize {
+                    let sz = if s == 0 { 1i32 } else { -1i32 };
+                    let qi = (sz + stag) / 2 + qe;
+                    for &e_in in &self.scratch.flux_buf {
+                        let e_out = e_in + qi;
+                        if (e_min..=e_lim).contains(&e_out) {
+                            let slot = (e_out - e_min) as usize;
+                            if flux_map[slot] == usize::MAX {
+                                flux_map[slot] = 0;
+                                next_flux.push(e_out);
+                            }
+                        }
+                    }
+                }
+                if next_flux.is_empty() {
+                    next_flux.push(0);
+                    1usize
+                } else {
+                    next_flux.sort_unstable();
+                    for (idx, &ev) in next_flux.iter().enumerate() {
+                        flux_map[(ev - e_min) as usize] = idx;
+                    }
+                    next_flux.len()
+                }
+            };
             let rows = chi_new * 2;
             let cols = d_right * chi_next;
             self.scratch.tmat.clear();
             self.scratch.tmat.resize(rows * cols, cx(0.0, 0.0));
 
-            let stag = if i.is_multiple_of(2) { 1i32 } else { -1i32 };
             let ai = &self.a[i];
             let c_rem = &self.scratch.c_rem;
             let tmat = &mut self.scratch.tmat;
@@ -678,7 +722,7 @@ impl Mps {
                         }
                         continue;
                     }
-                    let er_idx = if is_last { 0 } else { (e_out - e_min) as usize };
+                    let er_idx = if is_last { 0 } else { flux_map[(e_out - e_min) as usize] };
                     let weight = if is_last {
                         cx(1.0, 0.0)
                     } else {
@@ -703,10 +747,19 @@ impl Mps {
                 }
             }
 
+            if !self.scratch.tmat.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+                poison_mps(self);
+                return clipped_flux;
+            }
+
             if is_last {
                 if is_imag {
                     let t_nrm = vec_complex_norm(&self.scratch.tmat);
-                    if t_nrm > 0.0 && t_nrm.is_finite() {
+                    if !t_nrm.is_finite() {
+                        poison_mps(self);
+                        return clipped_flux;
+                    }
+                    if t_nrm > 0.0 {
                         for z in &mut self.scratch.tmat {
                             *z /= t_nrm;
                         }
@@ -718,6 +771,13 @@ impl Mps {
                 self.dr[i] = 1;
             } else {
                 let (u, svals, vt) = complex_svd(&self.scratch.tmat, rows, cols);
+                if !svals.iter().all(|v| v.is_finite())
+                    || !u.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+                    || !vt.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+                {
+                    poison_mps(self);
+                    return clipped_flux;
+                }
                 let k_full = svals.len();
                 let chi = if k_full == 0 {
                     // Mantener la consistencia dimensional de enlaces (dl/dr) incluso ante tensor nulo
@@ -771,11 +831,9 @@ impl Mps {
                 self.dl[i] = chi_new;
                 self.dr[i] = chi;
                 chi_new = chi;
-                if d_left != d_flux {
-                    d_left = d_flux;
-                    self.scratch.flux_buf.clear();
-                    self.scratch.flux_buf.extend(e_min..=e_lim);
-                }
+                d_left = d_right;
+                self.scratch.flux_buf.clear();
+                self.scratch.flux_buf.extend_from_slice(&next_flux);
                 std::mem::swap(&mut self.scratch.c_rem, &mut self.scratch.next_rem);
             }
         }
@@ -840,7 +898,11 @@ impl Mps {
         let mut next_l: Vec<C> = Vec::new();
         let mut m1: Vec<C> = Vec::new();
         let mut nl_s: Vec<C> = Vec::new();
-        let norm2 = r_env[0][0].re.max(1e-30);
+        let raw_norm2 = r_env[0][0].re;
+        if !raw_norm2.is_finite() {
+            return vec![f64::NAN; self.l];
+        }
+        let norm2 = raw_norm2.max(1e-30);
         for (i, sz_slot) in sz_out.iter_mut().enumerate() {
             let dl = self.dl[i];
             let dr = self.dr[i];
@@ -900,6 +962,9 @@ impl Mps {
             return Vec::new();
         }
         let norm = vec_complex_norm(&self.a[0]);
+        if !norm.is_finite() {
+            return vec![f64::NAN; self.l];
+        }
         let norm2 = (norm * norm).max(1e-30);
         let mut sz_out = vec![0.0f64; self.l];
         let mut l_env = vec![cx(1.0, 0.0)];
@@ -968,6 +1033,9 @@ impl Mps {
             return 0.0;
         }
         let norm = vec_complex_norm(&self.a[0]);
+        if !norm.is_finite() {
+            return f64::NAN;
+        }
         let norm2 = (norm * norm).max(1e-30);
         let mut total = 0.0;
         let mut l_env = vec![cx(1.0, 0.0)];
@@ -1111,7 +1179,11 @@ impl Mps {
         if self.l < 2 {
             return 0.0;
         }
-        let norm2 = r_env[0][0].re.max(1e-30);
+        let raw_norm2 = r_env[0][0].re;
+        if !raw_norm2.is_finite() {
+            return f64::NAN;
+        }
+        let norm2 = raw_norm2.max(1e-30);
         let mut total = 0.0;
         let mut l_env = vec![cx(1.0, 0.0)];
         let mut tk: Vec<C> = Vec::new();
@@ -1217,13 +1289,17 @@ impl Mps {
         if self.l < 2 || q_ext.len() < self.l {
             return (0.0, vec![0.0; self.l]);
         }
-        let norm2 = match r_env {
-            Some(re) => re[0][0].re.max(1e-30),
+        let raw_norm2 = match r_env {
+            Some(re) => re[0][0].re,
             None => {
                 let n = vec_complex_norm(&self.a[0]);
-                (n * n).max(1e-30)
+                n * n
             }
         };
+        if !raw_norm2.is_finite() {
+            return (f64::NAN, vec![f64::NAN; self.l]);
+        }
+        let norm2 = raw_norm2.max(1e-30);
         let mut sz_out = vec![0.0f64; self.l];
         let mut l0 = vec![cx(1.0, 0.0)];
         let mut l1 = vec![cx(0.0, 0.0)];

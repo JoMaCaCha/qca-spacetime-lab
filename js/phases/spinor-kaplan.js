@@ -6,6 +6,7 @@ import {
   readFinite,
   readInt,
   pushCapped,
+  minImage,
   quad3,
   fmt,
 } from '../utils.js';
@@ -99,7 +100,12 @@ export function phase7Analysis(stepChanged) {
   }
   if (sc === 2 && S.dim === 2 && S.nordKind !== 0) {
     if (stepChanged) {
-      pushCapped(S.nordHist, [u.time_step(), u.center_of_mass(0)], 60);
+      const rawX = u.center_of_mass(0);
+      if (Number.isFinite(rawX)) {
+        const prev = S.nordHist.length ? S.nordHist[S.nordHist.length - 1][1] : rawX;
+        const unwrapped = S.nordHist.length && S.W > 0 ? prev + minImage(rawX - prev, S.W) : rawX;
+        pushCapped(S.nordHist, [u.time_step(), unwrapped], 60);
+      }
     }
   }
   if (sc >= 3 || (sc === 2 && S.dim === 3)) {
@@ -255,8 +261,11 @@ export function phase7Frame(advanced) {
     if (S.lightTraj.length > 4400) S.lightTraj = S.lightTraj.slice(-4000);
   }
   if (S.autoCollect > 0 && u.autocorrelation_length() >= S.autoCollect) {
-    const nb = u.autocorrelation_spectrum();
-    S.autoSpec = Array.from(f32view(u.autocorrelation_spectrum_ptr(), 2 * nb));
+    let nb = u.autocorrelation_spectrum();
+    if (typeof u.autocorrelation_spectrum_len === 'function') {
+      nb = Math.min(nb, Math.floor(u.autocorrelation_spectrum_len() / 2));
+    }
+    S.autoSpec = nb > 0 ? Array.from(f32view(u.autocorrelation_spectrum_ptr(), 2 * nb)) : [];
     u.stop_autocorrelation();
     S.autoCollect = 0;
     markDirty();

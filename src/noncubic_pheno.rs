@@ -311,26 +311,37 @@ impl FlrwModel {
 
     /// Encuentra el corrimiento al rojo z_phantom ∈ (0, 3) donde w_DE(z) cruza −1 (bisección exacta).
     pub fn find_phantom_crossing_z(&self) -> f64 {
+        if matches!(self, FlrwModel::Lcdm { .. }) {
+            return f64::NAN;
+        }
         let mut lo = 0.0f64;
         let mut f_lo = self.w_de(lo) + 1.0;
         for step in 1..=300 {
             let hi = 3.0 * step as f64 / 300.0;
             let f_hi = self.w_de(hi) + 1.0;
-            if f_lo * f_hi <= 0.0 {
-                let mut a = lo;
-                let mut b = hi;
-                let mut fa = f_lo;
-                for _ in 0..60 {
-                    let mid = 0.5 * (a + b);
-                    let fm = self.w_de(mid) + 1.0;
-                    if fa * fm <= 0.0 {
-                        b = mid;
-                    } else {
-                        a = mid;
-                        fa = fm;
+            if f_lo.is_finite() && f_hi.is_finite() {
+                if (f_lo < 0.0 && f_hi > 0.0) || (f_lo > 0.0 && f_hi < 0.0) {
+                    let mut a = lo;
+                    let mut b = hi;
+                    let mut fa = f_lo;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (a + b);
+                        let fm = self.w_de(mid) + 1.0;
+                        if (fa < 0.0 && fm <= 0.0) || (fa > 0.0 && fm >= 0.0) {
+                            a = mid;
+                            fa = fm;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    return 0.5 * (a + b);
+                }
+                if f_hi == 0.0 && f_lo != 0.0 && step < 300 {
+                    let f_next = self.w_de(3.0 * (step + 1) as f64 / 300.0) + 1.0;
+                    if f_next.is_finite() && ((f_lo < 0.0 && f_next > 0.0) || (f_lo > 0.0 && f_next < 0.0)) {
+                        return hi;
                     }
                 }
-                return 0.5 * (a + b);
             }
             lo = hi;
             f_lo = f_hi;

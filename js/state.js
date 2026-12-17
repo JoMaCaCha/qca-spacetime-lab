@@ -1,8 +1,7 @@
 // Layer 1: Shared simulation state, WASM handles, canvas views, worker client, and pointer/unit helpers.
 
-import {
-  QuantumSpacetimeUniverse as Universe,
-} from '../pkg/qca_spacetime_lab.js';
+import * as wasmPkg from '../pkg/qca_spacetime_lab.js';
+const Universe = wasmPkg.QuantumSpacetimeUniverse;
 import {
   readU8ClampedView,
   readF32View,
@@ -26,6 +25,44 @@ import {
   createWorkerClient,
 } from './worker-client.js';
 export { Universe };
+
+const SELF_ALIAS_GUARDED = Symbol('qcaSelfAliasGuarded');
+
+/**
+ * Runtime defense-in-depth self-alias guard on `QuantumSpacetimeUniverse.prototype`.
+ * Complements the build-time guard in `scripts/build_wasm.mjs` so even a raw `wasm-pack`
+ * build cannot brick a handle via `u.copy_field_from(u)` / `u.add_field_from(u, ...)`.
+ */
+export function hardenUniversePrototype(Ctor = Universe) {
+  const proto = Ctor && Ctor.prototype;
+  if (!proto || proto[SELF_ALIAS_GUARDED]) return;
+  for (const name of ['copy_field_from', 'copy_em_from', 'copy_gauge_from']) {
+    const orig = proto[name];
+    if (typeof orig !== 'function') continue;
+    proto[name] = function guardedCopyFrom(other) {
+      if (this && other && this.__wbg_ptr !== 0 && (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr))) {
+        return;
+      }
+      return orig.call(this, other);
+    };
+  }
+  if (typeof proto.add_field_from === 'function') {
+    const origAdd = proto.add_field_from;
+    proto.add_field_from = function guardedAddFieldFrom(other, dx, dy, dz, phase) {
+      if (this && other && this.__wbg_ptr !== 0 && (other === this || (typeof this.__wbg_ptr === 'number' && other.__wbg_ptr === this.__wbg_ptr))) {
+        if (typeof this.add_self_shifted === 'function') {
+          this.add_self_shifted(dx, dy, dz, phase);
+          return;
+        }
+        throw new Error('Self-aliasing add_field_from requires add_self_shifted export');
+      }
+      return origAdd.call(this, other, dx, dy, dz, phase);
+    };
+  }
+  proto[SELF_ALIAS_GUARDED] = true;
+}
+
+hardenUniversePrototype(Universe);
 
 let wasm = null;
 let wasmModule = null;
@@ -337,6 +374,10 @@ function lockUiAfterCrash() {
     for (const b of document.querySelectorAll('button[data-exp]')) b.disabled = true;
     for (const b of document.querySelectorAll('#lang-seg button')) b.disabled = true;
   }
+  for (const id of ['btn-jump-research', 'exp-search']) {
+    const el = $(id);
+    if (el) el.disabled = true;
+  }
   if (typeof document.querySelector === 'function') {
     const aside = document.querySelector('aside');
     if (aside && typeof aside.querySelectorAll === 'function') {
@@ -430,6 +471,7 @@ export function consumeWasmMessage(u = S.u, level = 'w-warn') {
 export const workerClient = createWorkerClient({
   getWasm: () => wasm,
   getWasmModule: () => wasmModule,
+  getWasmExports: () => wasmPkg,
   getPlLab: plLab,
   resetPlLabBuffers,
   isCancelled: () => S.cancelRequested,
@@ -568,8 +610,7 @@ export function resetScenarioSubstate({ keepAnalog = false, clearConfigs = false
   S.autoSpec = null;
   S.autoCollect = 0;
   S.diagSeries = null;
-  S.bandPop = undefined;
-  S.skyB = undefined;
+  resetUiCaches();
   if (clearConfigs) {
     S.smCfg = null;
     S.smYseed = undefined;
@@ -579,6 +620,25 @@ export function resetScenarioSubstate({ keepAnalog = false, clearConfigs = false
     S.relaxLeft = 0;
     S.bath = false;
   }
+}
+
+/**
+ * Invalidates all memoized HUD/analysis/physics UI caches in one canonical place so manual steps,
+ * scenario transitions, and experiment teardown never leak stale readouts across modules (LOW-07).
+ */
+export function resetUiCaches() {
+  S.popSig = '';
+  S.popHeadSig = '';
+  S.lastHudText = '';
+  S.lastWarnKey = '';
+  S.lastInspKey = '';
+  S.diracBandPop = NaN;
+  S.diracBandPopStep = -1;
+  S.adjHiggsKey = '';
+  S.adjHiggsMass = NaN;
+  S.adjHiggsFlux = NaN;
+  S.bandPop = undefined;
+  S.skyB = undefined;
 }
 
 export function resetHistory() {
@@ -596,18 +656,12 @@ export function resetHistory() {
   S.sol = [];
   S.solCount = 0;
   S.solVersion++;
-  S.popSig = '';
-  S.lastInspKey = '';
   S.lastAnalysedStep = -1;
   S.lastEmRmsStep = -1;
   S.lastDiagStep = -1;
   S.lastSpectrumStep = -1;
-  S.diracBandPop = NaN;
-  S.diracBandPopStep = -1;
-  S.adjHiggsKey = '';
-  S.adjHiggsMass = NaN;
-  S.adjHiggsFlux = NaN;
   S.emRmsHist = [];
+  resetUiCaches();
   markDirty();
 }
 
@@ -619,12 +673,19 @@ export function ensureViews() {
   if (!(Number.isInteger(w) && w > 0 && Number.isInteger(h) && h > 0)) {
     throw new RangeError(`Invalid canvas dimensions: ${w}x${h}`);
   }
+  const needBytes = w * h * 4;
+  if (typeof S.u.get_image_len === 'function') {
+    const actualBytes = S.u.get_image_len();
+    if (!Number.isInteger(actualBytes) || actualBytes < needBytes) {
+      throw new RangeError(`WASM image buffer unallocated or truncated: expected ${needBytes} bytes, got ${actualBytes}`);
+    }
+  }
   if (S.memBuf !== wasm.memory.buffer || S.imgPtr !== ptr || S.imgW !== w || S.imgH !== h) {
     S.memBuf = wasm.memory.buffer;
     S.imgPtr = ptr;
     S.imgW = w;
     S.imgH = h;
-    const rgba = readU8ClampedView(S.memBuf, ptr, w * h * 4);
+    const rgba = readU8ClampedView(S.memBuf, ptr, needBytes);
     S.imageData = new ImageData(rgba, w, h);
   }
 }
@@ -688,7 +749,10 @@ export function applyPointer() {
 // ---------------------------------------------------------------- analysis, HUD & diagnostics
 export function readHiggsVortices(u = S.u, cap = 4096) {
   if (!u) return [];
-  const n = Math.min(u.higgs_vortex_count(), cap);
+  let n = Math.min(u.higgs_vortex_count(), cap);
+  if (typeof u.higgs_vortices_len === 'function') {
+    n = Math.min(n, Math.floor(u.higgs_vortices_len() / 3));
+  }
   if (!(n > 0)) return [];
   return unpackVortices(f32view(u.higgs_vortices_ptr(), 3 * n), n);
 }
@@ -705,7 +769,10 @@ export function drawVortexRings(ctx, list, sx, sy, dpr, radius = 5) {
 }
 
 export function refreshVortices() {
-  const count = Math.min(S.u.analyze_vortices(), 4096);
+  let count = Math.min(S.u.analyze_vortices(), 4096);
+  if (typeof S.u.vortex_data_len === 'function') {
+    count = Math.min(count, Math.floor(S.u.vortex_data_len() / 3));
+  }
   S.vort = count > 0 ? unpackVortices(f32view(S.u.vortex_data_ptr(), 3 * count), count) : [];
   S.vortCharge = S.u.total_topological_charge();
   S.vortImprinted = S.u.imprinted_vortex_count();

@@ -302,11 +302,11 @@ pub fn block_bootstrap_mean_err(xs: &[f64], block_len: usize, n_boot: usize, see
 /// B_4 = 1 − ⟨(S − S̄)⁴⟩ / (3 ⟨(S − S̄)²⟩²) (cero para gaussiana pura, → 2/3 en coexistencia bimodal).
 pub fn susceptibility_cv_binder(s_total: &[f64], beta: f64, n_elem: usize) -> (f64, f64, f64) {
     let n = s_total.len();
+    if !beta.is_finite() || !s_total.iter().all(|v| v.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     if n < 4 {
         return (0.0, 0.0, 0.0);
-    }
-    if !beta.is_finite() {
-        return (f64::NAN, f64::NAN, f64::NAN);
     }
     let (mu, dev_scale) = match compensated_mean_and_scale(s_total) {
         ScaledCenter::NonFinite => return (f64::NAN, f64::NAN, f64::NAN),
@@ -695,6 +695,98 @@ fn windows_handle_is_name_surrogate(file: &std::fs::File) -> std::io::Result<boo
 }
 
 #[cfg(windows)]
+fn windows_handle_final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut core::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `file.as_raw_handle()` es un HANDLE Win32 válido; `buf.as_mut_ptr()` apunta a
+        // `buf.len()` elementos `u16` escribibles y la longitud pasada nunca excede `buf.len()`.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = written as usize;
+        if n < buf.len() {
+            return Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        if n > 65_536 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows final path exceeds 65536 UTF-16 code units",
+            ));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn windows_handle_file_id(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time_low: u32,
+        creation_time_high: u32,
+        last_access_time_low: u32,
+        last_access_time_high: u32,
+        last_write_time_low: u32,
+        last_write_time_high: u32,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time_low: 0,
+        creation_time_high: 0,
+        last_access_time_low: 0,
+        last_access_time_high: 0,
+        last_write_time_low: 0,
+        last_write_time_high: 0,
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file.as_raw_handle()` es un HANDLE Win32 válido; `info` tiene layout `#[repr(C)]`
+    // de 52 bytes coincidente con `BY_HANDLE_FILE_INFORMATION` y vive durante toda la llamada.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.volume_serial_number, info.file_index_high, info.file_index_low))
+}
+
+#[cfg(windows)]
 fn windows_path_is_name_surrogate(path: &std::path::Path) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -1001,8 +1093,10 @@ pub const MAX_RESEARCH_READ_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const fn unix_open_nofollow_nonblock_flags_for(os: &str, arch: &str) -> i32 {
     match (os.as_bytes(), arch.as_bytes()) {
         (b"linux", b"x86_64" | b"x86" | b"riscv64" | b"s390x" | b"loongarch64") => 0x20000 | 0x0800,
-        (b"linux", b"aarch64" | b"arm") => 0x8000 | 0x0800,
-        (b"macos" | b"freebsd" | b"openbsd" | b"netbsd", _) => 0x0100 | 0x0004,
+        (b"linux", b"aarch64" | b"arm" | b"powerpc" | b"powerpc64" | b"m68k") => 0x8000 | 0x0800,
+        (b"linux", b"mips" | b"mips64") => 0x20000 | 0x0080,
+        (b"linux", b"sparc" | b"sparc64") => 0x20000 | 0x4000,
+        (b"macos" | b"ios" | b"freebsd" | b"openbsd" | b"netbsd" | b"dragonfly", _) => 0x0100 | 0x0004,
         _ => 0,
     }
 }
@@ -1034,6 +1128,22 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
             "research path must be a regular file",
         ));
     }
+    #[cfg(windows)]
+    let pre_file_id = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let pre_handle = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&canon_p)?;
+        if windows_handle_is_name_surrogate(&pre_handle)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing surrogate reparse point before open",
+            ));
+        }
+        windows_handle_file_id(&pre_handle)?
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1066,13 +1176,17 @@ pub(crate) fn read_research_file_in_dir(base_dir: &std::path::Path, rel_path: &s
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let final_path = windows_handle_final_path(&file)?;
+        let opened_file_id = windows_handle_file_id(&file)?;
         let post_link_meta = std::fs::symlink_metadata(&canon_p)?;
         let post_is_surrogate = post_link_meta.file_type().is_symlink()
             || ((post_link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
                 && windows_path_is_name_surrogate(&canon_p)?);
         let handle_is_surrogate = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             && windows_handle_is_name_surrogate(&file)?;
-        if post_is_surrogate
+        if !final_path.starts_with(&canon_base)
+            || opened_file_id != pre_file_id
+            || post_is_surrogate
             || handle_is_surrogate
             || meta.len() != pre_meta.len()
             || meta.creation_time() != pre_meta.creation_time()

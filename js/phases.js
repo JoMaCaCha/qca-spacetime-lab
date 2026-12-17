@@ -181,10 +181,10 @@ export function applyScenario(sc, keepGrid = false) {
   if (sc === 1) S.u.seed_uniform_background(0.5, 1e-3, (Math.random() * 2 ** 31) >>> 0);
   if (sc === 2 && S.dim === 2) S.u.inject_dirac_packet(S.W / 2, S.H / 2, 12, 0.3, 0, 1);
   scenarioPanels(sc);
+  scenarioSeed(sc);
   syncControlsFromUniverse();
   if (d.spf) sliderSet('s-spf', d.spf);
   else if (sc === 2 && S.dim === 3) sliderSet('s-spf', 1);
-  scenarioSeed(sc);
   markDirty();
   return true;
 }

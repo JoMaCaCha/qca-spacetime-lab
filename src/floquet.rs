@@ -203,6 +203,37 @@ impl QuantumSpacetimeUniverse {
     /// §2.27 (escenario 9): 0 = red cuadrada (lado size_or_level), 1 = alfombra de Sierpinski de ese
     /// nivel; `disorder` ∈ [0, 1] da un quinto paso con fases aleatorias en [−π·disorder, π·disorder].
     pub fn floquet_anomalous_init(&mut self, lattice: u32, size_or_level: u32, disorder: f32) {
+        let dis = crate::util::clamp_finite(disorder as f64, 0.0, 1.0, 0.0);
+        let (l, mask) = lattice_mask(lattice, size_or_level);
+        let sites = l.checked_mul(l);
+        let per_site = (if dis > 0.0 { 3 } else { 2 }) * std::mem::size_of::<Complex<f64>>() + 1;
+        let est_flq = sites.and_then(|s| s.checked_mul(per_site));
+        if !self.check_mode_budget(est_flq, "el escenario Floquet anómalo") {
+            return;
+        }
+        let Some(sites) = sites else {
+            return;
+        };
+        let (Some(psi), Some(tmp)) = (
+            crate::util::try_alloc_vec(sites, Complex::new(0.0, 0.0)),
+            crate::util::try_alloc_vec(sites, Complex::new(0.0, 0.0)),
+        ) else {
+            self.set_message("Memoria insuficiente para asignar el escenario Floquet anómalo.");
+            return;
+        };
+        let disorder_phase = if dis > 0.0 {
+            let Some(mut dp) = crate::util::try_alloc_vec(sites, Complex::new(1.0, 0.0)) else {
+                self.set_message("Memoria insuficiente para asignar el desorden del escenario Floquet anómalo.");
+                return;
+            };
+            let mut rng = SplitMix64::new(0xD150);
+            for slot in &mut dp {
+                *slot = C::from_polar(1.0, PI * dis * (2.0 * rng.next_f64() - 1.0));
+            }
+            dp
+        } else {
+            Vec::new()
+        };
         if self.scenario != 9
             || self.sm.active
             || self.higgs.mode != 0
@@ -212,19 +243,12 @@ impl QuantumSpacetimeUniverse {
         {
             self.set_scenario_core(9, false);
         }
-        let (l, mask) = lattice_mask(lattice, size_or_level);
         let mut f = Floquet::new();
         f.l = l;
         f.mask = mask;
-        f.psi = vec![Complex::new(0.0, 0.0); l * l];
-        f.tmp = f.psi.clone();
-        let dis = crate::util::clamp_finite(disorder as f64, 0.0, 1.0, 0.0);
-        if dis > 0.0 {
-            let mut rng = SplitMix64::new(0xD150);
-            f.disorder_phase = (0..l * l)
-                .map(|_| C::from_polar(1.0, PI * dis * (2.0 * rng.next_f64() - 1.0)))
-                .collect();
-        }
+        f.psi = psi;
+        f.tmp = tmp;
+        f.disorder_phase = disorder_phase;
         f.active = true;
         self.scenario = 9;
         self.scenario_state = crate::ScenarioState::Floquet(Box::new(f));

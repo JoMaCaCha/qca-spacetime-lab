@@ -281,16 +281,19 @@ export function shellPower(u) {
 }
 
 export function resonantShells(u, shells) {
-  let bw = { mu: -1 };
-  let bz = { mu: -1 };
+  let bw = { mu: -Infinity, k2: NaN };
+  let bz = { mu: -Infinity, k2: NaN };
   for (const s of shells) {
-    if (s.k2 < 1e-9 || s.k2 > 1.0) continue;
+    if (!Number.isFinite(s.k2) || s.k2 < 1e-9 || s.k2 > 1.0) continue;
     const mw = u.floquet_exponent(s.k2, 0);
     const mz = u.floquet_exponent(s.k2, 1);
-    if (mw > bw.mu) bw = { mu: mw, k2: s.k2 };
-    if (mz > bz.mu) bz = { mu: mz, k2: s.k2 };
+    if (Number.isFinite(mw) && mw > bw.mu) bw = { mu: mw, k2: s.k2 };
+    if (Number.isFinite(mz) && mz > bz.mu) bz = { mu: mz, k2: s.k2 };
   }
-  return { w: bw, z: bz };
+  return {
+    w: Number.isFinite(bw.mu) ? bw : { mu: NaN, k2: NaN },
+    z: Number.isFinite(bz.mu) ? bz : { mu: NaN, k2: NaN },
+  };
 }
 
 export function phase9Frame() {
