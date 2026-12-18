@@ -18,7 +18,7 @@ cargo test --release --locked --lib tests::phase18
 cargo test --release --locked --lib tests::phase19
 cargo test --release --locked --lib tests::phase20
 
-# Full automated test suite (283 active Rust library tests + CLI + doc-tests)
+# Full automated test suite (308 active Rust library tests + CLI + doc-tests)
 cargo test --release --locked --lib
 cargo test --release --locked --bin qsu_cli
 cargo test --locked --doc
@@ -40,6 +40,26 @@ node scripts/build_wasm.mjs --require-wasm-opt
 REQUIRE_WASM=1 node --test scripts/test_frontend.mjs
 python -m http.server 8000
 # Open http://localhost:8000/ in a SIMD-capable browser (Chrome 91+, Firefox 89+, Safari 16.4+, Edge 91+)
+```
+
+### 4. Local GitHub CI & Pages Deployment Simulation (Docker)
+Reproduces `.github/workflows/ci.yml` verbatim inside an unprivileged `ubuntu:24.04` Docker runner (`docker/ejecutor`), validates workflow/Dockerfile security (`actionlint`, `zizmor`, `hadolint`, `docker compose config`), runs the build-once + 4-shard `cargo-nextest` (`[profile.ci-test]`) Rust pipeline in parallel, packages `_site` with `tar --dereference`, serves the extracted artifact under `/qca-spacetime-lab/` via hardened `nginxinc/nginx-unprivileged` (`compose.simulacion.yaml`), and verifies live WASM SIMD128 + Web Worker execution in headless Chromium:
+```bash
+node scripts/simular_despliegue.mjs             # complete GitHub CI + Pages deployment simulation
+node scripts/simular_despliegue.mjs --rapido    # fast Rust suite (Phases 18–26, 1 shard) + full Python/WASM/Pages/E2E
+node scripts/ci_local.mjs                       # CI jobs only (or pass job names: rust-tests, msrv-check, ...)
+node scripts/simular_despliegue.mjs --mantener  # leave http://localhost:8080/qca-spacetime-lab/ running
+node scripts/simular_despliegue.mjs bajar       # stop and remove ephemeral simulation resources
+```
+
+### 5. Optional Local `pre-push` Gate
+To automatically run affected local checks before `git push` to `main` (aborting on any error or warning while keeping GitHub Actions as the authoritative public CI gate):
+```bash
+node scripts/instalar_hooks.mjs                 # sets core.hooksPath=.githooks (default: QCA_PREPUSH_MODO=completo)
+node scripts/pre_push.mjs --dry-run             # preview planned checks without executing
+QCA_PREPUSH_MODO=rapido git push origin main    # fast local gate (Phases 18–26)
+QCA_PREPUSH_MODO=docker git push origin main    # full Docker GitHub Pages simulation before pushing
+node scripts/instalar_hooks.mjs --desinstalar   # disable local hook
 ```
 
 ## Pull Request Guidelines

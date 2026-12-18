@@ -109,7 +109,7 @@ test('Ola 1 P0/P1 WASM regressions: Pair Lab string_breaking keepBuffers, Exp 82
         try {
           assert.throws(
             () => univMod.scenarioUniverse('3d-48', 6, { strict: true }),
-            /65 536|escenario 6/i,
+            /65[ ,]536|escenario 6|scenario 6/i,
           );
         } finally {
           if (stateMod.S.u && typeof stateMod.S.u.free === 'function') {

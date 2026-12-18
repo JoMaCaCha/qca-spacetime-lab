@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24450503.svg)](https://doi.org/10.5281/zenodo.24450503)
 
-A zero-framework, high-performance computational laboratory written in **Rust + WebAssembly (`+simd128`)** with a native multithreaded CLI (`qsu_cli`) and standalone **Python/NumPy/SciPy** cross-verification scripts. It explores **quantum cellular automata (QCA)**, **Lorentz-violation phenomenology**, **2D causal-set quantum gravity**, and **1+1D tensor-network lattice QFT (DMRG / 2-site TDVP)**, alongside a real-time browser laboratory featuring **143 interactive experiments** and **283 active automated Rust library tests**.
+A zero-framework, high-performance computational laboratory written in **Rust + WebAssembly (`+simd128`)** with a native multithreaded CLI (`qsu_cli`) and standalone **Python/NumPy/SciPy** cross-verification scripts. It explores **quantum cellular automata (QCA)**, **Lorentz-violation phenomenology**, **2D causal-set quantum gravity**, and **1+1D tensor-network lattice QFT (DMRG / 2-site TDVP)**, alongside a real-time browser laboratory featuring **143 interactive experiments** and **308 active automated Rust library tests**.
 
 - **Interactive Web Lab (GitHub Pages):** https://jomacacha.github.io/qca-spacetime-lab/
 - **Archival DOI (Zenodo, latest version):** https://doi.org/10.5281/zenodo.24450503 (v1.0.0 snapshot: https://doi.org/10.5281/zenodo.24450504)
@@ -19,7 +19,7 @@ A zero-framework, high-performance computational laboratory written in **Rust + 
 
 ## Repository Structure
 
-- `src/`: Rust physics engine (`lib.rs`, `via_a_qca4.rs`, `via_b_causal_pt.rs`, `via_c_schwinger2f/`, `dmrg.rs`, `mps.rs`, `qgravity.rs`, `noncubic_pheno.rs`, `studies.rs`, `sm.rs`, `twd.rs`, etc.), native multithreaded CLI (`src/bin/qsu_cli/`), and 283 active unit/regression tests (`src/tests/`).
+- `src/`: Rust physics engine (`lib.rs`, `via_a_qca4.rs`, `via_b_causal_pt.rs`, `via_c_schwinger2f/`, `dmrg.rs`, `mps.rs`, `qgravity.rs`, `noncubic_pheno.rs`, `studies.rs`, `sm.rs`, `twd.rs`, etc.), native multithreaded CLI (`src/bin/qsu_cli/`), and 308 active unit/regression tests (`src/tests/`).
 - `scripts/`: Standalone Python/NumPy/SciPy verification scripts (`verify_via_a_mlodinow_brun.py`, `verify_via_b_causal_pt.py`, `verify_via_c_schwinger_exact.py`), publication figure/table generator (`generate_publication_assets.py`), Python unit suite (`test_scripts.py`), and Node frontend/WASM regression suite (`test_frontend.mjs`).
 - `datos_investigacion/`: Reproducible CSV/JSON outputs and 20 adaptive Parallel Tempering checkpoints.
 - `figuras_publicacion/`: Publication-ready vector figures (`fig_via_{a,b,c}.{pdf,svg,png}`) and LaTeX summary tables (`tablas_latex.tex`).
@@ -38,7 +38,7 @@ python -O scripts/verify_via_b_causal_pt.py
 python -O scripts/verify_via_c_schwinger_exact.py
 python -O scripts/generate_publication_assets.py
 
-# 2. Native Rust test suites (Phases 18-26 ~25 s; full 283 active tests ~3 min)
+# 2. Native Rust test suites (Phases 18-26 ~25 s; full 308 active tests ~3 min)
 cargo test --release --locked --lib tests::phase18
 cargo test --release --locked --lib tests::phase19
 cargo test --release --locked --lib tests::phase20
@@ -55,6 +55,16 @@ cargo install wasm-pack
 node scripts/build_wasm.mjs --require-wasm-opt  # builds [profile.wasm-release] + wasm-opt identically to CI
 REQUIRE_WASM=1 node --test scripts/test_frontend.mjs
 python -m http.server 8080                      # open http://localhost:8080
+
+# 5. Full local GitHub Actions + GitHub Pages deployment simulation in Docker (Ubuntu 24.04 + Nginx + Chromium)
+node scripts/simular_despliegue.mjs             # static audits + build-once 4-shard nextest CI + Pages deploy + E2E
+node scripts/simular_despliegue.mjs --rapido    # fast Rust suite (Phases 18-26) + full Python/WASM/Pages/E2E
+node scripts/simular_despliegue.mjs --mantener  # keep Pages emulator up at http://localhost:8080/qca-spacetime-lab/
+node scripts/simular_despliegue.mjs bajar       # tear down simulation containers & ephemeral volumes
+
+# 6. Optional local pre-push hook (validates changes locally before pushing to `main`)
+node scripts/instalar_hooks.mjs                 # activates `.githooks/pre-push` (QCA_PREPUSH_MODO=completo|rapido|docker)
+node scripts/instalar_hooks.mjs --estado        # check hook status (`--desinstalar` to disable)
 ```
 
 ---

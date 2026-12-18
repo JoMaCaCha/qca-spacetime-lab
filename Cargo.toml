@@ -1,6 +1,6 @@
 [package]
 name = "qca_spacetime_lab"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "QCA Spacetime Lab: computational laboratory for 3+1D quantum cellular automata, discrete spacetime (causal sets), and 1+1D tensor-network lattice QFT in Rust + WebAssembly"
@@ -36,6 +36,13 @@ wasm-opt = ["-Os", "--enable-simd", "--enable-bulk-memory", "--enable-reference-
 opt-level = 3
 lto = "thin"
 strip = "none"
+
+# Perfil de compilación rápida con optimización numérica completa (opt-level = 3) para CI y pruebas locales:
+# mantiene la misma velocidad de cómputo físico que `release` sin el coste de enlace ThinLTO por binario.
+[profile.ci-test]
+inherits = "release"
+lto = false
+codegen-units = 16
 
 [profile.wasm-release]
 inherits = "release"

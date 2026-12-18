@@ -12,3 +12,4 @@ import './tests/01_core_ui_i18n.test.mjs';
 import './tests/02_audit_rounds_2_to_4.test.mjs';
 import './tests/03_audit_olas_2025_2026.test.mjs';
 import './tests/04_audit_waves_2026.test.mjs';
+import './tests/05_simulacion_docker.test.mjs';

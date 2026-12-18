@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Hook opcional de Git (`node scripts/instalar_hooks.mjs`): detecta `git push`
+# hacia `main` y ejecuta la verificación local antes de subir cambios a GitHub.
+set -eu
+exec node scripts/pre_push.mjs --hook "$@"

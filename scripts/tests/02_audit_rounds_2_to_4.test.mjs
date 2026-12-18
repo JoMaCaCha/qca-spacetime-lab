@@ -1874,12 +1874,15 @@ test('P2 audit regressions (round 4): string_breaking worker offload, qs dedup, 
     globalThis.document = prevDoc;
   }
 
-  // 5. ci.yml excludes src/tests/ and src/bin/qsu_cli/ from python/pages and unifies fast suite with phase26
+  // 5. ci.yml excludes src/tests/ and src/bin/qsu_cli/ from python/pages and unifies fast suite (phases 18-26) via cargo-nextest archive
   const ciYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(ciYml.includes('!/^src\\/(tests|bin\\/qsu_cli)\\//'), 'ci.yml must exclude src/tests/ and src/bin/qsu_cli/ from Python/Pages jobs');
-  assert.ok(ciYml.includes('tests::phase26 --nocapture'), 'ci.yml unified fast suite must include tests::phase26');
-  const fastMatches = ciYml.match(/cargo test --release --locked --lib --/g) || [];
-  assert.equal(fastMatches.length, 1, 'ci.yml should invoke unified fast Rust suite in a single cargo test command');
+  assert.ok(
+    ciYml.includes('test(/^tests::phase(1[89]|2[0-6])(_[a-z0-9_]+)?::/)'),
+    'ci.yml unified fast suite must cover phases 18–26 via a single cargo-nextest filterset',
+  );
+  const fastMatches = ciYml.match(/cargo-nextest nextest run .*phase\(1\[89\]\|2\[0-6\]\)/g) || [];
+  assert.equal(fastMatches.length, 1, 'ci.yml should invoke unified fast Rust suite in a single cargo-nextest command');
 });
 
 test('P3 audit regressions (round 4): JS state lifecycle helpers, open-quantum-mps readability, test_helpers & CI coverage', async () => {

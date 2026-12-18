@@ -1,0 +1,45 @@
+# ---------------------------------------------------------------------------
+# Simulación local del despliegue en GitHub Pages (`scripts/simular_despliegue.mjs`):
+#
+#   node scripts/simular_despliegue.mjs                 # CI completo en Linux + empaquetado Pages + despliegue + humo + Chromium E2E
+#   node scripts/simular_despliegue.mjs --rapido        # CI con suite Rust rápida (fases 18–26) + despliegue completo
+#   node scripts/simular_despliegue.mjs --sin-ci        # solo build WASM + Pages + humo + Chromium E2E
+#   node scripts/simular_despliegue.mjs --mantener      # deja el sitio arriba en http://localhost:8080/qca-spacetime-lab/
+#   node scripts/simular_despliegue.mjs bajar           # detiene y elimina contenedores y volúmenes efímeros
+#
+# Sustituye la publicación en GitHub Pages (`actions/deploy-pages`) con un
+# contenedor Nginx sin privilegios, con sistema de archivos raíz de solo lectura,
+# sin capacidades de Linux (`cap_drop: ALL`) y montando únicamente el volumen
+# `qca-sim-sitio` poblado a partir del tarball generado por el paso de artefacto.
+# ---------------------------------------------------------------------------
+name: qca-simulacion
+
+services:
+  paginas:
+    image: nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 256m
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    ports:
+      - "${QCA_SIM_PORT:-8080}:8080"
+    volumes:
+      - qca-sim-sitio:/srv/pages/qca-spacetime-lab:ro
+      - ./docker/paginas/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+volumes:
+  qca-sim-sitio:
+    external: true

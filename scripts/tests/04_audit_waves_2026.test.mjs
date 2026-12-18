@@ -983,7 +983,10 @@ test('Audit Ola 1 (2026-12): Worker cancel/pre-boot, Analog applyScenario(10), C
   const ciSrc = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(!ciSrc.includes('| grep -Eq'), 'SEC-05: ci.yml must avoid printf | grep -Eq SIGPIPE hazard under pipefail');
   assert.ok(ciSrc.includes('cargo check --locked --all-targets'), 'SEC-05: msrv-check must check --all-targets');
-  assert.ok(ciSrc.includes('needs: [ detect-changes, rust-tests, msrv-check, python-independent-verification, wasm-build-and-pages ]'), 'SEC-05: deploy-pages must depend on msrv-check');
+  assert.ok(
+    ciSrc.includes('needs: [ detect-changes, rust-build-and-lint, rust-tests, msrv-check, python-independent-verification, wasm-build-and-pages ]'),
+    'SEC-05: deploy-pages must depend on rust-build-and-lint, rust-tests, and msrv-check',
+  );
   assert.ok(ciSrc.includes("needs.detect-changes.outputs.full_rust == 'true'"), 'SEC-05: workflow_dispatch Pages deploy must require full_rust');
 
   // 5. WASM runtime check for new stateless batch exports
@@ -1723,7 +1726,10 @@ test('Audit Wave 3 (2026-12 P2): UI sync, lazy boot/preload, HiDPI canvas redraw
   const ciSrc = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(ciSrc.includes('--no-default-features --all-targets'), 'P2-11: ci.yml must run native --no-default-features clippy');
   assert.ok(ciSrc.includes('--target wasm32-unknown-unknown --locked --no-default-features --lib'), 'P2-11: ci.yml must run wasm32 --no-default-features clippy');
-  assert.ok(ciSrc.includes('cargo test --release --locked --no-default-features --lib -- tests::phase1'), 'P2-11: ci.yml must run --no-default-features tests');
+  assert.ok(
+    ciSrc.includes('cargo test --profile ci-test --locked --no-default-features --lib -- tests::phase1::t01'),
+    'P2-11: ci.yml must run targeted --no-default-features phase1 smoke tests (without substring collision with phase10..13)',
+  );
   assert.ok(ciSrc.includes('figuras_publicacion/fig_via_*.svg'), 'P2-11: ci.yml must verify SVG parity alongside tablas_latex.tex');
   assert.ok(ciSrc.includes('!/^src\\/bin\\/qsu_cli\\//'), 'P2-11: ci.yml must exclude src/bin/qsu_cli/ from FULL_RUST on PRs');
   assert.ok(ciSrc.includes('requirements-video.txt'), 'P2-11: ci.yml must audit requirements-video.txt');

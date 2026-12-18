@@ -364,7 +364,7 @@ class TestOla4ProvenanceAndDocs(unittest.TestCase):
         self.assertIn("src/via_c_schwinger2f/", readme)
         self.assertIn("--require-hashes --no-deps -r requirements-ci.txt", contrib)
         self.assertIn("node scripts/build_wasm.mjs --require-wasm-opt", contrib)
-        self.assertIn('date-released: "2026-12-16"', citation)
+        self.assertIn('date-released: "2026-12-17"', citation)
 
 
 class TestOla3AuditWave3(unittest.TestCase):
@@ -1100,6 +1100,25 @@ class TestOla4AuditWave4(unittest.TestCase):
                     mod_m.sintetizar(2.0, short_wav)
                     with wave.open(str(short_wav), "rb") as wr:
                         self.assertEqual(wr.getnframes(), 96000)
+
+    def test_cross_platform_svg_diamond_marker_has_no_signed_zero(self) -> None:
+        """Cross-platform parity: publication SVGs use rotation-free DIAMOND_MARKER without '-0' drift."""
+        from scripts import generate_publication_assets as gpa
+
+        gpa_src = (ROOT / "scripts" / "generate_publication_assets.py").read_text(encoding="utf-8")
+        self.assertIn("DIAMOND_MARKER", gpa_src)
+        self.assertNotIn('"D:"', gpa_src)
+        self.assertNotIn('"D",', gpa_src)
+        verts = np.asarray(gpa.DIAMOND_MARKER.vertices, dtype=np.float64)
+        self.assertEqual(verts.shape, (5, 2))
+        coords: list[float] = verts.ravel().tolist()
+        for coord in coords:
+            if coord == 0.0:
+                self.assertGreater(math.copysign(1.0, coord), 0.0, "DIAMOND_MARKER vertex must use +0.0")
+        fig_b = (ROOT / "figuras_publicacion" / "fig_via_b.svg").read_text(encoding="utf-8")
+        fig_c = (ROOT / "figuras_publicacion" / "fig_via_c.svg").read_text(encoding="utf-8")
+        self.assertIn("M 0 2.75", fig_b)
+        self.assertIn("M 0 2.6", fig_c)
 
 
 if __name__ == "__main__":

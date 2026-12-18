@@ -33,6 +33,7 @@ jobs:
       python: ${{ steps.filter.outputs.python }}
       pages: ${{ steps.filter.outputs.pages }}
       full_rust: ${{ steps.filter.outputs.full_rust }}
+      rust_shards: ${{ steps.filter.outputs.rust_shards }}
       msrv: ${{ steps.filter.outputs.msrv }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -52,16 +53,22 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "schedule" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
-            echo "pages=true" >> "$GITHUB_OUTPUT"
-            echo "msrv=true" >> "$GITHUB_OUTPUT"
             if [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_FULL_SUITE" = "true" ]; then
-              echo "full_rust=true" >> "$GITHUB_OUTPUT"
+              FULL_RUST=true
+              RUST_SHARDS='[1,2,3,4]'
             else
-              echo "full_rust=false" >> "$GITHUB_OUTPUT"
+              FULL_RUST=false
+              RUST_SHARDS='[1]'
             fi
-            echo "Mode: $EVENT_NAME (full_test_suite=$INPUT_FULL_SUITE)"
+            {
+              echo "rust=true"
+              echo "python=true"
+              echo "pages=true"
+              echo "msrv=true"
+              echo "full_rust=$FULL_RUST"
+              echo "rust_shards=$RUST_SHARDS"
+            } >> "$GITHUB_OUTPUT"
+            echo "Mode: $EVENT_NAME (full_test_suite=$INPUT_FULL_SUITE, rust_shards=$RUST_SHARDS)"
             exit 0
           fi
 
@@ -75,11 +82,14 @@ jobs:
 
           if [ -z "$BASE" ] || [ -z "$HEAD" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git cat-file -e "$HEAD^{commit}" 2>/dev/null; then
             echo "No valid base/head commit ($BASE / $HEAD); enabling all jobs including full Rust suite."
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
-            echo "pages=true" >> "$GITHUB_OUTPUT"
-            echo "full_rust=true" >> "$GITHUB_OUTPUT"
-            echo "msrv=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "rust=true"
+              echo "python=true"
+              echo "pages=true"
+              echo "full_rust=true"
+              echo "rust_shards=[1,2,3,4]"
+              echo "msrv=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -95,20 +105,22 @@ jobs:
           PYTHON=false
           PAGES=false
           FULL_RUST=false
+          RUST_SHARDS='[1]'
           MSRV=false
 
-          if printf '%s\n' "$CHANGED" | PAT='^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|datos_investigacion/checkpoints/|datos_investigacion/via_a_coupled_yee4\.json$|\.github/workflows/ci\.yml$)' awk '$0 ~ ENVIRON["PAT"] { found=1 } END { exit(found ? 0 : 1) }'; then
+          if printf '%s\n' "$CHANGED" | PAT='^(src/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/config\.toml$|\.config/nextest\.toml$|datos_investigacion/checkpoints/|datos_investigacion/via_a_coupled_yee4\.json$|\.github/workflows/ci\.yml$)' awk '$0 ~ ENVIRON["PAT"] { found=1 } END { exit(found ? 0 : 1) }'; then
             RUST=true
             # Run full Rust test suite on push to main, toolchain/engine changes, or PRs touching
             # src/tests/common.rs, src/tests/mod.rs, or phase1..17 tests; PRs limited to
             # phase18..26 test files, src/bin/qsu_cli/, checkpoints, or workflow config run the
             # fast CLI + research & audit suites (P2-11).
             if [ "$EVENT_NAME" != "pull_request" ] || printf '%s\n' "$CHANGED" | awk '
-              /^(build\.rs|Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config\.toml)$/ { found=1 }
+              /^(build\.rs|Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config\.toml|\.config\/nextest\.toml)$/ { found=1 }
               /^src\// && !/^src\/tests\/phase(1[89]|2[0-6])[^\/]*\.rs$/ && !/^src\/bin\/qsu_cli\// { found=1 }
               END { exit(found ? 0 : 1) }
             '; then
               FULL_RUST=true
+              RUST_SHARDS='[1,2,3,4]'
             fi
           fi
           # Exclude src/tests/ and src/bin/qsu_cli/ from triggering Python verification or WASM/Pages builds.
@@ -135,28 +147,31 @@ jobs:
             MSRV=true
           fi
 
-          echo "rust=$RUST" >> "$GITHUB_OUTPUT"
-          echo "python=$PYTHON" >> "$GITHUB_OUTPUT"
-          echo "pages=$PAGES" >> "$GITHUB_OUTPUT"
-          echo "full_rust=$FULL_RUST" >> "$GITHUB_OUTPUT"
-          echo "msrv=$MSRV" >> "$GITHUB_OUTPUT"
-          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=$FULL_RUST msrv=$MSRV"
+          {
+            echo "rust=$RUST"
+            echo "python=$PYTHON"
+            echo "pages=$PAGES"
+            echo "full_rust=$FULL_RUST"
+            echo "rust_shards=$RUST_SHARDS"
+            echo "msrv=$MSRV"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected -> rust=$RUST python=$PYTHON pages=$PAGES full_rust=$FULL_RUST rust_shards=$RUST_SHARDS msrv=$MSRV"
 
-  rust-tests:
-    name: Rust Clippy, Security Audit & Test Suite
+  rust-build-and-lint:
+    name: Rust Clippy, Security Audit & Test Archive
     needs: detect-changes
     if: needs.detect-changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned via rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # cargo-audit
+      - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # cargo-audit + cargo-nextest
         with:
-          tool: cargo-audit@0.22.1
+          tool: cargo-audit@0.22.1,cargo-nextest@0.9.152
       - name: Security advisory check (cargo audit)
         run: cargo audit --deny warnings
       - name: Lint all native Rust targets with clippy (-D warnings, default & --no-default-features)
@@ -171,18 +186,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked --bin qsu_cli
-          cargo test --release --locked --doc
-          cargo test --release --locked --no-default-features --doc
-          cargo test --release --locked --no-default-features --lib -- tests::phase1
-          cargo build --release --locked --bin qsu_cli
-          ./target/release/qsu_cli --help
-          if ./target/release/qsu_cli --invalid-option 2>/dev/null; then
+          cargo test --profile ci-test --locked --bin qsu_cli
+          cargo test --profile ci-test --locked --doc
+          cargo test --profile ci-test --locked --no-default-features --doc
+          # Filtrar explícitamente phase1::t01..t04 (evita coincidencia por subcadena con phase10..13)
+          cargo test --profile ci-test --locked --no-default-features --lib -- tests::phase1::t01 tests::phase1::t02 tests::phase1::t03 tests::phase1::t04
+          cargo build --profile ci-test --locked --bin qsu_cli
+          ./target/ci-test/qsu_cli --help
+          if ./target/ci-test/qsu_cli --invalid-option 2>/dev/null; then
             echo "Expected non-zero exit code for invalid option" >&2
             exit 1
           fi
-          ./target/release/qsu_cli reverse-physics
-          BIN="$(pwd)/target/release/qsu_cli"
+          ./target/ci-test/qsu_cli reverse-physics
+          BIN="$(pwd)/target/ci-test/qsu_cli"
           TMPDIR=$(mktemp -d)
           trap 'rm -rf "$TMPDIR"' EXIT
           (cd "$TMPDIR" && "$BIN" via-a-yee4)
@@ -201,16 +217,45 @@ jobs:
               raise SystemExit(f"invalid gauss_residual: {gr!r}")
           print("CLI temp-dir artifact smoke test OK:", data["schema_version"], data["git_sha"], data["rustc_version"])
           PY
-      - name: Run fast Rust research & audit suites
+      - name: Build & archive Rust library test suite once (cargo-nextest, [profile.ci-test])
+        run: cargo nextest archive --cargo-profile ci-test --locked --lib --archive-file rust-lib-tests.tar.zst
+      - name: Upload Rust test archive for sharded runners
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-lib-tests-archive
+          path: rust-lib-tests.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
+  rust-tests:
+    name: Rust Library Test Suite (Shard ${{ matrix.shard }})
+    needs: [ detect-changes, rust-build-and-lint ]
+    if: needs.detect-changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.detect-changes.outputs.rust_shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download precompiled Rust test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-lib-tests-archive
+      - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # cargo-nextest
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Run fast Rust research & audit suites (phases 18–26)
         if: needs.detect-changes.outputs.full_rust != 'true'
-        run: >
-          cargo test --release --locked --lib --
-          tests::phase18 tests::phase19 tests::phase20 tests::phase21
-          tests::phase22 tests::phase23 tests::phase24 tests::phase25
-          tests::phase26 --nocapture
-      - name: Run full Rust library test suite
+        run: cargo-nextest nextest run --profile ci --archive-file rust-lib-tests.tar.zst --workspace-remap . -E 'test(/^tests::phase(1[89]|2[0-6])(_[a-z0-9_]+)?::/)'
+      - name: Run full Rust library test suite (partitioned across 4 shards)
         if: needs.detect-changes.outputs.full_rust == 'true'
-        run: cargo test --release --locked --lib
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: cargo-nextest nextest run --profile ci --archive-file rust-lib-tests.tar.zst --workspace-remap . --partition "slice:${SHARD}/4"
 
   msrv-check:
     name: Rust MSRV Check (Native & WASM)
@@ -284,7 +329,6 @@ jobs:
           inputs: |
             requirements-ci.txt
             requirements-video.txt
-          no-deps: true
           require-hashes: true
       - name: Install hash-verified Python dependencies
         run: |
@@ -293,6 +337,9 @@ jobs:
       - name: Syntax check all Python verification, unit-test & pipeline scripts
         run: |
           python -O -m py_compile scripts/*.py
+          if [ -f scripts/apoyo/e2e_paginas.py ]; then
+            python -O -m py_compile scripts/apoyo/e2e_paginas.py
+          fi
           if [ -f videos_divulgacion/video_pipeline_common.py ]; then
             python -O -m py_compile videos_divulgacion/video_pipeline_common.py
           fi
@@ -338,7 +385,7 @@ jobs:
           echo "Synced wasm-bindgen-cli version with Cargo.lock: $VER"
       - uses: taiki-e/install-action@227955246ad60c3108fd48f0559ba9a647315c6e # wasm-pack + Cargo.lock-synced wasm-bindgen-cli
         with:
-          tool: wasm-pack@0.15.0,wasm-bindgen-cli@${{ steps.wb_ver.outputs.version }}
+          tool: wasm-pack@0.15.2,wasm-bindgen-cli@${{ steps.wb_ver.outputs.version }}
       - name: Install hash-verified Binaryen wasm-opt (version_117, matching wasm-pack)
         shell: bash
         run: |
@@ -361,7 +408,7 @@ jobs:
         run: node scripts/build_wasm.mjs --mode no-install --require-wasm-opt
       - name: Syntax check all frontend & generated JS modules
         run: |
-          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_helpers.mjs scripts/test_frontend.mjs scripts/tests/*.test.mjs; do
+          for f in js/*.js js/phases/*.js js/experiments/*.js pkg/qca_spacetime_lab.js scripts/build_wasm.mjs scripts/test_helpers.mjs scripts/test_frontend.mjs scripts/ci_local.mjs scripts/simular_despliegue.mjs scripts/pre_push.mjs scripts/instalar_hooks.mjs scripts/apoyo/*.mjs scripts/tests/*.test.mjs; do
             node --check "$f"
           done
       - name: Node frontend unit & WASM SIMD128 runtime regression tests
@@ -389,17 +436,18 @@ jobs:
       !cancelled() &&
       needs.detect-changes.result == 'success' &&
       needs.wasm-build-and-pages.result == 'success' &&
+      (needs.rust-build-and-lint.result == 'success' || needs.rust-build-and-lint.result == 'skipped') &&
       (needs.rust-tests.result == 'success' || needs.rust-tests.result == 'skipped') &&
       (needs.msrv-check.result == 'success' || needs.msrv-check.result == 'skipped') &&
       (needs.python-independent-verification.result == 'success' || needs.python-independent-verification.result == 'skipped') &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.detect-changes.outputs.full_rust == 'true'))
-    needs: [ detect-changes, rust-tests, msrv-check, python-independent-verification, wasm-build-and-pages ]
+    needs: [ detect-changes, rust-build-and-lint, rust-tests, msrv-check, python-independent-verification, wasm-build-and-pages ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      pages: write
-      id-token: write
+      pages: write # Publish assembled static site artifact to GitHub Pages
+      id-token: write # Mint OIDC token required by actions/deploy-pages
     concurrency:
       group: "pages"
       cancel-in-progress: false

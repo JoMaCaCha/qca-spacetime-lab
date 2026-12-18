@@ -1,0 +1,34 @@
+# Configuración oficial de cargo-nextest para ejecución paralela y particionada en CI.
+# Referencia: https://nexte.st/docs/configuration/
+
+[profile.default]
+fail-fast = true
+slow-timeout = { period = "300s" }
+
+[profile.ci]
+# Ejecuta todos los tests del shard para informar cualquier regresión en una sola corrida.
+fail-fast = false
+# Las pruebas 3D más pesadas (t61_confined_monopoles, t122_two_solitons_3d, t157_vortex_splitting_walk)
+# pueden acercarse a ~5–9 min bajo contención; 600s evita avisos SLOW espurios y terminate-after=2
+# corta bloqueos reales a los 20 min (alineado con `timeout-minutes: 20` del trabajo).
+slow-timeout = { period = "600s", terminate-after = 2 }
+status-level = "pass"
+final-status-level = "slow"
+
+# Planificación LPT (Longest-Processing-Time-first): lanza en t=0 las pruebas físicas 3D
+# más largas para evitar colas de "long pole" al final de cada shard de 4 vCPUs.
+[[profile.ci.overrides]]
+filter = '''
+  test(=tests::phase6::t61_confined_monopoles)
+  | test(=tests::phase2::t122_two_solitons_3d)
+  | test(=tests::phase11::t157_vortex_splitting_walk)
+  | test(=tests::phase10::t151_skyrme_two_baryons)
+  | test(=tests::phase2::t123_bose_star)
+  | test(=tests::phase5::t52_colour_factors)
+  | test(=tests::phase11::t155_spontaneous_hawking)
+  | test(=tests::phase4::t47_coulomb_3d)
+  | test(=tests::phase1::t08_emergence_3d)
+  | test(=tests::phase11::t158_ring_reconnection)
+  | test(=tests::phase10::t150_skyrme_baryon)
+'''
+priority = 100

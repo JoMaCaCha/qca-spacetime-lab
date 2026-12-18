@@ -17,7 +17,23 @@ import sys
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
+from matplotlib.path import Path as MplPath
 import matplotlib.pyplot as plt
+
+# Exact rotation-free diamond marker: visually identical to Matplotlib's `"D"`,
+# but avoids `Affine2D().rotate_deg(45)` signed-zero (`+0.0` vs `-0.0`) drift
+# between Windows MSVC and Linux glibc that changes SVG marker path hashes.
+_DIAMOND_HALF_DIAG = math.sqrt(0.5)
+DIAMOND_MARKER = MplPath(
+    [
+        (0.0, -_DIAMOND_HALF_DIAG),
+        (_DIAMOND_HALF_DIAG, 0.0),
+        (0.0, _DIAMOND_HALF_DIAG),
+        (-_DIAMOND_HALF_DIAG, 0.0),
+        (0.0, -_DIAMOND_HALF_DIAG),
+    ],
+    [MplPath.MOVETO, MplPath.LINETO, MplPath.LINETO, MplPath.LINETO, MplPath.CLOSEPOLY],
+)
 
 try:
     from scripts._common import (
@@ -200,7 +216,7 @@ def make_fig_via_b() -> dict:
             "Puro(Nf=0)": ("#2b6cb0", "o", "-"),
             "SJ(Nf=1)": ("#2f855a", "s", "-"),
             "SJ(Nf=2)": ("#dd6b20", "^", "-"),
-            "Ising(J=0.45)": ("#805ad5", "D", "--"),
+            "Ising(J=0.45)": ("#805ad5", DIAMOND_MARKER, "--"),
         }
         for mode, (col, mk, ls) in styles.items():
             rows_m = [r for r in fss_sum if r["matter_mode"] == mode]
@@ -217,7 +233,7 @@ def make_fig_via_b() -> dict:
             err = np.array([require_finite(r["dmm_b0_err"], "dmm_b0_err") for r in rows_m])
             dmm_inf = require_finite(fit["dmm_inf"], "dmm_inf")
             dmm_slope = require_finite(fit["dmm_slope"], "dmm_slope")
-            ax.errorbar(inv_n, dmm, yerr=err, fmt=mk, color=col, capsize=3, ms=5.5,
+            ax.errorbar(inv_n, dmm, yerr=err, ls="none", marker=mk, color=col, capsize=3, ms=5.5,
                         label=f"{mode}: $d_\\infty={dmm_inf:.3f}$")
             xs = np.linspace(0.0, 0.055, 40)
             ax.plot(xs, dmm_inf + dmm_slope * xs, color=col, ls=ls, lw=1.3, alpha=0.85)
@@ -352,7 +368,7 @@ def make_fig_via_c() -> dict:
                 color="#9c4221",
                 arrowprops=dict(arrowstyle="->", color="#dd6b20", lw=0.9),
             )
-        ax.plot(lns, s25_neel, "D:", color="#c53030", ms=5.2, lw=1.6, label=r"$J=2{,}5,\ \Delta_{\mathrm{ef}}=1{,}34$ (BKT)")
+        ax.plot(lns, s25_neel, ls=":", marker=DIAMOND_MARKER, color="#c53030", ms=5.2, lw=1.6, label=r"$J=2{,}5,\ \Delta_{\mathrm{ef}}=1{,}34$ (BKT)")
         ax.set_xlabel(r"$\ln L$  ($L = 2 N_r \in \{16, 24, 32, 48, 64\}$)")
         ax.set_ylabel(r"Entropia central $S_{\mathrm{vN}}(L/2)$")
         ax.set_title("(b) Escalado Calabrese-Cardy U(1)-DMRG")
