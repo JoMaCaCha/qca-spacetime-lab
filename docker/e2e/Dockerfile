@@ -6,7 +6,7 @@
 # de sistema; aquí instalamos la versión exacta de `playwright` en `/opt/pw-site`
 # sin privilegios como `pwuser` (UID/GID 1000:1000).
 # ---------------------------------------------------------------------------
-FROM mcr.microsoft.com/playwright/python:v1.62.0-jammy@sha256:017530b316b85f71b3f0989310393a9095253820e77e9ed94aa3b7d7eb5ecd16
+FROM mcr.microsoft.com/playwright/python:v1.66.1-jammy@sha256:2e238ef186d3563a6caba07252617715a7e315fe152fe021d20fde3bccb66391
 
 ARG PLAYWRIGHT_VERSION=1.62.0
 
